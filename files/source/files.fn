@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.files
+
+import six.store
+
+// What every file system gives, however it keeps it on the disk.
+
+/// Why a file system could not do what was asked.
+enum Problem {
+    /// There is nothing of this name or number.
+    Missing
+    /// The numbers on the disk contradict each other.
+    Broken
+    /// The disk uses something that this reader does not know.
+    Unknown
+    /// The disk could not be read.
+    Failed
+    /// Another kind of file was needed, for example a folder.
+    Wrong
+    /// The place for the answer is too small.
+    Small
+}
+
+/// The kinds of files, with the numbers that Linux has in the upper bits of a mode.
+enum Kind {
+    None
+    Pipe
+    Characters
+    Folder
+    Blocks
+    File
+    Link
+    Socket
+}
+
+/// The kind that a mode names.
+fn KindOf(mode usize) Kind {
+    match mode >> 12 & 15 {
+        1: .Pipe
+        2: .Characters
+        4: .Folder
+        6: .Blocks
+        8: .File
+        10: .Link
+        12: .Socket
+        _: .None
+    }
+}
+
+/// Everything about a file apart from its name and its bytes. It copies, and it stays right as long
+/// as nobody changes the file.
+@layout(c)
+struct Node {
+    /// The number of the file in its file system.
+    Number usize
+    /// Kind and permissions, as Linux writes them.
+    Mode usize
+    Links usize
+    User usize
+    Group usize
+    Size usize
+    /// When the bytes changed last, in seconds since 1970 and the billionths after them.
+    Seconds usize
+    Nanoseconds usize
+    /// The number of the device, for the kinds that have one.
+    Device usize
+    /// Where the file system finds the rest. Only the file system itself reads these.
+    At usize
+    Layout usize
+    Start usize
+    Head usize
+    More usize
+}
+
+/// A node of zeros.
+fn NoNode() Node {
+    Node {
+        Number = 0
+        Mode = 0
+        Links = 0
+        User = 0
+        Group = 0
+        Size = 0
+        Seconds = 0
+        Nanoseconds = 0
+        Device = 0
+        At = 0
+        Layout = 0
+        Start = 0
+        Head = 0
+        More = 0
+    }
+}
+
+/// One name in a folder. The name lies in a page of the store.
+@layout(c)
+struct Entry {
+    Name store.Piece
+    Number usize
+}
+
+/// An entry without a name.
+fn NoEntry() Entry {
+    Entry {
+        Name = store.NoPiece()
+        Number = 0
+    }
+}
+
+/// One attribute of a file. Its whole name is the one of the space, the shared part, and its own.
+@layout(c)
+struct Attribute {
+    /// The number of the space, which `SpaceName` turns into text.
+    Space usize
+    Shared store.Piece
+    Name store.Piece
+    Value store.Piece
+}
+
+/// How a space of attributes is called. Every file system here uses the same numbers.
+fn SpaceName(space usize) String {
+    match space {
+        1: "user."
+        2: "system.posix_acl_access"
+        3: "system.posix_acl_default"
+        4: "trusted."
+        6: "security."
+        _: ""
+    }
+}
+
+/// The room that the attributes of a file may need.
+const AttributeRoom usize = 1 << 17
+
+/// The problem behind a piece that did not come: either the disk failed, or a number was wrong.
+fn Why(isFailed bool) Problem {
+    if isFailed { .Failed } else { .Broken }
+}

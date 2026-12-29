@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.files
+import six.store
+import six.system
+import six.tree
+
+// One line for each file, with everything about it and a number made of its bytes.
+
+const pathRoom usize = 4096
+const chunk usize = 1 << 20
+const mostFiles usize = 1000000
+
+fn slash() store.Piece {
+    store.Piece {
+        From = system.Name("/")
+        Size = 1
+    }
+}
+
+struct Shown {
+    Path usize
+    Buffer usize
+    Count usize
+}
+
+fn newShown() Shown {
+    Shown {
+        Path = system.Memory(pathRoom * 2)
+        Buffer = system.Memory(chunk)
+        Count = 0
+    }
+}
+
+// Mixes eight bytes at a time, so that the order counts.
+fn mix(start usize, bytes store.Piece) usize {
+    var sum = start
+    var at usize = 0
+    while at < bytes.Size {
+        const word = if at + 8 <= bytes.Size {
+            bytes.Long(at)
+        } else {
+            var last usize = 0
+            for place in at..bytes.Size { last = last * 256 + bytes.Byte(place) + 1 }
+            last
+        }
+        const both = sum ^ word
+        // The product of two halves always fits.
+        sum = (both & 0xffffffff) * 0x9e3779b1 ^ (both >> 32) * 0x85ebca77 ^ both >> 31
+        at += 8
+    }
+    sum
+}
+
+fn line(node files.Node, path store.Piece, sum usize) void {
+    system.SayHex(node.Mode)
+    for value in [node.User, node.Group, node.Links, node.Size, node.Seconds, node.Nanoseconds,
+        node.Device] {
+        system.Say(" ")
+        system.SayNumber(value)
+    }
+    system.Say(" ")
+    system.SayHex(sum)
+    system.Say(" ")
+    system.SayBytes(path.From, path.Size)
+    system.Say("\n")
+}
+
+fn openImage(name store.Piece, megabytes store.Piece) store.Store {
+    const file = system.OpenFile(name.From)
+    if system.Failed(file) { panic("the image cannot be opened") }
+    const size = system.SizeOfFile(file)
+    const room usize = if megabytes.Size == 0 { 64 } else { number(megabytes) }
+    if room == 0 {
+        const whole = system.Memory(size + store.PageSize)
+        var done usize = 0
+        while done < size {
+            const read = system.ReadFile(file, whole + done, size - done, done)
+            if system.Failed(read) || read == 0 { panic("the image cannot be read") }
+            done += read
+        }
+        return store.Whole(whole, size)
+    }
+    store.Cached(readPages, file, size, system.Memory(room << 20), room << 20)
+}
+
+extern c fn readPages(owner usize, first usize, count usize,
+    places usize) usize as six_tool_read_pages {
+    const list = store.Piece {
+        From = places
+        Size = count * 8
+    }
+    // Several places in one request, each with its address and its size.
+    var parts [64]usize = [0; 64]
+    for at in none..count {
+        parts[at * 2] = list.Long(at * 8)
+        parts[at * 2 + 1] = store.PageSize
+    }
+    // SAFETY: the list lives as long as the call, and the places are pages of the store.
+    unsafe {
+        const read = system.Ask(295, owner, pointerAddress(addressOf(parts[0])), count,
+            first * store.PageSize, 0)
+        return if system.Failed(read) || read == 0 { 0 } else { 1 }
+    }
+}
+
+fn say(problem files.Problem) void {
+    system.Say(match problem {
+        Missing: "missing"
+        Broken: "broken"
+        Unknown: "unknown"
+        Failed: "failed"
+        Wrong: "wrong"
+        Small: "small"
+    })
+}
+
+fn showImage(name store.Piece, megabytes store.Piece) void {
+    var disk = openImage(name, megabytes)
+    const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+        system.Say("cannot open: ")
+        say(error)
+        system.Say("\n")
+        return
+    }
+    var shown = newShown()
+    showNode(&disk, volume, volume.Root, &shown, 0, 0)
+}
+
+// Writes the bytes of a file that a path names.
+fn showFile(name store.Piece, path store.Piece) void {
+    var disk = openImage(name, store.NoPiece())
+    const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+        discard error
+        panic("the image cannot be opened")
+    }
+    const top = tree.Look(&disk, volume, volume.Root) else error {
+        discard error
+        panic("the first folder is broken")
+    }
+    const node = tree.Walk(&disk, volume, top, path, false) else error {
+        say(error)
+        system.Say("\n")
+        system.Leave(1)
+    }
+    const buffer = system.Memory(chunk)
+    var at usize = 0
+    while at < node.Size {
+        const read = tree.Read(&disk, volume, node, at, buffer, chunk) else error {
+            say(error)
+            system.Leave(1)
+        }
+        system.SayBytes(buffer, read)
+        at += read
+    }
+}
+
+fn complain(path usize, size usize, problem files.Problem) void {
+    system.Say("! ")
+    system.SayBytes(path, size)
+    system.Say(" ")
+    say(problem)
+    system.Say("\n")
+}
+
+fn attributeLine(path store.Piece, value store.Piece) void {
+    system.Say("@ ")
+    system.SayBytes(path.From, path.Size)
+    system.Say(" ")
+    system.SayNumber(value.Size)
+    system.Say(" ")
+    system.SayHex(mix(0, value))
+    system.Say(" ")
+}
+
+fn showAttributes(&disk store.Store, volume tree.Volume, node files.Node, path usize, size usize) void {
+    var place usize = 0
+    var count usize = 0
+    const room = system.Memory(files.AttributeRoom)
+    while count < 100000 {
+        count += 1
+        const found = tree.NextAttribute(&disk, volume, node, &place, room) else error {
+            if error != .Missing { complain(path, size, error) }
+            break
+        }
+        attributeLine(store.Piece {
+            From = path
+            Size = size
+        }, found.Value)
+        system.Say(files.SpaceName(found.Space))
+        system.SayBytes(found.Shared.From, found.Shared.Size)
+        system.SayBytes(found.Name.From, found.Name.Size)
+        system.Say("\n")
+    }
+    discard system.Ask(11, room, files.AttributeRoom, 0, 0, 0)
+}
+
+fn showAttributesLinux(path usize, root usize, size usize) void {
+    const names = system.Memory(files.AttributeRoom)
+    const value = names + 65536
+    const all = system.Ask(195, path, names, 65536, 0, 0)
+    if !system.Failed(all) {
+        const list = store.Piece {
+            From = names
+            Size = all
+        }
+        var at usize = 0
+        while at < all {
+            var length usize = 0
+            while list.Byte(at + length) != 0 { length += 1 }
+            const read = system.Ask(192, path, names + at, value, 65536, 0)
+            if system.Failed(read) { panic("an attribute cannot be read") }
+            attributeLine(store.Piece {
+                From = path + root
+                Size = size - root
+            }, store.Piece {
+                From = value
+                Size = read
+            })
+            system.SayBytes(names + at, length)
+            system.Say("\n")
+            at += length + 1
+        }
+    }
+    discard system.Ask(11, names, files.AttributeRoom, 0, 0, 0)
+}
+
+fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, size usize,
+    depth usize) void {
+    shown.Count += 1
+    if shown.Count > mostFiles || depth > 64 return
+    const node = tree.Look(&disk, volume, number) else error {
+        complain(shown.Path, size, error)
+        return
+    }
+    const kind = files.KindOf(node.Mode)
+    var sum usize = 0
+    if kind == .File || kind == .Link {
+        var at usize = 0
+        // A damaged file can claim any size, so only the first part of a large one counts.
+        while at < node.Size && at < 1 << 30 {
+            const read = tree.Read(&disk, volume, node, at, shown.Buffer, chunk) else error {
+                complain(shown.Path, size, error)
+                break
+            }
+            sum = mix(sum, store.Piece {
+                From = shown.Buffer
+                Size = read
+            })
+            at += read
+        }
+    }
+    line(node, store.Piece {
+        From = shown.Path
+        Size = size
+    }, sum)
+    showAttributes(&disk, volume, node, shown.Path, size)
+    if kind != .Folder return
+    var place usize = 0
+    while true {
+        const entry = tree.Next(&disk, volume, node, &place) else error {
+            if error != .Missing { complain(shown.Path, size, error) }
+            return
+        }
+        const name = entry.Name
+        const isSelf = name.Byte(0) == 46 && (name.Size == 1 || name.Size == 2 && name.Byte(1) == 46)
+        if isSelf || size + name.Size + 1 > pathRoom { continue }
+        // SAFETY: bounds: the path has room for the name and a slash.
+        slash().CopyTo(shown.Path + size)
+        name.CopyTo(shown.Path + size + 1)
+        const whole = size + 1 + name.Size
+        showNode(&disk, volume, entry.Number, &shown, whole, depth + 1)
+    }
+}
+
+// The same through Linux.
+
+fn showFolder(name store.Piece) void {
+    var shown = newShown()
+    // SAFETY: bounds: an argument is shorter than a path.
+    name.CopyTo(shown.Path)
+    showPath(&shown, name.Size, name.Size, true)
+}
+
+fn showPath(&shown Shown, size usize, root usize, isRoot bool) void {
+    const path = shown.Path
+    store.Clear(path + size, 1)
+    var status [18]usize = [0; 18]
+    var about = store.NoPiece()
+    // SAFETY: the numbers live as long as this call and have room for the answer of 144 bytes.
+    unsafe {
+        about.From = pointerAddress(addressOf(status[0]))
+        about.Size = 144
+    }
+    if system.Failed(system.Ask(6, path, about.From, 0, 0, 0)) { panic("a file has no status") }
+    var node = files.NoNode()
+    node.Mode = about.Word(24)
+    node.Links = about.Long(16)
+    node.User = about.Word(28)
+    node.Group = about.Word(32)
+    node.Device = about.Long(40)
+    node.Size = about.Long(48)
+    node.Seconds = about.Long(88)
+    node.Nanoseconds = about.Long(96)
+    const kind = files.KindOf(node.Mode)
+    var sum usize = 0
+    if kind == .Link {
+        const read = system.Ask(89, path, shown.Buffer, chunk, 0, 0)
+        sum = mix(0, store.Piece {
+            From = shown.Buffer
+            Size = read
+        })
+    } else if kind == .File {
+        const file = system.OpenFile(path)
+        if system.Failed(file) { panic("a file cannot be opened") }
+        var at usize = 0
+        while at < node.Size {
+            const read = system.ReadFile(file, shown.Buffer, chunk, at)
+            if system.Failed(read) {
+                system.Say("! cannot be read\n")
+                break
+            }
+            sum = mix(sum, store.Piece {
+                From = shown.Buffer
+                Size = read
+            })
+            at += read
+        }
+        system.CloseFile(file)
+    }
+    line(node, store.Piece {
+        From = path + root
+        Size = size - root
+    }, sum)
+    showAttributesLinux(path, root, size)
+    if kind != .Folder return
+    const folder = system.OpenFile(path)
+    if system.Failed(folder) { panic("a folder cannot be opened") }
+    const room usize = 32768
+    const names = system.Memory(room)
+    while true {
+        const read = system.Ask(217, folder, names, room, 0, 0)
+        if read == 0 || system.Failed(read) { break }
+        const all = store.Piece {
+            From = names
+            Size = read
+        }
+        var at usize = 0
+        while at < read {
+            const next = all.Half(at + 16)
+            var length usize = 0
+            while all.Byte(at + 19 + length) != 0 { length += 1 }
+            const name = all.Part(at + 19, length)
+            at += next
+            const isSelf = name.Byte(0) == 46 && (length == 1 || length == 2 && name.Byte(1) == 46)
+            if isSelf { continue }
+            // SAFETY: bounds: Linux gives no longer path either.
+            slash().CopyTo(path + size)
+            name.CopyTo(path + size + 1)
+            showPath(&shown, size + 1 + length, root, false)
+        }
+    }
+    discard system.Ask(11, names, room, 0, 0, 0)
+    system.CloseFile(folder)
+}

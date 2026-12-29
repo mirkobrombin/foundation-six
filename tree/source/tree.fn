@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tree
+
+import six.erofs
+import six.f2fs
+import six.files
+import six.store
+
+// One way to read any of the file systems, and to follow a path through them.
+
+const none usize = 0
+const most usize = 4096
+const mostLinks usize = 40
+const slash usize = 47
+const dot usize = 46
+
+/// The kinds of file systems.
+enum System {
+    Erofs
+    F2fs
+}
+
+/// A file system that was opened. It has the memory that a reader needs to work.
+struct Volume {
+    /// The number of the first folder.
+    Root usize
+    /// Which one it is.
+    System System
+    erofs erofs.Volume
+    f2fs f2fs.Volume
+    // Memory for a path with links in it.
+    path usize
+}
+
+/// How much memory a volume needs. Only the part that is used is touched.
+const WorkSize usize = erofs.WorkSize + 2 * most
+
+/// Finds out which file system a disk has, and opens it.
+///
+/// SAFETY: the memory of `WorkSize` bytes belongs to the volume alone.
+fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
+    const path = work + erofs.WorkSize
+    match erofs.Open(&disk, work) {
+        Ok(found): .Ok(Volume {
+            Root = found.Root
+            System = .Erofs
+            erofs = found
+            f2fs = f2fs.NoVolume()
+            path = path
+        })
+        Err(error): if error != .Unknown { .Err(error) } else { openOther(&disk, work, path) }
+    }
+}
+
+fn openOther(&disk store.Store, work usize, path usize) Result<Volume, files.Problem> {
+    match f2fs.Open(&disk, work) {
+        Ok(found): .Ok(Volume {
+            Root = found.Root
+            System = .F2fs
+            erofs = erofs.NoVolume()
+            f2fs = found
+            path = path
+        })
+        Err(error): .Err(error)
+    }
+}
+
+/// Everything about the file of a number.
+fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
+    match volume.System {
+        Erofs: erofs.Look(&disk, volume.erofs, number)
+        F2fs: f2fs.Look(&disk, volume.f2fs, number)
+    }
+}
+
+/// The number of the file with a name in a folder.
+fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+    match volume.System {
+        Erofs: erofs.Find(&disk, volume.erofs, folder, name)
+        F2fs: f2fs.Find(&disk, volume.f2fs, folder, name)
+    }
+}
+
+/// The next name of a folder. The place begins with 0 and goes on by itself.
+fn Next(&disk store.Store, volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
+    match volume.System {
+        Erofs: erofs.Next(&disk, volume.erofs, folder, &place)
+        F2fs: f2fs.Next(&disk, volume.f2fs, folder, &place)
+    }
+}
+
+/// Reads a part of a file and gives how many bytes there were. Past the end there are none.
+///
+/// SAFETY: the caller owns as many bytes at the place.
+fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+    size usize) Result<usize, files.Problem> {
+    match volume.System {
+        Erofs: erofs.Read(&disk, volume.erofs, node, at, into, size)
+        F2fs: f2fs.Read(&disk, volume.f2fs, node, at, into, size)
+    }
+}
+
+/// The next attribute of a file. The place begins with 0 and goes on by itself. The room has
+/// `files.AttributeRoom` bytes, and the answer lies in it.
+///
+/// SAFETY: the caller owns the room.
+fn NextAttribute(&disk store.Store, volume Volume, node files.Node, &place usize,
+    room usize) Result<files.Attribute, files.Problem> {
+    match volume.System {
+        Erofs: erofs.NextAttribute(&disk, volume.erofs, node, &place, room)
+        F2fs: f2fs.NextAttribute(&disk, volume.f2fs, node, &place, room)
+    }
+}
+
+/// Follows a path from a folder. A path that begins with a slash starts at the first folder. A link
+/// at the end is followed as well, unless `stays` asks for the link itself.
+fn Walk(&disk store.Store, volume Volume, from files.Node, path store.Piece,
+    stays bool) Result<files.Node, files.Problem> {
+    if path.Size == 0 return .Err(.Missing)
+    if path.Size > most return .Err(.Small)
+    var left = path
+    const top = Look(&disk, volume, volume.Root) else error {
+        return .Err(error)
+    }
+    var links usize = 0
+    var here = from
+    // The path with the text of a link in front lies in one of two places in turn.
+    var side usize = 0
+    if left.Byte(0) == slash { here = top }
+    while true {
+        var skipped usize = 0
+        while left.Byte(skipped) == slash { skipped += 1 }
+        left = left.Part(skipped, left.Size - skipped)
+        if left.Size == 0 return .Ok(here)
+        var size usize = 0
+        while size < left.Size && left.Byte(size) != slash { size += 1 }
+        const name = left.Part(0, size)
+        left = left.Part(size, left.Size - size)
+        if files.KindOf(here.Mode) != .Folder return .Err(.Wrong)
+        const folder = here
+        if size == 1 && name.Byte(0) == dot { continue }
+        const number = Find(&disk, volume, folder, name) else error {
+            return .Err(error)
+        }
+        const found = Look(&disk, volume, number) else error {
+            return .Err(error)
+        }
+        here = found
+        if files.KindOf(here.Mode) != .Link || stays && left.Size == 0 { continue }
+        links += 1
+        if links > mostLinks || here.Size == 0 || here.Size + left.Size > most return .Err(.Broken)
+        const place = volume.path + side * most
+        side = 1 - side
+        const read = Read(&disk, volume, here, 0, place, here.Size) else error {
+            return .Err(error)
+        }
+        // SAFETY: bounds: both together fit in the place, and the rest lies in the other one.
+        left.CopyTo(place + read)
+        left = store.Piece {
+            From = place
+            Size = read + left.Size
+        }
+        here = if left.Byte(0) == slash { top } else { folder }
+    }
+    .Err(.Broken)
+}

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Folders. A name lies in a table whose place follows from the name. Small folders have one table in
+// their node. Larger ones have levels, each with twice as many buckets as the one before, and every
+// bucket is two or four blocks.
+
+const recordBytes usize = 11
+const slotBytes usize = 8
+const slotsInBlock usize = 214
+const halfLevels usize = 31
+const mostLevels usize = 63
+
+// A table of names: how many slots it has, and where its records and its names begin.
+@layout(c)
+struct table {
+    Bytes store.Piece
+    Slots usize
+    Records usize
+    Names usize
+}
+
+fn tableIn(bytes store.Piece) table {
+    table {
+        Bytes = bytes
+        Slots = slotsInBlock
+        Records = 30
+        Names = 30 + slotsInBlock * recordBytes
+    }
+}
+
+fn tableInside(&disk store.Store, volume Volume, folder files.Node) Result<table, files.Problem> {
+    const inside = insideOf(folder)
+    const node = nodeAt(&disk, volume, folder.Number, folder.Number) else error {
+        return .Err(error)
+    }
+    // As many slots as fit with one bit for each. What is left lies between the bits and the records.
+    const slots = inside.Size * 8 / ((recordBytes + slotBytes) * 8 + 1)
+    const names = inside.Size - slots * slotBytes
+    .Ok(table {
+        Bytes = node.Part(inside.From, inside.Size)
+        Slots = slots
+        Records = names - slots * recordBytes
+        Names = names
+    })
+}
+
+// The table in a block of a folder. A block that was never written has no slots.
+fn tableAt(&disk store.Store, volume Volume, folder files.Node, index usize) Result<table, files.Problem> {
+    const found = addressesOf(&disk, volume, folder, index) else error {
+        return .Err(error)
+    }
+    const block = found.Node.Word(found.From)
+    if block == 0 || block == newBlock {
+        return .Ok(table {
+            Bytes = store.NoPiece()
+            Slots = 0
+            Records = 0
+            Names = 0
+        })
+    }
+    if !isIn(volume, block) return .Err(.Broken)
+    const page = blockAt(&disk, block) else error {
+        return .Err(error)
+    }
+    .Ok(tableIn(page))
+}
+
+fn tableOf(&disk store.Store, volume Volume, folder files.Node, index usize) Result<table, files.Problem> {
+    if (folder.Layout & keptNames) != 0 return tableInside(&disk, volume, folder)
+    tableAt(&disk, volume, folder, index)
+}
+
+fn isTaken(names table, slot usize) bool {
+    (names.Bytes.Byte(slot / 8) >> slot % 8 & 1) != 0
+}
+
+fn nameIn(names table, slot usize) store.Piece {
+    const size = names.Bytes.Half(names.Records + slot * recordBytes + 8)
+    if size > 255 || slot + (size + slotBytes - 1) / slotBytes > names.Slots return store.NoPiece()
+    names.Bytes.Part(names.Names + slot * slotBytes, size)
+}
+
+fn numberIn(names table, slot usize) usize {
+    names.Bytes.Word(names.Records + slot * recordBytes + 4)
+}
+
+fn searched(names table, name store.Piece, hash usize, isHashed bool) usize {
+    var slot usize = 0
+    while slot < names.Slots {
+        if !isTaken(names, slot) {
+            slot += 1
+            continue
+        }
+        const size = names.Bytes.Half(names.Records + slot * recordBytes + 8)
+        const fits = !isHashed || names.Bytes.Word(names.Records + slot * recordBytes) == hash
+        if fits && size == name.Size && nameIn(names, slot).Same(name) return numberIn(names, slot)
+        slot += if size == 0 { 1 } else { (size + slotBytes - 1) / slotBytes }
+    }
+    0
+}
+
+/// The number of the file with a name in a folder.
+fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+    if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
+    if name.Size == 0 || name.Size > 255 return .Err(.Missing)
+    const hash = hashOf(name)
+    if (folder.Layout & keptNames) != 0 {
+        const names = tableInside(&disk, volume, folder) else error {
+            return .Err(error)
+        }
+        const number = searched(names, name, hash, false)
+        return if number == 0 { .Err(.Missing) } else { .Ok(number) }
+    }
+    const levels = folder.Start & 0xffff
+    const firstBits = folder.Start >> 16
+    const end = (folder.Size + blockSize - 1) / blockSize
+    if levels > mostLevels return .Err(.Broken)
+    var start usize = 0
+    var level usize = 0
+    while level < levels {
+        const bits = if level + firstBits < halfLevels { level + firstBits } else { halfLevels - 1 }
+        const blocks usize = if level < halfLevels { 2 } else { 4 }
+        const bucket = hash & (1 << bits) - 1
+        for index in none..blocks {
+            const block = start + bucket * blocks + index
+            if block >= end { break }
+            const names = tableAt(&disk, volume, folder, block) else error {
+                return .Err(error)
+            }
+            const number = searched(names, name, hash, true)
+            if number != 0 return .Ok(number)
+        }
+        start += blocks << bits
+        if start >= end { break }
+        level += 1
+    }
+    .Err(.Missing)
+}
+
+/// The next name of a folder. The place begins with 0 and goes on by itself. The names have no
+/// order, and those of the folder itself and of the one above it are among them.
+fn Next(&disk store.Store, volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
+    if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
+    const isInside = (folder.Layout & keptNames) != 0
+    const end usize = if isInside { 1 } else { (folder.Size + blockSize - 1) / blockSize }
+    while place / slotsInBlock < end {
+        const block = place / slotsInBlock
+        const names = tableOf(&disk, volume, folder, block) else error {
+            return .Err(error)
+        }
+        var slot = place % slotsInBlock
+        while slot < names.Slots && !isTaken(names, slot) { slot += 1 }
+        if slot >= names.Slots {
+            place = (block + 1) * slotsInBlock
+            continue
+        }
+        const name = nameIn(names, slot)
+        if name.Size == 0 {
+            // A name without letters is left out, and one that leaves the table is wrong.
+            if names.Bytes.Half(names.Records + slot * recordBytes + 8) != 0 return .Err(.Broken)
+            place = block * slotsInBlock + slot + 1
+            continue
+        }
+        place = block * slotsInBlock + slot + (name.Size + slotBytes - 1) / slotBytes
+        return .Ok(files.Entry {
+            Name = name
+            Number = numberIn(names, slot)
+        })
+    }
+    .Err(.Missing)
+}
+
+const low usize = 0xffffffff
+const golden usize = 0x9e3779b9
+
+// The number of a name: the cipher TEA, half its rounds, over sixteen bytes at a time.
+fn hashOf(name store.Piece) usize {
+    if name.Byte(0) == 46 && (name.Size == 1 || name.Size == 2 && name.Byte(1) == 46) return 0
+    var one usize = 0x67452301
+    var two usize = 0xefcdab89
+    var at usize = 0
+    while true {
+        const left = name.Size - at
+        const words = wordsOf(name.Part(at, left))
+        var first = one
+        var second = two
+        var sum usize = 0
+        for round in 0..16 {
+            discard round
+            sum = sum + golden & low
+            first = first + mixed(second, sum, words[0], words[1]) & low
+            second = second + mixed(first, sum, words[2], words[3]) & low
+        }
+        one = one + first & low
+        two = two + second & low
+        if left <= 16 return one
+        at += 16
+    }
+    one
+}
+
+fn mixed(value usize, sum usize, left usize, right usize) usize {
+    (value * 16 + left ^ value + sum ^ (value >> 5) + right) & low
+}
+
+// Four numbers from up to sixteen letters. The rest is filled with the count of letters.
+fn wordsOf(name store.Piece) [4]usize {
+    const count = name.Size & 255
+    const fill = (count | count << 8) * 0x10001
+    var words [4]usize = [fill; 4]
+    const size = if name.Size < 16 { name.Size } else { 16 }
+    var at usize = 0
+    while at < size {
+        words[at / 4] = (words[at / 4] * 256 + name.Byte(at)) & low
+        at += 1
+    }
+    words
+}

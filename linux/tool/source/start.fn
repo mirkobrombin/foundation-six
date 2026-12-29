@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.store
+import six.system
+
+// The first program of a virtual machine with Linux: it mounts the first disk and tells what is on
+// it. The answer goes to the second disk, because the serial line is slow.
+
+fn need(result usize, what String) void {
+    if !system.Failed(result) return
+    system.Say("start: ")
+    system.Say(what)
+    system.Say(" was refused\n")
+    system.Flush()
+    halt()
+}
+
+fn halt() never {
+    discard system.Ask(162, 0, 0, 0, 0, 0)
+    discard system.Ask(169, 0xfee1dead, 0x28121969, 0x4321fedc, 0, 0)
+    system.Leave(1)
+}
+
+fn mount(from String, to String, kind usize, how usize) usize {
+    system.Ask(165, system.Name(from), system.Name(to), kind, how, 0)
+}
+
+// Modules are called /m/a, /m/b, and so on.
+fn loadModules() void {
+    for name in ["/m/a", "/m/b", "/m/c", "/m/d", "/m/e", "/m/f", "/m/g", "/m/h"] {
+        const file = system.OpenFile(system.Name(name))
+        if system.Failed(file) { continue }
+        discard system.Ask(313, file, system.Name(""), 0, 0, 0)
+        system.CloseFile(file)
+    }
+}
+
+// The value behind a word of the line that started Linux.
+fn wordOf(line store.Piece, name String) store.Piece {
+    var at usize = 0
+    while at < line.Size {
+        var size usize = 0
+        while at + size < line.Size && line.Byte(at + size) > 32 { size += 1 }
+        const length usize = len(name)
+        if size > length && is(line.Part(at, length), name) {
+            return line.Part(at + length, size - length)
+        }
+        at += size + 1
+    }
+    store.NoPiece()
+}
+
+fn ended(piece store.Piece) usize {
+    const place = system.Memory(store.PageSize)
+    // SAFETY: bounds: the words of the line are shorter than a page.
+    piece.CopyTo(place)
+    place
+}
+
+fn begin() never {
+    discard mount("proc", "/proc", system.Name("proc"), 0)
+    discard mount("dev", "/dev", system.Name("devtmpfs"), 0)
+    loadModules()
+    loadModules()
+    const file = system.OpenFile(system.Name("/proc/cmdline"))
+    const place = system.Memory(store.PageSize)
+    const size = system.ReadFile(file, place, store.PageSize, 0)
+    need(size, "the line")
+    const line = store.Piece {
+        From = place
+        Size = size
+    }
+    // 1 is for reading only.
+    need(mount("/dev/vda", "/mnt", ended(wordOf(line, "kind=")), 1), "the disk")
+    const answer = system.Ask(257, ~none - 99, system.Name("/dev/vdb"), 1, 0, 0)
+    need(answer, "the second disk")
+    need(system.Ask(33, answer, 1, 0, 0, 0), "the output")
+    const work = wordOf(line, "task=")
+    if is(work, "speed") {
+        measureLinux(system.Name("/mnt"))
+    } else {
+        showFolder(store.Piece {
+            From = system.Name("/mnt")
+            Size = 4
+        })
+    }
+    system.Say("END\n")
+    system.Flush()
+    halt()
+}

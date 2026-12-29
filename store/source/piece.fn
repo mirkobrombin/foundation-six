@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.store
+
+// Bytes that somebody else wrote: a disk, another program, a device. Nothing in them is believed.
+// A read past the end gives zeros, so a wrong number in the bytes never reaches other memory.
+
+/// A stretch of memory that can be read.
+@layout(c)
+struct Piece {
+    From usize
+    Size usize
+}
+
+/// A stretch without bytes.
+fn NoPiece() Piece {
+    Piece {
+        From = 0
+        Size = 0
+    }
+}
+
+methods Piece {
+    /// Whether all bytes from a place on are there.
+    fn Holds(self, at usize, size usize) bool {
+        at <= self.Size && size <= self.Size - at
+    }
+
+    /// The part from a place on, or none when it is not all there.
+    fn Part(self, at usize, size usize) Piece {
+        if !self.Holds(at, size) return NoPiece()
+        Piece {
+            From = self.From + at
+            Size = size
+        }
+    }
+
+    /// The number in one byte.
+    fn Byte(self, at usize) usize {
+        if at >= self.Size return 0
+        // SAFETY: bounds: the byte lies within the piece.
+        unsafe { return usize.From(*pointerFromAddress<*const u8>(self.From + at)) }
+    }
+
+    /// The number in two bytes, the lowest one first.
+    fn Half(self, at usize) usize {
+        if !self.Holds(at, 2) return 0
+        // SAFETY: bounds: the bytes lie within the piece.
+        unsafe { return usize.From((*pointerFromAddress<*const packed16>(self.From + at)).Value) }
+    }
+
+    /// The number in four bytes, the lowest one first.
+    fn Word(self, at usize) usize {
+        if !self.Holds(at, 4) return 0
+        // SAFETY: bounds: the bytes lie within the piece.
+        unsafe { return usize.From((*pointerFromAddress<*const packed32>(self.From + at)).Value) }
+    }
+
+    /// The number in eight bytes, the lowest one first.
+    fn Long(self, at usize) usize {
+        if !self.Holds(at, 8) return 0
+        // SAFETY: bounds: the bytes lie within the piece.
+        unsafe { return (*pointerFromAddress<*const packed64>(self.From + at)).Value }
+    }
+
+    /// Copies all bytes to a place that has room for them.
+    ///
+    /// SAFETY: the caller owns as many bytes there.
+    fn CopyTo(self, into usize) void {
+        if self.Size == 0 return
+        // SAFETY: bounds: the piece is all there, and the caller answers for the other side.
+        unsafe {
+            copyMemory(pointerFromAddress<*u8>(into), pointerFromAddress<*const u8>(self.From),
+                self.Size)
+        }
+    }
+
+    /// Compares two stretches: 0 when they are equal, 1 when this one comes first, and 2 when the
+    /// other one does.
+    fn Order(self, other Piece) usize {
+        const both = if self.Size < other.Size { self.Size } else { other.Size }
+        var at usize = 0
+        while at + 8 <= both && self.Long(at) == other.Long(at) { at += 8 }
+        while at < both {
+            const mine = self.Byte(at)
+            const theirs = other.Byte(at)
+            if mine != theirs return if mine < theirs { 1 } else { 2 }
+            at += 1
+        }
+        if self.Size == other.Size return 0
+        if self.Size < other.Size { 1 } else { 2 }
+    }
+
+    /// Whether both have the same bytes.
+    fn Same(self, other Piece) bool {
+        self.Size == other.Size && self.Order(other) == 0
+    }
+}
+
+@layout(c)
+@packed
+struct packed16 {
+    Value u16
+}
+
+@layout(c)
+@packed
+struct packed32 {
+    Value u32
+}
+
+@layout(c)
+@packed
+struct packed64 {
+    Value usize
+}
+
+/// Writes zeros.
+///
+/// SAFETY: the caller owns the bytes.
+fn Clear(from usize, size usize) void {
+    if size == 0 return
+    // SAFETY: bounds: the caller answers for the stretch.
+    unsafe { setMemory(pointerFromAddress<*u8>(from), 0, size) }
+}

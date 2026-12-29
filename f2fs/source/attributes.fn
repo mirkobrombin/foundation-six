@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Attributes stand in one list that begins in the node of the file and goes on in a node of its own.
+
+const listHead usize = 24
+const nodeEnd usize = 4072
+const listMagic usize = 0xf2f52011
+
+/// The next attribute of a file. The place begins with 0 and goes on by itself. The room has
+/// `files.AttributeRoom` bytes, and the answer lies in it.
+///
+/// SAFETY: the caller owns the room.
+fn NextAttribute(&disk store.Store, volume Volume, node files.Node, &place usize,
+    room usize) Result<files.Attribute, files.Problem> {
+    const top = nodeAt(&disk, volume, node.Number, node.Number) else error {
+        return .Err(error)
+    }
+    const next = top.Word(76)
+    // The addresses end where the attributes begin, also when a packed file uses fewer of them.
+    const fitting = if files.KindOf(node.Mode) == .Folder { node.More } else { node.Start }
+    const from = node.Head + fitting * 4
+    const isInside = (node.Layout & keptAttributes) != 0
+    const inside usize = if isInside { addressesAt + addressesInNode * 4 - from } else { 0 }
+    // SAFETY: bounds: both parts together are smaller than the room.
+    top.Part(from, inside).CopyTo(room)
+    var size = inside
+    if next != 0 {
+        const more = nodeAt(&disk, volume, next, node.Number) else error {
+            return .Err(error)
+        }
+        more.Part(0, nodeEnd).CopyTo(room + inside)
+        size += nodeEnd
+    }
+    const all = store.Piece {
+        From = room
+        Size = size
+    }
+    if size == 0 || all.Word(0) != listMagic return .Err(.Missing)
+    const at = listHead + place
+    if at + 4 > size || all.Word(at) == 0 return .Err(.Missing)
+    const nameSize = all.Byte(at + 1)
+    const valueSize = all.Half(at + 2)
+    if !all.Holds(at + 4, nameSize + valueSize) return .Err(.Broken)
+    place += (nameSize + valueSize + 7) / 4 * 4
+    .Ok(files.Attribute {
+        Space = all.Byte(at)
+        Shared = store.NoPiece()
+        Name = all.Part(at + 4, nameSize)
+        Value = all.Part(at + 4 + nameSize, valueSize)
+    })
+}

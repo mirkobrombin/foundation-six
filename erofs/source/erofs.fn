@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.erofs
+
+import six.files
+import six.store
+
+// Reads EROFS, a file system that never changes, after its public description at
+// https://erofs.docs.kernel.org/en/latest/ondisk/. Every number on the disk can be wrong.
+
+const none usize = 0
+const magic usize = 0xe0f5e1e2
+const superAt usize = 1024
+const inodeUnit usize = 32
+// No number that counts bytes is larger, so sums of a few of them stay below 64 bits.
+const most usize = 1 << 60
+
+// What an image may need from its reader.
+const padded usize = 0x01
+const large usize = 0x02
+const chunked usize = 0x04
+const secondHead usize = 0x08
+const packedTail usize = 0x10
+const fragments usize = 0x20
+const prefixes usize = 0x40
+const known usize = padded | large | chunked | secondHead | packedTail | fragments | prefixes
+
+// How the bytes of a file are kept.
+const flat usize = 0
+const packedFull usize = 1
+const inlined usize = 2
+const packedShort usize = 3
+const inChunks usize = 4
+
+/// What the first block says about an image.
+@layout(c)
+struct Volume {
+    /// The number of the first folder.
+    Root usize
+    /// How many blocks and files there are.
+    Blocks usize
+    Files usize
+    /// A block has two to this number of bytes.
+    BlockBits usize
+    /// The name of the image and its number, as they are on the disk.
+    Name [16]u8
+    Mark [16]u8
+    needs usize
+    helps usize
+    metaAt usize
+    sharedAt usize
+    seconds usize
+    nanoseconds usize
+    prefixCount usize
+    prefixAt usize
+    packed usize
+    isPacked bool
+    // Memory for the bytes of packed files.
+    work usize
+}
+
+/// A volume that nobody opened.
+fn NoVolume() Volume {
+    Volume {
+        Root = 0
+        Blocks = 0
+        Files = 0
+        BlockBits = 0
+        Name = [0; 16]
+        Mark = [0; 16]
+        needs = 0
+        helps = 0
+        metaAt = 0
+        sharedAt = 0
+        seconds = 0
+        nanoseconds = 0
+        prefixCount = 0
+        prefixAt = 0
+        packed = 0
+        isPacked = false
+        work = 0
+    }
+}
+
+/// How much memory a volume needs in order to unpack files: for the packed bytes and for the others.
+/// Only the part that a file needs is touched.
+const WorkSize usize = mostPacked + mostPlain
+
+/// Opens an image. The memory of `WorkSize` bytes is for packed files, and with 0 they cannot be read.
+///
+/// SAFETY: the memory belongs to the volume alone.
+fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
+    const head = disk.Take(superAt, 128)
+    if head.Size == 0 return .Err(files.Why(disk.Failed))
+    if head.Word(0) != magic return .Err(.Unknown)
+    const bits = head.Byte(12)
+    if bits < 9 || bits > 12 || head.Byte(0x5a) != 0 return .Err(.Unknown)
+    const needs = head.Word(0x50)
+    if (needs & known) != needs return .Err(.Unknown)
+    // The second one of these bits also stands for files that lie on several disks.
+    if head.Half(0x56) != 0 return .Err(.Unknown)
+    const helps = head.Word(8)
+    if (helps & 1) != 0 && !checked(&disk, head, bits) return .Err(.Broken)
+    const packed = head.Long(0x60)
+    var volume = Volume {
+        Root = head.Half(14)
+        Blocks = head.Word(0x24)
+        Files = head.Long(0x10)
+        BlockBits = bits
+        Name = [0; 16]
+        Mark = [0; 16]
+        needs = needs
+        helps = helps
+        metaAt = head.Word(0x28) << bits
+        sharedAt = head.Word(0x2c) << bits
+        seconds = head.Long(0x18)
+        nanoseconds = head.Word(0x20)
+        prefixCount = if (needs & prefixes) != 0 { head.Byte(0x5b) } else { 0 }
+        prefixAt = head.Word(0x5c) * 4
+        packed = packed
+        isPacked = (needs & fragments) != 0 && packed != 0
+        work = work
+    }
+    // SAFETY: both have sixteen bytes.
+    unsafe {
+        head.Part(0x40, 16).CopyTo(pointerAddress(addressOf(volume.Name[0])))
+        head.Part(0x30, 16).CopyTo(pointerAddress(addressOf(volume.Mark[0])))
+    }
+    .Ok(volume)
+}
+
+// The sum covers the rest of the first block, with zeros in its own place.
+fn checked(&disk store.Store, head store.Piece, bits usize) bool {
+    const block usize = 1 << bits
+    const end = if block > superAt { block } else { superAt + block }
+    const page = disk.Page(0).Part(superAt, end - superAt)
+    if page.Size == 0 return false
+    const polynomial usize = 0x82f63b78
+    var hidden [1]usize = [0]
+    var sum = store.Sum(page.Part(0, 4), 0xffffffff, polynomial)
+    // SAFETY: the zeros live as long as the call.
+    unsafe {
+        sum = store.Sum(store.Piece {
+            From = pointerAddress(addressOf(hidden[0]))
+            Size = 4
+        }, sum, polynomial)
+    }
+    sum = store.Sum(page.Part(8, page.Size - 8), sum, polynomial)
+    sum == head.Word(4)
+}
+
+/// Everything about the file of a number.
+fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
+    if number > most / inodeUnit return .Err(.Broken)
+    const at = volume.metaAt + number * inodeUnit
+    var inode = disk.Take(at, 32)
+    if inode.Size == 0 return .Err(files.Why(disk.Failed))
+    const format = inode.Half(0)
+    const long = (format & 1) != 0
+    if long {
+        inode = disk.Take(at, 64)
+        if inode.Size == 0 return .Err(files.Why(disk.Failed))
+    }
+    const layout = format >> 1 & 7
+    if layout > inChunks || format >> 4 != 0 return .Err(.Unknown)
+    const count = inode.Half(2)
+    const attributes usize = if count == 0 { 0 } else { 12 + (count - 1) * 4 }
+    const mode = inode.Half(4)
+    const kind = files.KindOf(mode)
+    const size = if long { inode.Long(8) } else { inode.Word(8) }
+    if kind == .None || size > most return .Err(.Broken)
+    const start = inode.Word(0x10)
+    const isDevice = kind == .Characters || kind == .Blocks
+    .Ok(files.Node {
+        Number = number
+        Mode = mode
+        Links = if long { inode.Word(0x2c) } else { inode.Half(6) }
+        User = if long { inode.Word(0x18) } else { inode.Half(0x18) }
+        Group = if long { inode.Word(0x1c) } else { inode.Half(0x1a) }
+        Size = size
+        Seconds = if long { inode.Long(0x20) } else { volume.seconds }
+        Nanoseconds = if long { inode.Word(0x28) } else { volume.nanoseconds }
+        Device = if isDevice { start } else { 0 }
+        At = at
+        Layout = layout
+        Start = start
+        Head = if long { 64 } else { 32 }
+        More = attributes
+    })
+}
+
+// Where a part of a file lies: its first byte on the disk, how many follow it there, or zeros.
+@layout(c)
+struct run {
+    From usize
+    Size usize
+    IsHole bool
+}
+
+fn runAt(&disk store.Store, volume Volume, node files.Node, at usize) Result<run, files.Problem> {
+    const left = node.Size - at
+    const block usize = 1 << volume.BlockBits
+    const behind = node.At + node.Head + node.More
+    match node.Layout {
+        flat: .Ok(run {
+            From = (node.Start << volume.BlockBits) + at
+            Size = left
+            IsHole = false
+        })
+        inlined: {
+            const tail = node.Size / block * block
+            if at < tail {
+                return .Ok(run {
+                    From = (node.Start << volume.BlockBits) + at
+                    Size = tail - at
+                    IsHole = false
+                })
+            }
+            // The end of the file lies in the block of its inode.
+            if behind % block + left > block return .Err(.Broken)
+            .Ok(run {
+                From = behind + (at - tail)
+                Size = left
+                IsHole = false
+            })
+        }
+        inChunks: {
+            const bits = volume.BlockBits + (node.Start & 31)
+            const wide = (node.Start & 0x20) != 0
+            if (node.Start & 0xffc0) != 0 return .Err(.Unknown)
+            const chunk usize = 1 << bits
+            const inside = at % chunk
+            const rest = chunk - inside
+            const size = if left < rest { left } else { rest }
+            const index = at >> bits
+            const entry = if wide {
+                disk.Take((behind + 7) / 8 * 8 + index * 8, 8)
+            } else {
+                disk.Take(behind + index * 4, 4)
+            }
+            if entry.Size == 0 return .Err(files.Why(disk.Failed))
+            if wide && entry.Half(2) != 0 return .Err(.Unknown)
+            const first = entry.Word(if wide { 4 } else { 0 })
+            .Ok(run {
+                From = (first << volume.BlockBits) + inside
+                Size = size
+                IsHole = first == 0xffffffff
+            })
+        }
+        _: .Err(.Unknown)
+    }
+}
+
+/// Reads a part of a file and gives how many bytes there were. Past the end there are none.
+///
+/// SAFETY: the caller owns as many bytes at the place.
+fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+    size usize) Result<usize, files.Problem> {
+    if at >= node.Size return .Ok(0)
+    const wanted = if size > node.Size - at { node.Size - at } else { size }
+    if node.Layout == packedFull || node.Layout == packedShort {
+        return unpack(&disk, volume, node, at, into, wanted)
+    }
+    var done usize = 0
+    while done < wanted {
+        const found = runAt(&disk, volume, node, at + done) else error {
+            return .Err(error)
+        }
+        const part = if found.Size < wanted - done { found.Size } else { wanted - done }
+        if found.IsHole {
+            // SAFETY: bounds: the parts add up to what was wanted.
+            store.Clear(into + done, part)
+        } else if !disk.Copy(found.From, part, into + done) {
+            return .Err(files.Why(disk.Failed))
+        }
+        done += part
+    }
+    .Ok(wanted)
+}
+
+// One block of a folder, or the end of one.
+fn blockOf(&disk store.Store, volume Volume, node files.Node, index usize) Result<store.Piece, files.Problem> {
+    const block usize = 1 << volume.BlockBits
+    const at = index * block
+    const left = node.Size - at
+    const size = if left < block { left } else { block }
+    if node.Layout == packedFull || node.Layout == packedShort {
+        return unpackedBlock(&disk, volume, node, at, size)
+    }
+    const found = runAt(&disk, volume, node, at) else error {
+        return .Err(error)
+    }
+    if found.IsHole || found.Size < size return .Err(.Broken)
+    // A block never crosses a page, and neither does the end of a file that lies behind its inode.
+    const page = disk.Page(found.From / store.PageSize).Part(found.From % store.PageSize, size)
+    if page.Size == 0 return .Err(files.Why(disk.Failed))
+    .Ok(page)
+}
+
+const recordSize usize = 12
+
+fn countOf(block store.Piece) usize {
+    const first = block.Half(8)
+    if first == 0 || first % recordSize != 0 || first > block.Size return 0
+    first / recordSize
+}
+
+fn nameAt(block store.Piece, count usize, index usize) store.Piece {
+    const from = block.Half(index * recordSize + 8)
+    if from < count * recordSize return store.NoPiece()
+    if index + 1 < count {
+        const next = block.Half((index + 1) * recordSize + 8)
+        if next < from return store.NoPiece()
+        return block.Part(from, next - from)
+    }
+    // The last name ends with the block or with a zero.
+    if from >= block.Size return store.NoPiece()
+    const rest = block.Part(from, block.Size - from)
+    var size usize = 0
+    while size < rest.Size && rest.Byte(size) != 0 { size += 1 }
+    rest.Part(0, size)
+}
+
+/// The number of the file with a name in a folder.
+fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+    if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
+    const block usize = 1 << volume.BlockBits
+    var low usize = 0
+    var high = (folder.Size + block - 1) / block
+    // The names go up from block to block, so the first one of each says on which side to look.
+    while low < high {
+        const middle = low + (high - low) / 2
+        const data = blockOf(&disk, volume, folder, middle) else error {
+            return .Err(error)
+        }
+        const count = countOf(data)
+        if count == 0 return .Err(.Broken)
+        var from usize = 0
+        var end = count
+        while from < end {
+            const index = from + (end - from) / 2
+            const found = nameAt(data, count, index)
+            if found.Size == 0 return .Err(.Broken)
+            match found.Order(name) {
+                0: { return .Ok(data.Long(index * recordSize)) }
+                1: { from = index + 1 }
+                _: { end = index }
+            }
+        }
+        if from == 0 {
+            high = middle
+        } else if from == count {
+            low = middle + 1
+        } else {
+            return .Err(.Missing)
+        }
+    }
+    .Err(.Missing)
+}
+
+/// The next name of a folder. The place begins with 0 and goes on by itself. The names are in order,
+/// and the first ones are those of the folder itself and of the one above it.
+fn Next(&disk store.Store, volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
+    if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
+    const block usize = 1 << volume.BlockBits
+    while place < folder.Size {
+        const data = blockOf(&disk, volume, folder, place / block) else error {
+            return .Err(error)
+        }
+        const count = countOf(data)
+        if count == 0 return .Err(.Broken)
+        const index = place % block
+        if index >= count {
+            place = (place / block + 1) * block
+            continue
+        }
+        place += 1
+        const name = nameAt(data, count, index)
+        if name.Size == 0 return .Err(.Broken)
+        return .Ok(files.Entry {
+            Name = name
+            Number = data.Long(index * recordSize)
+        })
+    }
+    .Err(.Missing)
+}

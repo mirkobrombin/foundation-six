@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.lz4
+
+import six.store
+
+// Unpacks a block of LZ4, after the public description of the format:
+// https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
+
+const none usize = 0
+
+fn load(at usize) usize {
+    // SAFETY: the callers checked that eight bytes are there.
+    unsafe { return (*pointerFromAddress<*const eight>(at)).Value }
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers checked that there is room for eight bytes.
+    unsafe { (*pointerFromAddress<*eight>(at)).Value = value }
+}
+
+@layout(c)
+@packed
+struct eight {
+    Value usize
+}
+
+// Copies bytes that may overlap with their copy: what was just written is read again.
+fn repeat(into usize, distance usize, size usize, end usize) void {
+    var done usize = 0
+    if distance >= 8 && end - into >= size + 8 {
+        while done < size {
+            put(into + done, load(into + done - distance))
+            done += 8
+        }
+        return
+    }
+    // SAFETY: bounds: the bytes from the distance on were written, and the size stays before the end.
+    unsafe {
+        while done < size {
+            *pointerFromAddress<*u8>(into + done) =
+                *pointerFromAddress<*const u8>(into + done - distance)
+            done += 1
+        }
+    }
+}
+
+/// Unpacks at most as many bytes as there is room for, and gives how many there are. It gives
+/// `Failed` for a block that is wrong.
+///
+/// SAFETY: the caller owns the room.
+fn Unpack(block store.Piece, into usize, room usize) usize {
+    const end = into + room
+    var from usize = 0
+    var to = into
+    while from < block.Size && to < end {
+        const token = block.Byte(from)
+        from += 1
+        var plain = token >> 4
+        if plain == 15 {
+            var more usize = 255
+            while more == 255 {
+                if from >= block.Size return Failed
+                more = block.Byte(from)
+                from += 1
+                plain += more
+            }
+        }
+        if plain != 0 {
+            if plain > block.Size - from return Failed
+            const part = if plain > end - to { end - to } else { plain }
+            if part <= 16 && block.Size - from >= 16 && end - to >= 16 {
+                put(to, load(block.From + from))
+                put(to + 8, load(block.From + from + 8))
+            } else {
+                // SAFETY: bounds: the part lies within the block and the room.
+                block.Part(from, part).CopyTo(to)
+            }
+            to += part
+            from += plain
+        }
+        // The last part of a block has no copy.
+        if from == block.Size || to == end break
+        if block.Size - from < 2 return Failed
+        const distance = block.Half(from)
+        from += 2
+        if distance == 0 || distance > to - into return Failed
+        var size = token & 15
+        if size == 15 {
+            var more usize = 255
+            while more == 255 {
+                if from >= block.Size return Failed
+                more = block.Byte(from)
+                from += 1
+                size += more
+            }
+        }
+        size += 4
+        if size > end - to { size = end - to }
+        repeat(to, distance, size, end)
+        to += size
+    }
+    to - into
+}
+
+/// No size: the block was wrong.
+const Failed usize = 1 << 63

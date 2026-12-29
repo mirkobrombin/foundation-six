@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Reads F2FS, a file system for flash memory, after its public description at
+// https://docs.kernel.org/filesystems/f2fs.html. Every number on the disk can be wrong.
+//
+// Every file has a node, and the node has a number. A table gives the block of each node. The table
+// has two copies of each of its blocks, and the checkpoint that was written last says which one
+// counts. The newest changes of the table are a short list in the checkpoint itself.
+
+const none usize = 0
+const magic usize = 0xf2f52010
+const polynomial usize = 0xedb88320
+const superAt usize = 1024
+const superSize usize = 3072
+const blockSize usize = 4096
+const segmentBlocks usize = 512
+const mostSize usize = 1 << 44
+
+// What a disk may use.
+const encrypted usize = 0x01
+const extraNumbers usize = 0x08
+const freeAttributes usize = 0x40
+const summed usize = 0x800
+const compressed usize = 0x2000
+const known usize = 0x7fff
+
+// How the last checkpoint was written.
+const wasClosed usize = 0x01
+const hasShortSums usize = 0x04
+const hasLargeMap usize = 0x400
+
+const recordsInBlock usize = 455
+const recordSize usize = 9
+const mostChanged usize = 38
+const mapRoom usize = 4096
+const mostRead usize = 28
+
+/// What the first block and the last checkpoint say about a disk.
+@layout(c)
+struct Volume {
+    /// The number of the first folder.
+    Root usize
+    /// How many blocks there are, how many are used, and how many files.
+    Blocks usize
+    Used usize
+    Files usize
+    /// The name of the disk in letters of two bytes, and its number.
+    Name [128]u8
+    Mark [16]u8
+    /// Somebody still had the disk open when the machine stopped. What was written after the last
+    /// checkpoint is not seen.
+    WasOpen bool
+    features usize
+    tableAt usize
+    tableBlocks usize
+    mainAt usize
+    // The newest changes of the table: the number of a node and its block, in turn.
+    changed [76]usize
+    changedCount usize
+    // Memory for the map of the copies that count, and to unpack a file.
+    work usize
+    mapSize usize
+}
+
+/// A volume that nobody opened.
+fn NoVolume() Volume {
+    Volume {
+        Root = 0
+        Blocks = 0
+        Used = 0
+        Files = 0
+        Name = [0; 128]
+        Mark = [0; 16]
+        WasOpen = false
+        features = 0
+        tableAt = 0
+        tableBlocks = 0
+        mainAt = 0
+        changed = [0; 76]
+        changedCount = 0
+        work = 0
+        mapSize = 0
+    }
+}
+
+/// How much memory a volume needs.
+const WorkSize usize = mapRoom + 2 * mostCluster + blockSize
+
+fn blockAt(&disk store.Store, number usize) Result<store.Piece, files.Problem> {
+    const page = disk.Page(number)
+    if page.Size != blockSize return .Err(files.Why(disk.Failed))
+    .Ok(page)
+}
+
+fn isSuper(&disk store.Store, copy usize) bool {
+    const page = disk.Page(copy).Part(superAt, superSize)
+    if page.Word(0) != magic return false
+    if (page.Word(2180) & summed) == 0 return true
+    const end = page.Word(32)
+    end == superSize - 4 && store.Sum(page.Part(0, end), magic, polynomial) == page.Word(end)
+}
+
+// The version of a checkpoint whose first and last block belong together, or 0.
+fn versionOf(&disk store.Store, at usize) usize {
+    const first = checkedVersion(&disk, at)
+    if first == 0 return 0
+    const count = disk.Page(at).Word(136)
+    if count <= 2 || count > segmentBlocks return 0
+    if checkedVersion(&disk, at + count - 1) == first { first } else { 0 }
+}
+
+fn checkedVersion(&disk store.Store, at usize) usize {
+    const page = disk.Page(at)
+    const end = page.Word(164)
+    if page.Size != blockSize || end < 192 || end > blockSize - 4 return 0
+    if store.Sum(page.Part(0, end), magic, polynomial) != page.Word(end) return 0
+    page.Long(0)
+}
+
+/// Opens a disk. Of two checkpoints the newer one counts.
+///
+/// SAFETY: the memory of `WorkSize` bytes belongs to the volume alone.
+fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
+    var copy usize = 0
+    if !isSuper(&disk, 0) {
+        if !isSuper(&disk, 1) {
+            return .Err(if disk.Failed { .Failed } else { .Unknown })
+        }
+        copy = 1
+    }
+    const page = disk.Page(copy).Part(superAt, superSize)
+    const features = page.Word(2180)
+    const isUsual = page.Word(16) == 12 && page.Word(20) == 9 && (features & known) == features
+    // The second disk of several has a name here.
+    if !isUsual || page.Byte(2201 + 68) != 0 return .Err(.Unknown)
+    const checkpointAt = page.Word(76)
+    const tableAt = page.Word(84)
+    const mainAt = page.Word(92)
+    const blocks = page.Long(36)
+    const tableBlocks = page.Word(60) / 2 * segmentBlocks
+    const isOrdered = checkpointAt < tableAt && tableAt + 2 * tableBlocks <= mainAt &&
+        mainAt < blocks && blocks <= mostSize / blockSize && blocks <= disk.Size / blockSize
+    if !isOrdered return .Err(.Broken)
+    var volume = Volume {
+        Root = page.Word(96)
+        Blocks = blocks
+        Used = 0
+        Files = 0
+        Name = [0; 128]
+        Mark = [0; 16]
+        WasOpen = false
+        features = features
+        tableAt = tableAt
+        tableBlocks = tableBlocks
+        mainAt = mainAt
+        changed = [0; 76]
+        changedCount = 0
+        work = work
+        mapSize = 0
+    }
+    // SAFETY: both places have as many bytes.
+    unsafe {
+        page.Part(124, 128).CopyTo(pointerAddress(addressOf(volume.Name[0])))
+        page.Part(108, 16).CopyTo(pointerAddress(addressOf(volume.Mark[0])))
+    }
+    const payload = page.Word(1664)
+    const one = versionOf(&disk, checkpointAt)
+    const two = versionOf(&disk, checkpointAt + segmentBlocks)
+    if one == 0 && two == 0 return .Err(files.Why(disk.Failed))
+    const at = if two > one { checkpointAt + segmentBlocks } else { checkpointAt }
+    match openCheckpoint(&disk, &volume, at, payload) {
+        Ok: .Ok(volume)
+        Err(error): .Err(error)
+    }
+}
+
+fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Result<void, files.Problem> {
+    const head = blockAt(&disk, at) else error {
+        return .Err(error)
+    }
+    const how = head.Word(132)
+    const count = head.Word(136)
+    volume.Used = head.Long(16)
+    volume.Files = head.Word(148)
+    volume.WasOpen = (how & wasClosed) == 0
+    // The map says for each block of the table whether its second copy counts.
+    const segmentsSize = head.Word(156)
+    const mapSize = head.Word(160)
+    if mapSize > mapRoom || mapSize * 8 < volume.tableBlocks return .Err(.Broken)
+    const mapAt usize = if (how & hasLargeMap) != 0 {
+        192 + 4
+    } else if payload > 0 {
+        192
+    } else {
+        192 + segmentsSize
+    }
+    const map = head.Part(mapAt, mapSize)
+    if map.Size != mapSize return .Err(.Broken)
+    // SAFETY: bounds: the working memory begins with room for the map.
+    map.CopyTo(volume.work)
+    volume.mapSize = mapSize
+    // The changes stand at the start of the short sums, or behind the sums of the first segment.
+    const first = head.Word(140)
+    var sumsAt = at + first
+    var from usize = 0
+    if (how & hasShortSums) == 0 {
+        const back usize = if (how & wasClosed) != 0 { 7 } else { 4 }
+        if count < back return .Err(.Broken)
+        sumsAt = at + count - back
+        from = 3584
+    } else if first >= count {
+        return .Err(.Broken)
+    }
+    const sums = blockAt(&disk, sumsAt) else error {
+        return .Err(error)
+    }
+    const changes = sums.Half(from)
+    if changes > mostChanged return .Err(.Broken)
+    volume.changedCount = changes
+    var index usize = 0
+    while index < changes {
+        const record = from + 2 + index * 13
+        volume.changed[index * 2] = sums.Word(record)
+        volume.changed[index * 2 + 1] = sums.Word(record + 9)
+        index += 1
+    }
+    .Ok
+}
+
+// The block of a node.
+fn placeOf(&disk store.Store, volume Volume, number usize) Result<usize, files.Problem> {
+    const index = number / recordsInBlock
+    if number == 0 || index >= volume.tableBlocks return .Err(.Broken)
+    var place usize = 0
+    var isChanged = false
+    var at usize = 0
+    while at < volume.changedCount {
+        if volume.changed[at * 2] == number {
+            place = volume.changed[at * 2 + 1]
+            isChanged = true
+        }
+        at += 1
+    }
+    if !isChanged {
+        const map = store.Piece {
+            From = volume.work
+            Size = volume.mapSize
+        }
+        const isSecond = (map.Byte(index / 8) >> 7 - index % 8 & 1) != 0
+        const segment = index / segmentBlocks
+        const second usize = if isSecond { segmentBlocks } else { 0 }
+        const block = volume.tableAt + segment * 2 * segmentBlocks + index % segmentBlocks + second
+        const table = blockAt(&disk, block) else error {
+            return .Err(error)
+        }
+        place = table.Word(number % recordsInBlock * recordSize + 5)
+    }
+    if place == 0 return .Err(.Missing)
+    if place < volume.mainAt || place >= volume.Blocks return .Err(.Broken)
+    .Ok(place)
+}
+
+// The block of a node, which names itself at its end and says to which file it belongs.
+fn nodeAt(&disk store.Store, volume Volume, number usize, owner usize) Result<store.Piece, files.Problem> {
+    const place = placeOf(&disk, volume, number) else error {
+        return .Err(error)
+    }
+    const page = blockAt(&disk, place) else error {
+        return .Err(error)
+    }
+    if page.Word(4072) != number || page.Word(4076) != owner return .Err(.Broken)
+    .Ok(page)
+}
+
+// What a node says about how the bytes are kept.
+const keptAttributes usize = 0x01
+const keptBytes usize = 0x02
+const keptNames usize = 0x04
+const keptExtra usize = 0x20
+
+const addressesAt usize = 360
+const addressesInNode usize = 923
+const addressesInBlock usize = 1018
+
+// The rest of a node is in `Layout`: these bits, from bit 8 on two to which number of blocks are
+// packed together, and from bit 16 on the method. `Head` is where the addresses begin, `More` how
+// many there are. `Start` of a folder is how deep it is and how many bits its first level has, and of
+// another file how many addresses fit.
+const isPacked usize = 0x100
+
+/// Everything about the file of a number.
+fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
+    const node = nodeAt(&disk, volume, number, number) else error {
+        return .Err(error)
+    }
+    const mode = node.Half(0)
+    const kind = files.KindOf(mode)
+    const how = node.Byte(3)
+    const size = node.Long(16)
+    const flags = node.Word(80)
+    if kind == .None || size > mostSize return .Err(.Broken)
+    // Names and bytes that need a key.
+    if (node.Byte(2) & 4) != 0 return .Err(.Unknown)
+    var extra usize = 0
+    var attributes usize = if (how & (keptAttributes | keptNames)) != 0 { 50 } else { 0 }
+    if (how & keptExtra) != 0 {
+        extra = node.Half(addressesAt)
+        if (volume.features & extraNumbers) == 0 || extra % 4 != 0 || extra > 256 return .Err(.Broken)
+        if (volume.features & freeAttributes) != 0 { attributes = node.Half(addressesAt + 2) }
+    }
+    if extra / 4 + attributes >= addressesInNode return .Err(.Broken)
+    var count = addressesInNode - extra / 4 - attributes
+    const whole = count
+    var layout = how
+    if (flags & 4) != 0 && kind == .File && (volume.features & compressed) != 0 {
+        const bits = node.Byte(addressesAt + 33)
+        if extra < 36 || bits < 2 || bits > 8 return .Err(.Broken)
+        layout = layout | isPacked | bits << 16 | node.Byte(addressesAt + 32) << 24
+        count = count >> bits << bits
+    }
+    const from = addressesAt + extra
+    const isDevice = kind == .Characters || kind == .Blocks
+    const old = node.Word(from)
+    .Ok(files.Node {
+        Number = number
+        Mode = mode
+        Links = node.Word(12)
+        User = node.Word(4)
+        Group = node.Word(8)
+        Size = size
+        Seconds = node.Long(48)
+        Nanoseconds = node.Word(64)
+        Device = if !isDevice { 0 } else if old != 0 { old } else { node.Word(from + 4) }
+        At = 0
+        Layout = layout
+        Start = if kind == .Folder { node.Half(72) | node.Byte(347) << 16 } else { whole }
+        Head = from
+        More = count
+    })
+}
+
+// Where a list of addresses lies, and how many more it has from the wanted one on.
+@layout(c)
+struct list {
+    Node store.Piece
+    From usize
+    Left usize
+}
+
+// Goes from the node of a file to the addresses of its blocks from an index on. Without any node
+// for them, the size is 0 and the blocks are zeros.
+fn addressesOf(&disk store.Store, volume Volume, node files.Node, index usize) Result<list, files.Problem> {
+    const top = nodeAt(&disk, volume, node.Number, node.Number) else error {
+        return .Err(error)
+    }
+    if index < node.More {
+        return .Ok(list {
+            Node = top
+            From = node.Head + index * 4
+            Left = node.More - index
+        })
+    }
+    // A packed file leaves out addresses that would not make a whole group.
+    const bits = node.Layout >> 16 & 15
+    const each = addressesInBlock >> bits << bits
+    var rest = index - node.More
+    var from usize = 4052
+    var deep usize = 0
+    if rest < 2 * each {
+        from += rest / each * 4
+        rest = rest % each
+    } else if rest - 2 * each < 2 * each * addressesInBlock {
+        rest -= 2 * each
+        from += 8 + rest / (each * addressesInBlock) * 4
+        rest = rest % (each * addressesInBlock)
+        deep = 1
+    } else {
+        rest -= 2 * each + 2 * each * addressesInBlock
+        if rest >= each * addressesInBlock * addressesInBlock return .Err(.Broken)
+        from += 16
+        deep = 2
+    }
+    var next = top.Word(from)
+    while true {
+        const hole = list {
+            Node = store.NoPiece()
+            From = 0
+            Left = each - rest % each
+        }
+        if next == 0 return .Ok(hole)
+        const found = nodeAt(&disk, volume, next, node.Number) else error {
+            return .Err(error)
+        }
+        if deep == 0 {
+            return .Ok(list {
+                Node = found
+                From = rest * 4
+                Left = each - rest
+            })
+        }
+        deep -= 1
+        const below = if deep == 1 { each * addressesInBlock } else { each }
+        next = found.Word(rest / below * 4)
+        rest = rest % below
+    }
+    .Err(.Broken)
+}
+
+// Blocks without a place on the disk are zeros: they were never written, or not yet.
+const newBlock usize = 0xffffffff
+const packedBlocks usize = 0xfffffffe
+
+fn isIn(volume Volume, block usize) bool {
+    block >= volume.mainAt && block < volume.Blocks
+}
+
+// Where bytes and names begin that lie in the node itself, and how many fit.
+fn insideOf(node files.Node) store.Piece {
+    store.Piece {
+        From = node.Head + 4
+        Size = (node.More - 1) * 4
+    }
+}
+
+/// Reads a part of a file and gives how many bytes there were. Past the end there are none.
+///
+/// SAFETY: the caller owns as many bytes at the place.
+fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+    size usize) Result<usize, files.Problem> {
+    if at >= node.Size return .Ok(0)
+    const wanted = if size > node.Size - at { node.Size - at } else { size }
+    if (node.Layout & keptBytes) != 0 {
+        const inside = insideOf(node)
+        const all = nodeAt(&disk, volume, node.Number, node.Number) else error {
+            return .Err(error)
+        }
+        if node.Size > inside.Size return .Err(.Broken)
+        // SAFETY: the caller has room for the bytes.
+        all.Part(inside.From + at, wanted).CopyTo(into)
+        return .Ok(wanted)
+    }
+    if (node.Layout & isPacked) != 0 return unpack(&disk, volume, node, at, into, wanted)
+    var done usize = 0
+    while done < wanted {
+        const first = (at + done) / blockSize
+        const found = addressesOf(&disk, volume, node, first) else error {
+            return .Err(error)
+        }
+        // The node stays in memory while less than 32 other pages are asked for.
+        const last = (at + wanted - 1) / blockSize - first + 1
+        const near = if found.Left < mostRead { found.Left } else { mostRead }
+        const count = if last < near { last } else { near }
+        var index usize = 0
+        while index < count {
+            // Blocks that follow each other on the disk are read together.
+            const block = found.Node.Word(found.From + index * 4)
+            const isHole = block == 0 || block == newBlock
+            var run usize = 1
+            while index + run < count {
+                const next = found.Node.Word(found.From + (index + run) * 4)
+                if isHole && next != block || !isHole && next != block + run { break }
+                run += 1
+            }
+            const place = at + done
+            const inside = place % blockSize
+            const rest = run * blockSize - inside
+            const part = if wanted - done < rest { wanted - done } else { rest }
+            if isHole {
+                // SAFETY: bounds: the parts add up to what was wanted.
+                store.Clear(into + done, part)
+            } else {
+                if !isIn(volume, block) || !isIn(volume, block + run - 1) return .Err(.Broken)
+                if !disk.Copy(block * blockSize + inside, part, into + done) {
+                    return .Err(files.Why(disk.Failed))
+                }
+            }
+            done += part
+            index += run
+        }
+    }
+    .Ok(wanted)
+}

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.system
+
+import std.bare
+import std.text
+
+// What the packages need when they run as an ordinary program of Linux, in place of `six.call`.
+
+const none usize = 0
+
+/// Asks Linux for something. A sixth number is always 0. `Failed` tells whether the result is an
+/// error.
+fn Ask(number usize, first usize, second usize, third usize, fourth usize, fifth usize) usize {
+    // SAFETY: the callers answer for the memory that they name.
+    unsafe {
+        return asm<usize>("syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}",
+            number, first, second, third, fourth, fifth, none)
+    }
+}
+
+/// Whether Linux refused. It gives the number of an error with its sign turned.
+fn Failed(result usize) bool {
+    result > ~none - 4096
+}
+
+extern c fn write(bytes *const u8, length usize) void as foundation_image_write {
+    // SAFETY: bounds: the bytes go to the line, which goes out when it is full.
+    unsafe {
+        for at in none..length {
+            line.Bytes[line.Length] = *(bytes + at)
+            line.Length += 1
+            if line.Length == lineSize { Flush() }
+        }
+    }
+}
+
+const lineSize usize = 65536
+
+@layout(c)
+struct Line {
+    Length usize
+    Bytes [65536]u8
+}
+
+export c var line Line as six_system_line = Line {}
+
+/// Sends out all text so far.
+fn Flush() void {
+    // SAFETY: bounds: the line has as many bytes as its length says.
+    unsafe {
+        var done usize = 0
+        while done < line.Length {
+            const sent = Ask(1, 1, pointerAddress(addressOf(line.Bytes[0])) + done, line.Length - done, 0, 0)
+            if Failed(sent) || sent == 0 { break }
+            done += sent
+        }
+        line.Length = 0
+    }
+}
+
+/// Writes a text without ending the line.
+fn Say(value String) void {
+    bare.Write(value)
+}
+
+/// Writes a number in tens.
+fn SayNumber(value usize) void {
+    if value > 9 { SayNumber(value / 10) }
+    sayByte(48 + value % 10)
+}
+
+/// Writes a number in sixteens.
+fn SayHex(value usize) void {
+    for at in none..16 {
+        const digit = value >> (60 - at * 4) & 15
+        sayByte(if digit < 10 { 48 + digit } else { 87 + digit })
+    }
+}
+
+fn sayByte(value usize) void {
+    SayBytes(pointerAddressOf(value), 1)
+}
+
+fn pointerAddressOf(value usize) usize {
+    // SAFETY: the byte has a place of its own that lives as long as the program.
+    unsafe {
+        one.Value = value
+        return pointerAddress(addressOf(one.Value))
+    }
+}
+
+@layout(c)
+struct One {
+    Value usize
+}
+
+export c var one One as six_system_one = One {}
+
+/// Writes bytes as they are.
+///
+/// SAFETY: they are there.
+fn SayBytes(from usize, size usize) void {
+    if size == 0 return
+    // SAFETY: the caller answers for the bytes.
+    unsafe { write(pointerFromAddress<*const u8>(from), size) }
+}
+
+/// New memory of zeros. It costs nothing until somebody uses it.
+fn Memory(size usize) usize {
+    const place = Ask(9, 0, size, 3, 0x4022, ~none)
+    if Failed(place) { panic("no memory") }
+    place
+}
+
+/// Opens a file whose name ends with a zero, for reading.
+fn OpenFile(name usize) usize {
+    Ask(257, ~none - 99, name, 0, 0, 0)
+}
+
+/// Closes a file.
+fn CloseFile(file usize) void {
+    discard Ask(3, file, 0, 0, 0, 0)
+}
+
+/// Reads a part of a file at a place. Gives how many bytes there were.
+fn ReadFile(file usize, into usize, size usize, at usize) usize {
+    Ask(17, file, into, size, at, 0)
+}
+
+/// The size of an open file, by going to its end.
+fn SizeOfFile(file usize) usize {
+    Ask(8, file, 0, 2, 0, 0)
+}
+
+/// The billionths of a second of a clock that never goes back.
+fn Clock() usize {
+    var time [2]usize = [0; 2]
+    // SAFETY: the two numbers live as long as the call.
+    unsafe { discard Ask(228, 1, pointerAddress(addressOf(time[0])), 0, 0, 0) }
+    time[0] * 1000000000 + time[1]
+}
+
+/// The arguments of this program, one after the other, each with a zero behind it. Gives how many
+/// bytes there are.
+fn Arguments(into usize, room usize) usize {
+    const file = OpenFile(Name("/proc/self/cmdline"))
+    if Failed(file) return 0
+    const size = Ask(0, file, into, room, 0, 0)
+    CloseFile(file)
+    if Failed(size) { 0 } else { size }
+}
+
+@layout(c)
+struct Names {
+    At usize
+    Bytes [4096]u8
+}
+
+export c var names Names as six_system_names = Names {}
+
+/// The address of a text with a zero behind it. The last few stay right.
+fn Name(value String) usize {
+    // SAFETY: bounds: a text that would leave the place begins at its start again.
+    unsafe {
+        if names.At + len(value) + 1 > 4096 { names.At = 0 }
+        const from = names.At
+        for at in none..len(value) {
+            const letter = text.ByteAt(value, u64.From(at)) else error {
+                discard error
+                panic("a text ended early")
+            }
+            const byte = u8.From(letter) else wrong {
+                discard wrong
+                0
+            }
+            names.Bytes[from + at] = byte
+        }
+        names.Bytes[from + len(value)] = 0
+        names.At = from + len(value) + 1
+        return pointerAddress(addressOf(names.Bytes[from]))
+    }
+}
+
+/// Ends the program.
+fn Leave(code usize) never {
+    Flush()
+    discard Ask(231, code, 0, 0, 0, 0)
+    panic("a program went on after its end")
+}
+
+// Memory for texts and lists: a stretch that only grows, which is enough for tests.
+@layout(c)
+struct Pool {
+    At usize
+    End usize
+}
+
+export c var pool Pool as six_system_pool = Pool {}
+
+extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate {
+    // SAFETY: exclusivity: these programs have one thread.
+    unsafe {
+        if pool.End - pool.At < length + alignment {
+            pool.At = Memory(length + (1 << 20))
+            pool.End = pool.At + length + (1 << 20)
+        }
+        const place = (pool.At + alignment - 1) / alignment * alignment
+        pool.At = place + length
+        return pointerFromAddress<*void>(place)
+    }
+}
+
+extern c fn release(block *void) void as foundation_image_release {
+    discard block
+}
+
+extern c fn failed(failure *const bare.Failure) never as foundation_image_failed {
+    // SAFETY: lifetime: the failure and its place live until the program ends.
+    unsafe {
+        Say("PANIC ")
+        write((*failure).Message, (*failure).Length)
+        const place = (*failure).Place
+        if !isNull(place) {
+            Say(" in ")
+            write((*place).Source, bare.NameLength((*place).Source))
+            Say(":")
+            SayNumber(usize.From((*place).Line))
+        }
+        Say("\n")
+    }
+    Leave(3)
+}

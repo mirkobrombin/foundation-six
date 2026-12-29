@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.erofs
+
+import six.files
+import six.store
+
+// Attributes stand behind the inode, and those that many files have stand once in a place for all.
+
+const plainPrefixes usize = 0x10
+const longSpace usize = 0x80
+
+/// The next attribute of a file. The place begins with 0 and goes on by itself. The room has
+/// `files.AttributeRoom` bytes, and the answer lies in it.
+///
+/// SAFETY: the caller owns the room.
+fn NextAttribute(&disk store.Store, volume Volume, node files.Node, &place usize,
+    room usize) Result<files.Attribute, files.Problem> {
+    if node.More < 12 return .Err(.Missing)
+    const start = node.At + node.Head
+    const head = disk.Take(start, 12)
+    if head.Size == 0 return .Err(files.Why(disk.Failed))
+    const shared = head.Byte(4)
+    if shared * 4 + 12 > node.More return .Err(.Broken)
+    if place < shared {
+        const index = disk.Take(start + 12 + place * 4, 4)
+        if index.Size == 0 return .Err(files.Why(disk.Failed))
+        place += 1
+        const from = volume.sharedAt + index.Word(0) * 4
+        return attributeAt(&disk, volume, from, 0x10104, room)
+    }
+    // From here on the place counts the bytes of the ones before.
+    const at = shared * 4 + 12 + (place - shared)
+    if at + 4 > node.More return .Err(.Missing)
+    const found = attributeAt(&disk, volume, start + at, node.More - at, room) else error {
+        return .Err(error)
+    }
+    place += (found.Name.Size + found.Value.Size + 7) / 4 * 4
+    // Zeros fill what is left.
+    if found.Name.Size == 0 && found.Value.Size == 0 && found.Space == 0 return .Err(.Missing)
+    .Ok(found)
+}
+
+fn attributeAt(&disk store.Store, volume Volume, at usize, left usize,
+    room usize) Result<files.Attribute, files.Problem> {
+    const head = disk.Take(at, 4)
+    if head.Size == 0 return .Err(files.Why(disk.Failed))
+    const nameSize = head.Byte(0)
+    const space = head.Byte(1)
+    const valueSize = head.Half(2)
+    if nameSize + valueSize + 4 > left return .Err(.Broken)
+    // SAFETY: bounds: a name has at most 255 bytes, a value 65535, and the shared part 255.
+    if !disk.Copy(at + 4, nameSize + valueSize, room) return .Err(files.Why(disk.Failed))
+    var found = files.Attribute {
+        Space = space
+        Shared = store.NoPiece()
+        Name = store.Piece {
+            From = room
+            Size = nameSize
+        }
+        Value = store.Piece {
+            From = room + nameSize
+            Size = valueSize
+        }
+    }
+    if (space & longSpace) == 0 return .Ok(found)
+    const prefix = prefixAt(&disk, volume, space & 0x7f, room + nameSize + valueSize) else error {
+        return .Err(error)
+    }
+    found.Space = prefix.Byte(0)
+    found.Shared = prefix.Part(1, prefix.Size - 1)
+    .Ok(found)
+}
+
+// The shared parts of names stand one after the other, each with its size in front.
+fn prefixAt(&disk store.Store, volume Volume, wanted usize, room usize) Result<store.Piece, files.Problem> {
+    if wanted >= volume.prefixCount return .Err(.Broken)
+    var at = volume.prefixAt
+    var index usize = 0
+    while true {
+        if !copyPrefix(&disk, volume, at, 2, room) return .Err(files.Why(disk.Failed))
+        const head = store.Piece {
+            From = room
+            Size = 2
+        }
+        const size = head.Half(0)
+        if size == 0 || size > 256 return .Err(.Broken)
+        if index == wanted {
+            if !copyPrefix(&disk, volume, at + 2, size, room) return .Err(files.Why(disk.Failed))
+            return .Ok(store.Piece {
+                From = room
+                Size = size
+            })
+        }
+        at += (2 + size + 3) / 4 * 4
+        index += 1
+    }
+    .Err(.Broken)
+}
+
+fn copyPrefix(&disk store.Store, volume Volume, at usize, size usize, into usize) bool {
+    if (volume.helps & plainPrefixes) != 0 || volume.packed == 0 {
+        return disk.Copy(at, size, into)
+    }
+    const all = Look(&disk, volume, volume.packed) else error {
+        discard error
+        return false
+    }
+    const read = Read(&disk, volume, all, at, into, size) else error {
+        discard error
+        return false
+    }
+    read == size
+}

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.files
+import six.store
+import six.system
+import six.tree
+
+// How long it takes to open and read files whose names are known: once when nothing is in memory,
+// and then again and again. Both ways use the same list of files and add up the same bytes.
+
+const mostNames usize = 200000
+const namesRoom usize = 32 << 20
+const rounds usize = 15
+
+struct Names {
+    // For each file, where its path begins and how long it is.
+    Places usize
+    Count usize
+    Text usize
+    Used usize
+}
+
+fn newNames() Names {
+    Names {
+        Places = system.Memory(mostNames * 16)
+        Count = 0
+        Text = system.Memory(namesRoom)
+        Used = 0
+    }
+}
+
+fn putNumber(at usize, value usize) void {
+    // SAFETY: the callers name a place of their own lists.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn nameOf(names Names, index usize) store.Piece {
+    const entry = store.Piece {
+        From = names.Places + index * 16
+        Size = 16
+    }
+    store.Piece {
+        From = entry.Long(0)
+        Size = entry.Long(8)
+    }
+}
+
+fn keepName(&names Names, path store.Piece) void {
+    if names.Count == mostNames || names.Used + path.Size + 1 > namesRoom return
+    const place = names.Text + names.Used
+    // SAFETY: bounds: the room was checked, and it began as zeros.
+    path.CopyTo(place)
+    putNumber(names.Places + names.Count * 16, place)
+    putNumber(names.Places + names.Count * 16 + 8, path.Size)
+    names.Count += 1
+    names.Used += path.Size + 1
+}
+
+// The median of the rounds, in billionths of a second for each file.
+fn tell(what String, &times [15]usize, count usize) void {
+    var sorted usize = 1
+    while sorted < rounds {
+        var at = sorted
+        while at > 0 && times[at - 1] > times[at] {
+            const other = times[at]
+            times[at] = times[at - 1]
+            times[at - 1] = other
+            at -= 1
+        }
+        sorted += 1
+    }
+    system.Say(what)
+    system.Say(" ")
+    system.SayNumber(times[rounds / 2] / count)
+    system.Say(" ns each, best ")
+    system.SayNumber(times[0] / count)
+    system.Say("\n")
+}
+
+
+// Finds the small files of an image, in the order of its folders.
+fn collect(&disk store.Store, volume tree.Volume, number usize, path usize, size usize, &names Names) void {
+    const folder = tree.Look(&disk, volume, number) else error {
+        discard error
+        panic("a folder is broken")
+    }
+    var place usize = 0
+    while true {
+        const entry = tree.Next(&disk, volume, folder, &place) else error {
+            discard error
+            return
+        }
+        const name = entry.Name
+        if name.Byte(0) == 46 { continue }
+        const inner = entry.Number
+        slash().CopyTo(path + size)
+        // SAFETY: bounds: the images of the tests have no path near the size of the room.
+        name.CopyTo(path + size + 1)
+        const whole = size + 1 + name.Size
+        const node = tree.Look(&disk, volume, inner) else error {
+            discard error
+            panic("a file is broken")
+        }
+        const kind = files.KindOf(node.Mode)
+        if kind == .Folder { collect(&disk, volume, inner, path, whole, &names) }
+        if kind == .File && node.Size <= 16384 {
+            keepName(&names, store.Piece {
+                From = path
+                Size = whole
+            })
+        }
+    }
+}
+
+fn readAll(&disk store.Store, volume tree.Volume, names Names, buffer usize) usize {
+    const top = tree.Look(&disk, volume, volume.Root) else error {
+        discard error
+        panic("the first folder is broken")
+    }
+    var bytes usize = 0
+    var index usize = 0
+    while index < names.Count {
+        const node = tree.Walk(&disk, volume, top, nameOf(names, index), false) else error {
+            say(error)
+            panic("a file was not found")
+        }
+        const read = tree.Read(&disk, volume, node, 0, buffer, 16384) else error {
+            say(error)
+            panic("a file was not read")
+        }
+        bytes += read
+        index += 1
+    }
+    bytes
+}
+
+fn measureImage(image store.Piece, megabytes store.Piece) void {
+    var disk = openImage(image, megabytes)
+    const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+        discard error
+        panic("the image cannot be opened")
+    }
+    var names = newNames()
+    collect(&disk, volume, volume.Root, system.Memory(pathRoom * 2), 0, &names)
+    const buffer = system.Memory(16384)
+    const bytes = readAll(&disk, volume, names, buffer)
+    var times [15]usize = [0; 15]
+    for round in none..rounds {
+        const from = system.Clock()
+        discard readAll(&disk, volume, names, buffer)
+        times[round] = system.Clock() - from
+    }
+    system.SayNumber(names.Count)
+    system.Say(" files, ")
+    system.SayNumber(bytes)
+    system.Say(" bytes\n")
+    tell("open and read by path", &times, names.Count)
+}
+
+fn collectLinux(path usize, size usize, &names Names) void {
+    store.Clear(path + size, 1)
+    const folder = system.OpenFile(path)
+    if system.Failed(folder) return
+    const room usize = 32768
+    const list = system.Memory(room)
+    while true {
+        const read = system.Ask(217, folder, list, room, 0, 0)
+        if read == 0 || system.Failed(read) { break }
+        const all = store.Piece {
+            From = list
+            Size = read
+        }
+        var at usize = 0
+        while at < read {
+            const next = all.Half(at + 16)
+            var length usize = 0
+            while all.Byte(at + 19 + length) != 0 { length += 1 }
+            const name = all.Part(at + 19, length)
+            at += next
+            if name.Byte(0) == 46 { continue }
+            slash().CopyTo(path + size)
+            // SAFETY: bounds: the images of the tests have no path near the size of the room.
+            name.CopyTo(path + size + 1)
+            const whole = size + 1 + length
+            store.Clear(path + whole, 1)
+            var status [18]usize = [0; 18]
+            var about = store.NoPiece()
+            // SAFETY: the numbers live as long as the call.
+            unsafe {
+                about.From = pointerAddress(addressOf(status[0]))
+                about.Size = 144
+            }
+            discard system.Ask(6, path, about.From, 0, 0, 0)
+            const kind = files.KindOf(about.Word(24))
+            if kind == .Folder { collectLinux(path, whole, &names) }
+            if kind == .File && about.Long(48) <= 16384 {
+                keepName(&names, store.Piece {
+                    From = path
+                    Size = whole
+                })
+            }
+        }
+    }
+    discard system.Ask(11, list, room, 0, 0, 0)
+    system.CloseFile(folder)
+}
+
+fn readAllLinux(names Names, buffer usize) usize {
+    var bytes usize = 0
+    var index usize = 0
+    while index < names.Count {
+        const file = system.OpenFile(nameOf(names, index).From)
+        if system.Failed(file) { panic("a file was not found") }
+        const read = system.Ask(0, file, buffer, 16384, 0, 0)
+        if system.Failed(read) { panic("a file was not read") }
+        system.CloseFile(file)
+        bytes += read
+        index += 1
+    }
+    bytes
+}
+
+fn measureLinux(folder usize) void {
+    const path = system.Memory(pathRoom * 2)
+    var size usize = 0
+    const name = store.Piece {
+        From = folder
+        Size = pathRoom
+    }
+    while name.Byte(size) != 0 { size += 1 }
+    name.Part(0, size).CopyTo(path)
+    var names = newNames()
+    collectLinux(path, size, &names)
+    const buffer = system.Memory(16384)
+    const bytes = readAllLinux(names, buffer)
+    var times [15]usize = [0; 15]
+    for round in none..rounds {
+        const from = system.Clock()
+        discard readAllLinux(names, buffer)
+        times[round] = system.Clock() - from
+    }
+    system.SayNumber(names.Count)
+    system.Say(" files, ")
+    system.SayNumber(bytes)
+    system.Say(" bytes\n")
+    tell("open, read and close by path", &times, names.Count)
+}
