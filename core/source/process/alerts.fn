@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// Alerts: a program is told that something happened, whatever its threads are doing. This is for
+// programs that answer the requests of another system in a part of their own, which has to interrupt
+// the code around it. A thread that waits stops waiting. One that runs such code goes on in the part,
+// which learns where the thread was and can send it back there.
+
+/// The first number that stands for all threads of a program.
+const everyThread usize = 0xffffffff
+
+// Alerts those threads of a program that began with a number, or all of them.
+fn alert(asker *Program, at usize, number usize) usize {
+    const program = programFor(asker, at)
+    var count usize = 0
+    // SAFETY: the epoch keeps the program, and the lock guards its list of threads.
+    unsafe {
+        if isNull(program) return refused(Wrong)
+        memory.Take(addressOf((*program).Lock))
+        var thread = (*program).Threads
+        while !isNull(thread) {
+            if number == everyThread || (*thread).Number == number {
+                (*thread).Alert.Store(1, .SequentiallyConsistent)
+                disturb(thread)
+                count += 1
+            }
+            thread = (*thread).Sibling
+        }
+        memory.Drop(addressOf((*program).Lock))
+        // Whoever runs comes to the core, and sees the alert on the way back.
+        if count != 0 { interruptAll(program) }
+    }
+    count
+}
+
+// Interrupts the processors that use the tables of a program.
+fn interruptAll(program *Program) void {
+    // SAFETY: bounds: an index is below 256.
+    unsafe {
+        const here = work()
+        for word in none..4 {
+            var bits = (*program).Active[word].Load(.SequentiallyConsistent)
+            while bits != 0 {
+                const index = word * 64 + machine.LowestBit(bits)
+                bits = bits & bits - 1
+                if index != (*here).Index { machine.Send(works.All[index].Name, machine.WakeVector) }
+            }
+        }
+    }
+}
+
+// Ends the wait of an alerted thread for a number or a date.
+fn disturb(thread *Thread) void {
+    // SAFETY: the caller keeps the thread, and the lock of its place guards the state.
+    unsafe {
+        const place = (*thread).Place
+        if (*thread).State != Waiting || isNull(place) return
+        memory.Take(addressOf((*place).Lock))
+        const waits = (*thread).State == Waiting && (*thread).Place == place && (*thread).Key != paused
+        if waits {
+            dequeue(addressOf((*place).Waiting), thread)
+            (*thread).Place = null<*Place>()
+            dropSleeper(addressOf((*thread).Sleeper))
+            (*thread).Alert.Store(0, .Relaxed)
+            (*thread).Frame.Rax = refused(Alerted)
+        }
+        memory.Drop(addressOf((*place).Lock))
+        if waits { wake(thread) }
+    }
+}
+
+// Whether a thread that is about to wait was alerted before, and has to look at that instead.
+fn wasAlerted(thread *Thread) bool {
+    // SAFETY: the thread runs on this processor.
+    unsafe {
+        if (*thread).Alert.Load(.Relaxed) == 0 return false
+        (*thread).Alert.Store(0, .Relaxed)
+        return true
+    }
+}
+
+// What a thread does right after it began to wait: an alert may have come after its last look.
+fn lookAlert(thread *Thread) void {
+    // SAFETY: the epoch keeps the thread.
+    unsafe { if (*thread).Alert.Load(.SequentiallyConsistent) != 0 { disturb(thread) } }
+}
+
+// The way back to a thread that was alerted. In the part itself it goes on for a moment: that either
+// looks by itself or is over soon.
+fn passAlert(thread *Thread) void {
+    // SAFETY: the registers of the thread are saved in it, and this processor alone has it.
+    unsafe {
+        const program = (*thread).Program
+        if (*program).AlertEntry == 0 {
+            (*thread).Alert.Store(0, .Relaxed)
+            return
+        }
+        if isForeign(program, (*thread).Frame.Rip) {
+            (*thread).Alert.Store(0, .Relaxed)
+            divert(thread)
+            return
+        }
+        const here = work()
+        const date = machine.Ticks() + machine.TicksPerMillisecond() / 50
+        if (*here).TimerSet == 0 || (*here).TimerSet > date {
+            (*here).TimerSet = date
+            machine.WakeAt(date)
+        }
+    }
+}
+
+// Lets a thread go on where the part looks after alerts, with all its registers.
+fn divert(thread *Thread) void {
+    // SAFETY: the registers of the thread are saved in it.
+    unsafe {
+        (*thread).LeftAt = (*thread).Frame.Rip
+        (*thread).LeftFlags = (*thread).Frame.Flags
+        (*thread).Frame.Rip = (*(*thread).Program).AlertEntry
+        // The short way back would lose two registers.
+        (*thread).Frame.Vector = 0
+    }
+}
+
+// Tells a thread where it was when it was alerted, and the fault that it had, if any.
+fn tellAlert(thread *Thread) *Thread {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        (*thread).Frame.Rdi = (*thread).LeftAt
+        (*thread).Frame.Rsi = (*thread).LeftFlags
+        (*thread).Frame.Rdx = (*thread).Trouble
+        (*thread).Frame.R8 = (*thread).TroubleAt
+        (*thread).Frame.R9 = (*thread).TroubleCode
+        (*thread).Trouble = 0
+    }
+    result(thread, 0)
+}

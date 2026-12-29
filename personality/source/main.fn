@@ -46,14 +46,28 @@ struct Area {
     Slot usize
     // The thread begins a new process rather than being one more of this.
     Forked usize
-    // Numbers for new threads that the service gave.
-    Signals usize
+    // Where it goes on after a signal, and the address of that.
+    ResumeAt usize
+    Resume Resume
+    // Signals for this thread alone, those that it does not want now, and those before a wait.
+    Pending atomic.Atomic<usize>
+    Mask usize
+    OldMask usize
+    HasOldMask usize
+    AltStack usize
+    AltSize usize
+    // The last fault.
+    TroubleNumber usize
+    TroubleCode usize
+    // Nobody changes it, so a thread can wait here.
+    Park atomic.Atomic<u32>
 }
 
-const areaRoom usize = 128
+const areaRoom usize = session.AreaRoom
 const frameSize usize = 128
 
 extern c fn entry() never as six_linux_entry
+extern c fn alertEntry() never as six_linux_alert
 extern c fn continueAt(area usize) never as six_linux_continue
 extern c fn enterProgram(start usize, stack usize) never as six_linux_enter
 extern c fn switchStack(stack usize, next extern c fn(usize) never, number usize) never as six_linux_switch
@@ -213,6 +227,9 @@ fn makeArea(slot usize) bool {
         (*made).Self = areaAt(slot)
         (*made).PartStack = areaAt(slot)
         (*made).Slot = slot
+        (*made).ResumeAt = pointerAddress(addressOf((*made).Resume))
+        (*made).Resume.Cs = 0x23
+        (*made).Resume.Ss = 0x1b
     }
     true
 }
@@ -222,7 +239,8 @@ fn takeRequests(program usize) bool {
     // SAFETY: only the address of the end is wanted.
     unsafe {
         const end = pointerAddress(addressOf(textEnd))
-        return fine(call.Translate(program, session.PartFrom, end, address(entry)))
+        return fine(call.Translate(program, session.PartFrom, end, address(entry),
+            address(alertEntry)))
     }
 }
 
@@ -247,6 +265,7 @@ extern c fn start(number usize) never as _start {
 extern c fn first(number usize) never as six_linux_first {
     discard number
     beginFiles()
+    tellIgnored()
     beginMemory()
     var message = call.Empty()
     message.Words[0] = session.AskBegin

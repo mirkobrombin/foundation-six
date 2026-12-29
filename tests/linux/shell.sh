@@ -9,4 +9,8 @@ uname -a
 /bin/nothing; echo "missing gives $?"
 seq 1 20000 | sha256sum
 yes | head -n 3
+sleep 0.05 & wait; echo "waited"
+trap "echo caught a signal" USR1; kill -USR1 $$; echo "after"
+(sleep 5; echo never) & kill $!; wait $!; echo "killed gives $?"
+sh -c "kill -9 \$\$"; echo "nine gives $?"
 echo end

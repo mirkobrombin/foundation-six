@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Signals. They wait as bits: those for the whole process on its desk, where the service can set them,
+// and those for one thread in its area. A thread looks on its way back to the program. One that runs
+// or waits is alerted by the core and looks then.
+
+const signalCount usize = 64
+const signalKill usize = 9
+const signalPipe usize = 13
+const signalAlarm usize = 14
+const signalChild usize = 17
+const signalContinue usize = 18
+const signalStop usize = 19
+
+const actsNoChildWait usize = 2
+const actsWithInfo usize = 4
+const actsRestorer usize = 0x4000000
+const actsOnStack usize = 0x8000000
+const actsRestart usize = 0x10000000
+const actsWithoutMask usize = 0x40000000
+const actsOnce usize = 1 << 31
+
+@layout(c)
+struct Signals {
+    // What to do for each signal, as the program gave it: a function, flags, the way back, a mask.
+    Actions [260]usize
+    // How many bytes the vector registers need.
+    VectorRoom usize
+}
+
+export c var signals Signals as six_linux_signals = Signals {}
+
+/// Where a thread goes on, in the order in which the processor takes it from a stack.
+@layout(c)
+struct Resume {
+    Rip usize
+    Cs usize
+    Flags usize
+    Rsp usize
+    Ss usize
+}
+
+fn bitOf(number usize) usize {
+    const one usize = 1
+    one << number - 1
+}
+
+// Numbers that nobody can block.
+fn always() usize {
+    bitOf(signalKill) | bitOf(signalStop)
+}
+
+// Signals that do nothing without a function for them.
+fn isQuiet(number usize) bool {
+    number == signalChild || number == signalContinue || number == 23 || number == 28
+}
+
+fn stops(number usize) bool {
+    number >= signalStop && number <= 22
+}
+
+fn processSignals() *const atomic.Atomic<usize> {
+    // SAFETY: the desk stays as long as the process.
+    unsafe {
+        return pointerFromAddress<*const atomic.Atomic<usize>>(session.DeskFrom + session.DeskSignals)
+    }
+}
+
+fn stopNumber() *const atomic.Atomic<u32> {
+    counter(session.DeskFrom + session.DeskStopped)
+}
+
+// The signals that this thread has to look at now.
+fn waitingSignals() usize {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const mine = area()
+        const all = (*processSignals()).Load(.Acquire) | (*mine).Pending.Load(.Acquire)
+        return all & ~(*mine).Mask
+    }
+}
+
+fn isStopped() bool {
+    // SAFETY: the desk stays as long as the process.
+    unsafe { return (*stopNumber()).Load(.Acquire) != 0 }
+}
+
+// Whether a request that waits has to end for a signal. Those that nobody wants are forgotten here.
+fn hasSignal() bool {
+    if isStopped() return true
+    var all = waitingSignals()
+    while all != 0 {
+        const number = lowestBit(all) + 1
+        all = all & all - 1
+        if !isIgnored(number) return true
+        discard takeSignal(number)
+    }
+    false
+}
+
+fn lowestBit(value usize) usize {
+    // SAFETY: the instruction only counts.
+    unsafe { return asm<usize>("bsf %1, %0", "=r,r", value) }
+}
+
+fn isIgnored(number usize) bool {
+    // SAFETY: bounds: the number is at most 64.
+    unsafe {
+        const wanted = signals.Actions[number * 4]
+        return wanted == 1 || (wanted == 0 && isQuiet(number))
+    }
+}
+
+// Takes a signal, first one for this thread. Another thread may have been faster.
+fn takeSignal(number usize) bool {
+    const bit = bitOf(number)
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        if ((*area()).Pending.And(~bit, .AcquireRelease) & bit) != 0 return true
+        return ((*processSignals()).And(~bit, .AcquireRelease) & bit) != 0
+    }
+}
+
+// Waits for a number as the core does, and stops for a signal. Gives 0 or an error.
+fn pauseOn(at *const atomic.Atomic<u32>, seen u32, until usize) usize {
+    while true {
+        if hasSignal() return session.Interrupted
+        // SAFETY: the caller names a number of this process.
+        unsafe {
+            match call.Wait(*at, seen, until) {
+                Ok(done): {
+                    discard done
+                    return 0
+                }
+                Err(error): {
+                    match error {
+                        Alerted: {}
+                        Late: { return session.LateDate }
+                        Changed: { return session.Again }
+                        _: { return session.BadAddress }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+// Waits for a signal, at most until a date.
+fn pauseUntil(until usize) usize {
+    // SAFETY: the number belongs to this thread, and nobody changes it.
+    unsafe { return pauseOn(addressOf((*area()).Park), 0, until) }
+}
+
+fn setAction(number usize, wish usize, old usize) usize {
+    if number == 0 || number > signalCount return fail(session.Invalid)
+    if (number == signalKill || number == signalStop) && wish != 0 return fail(session.Invalid)
+    // SAFETY: bounds: the number is at most 64.
+    unsafe {
+        for index in none..4 {
+            const before = signals.Actions[number * 4 + index]
+            if wish != 0 { signals.Actions[number * 4 + index] = word(wish + index * 8) }
+            if old != 0 { setWord(old + index * 8, before) }
+        }
+    }
+    if wish != 0 { tellIgnored() }
+    0
+}
+
+// Writes to the desk which signals this process does not want, so that nobody disturbs it for them.
+fn tellIgnored() void {
+    var ignored usize = 0
+    for number in 1..signalCount + 1 {
+        if isIgnored(number) { ignored = ignored | bitOf(number) }
+    }
+    // SAFETY: bounds: the number is at most 64.
+    unsafe {
+        const child = signals.Actions[signalChild * 4]
+        const flags = signals.Actions[signalChild * 4 + 1]
+        const alone usize = if child == 1 || (flags & actsNoChildWait) != 0 { 1 } else { 0 }
+        setWord(session.DeskFrom + session.DeskNoWait, alone)
+    }
+    setWord(session.DeskFrom + session.DeskIgnored, ignored)
+}
+
+fn setMask(how usize, wish usize, old usize) usize {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const before = (*area()).Mask
+        if wish != 0 {
+            const wanted = word(wish)
+            const next = match how {
+                0: before | wanted
+                1: before & ~wanted
+                2: wanted
+                _: ~none
+            }
+            if how > 2 return fail(session.Invalid)
+            (*area()).Mask = next & ~always()
+        }
+        if old != 0 { setWord(old, before) }
+    }
+    0
+}
+
+// Waits for a signal with another mask. The old one comes back when the request is over.
+fn suspend(mask usize) usize {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const mine = area()
+        (*mine).OldMask = (*mine).Mask
+        (*mine).HasOldMask = 1
+        (*mine).Mask = word(mask) & ~always()
+    }
+    fail(pauseUntil(0))
+}
+
+fn waiting(at usize) usize {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        setWord(at, ((*processSignals()).Load(.Acquire) | (*area()).Pending.Load(.Acquire)) & (*area()).Mask)
+    }
+    0
+}
+
+// Takes one of some signals without its function, at most until a date.
+fn waitSignal(which usize, info usize, time usize) usize {
+    const wanted = word(which)
+    const until usize = if time == 0 { 0 } else { dateAfter(time) }
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        while true {
+            const all = (*processSignals()).Load(.Acquire) | (*area()).Pending.Load(.Acquire)
+            if (all & wanted) != 0 {
+                const number = lowestBit(all & wanted) + 1
+                if !takeSignal(number) continue
+                if info != 0 {
+                    clear(info, 128)
+                    setHalf(info, number)
+                }
+                return number
+            }
+            // A signal that is blocked does not end a wait by itself, so look without the mask.
+            const before = (*area()).Mask
+            (*area()).Mask = before & ~wanted
+            const why = pauseUntil(until)
+            (*area()).Mask = before
+            if why == session.LateDate return fail(session.Again)
+            const now = (*processSignals()).Load(.Acquire) | (*area()).Pending.Load(.Acquire)
+            if why != 0 && (now & wanted) == 0 return fail(why)
+        }
+    }
+    0
+}
+
+// Another stack for the functions of signals.
+fn setStack(wish usize, old usize) usize {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const mine = area()
+        const size = (*mine).AltSize
+        if old != 0 {
+            setWord(old, (*mine).AltStack)
+            setWord(old + 8, if size == 0 { 2 } else { 0 })
+            setWord(old + 16, size)
+        }
+        if wish != 0 {
+            const off = (half(wish + 8) & 2) != 0
+            const room = word(wish + 16)
+            if !off && room < 2048 return fail(session.NoMemory)
+            (*mine).AltStack = word(wish)
+            (*mine).AltSize = if off { 0 } else { room }
+        }
+    }
+    0
+}
+
+// The next program begins without the functions of the last one. What was ignored stays so.
+fn forgetSignals() void {
+    // SAFETY: bounds: only one thread exists, and a number is at most 64.
+    unsafe {
+        for number in none..signalCount + 1 {
+            if signals.Actions[number * 4] > 1 {
+                for index in none..4 { signals.Actions[number * 4 + index] = 0 }
+            }
+        }
+        (*area()).AltSize = 0
+    }
+    tellIgnored()
+}
+
+// Sends a signal to this whole process. The caller sees it on its way back.
+fn raise(number usize) void {
+    // SAFETY: the desk stays as long as the process.
+    unsafe {
+        if isIgnored(number) && (bitOf(number) & (*area()).Mask) == 0 return
+        discard (*processSignals()).Or(bitOf(number), .SequentiallyConsistent)
+        if threads.Count.Load(.Acquire) != 1 { discard call.Alert(call.None, call.None) }
+    }
+}
+
+// Sends a signal to a thread of this process by its number.
+fn raiseIn(thread usize, number usize) usize {
+    if number > signalCount return fail(session.Invalid)
+    // SAFETY: bounds: a slot is below the most, and the area of a used one has its memory.
+    unsafe {
+        for slot in none..mostThreads {
+            if threads.Used[slot].Load(.Acquire) == 0 continue
+            const its = pointerFromAddress<*Area>(areaAt(slot))
+            if (*its).Tid != thread continue
+            if number == 0 return 0
+            discard (*its).Pending.Or(bitOf(number), .SequentiallyConsistent)
+            if its != area() { discard call.Alert(call.None, areaAt(slot)) }
+            return 0
+        }
+    }
+    fail(session.NoProcess)
+}
+
+fn send(to usize, number usize) usize {
+    if number > signalCount return fail(session.Invalid)
+    if to == pid() {
+        if number != 0 { raise(number) }
+        return 0
+    }
+    var message = call.Empty()
+    message.Words[0] = session.AskKill
+    message.Words[1] = to
+    message.Words[2] = number
+    const why = ask(&message)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+// Requests that begin again when a signal without that wish interrupted them.
+fn canRestart(asked usize, frame *Frame) bool {
+    // SAFETY: the registers lie on the stack of this thread.
+    unsafe {
+        return match asked {
+            0: true
+            1: true
+            19: true
+            20: true
+            61: true
+            202: (*frame).R10 == 0
+            _: false
+        }
+    }
+}
+
+// The end of every request. Says whether the thread goes on with all its registers, as after a signal.
+fn finish(frame *Frame, asked usize) usize {
+    // SAFETY: the area is that of this thread, and the registers lie on its stack.
+    unsafe {
+        const mine = area()
+        const back = asked == 15
+        if !back {
+            if waitingSignals() == 0 && !isStopped() {
+                if (*mine).HasOldMask == 0 return 0
+                (*mine).HasOldMask = 0
+                (*mine).Mask = (*mine).OldMask
+                if waitingSignals() == 0 return 0
+            }
+            (*mine).Resume.Rip = (*frame).Rcx
+            (*mine).Resume.Flags = (*frame).R11
+            (*mine).Resume.Rsp = (*frame).Rsp
+        }
+        const again = !back && (*frame).Rax == fail(session.Interrupted) && canRestart(asked, frame)
+        deliver(frame, asked, again)
+    }
+    1
+}
+
+// Lets the program see its signals. Whoever comes here goes on with all registers afterwards.
+fn deliver(frame *Frame, asked usize, restarts bool) void {
+    var again = restarts
+    // SAFETY: the area is that of this thread, and the registers lie on its stack.
+    unsafe {
+        const mine = area()
+        while true {
+            stayStopped()
+            const all = waitingSignals()
+            if all == 0 break
+            const number = lowestBit(all) + 1
+            if !takeSignal(number) || isIgnored(number) continue
+            const function = signals.Actions[number * 4]
+            if function == 0 {
+                if stops(number) { stop(number) } else { endProcess(number) }
+                continue
+            }
+            const flags = signals.Actions[number * 4 + 1]
+            if again && (flags & actsRestart) != 0 {
+                (*mine).Resume.Rip -= 2
+                (*frame).Rax = asked
+            }
+            again = false
+            enterFunction(frame, number, 0, 0)
+        }
+        if again {
+            (*mine).Resume.Rip -= 2
+            (*frame).Rax = asked
+        }
+        if (*mine).HasOldMask != 0 {
+            (*mine).HasOldMask = 0
+            (*mine).Mask = (*mine).OldMask
+        }
+    }
+}
+
+// A process that is stopped stays here until somebody lets it go on.
+fn stayStopped() void {
+    // SAFETY: the desk stays as long as the process.
+    unsafe {
+        while isStopped() {
+            const seen = (*stopNumber()).Load(.Acquire)
+            if seen != 0 { discard call.Wait(*stopNumber(), seen, 0) }
+        }
+    }
+}
+
+fn stop(number usize) void {
+    var message = call.Empty()
+    message.Words[0] = session.AskStop
+    message.Words[1] = number
+    discard ask(&message)
+    if isAlone() return
+    discard call.Alert(call.None, call.None)
+}
+
+// How many bytes the vector registers need in memory.
+fn vectorRoom() usize {
+    // SAFETY: every thread would write the same number.
+    unsafe {
+        if signals.VectorRoom == 0 {
+            signals.VectorRoom = asm<usize>("mov $13, %%eax; xor %%ecx, %%ecx; cpuid; mov %%ebx, %%eax",
+                "={rax},~rbx,~rcx,~rdx")
+        }
+        return signals.VectorRoom
+    }
+}
+
+// Lays out on the stack of the program what the function of a signal finds there, in the form that
+// Linux gives it, and lets the thread go on in that function.
+fn enterFunction(frame *Frame, number usize, code usize, address usize) void {
+    // SAFETY: the area is that of this thread. The stack is one that the program gave.
+    unsafe {
+        const mine = area()
+        const flags = signals.Actions[number * 4 + 1]
+        var top = (*mine).Resume.Rsp - 128
+        const on = (*mine).AltSize != 0 && top >= (*mine).AltStack && top - (*mine).AltStack < (*mine).AltSize
+        if (flags & actsOnStack) != 0 && (*mine).AltSize != 0 && !on {
+            top = (*mine).AltStack + (*mine).AltSize
+        }
+        const room = vectorRoom()
+        const vectors = (top - room - 4) / 64 * 64
+        clear(vectors + 512, 64)
+        asm("xsave64 (%0)", "r,{rax},{rdx},~memory", vectors, ~none, ~none)
+        setHalf(vectors + 464, 0x46505853)
+        setHalf(vectors + 468, room + 4)
+        setWord(vectors + 472, word(vectors + 512))
+        setHalf(vectors + 480, room)
+        setHalf(vectors + room, 0x46505845)
+        const at = (vectors - 440) / 16 * 16 - 8
+        clear(at, 440)
+        setWord(at, signals.Actions[number * 4 + 2])
+        const context = at + 8
+        setWord(context, 7)
+        setWord(context + 16, (*mine).AltStack)
+        setWord(context + 24, if (*mine).AltSize == 0 { 2 } else { if on { 1 } else { 0 } })
+        setWord(context + 32, (*mine).AltSize)
+        const registers = context + 40
+        const values [23]usize = [
+            (*frame).R8, (*frame).R9, (*frame).R10, (*frame).R11, (*frame).R12,
+            (*frame).R13, (*frame).R14, (*frame).R15, (*frame).Rdi, (*frame).Rsi, (*frame).Rbp,
+            (*frame).Rbx, (*frame).Rdx, (*frame).Rax, (*frame).Rcx, (*mine).Resume.Rsp,
+            (*mine).Resume.Rip, (*mine).Resume.Flags, 0x2b << 48 | 0x33, (*mine).TroubleCode,
+            (*mine).TroubleNumber, 0, address
+        ]
+        for index in none..23 { setWord(registers + index * 8, values[index]) }
+        setWord(registers + 184, vectors)
+        const mask = if (*mine).HasOldMask != 0 { (*mine).OldMask } else { (*mine).Mask }
+        (*mine).HasOldMask = 0
+        setWord(context + 296, mask)
+        const info = at + 312
+        setHalf(info, number)
+        setHalf(info + 8, code)
+        if code != 0 { setWord(info + 16, address) }
+        if number == signalChild { setWord(info + 16, word(session.DeskFrom + session.DeskChild)) }
+        (*mine).Mask = ((*mine).Mask | signals.Actions[number * 4 + 3]) & ~always()
+        if (flags & actsWithoutMask) == 0 { (*mine).Mask = ((*mine).Mask | bitOf(number)) & ~always() }
+        (*frame).Rdi = number
+        (*frame).Rsi = info
+        (*frame).Rdx = context
+        (*frame).Rax = 0
+        (*mine).Resume.Rip = signals.Actions[number * 4]
+        (*mine).Resume.Rsp = at
+        // The function begins with the direction and the single steps switched off.
+        const unwanted usize = 0x500
+        (*mine).Resume.Flags = (*mine).Resume.Flags & ~unwanted
+        if (flags & actsOnce) != 0 {
+            signals.Actions[number * 4] = 0
+            tellIgnored()
+        }
+    }
+}
+
+// The way back from the function of a signal: everything is as the program left it on its stack.
+fn comeBack(frame *Frame) usize {
+    // SAFETY: the area is that of this thread. The stack is that of the program.
+    unsafe {
+        const mine = area()
+        const context = (*frame).Rsp
+        const registers = context + 40
+        const vectors = word(registers + 184)
+        if vectors != 0 {
+            asm("xrstor64 (%0)", "r,{rax},{rdx},~memory", vectors, ~none, ~none)
+        }
+        (*mine).Mask = word(context + 296) & ~always()
+        (*mine).Resume.Rip = word(registers + 128)
+        (*mine).Resume.Rsp = word(registers + 120)
+        // Only the flags that a program can change by itself, and interrupts stay on.
+        (*mine).Resume.Flags = word(registers + 136) & 0x240dd5 | 0x202
+        (*frame).R8 = word(registers)
+        (*frame).R9 = word(registers + 8)
+        (*frame).R10 = word(registers + 16)
+        (*frame).R11 = word(registers + 24)
+        (*frame).R12 = word(registers + 32)
+        (*frame).R13 = word(registers + 40)
+        (*frame).R14 = word(registers + 48)
+        (*frame).R15 = word(registers + 56)
+        (*frame).Rdi = word(registers + 64)
+        (*frame).Rsi = word(registers + 72)
+        (*frame).Rbp = word(registers + 80)
+        (*frame).Rbx = word(registers + 88)
+        (*frame).Rdx = word(registers + 96)
+        (*frame).Rcx = word(registers + 112)
+        return word(registers + 104)
+    }
+}
+
+// The signal for a fault of the processor.
+fn signalFor(vector usize) usize {
+    match vector {
+        0: 8
+        1: 5
+        3: 5
+        6: 4
+        16: 8
+        17: 7
+        19: 8
+        _: 11
+    }
+}
+
+// Where the core sends a thread that was alerted or had a fault.
+extern c fn alerted(frame *Frame) void as six_linux_alerted {
+    var message = call.Empty()
+    call.LookAlert(&message)
+    const from = message.Words[0]
+    const trouble = message.Words[2]
+    // SAFETY: the area is that of this thread, and the registers lie on its stack.
+    unsafe {
+        const mine = area()
+        if from >= session.PartFrom && from < session.PartEnd {
+            call.Say("linux: a request reached for memory that is not there\n")
+            endProcess(11)
+        }
+        (*mine).Resume.Rip = from
+        (*mine).Resume.Flags = message.Words[1]
+        (*mine).Resume.Rsp = (*frame).Rsp
+        if trouble != 0 {
+            const number = signalFor(trouble - 1)
+            const function = signals.Actions[number * 4]
+            // Nobody can wait with a fault, so a program without a function for it ends.
+            if function < 2 || ((*mine).Mask & bitOf(number)) != 0 { endProcess(number) }
+            (*mine).TroubleNumber = trouble - 1
+            (*mine).TroubleCode = message.Words[4]
+            const code usize = if trouble == 15 { if (message.Words[4] & 1) != 0 { 2 } else { 1 } } else { 128 }
+            enterFunction(frame, number, code, message.Words[3])
+        }
+        deliver(frame, ~none, false)
+    }
+}

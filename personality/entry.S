@@ -7,6 +7,7 @@
 #define PART_STACK 16
 #define TLS 24
 #define FRAME 128
+#define RESUME 64
 
 .section .text.entry, "ax"
 .global six_linux_entry, six_linux_return, six_linux_continue, six_linux_enter, six_linux_switch
@@ -34,6 +35,8 @@ six_linux_entry:
     xor %ebp, %ebp
     cld
     call six_linux_request
+    test %eax, %eax
+    jnz six_linux_resume
 six_linux_return:
     pop %rax
     pop %rdi
@@ -52,6 +55,54 @@ six_linux_return:
     pop %r11
     pop %rsp
     jmp *%rcx
+
+// Goes on with every register, for the processor takes the last ones from the area.
+six_linux_resume:
+    pop %rax
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %r10
+    pop %r8
+    pop %r9
+    pop %rbx
+    pop %rbp
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    pop %rcx
+    pop %r11
+    mov %gs:RESUME, %rsp
+    iretq
+
+// Where a thread goes on that was alerted while it ran the program, or that had a fault.
+.global six_linux_alert
+.balign 16
+six_linux_alert:
+    mov %rsp, %gs:USER_STACK
+    mov %gs:PART_STACK, %rsp
+    push %gs:USER_STACK
+    push %r11
+    push %rcx
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %rbp
+    push %rbx
+    push %r9
+    push %r8
+    push %r10
+    push %rdx
+    push %rsi
+    push %rdi
+    push %rax
+    mov %rsp, %rdi
+    xor %ebp, %ebp
+    cld
+    call six_linux_alerted
+    jmp six_linux_resume
 
 // A new thread, or the thread of a new process. %rdi has its place, and its registers lie below that.
 six_linux_continue:

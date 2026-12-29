@@ -51,6 +51,8 @@ const askTakeBack usize = 40
 const askNewTimer usize = 41
 const askSetTimer usize = 42
 const askTranslate usize = 43
+const askAlert usize = 44
+const askTellAlert usize = 45
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -71,6 +73,9 @@ const Noted usize = 6
 const Lost usize = 7
 
 // Refusals stand at the end of the numbers, where no mark lies.
+/// Somebody alerted the thread while it waited.
+const Alerted usize = 8
+
 fn refused(why usize) usize {
     const none usize = 0
     ~none - why
@@ -122,6 +127,7 @@ extern c fn enter(thread *Thread) *Thread as six_enter {
         const ending = (*(*thread).Program).Ending.Load(.Acquire) != 0
         const next = if ending { End(thread) } else { settle(serve(thread)) }
         tidy(here)
+        if (*next).Alert.Load(.Relaxed) != 0 { passAlert(next) }
         leaveEpoch(here)
         return next
     }
@@ -152,6 +158,7 @@ fn serve(thread *Thread) *Thread {
             askProcessors: result(thread, Processors())
             askLeave: leave(thread)
             askLeaveThread: leaveThread(thread)
+            askTellAlert: tellAlert(thread)
             _: result(thread, manage(thread, asked))
         }
     }
@@ -198,7 +205,8 @@ fn manage(thread *Thread, asked usize) usize {
             askTakeBack: takeBack(program, at)
             askNewTimer: newTimer(program, at, first)
             askSetTimer: setTimerOf(program, at, first, second)
-            askTranslate: translate(program, at, first, second, third)
+            askTranslate: translate(program, at, first, second, third, (*thread).Frame.R8)
+            askAlert: alert(program, at, first)
             _: refused(Wrong)
         }
     }
@@ -446,17 +454,21 @@ fn handOver(thread *Thread, entry usize) *Thread {
 
 // Sets which addresses of a program may ask the core. What asks from elsewhere goes on at an entry
 // among them. This guards nothing: a program can always jump to its own part.
-fn translate(asker *Program, at usize, from usize, end usize, entry usize) usize {
+fn translate(
+    asker *Program, at usize, from usize, end usize, entry usize, alertEntry usize
+) usize {
     const program = programFor(asker, at)
     // SAFETY: a null pointer says that the caller may not do this, and the lock is that of the numbers.
     unsafe {
-        if isNull(program) || !isStretch(from, end) || entry < from || entry >= end {
+        if isNull(program) || !isStretch(from, end) || entry < from || entry >= end ||
+            (alertEntry != 0 && (alertEntry < from || alertEntry >= end)) {
             return refused(Wrong)
         }
         memory.Take(addressOf((*program).Lock))
         (*program).OwnFrom = from
         (*program).OwnSize = end - from
         (*program).Entry = entry
+        (*program).AlertEntry = alertEntry
         memory.Drop(addressOf((*program).Lock))
     }
     0
@@ -563,6 +575,15 @@ fn fault(thread *Thread, vector usize) *Thread {
         const code = (*thread).Frame.Error
         if vector == 14 && fill((*thread).Program, address, code) return thread
         const program = (*thread).Program
+        // A part that answers for another system looks after the faults of the code around it as well,
+        // unless it has not even looked at the last one.
+        if (*program).AlertEntry != 0 && (*thread).Trouble == 0 {
+            (*thread).Trouble = vector + 1
+            (*thread).TroubleAt = address
+            (*thread).TroubleCode = code
+            divert(thread)
+            return thread
+        }
         memory.Take(addressOf((*program).Lock))
         const keeper = (*program).Keeper
         memory.Drop(addressOf((*program).Lock))

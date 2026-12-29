@@ -77,6 +77,8 @@ enum Refusal {
     Noted
     /// A gate lost its last user. Its mark is the first number of the message.
     Lost
+    /// Somebody alerted this thread.
+    Alerted
 }
 
 fn exchange(asked usize, message *Message) usize {
@@ -107,6 +109,7 @@ fn outcome(value usize) Result<usize, Refusal> {
         5: .Err(.Full)
         6: .Err(.Noted)
         7: .Err(.Lost)
+        8: .Err(.Alerted)
         _: .Ok(value)
     }
 }
@@ -238,9 +241,32 @@ fn SetTimer(timer usize, date usize, every usize) Result<usize, Refusal> {
 
 /// Lets a program answer the requests that its code makes for another system. Only code between the two
 /// addresses still asks the core. A request from elsewhere goes on at the entry between them, with all
-/// registers as they were: rcx has the address to return to, and r11 the flags.
-fn Translate(program usize, from usize, end usize, entry usize) Result<usize, Refusal> {
-    outcome(request(program << 32 | 43, from, end, entry))
+/// registers as they were: rcx has the address to return to, and r11 the flags. A thread that is
+/// alerted or has a fault goes on at the second entry, unless that is 0, and finds out with LookAlert.
+fn Translate(
+    program usize, from usize, end usize, entry usize, alertEntry usize
+) Result<usize, Refusal> {
+    var message = Empty()
+    message.Words[0] = from
+    message.Words[1] = end
+    message.Words[2] = entry
+    message.Words[3] = alertEntry
+    // SAFETY: the message lives as long as the call.
+    unsafe { return outcome(exchange(program << 32 | 43, addressOf(message))) }
+}
+
+/// Alerts the threads of a program that began with a number, or all for the number None. A thread that
+/// waits for a number or a date stops waiting. One that runs code from outside the part that
+/// Translate named goes on at its second entry. Gives how many there were.
+fn Alert(program usize, number usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 44, number, 0, 0))
+}
+
+/// Tells a thread at that entry where it was and with which flags, and which fault it had: one more
+/// than its number, the address, and what the processor says about it.
+fn LookAlert(&message Message) void {
+    // SAFETY: the message lives as long as the call.
+    unsafe { discard exchange(45, addressOf(message)) }
 }
 
 /// Lets a program use a stretch of addresses where it has nothing yet.

@@ -206,7 +206,11 @@ fn readPipe(open *Open, at usize, size usize) usize {
                 part = fail(session.Again)
                 break
             }
-            discard call.Wait((*pipe).ForReaders, seen, 0)
+            const why = pauseOn(addressOf((*pipe).ForReaders), seen, 0)
+            if why == session.Interrupted {
+                part = fail(why)
+                break
+            }
         }
         discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
     }
@@ -240,11 +244,13 @@ fn writePipe(open *Open, at usize, size usize) usize {
                 discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
                 continue
             }
-            discard call.Wait((*pipe).ForWriters, seen, 0)
+            if pauseOn(addressOf((*pipe).ForWriters), seen, 0) == session.Interrupted {
+                why = session.Interrupted
+            }
         }
         if waits { discard (*pipe).WritersWait.Subtract(1, .Relaxed) }
     }
-    if why == session.BrokenPipe { return raise(13, why) }
+    if why == session.BrokenPipe { raise(signalPipe) }
     if done != 0 || why == 0 { done } else { fail(why) }
 }
 

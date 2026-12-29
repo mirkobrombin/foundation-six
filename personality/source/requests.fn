@@ -11,53 +11,6 @@ fn here() usize {
     ~none - 99
 }
 
-@layout(c)
-struct Signals {
-    // What to do for each signal, as the program gave it: 32 bytes for one.
-    Actions [260]usize
-    Mask usize
-}
-
-export c var signals Signals as six_linux_signals = Signals {}
-
-// The next program begins without the functions of the last one. What was ignored stays so.
-fn forgetSignals() void {
-    // SAFETY: only one thread exists.
-    unsafe { for index in none..65 { if signals.Actions[index * 4] > 1 { signals.Actions[index * 4] = 0 } } }
-}
-
-fn setAction(number usize, wish usize, old usize) usize {
-    if number == 0 || number > 64 || ((number == 9 || number == 19) && wish != 0) {
-        return fail(session.Invalid)
-    }
-    // SAFETY: bounds: the number is at most 64.
-    unsafe {
-        for index in none..4 {
-            const before = signals.Actions[number * 4 + index]
-            if wish != 0 { signals.Actions[number * 4 + index] = word(wish + index * 8) }
-            if old != 0 { setWord(old + index * 8, before) }
-        }
-    }
-    0
-}
-
-fn setMask(how usize, wish usize, old usize) usize {
-    // SAFETY: a program with several threads has one mask for all so far.
-    unsafe {
-        const before = signals.Mask
-        if wish != 0 {
-            const wanted = word(wish)
-            signals.Mask = match how {
-                0: before | wanted
-                1: before & ~wanted
-                _: wanted
-            }
-        }
-        if old != 0 { setWord(old, before) }
-    }
-    0
-}
-
 fn nameSystem(at usize) usize {
     clear(at, 390)
     discard call.PutText(at, "Linux")
@@ -82,9 +35,15 @@ fn limit(what usize, at usize) usize {
     0
 }
 
-extern c fn request(frame *Frame) void as six_linux_request {
+// Answers a request. Says whether the thread goes on with all its registers, or only with those that a
+// request keeps.
+extern c fn request(frame *Frame) usize as six_linux_request {
     // SAFETY: the registers lie on the stack of this thread.
-    unsafe { (*frame).Rax = answer(frame, (*frame).Rax) }
+    unsafe {
+        const asked = (*frame).Rax
+        (*frame).Rax = answer(frame, asked)
+        return finish(frame, asked)
+    }
 }
 
 fn answer(frame *Frame, asked usize) usize {
@@ -109,6 +68,7 @@ fn answer(frame *Frame, asked usize) usize {
             12: setBreak(first)
             13: setAction(first, second, third)
             14: setMask(first, second, third)
+            15: comeBack(frame)
             16: fail(session.NotTerminal)
             17: readFrom(first, second, third, fourth)
             19: pieces(first, second, third, false)
@@ -119,15 +79,16 @@ fn answer(frame *Frame, asked usize) usize {
             28: 0
             32: copyNumber(first, ~none, 0, false)
             33: copyNumber(first, second, 0, false)
-            35: sleep(first, false, false)
+            34: fail(pauseUntil(0))
+            35: sleep(first, second, false, false)
             39: pid()
             56: clone(frame, first, second, third, fourth, (*frame).R8)
             57: clone(frame, 17, 0, 0, 0, 0)
             58: clone(frame, 17 | cloneWait, 0, 0, 0, 0)
             59: run(first, second, third)
             60: endThread(first)
-            61: waitFor(first, second, third, fourth)
-            62: if first == pid() || first == 0 { raise(second, 0) } else { unknown(asked) }
+            61: waitFor(signed(first), second, third, fourth)
+            62: send(signed(first), second)
             63: nameSystem(first)
             72: control(first, second, third)
             79: folderName(first, second)
@@ -148,10 +109,18 @@ fn answer(frame *Frame, asked usize) usize {
             107: 0
             108: 0
             110: word(session.DeskFrom + session.DeskParent)
-            111: pid()
+            109: setGroup(first, second)
+            111: groupOf(0, 1)
+            112: newSession()
+            121: groupOf(first, 1)
+            124: groupOf(first, 2)
+            127: waiting(first)
+            128: waitSignal(first, second, third)
+            130: suspend(first)
+            131: setStack(first, second)
             158: threadPlace(first, second)
             186: (*area()).Tid
-            200: raise(second, 0)
+            200: raiseIn(first, second)
             201: {
                 const time = now(0) / 1000000000
                 if first != 0 { setWord(first, time) }
@@ -171,9 +140,9 @@ fn answer(frame *Frame, asked usize) usize {
                 if second != 0 { putTime(second, 1) }
                 0
             }
-            230: sleep(third, (second & 1) != 0, first == 0)
+            230: sleep(third, fourth, (second & 1) != 0, first == 0)
             231: endProcess((first & 255) << 8)
-            234: raise(third, 0)
+            234: raiseIn(second, third)
             257: openFile(first, second, third)
             262: statAt(first, second, third, fourth)
             267: readLink(first, second, third, fourth)
@@ -195,20 +164,6 @@ fn answer(frame *Frame, asked usize) usize {
             _: unknown(asked)
         }
     }
-}
-
-// A signal that this process sends to itself. Without a function for it, it ends the process, unless
-// the program ignores it or Linux does by itself.
-fn raise(number usize, why usize) usize {
-    if number == 0 return 0
-    if number > 64 return fail(session.Invalid)
-    // SAFETY: bounds: the number is at most 64.
-    unsafe {
-        const wanted = signals.Actions[number * 4]
-        const quiet = number == 17 || number == 18 || number == 23 || number == 28
-        if wanted == 0 && !quiet { endProcess(number) }
-    }
-    if why == 0 { 0 } else { fail(why) }
 }
 
 export c var unknownSeen [16]usize as six_linux_unknown = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

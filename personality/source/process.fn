@@ -115,6 +115,10 @@ fn newThread(frame *Frame, flags usize, stack usize, parent usize, child usize, 
         (*made).Tid = number
         (*made).ClearTid = if (flags & cloneClearNumber) != 0 { child } else { 0 }
         (*made).Forked = 0
+        (*made).Mask = (*area()).Mask
+        (*made).HasOldMask = 0
+        (*made).AltSize = 0
+        (*made).Pending.Store(0, .Relaxed)
         const registers = pointerFromAddress<*Frame>(at - frameSize)
         *registers = *frame
         (*registers).Rax = 0
@@ -190,6 +194,7 @@ extern c fn begun() void as six_linux_begun {
         if forked == 0 return
         (*mine).Forked = 0
         (*mine).Tid = pid()
+        (*mine).Pending.Store(0, .Relaxed)
         (*filesLock()).Store(0, .Relaxed)
         (*spaceLock()).Store(0, .Relaxed)
         (*threadsLock()).Store(0, .Relaxed)
@@ -199,6 +204,7 @@ extern c fn begun() void as six_linux_begun {
         threads.Count.Store(1, .Relaxed)
         threads.Left = 0
         takeEnds()
+        tellIgnored()
         if forked != 1 { setHalf(forked, (*mine).Tid) }
     }
 }
@@ -211,10 +217,15 @@ fn clone(frame *Frame, flags usize, stack usize, parent usize, child usize, tls 
     fork(frame, flags, stack, parent, child, tls)
 }
 
+// A number that the program has in 32 bits, with its sign.
+fn signed(value usize) usize {
+    const small = value & 0xffffffff
+    const upper usize = 0xffffffff
+    if small >> 31 == 0 { small } else { small | upper << 32 }
+}
+
 fn waitFor(which usize, status usize, options usize, usage usize) usize {
     if options / 16 != 0 || (options & 4) != 0 return fail(session.Invalid)
-    // A number below 0 names a group. All processes are in one group so far.
-    const wanted usize = if which > highest { 0 } else { which }
     if usage != 0 { clear(usage, 144) }
     while true {
         const events = counter(session.DeskFrom + session.DeskEvents)
@@ -223,7 +234,8 @@ fn waitFor(which usize, status usize, options usize, usage usize) usize {
             const seen = (*events).Load(.SequentiallyConsistent)
             var message = call.Empty()
             message.Words[0] = session.AskWait
-            message.Words[1] = wanted
+            message.Words[1] = which
+            message.Words[2] = options
             const why = ask(&message)
             if why != 0 return fail(why)
             if message.Words[1] != 0 {
@@ -231,7 +243,7 @@ fn waitFor(which usize, status usize, options usize, usage usize) usize {
                 return message.Words[1]
             }
             if (options & 1) != 0 return 0
-            discard call.Wait(*events, seen, 0)
+            if pauseOn(events, seen, 0) == session.Interrupted return fail(session.Interrupted)
         }
     }
     0
@@ -269,22 +281,8 @@ fn waitNumber(at usize, value usize, time usize, fixed bool, realTime bool) usiz
         if word(time + 8) >= 1000000000 return fail(session.Invalid)
         until = if fixed { dateFrom(time, realTime) } else { dateAfter(time) }
     }
-    // SAFETY: the program names a number of its own.
-    unsafe {
-        match call.Wait(*counter(at), low(value), until) {
-            Ok(done): {
-                discard done
-                return 0
-            }
-            Err(error): {
-                return match error {
-                    Late: fail(session.LateDate)
-                    Changed: fail(session.Again)
-                    _: fail(session.BadAddress)
-                }
-            }
-        }
-    }
+    const why = pauseOn(counter(at), low(value), until)
+    if why == 0 { 0 } else { fail(why) }
 }
 
 fn changeAndWake(at usize, value usize, most usize, second usize, change usize) usize {
@@ -322,4 +320,28 @@ fn changeAndWake(at usize, value usize, most usize, second usize, change usize) 
         if wakes { count += valueOr(call.Wake(*number, most), 0) }
         return count
     }
+}
+
+fn groupOf(process usize, which usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskGroup
+    message.Words[1] = process
+    const why = ask(&message)
+    if why == 0 { message.Words[which] } else { fail(why) }
+}
+
+fn setGroup(process usize, group usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskSetGroup
+    message.Words[1] = process
+    message.Words[2] = group
+    const why = ask(&message)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+fn newSession() usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskNewSession
+    const why = ask(&message)
+    if why == 0 { message.Words[1] } else { fail(why) }
 }
