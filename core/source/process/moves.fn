@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.memory
+
+// Moving memory to other addresses of the same program, page by page and without copying it.
+
+const mostMoved usize = memory.FrameSize * 4096
+
+// Moves a first part of a stretch to addresses where nothing is. Gives how much, or a refusal.
+fn moveSome(program *Program, from usize, end usize, to usize, more usize) usize {
+    const region = newRegion(program)
+    if isNull(region) return refused(Full)
+    var spares = noSpares()
+    if !newSpares(program, &spares) {
+        freeRegion(program, region)
+        return refused(Full)
+    }
+    var gone = noRegion()
+    var said usize = 0
+    var used = false
+    // SAFETY: the lock guards the regions and the tables.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        const source = regionAt(program, from)
+        const good = (*program).Ending.Load(.Acquire) == 0 && !isNull(source) &&
+            isFree(program, to, to + (end - from) + more)
+        if good {
+            var last = if (*source).End < end { (*source).End } else { end }
+            if last - from > mostMoved { last = from + mostMoved }
+            if makeLeaves(program, from, last, to) {
+                *region = *source
+                (*region).From = to
+                (*region).End = to + (last - from)
+                (*region).Offset = offsetAt(source, from)
+                (*region).Ahead = 0
+                const shown = (*region).Memory
+                if !isNull(shown) { keep(addressOf((*shown).Object)) }
+                moveEntries(program, from, last, to)
+                forgetEverywhere(program)
+                gone = carve(program, from, last, &spares)
+                used = placeRegion(program, region)
+                if !used && !isNull(shown) { letGoLater(addressOf((*shown).Object)) }
+                said = last - from
+            } else { said = refused(Full) }
+        } else { said = refused(Wrong) }
+        memory.Drop(addressOf((*program).Lock))
+    }
+    if !used { freeRegion(program, region) }
+    freeSpares(program, &spares)
+    endRegions(program, gone)
+    said
+}
+
+// Makes the tables that the pages will need, so that nothing can fail once the first page has moved.
+fn makeLeaves(program *Program, from usize, end usize, to usize) bool {
+    const root = rootOf(program)
+    var at = memory.NextShown(root, from, end)
+    while at < end {
+        const next = at / memory.Reached * memory.Reached + memory.Reached
+        const last = if next < end { next } else { end }
+        if leafFor(program, to + (at - from)) == 0 return false
+        if leafFor(program, to + (last - from) - memory.FrameSize) == 0 return false
+        at = memory.NextShown(root, last, end)
+    }
+    true
+}
+
+fn moveEntries(program *Program, from usize, end usize, to usize) void {
+    var nothing usize = 0
+    const root = rootOf(program)
+    var at = memory.NextShown(root, from, end)
+    while at < end {
+        const whole = at % memory.Reached == 0 && (to + (at - from)) % memory.Reached == 0 &&
+            end - at >= memory.Reached
+        if whole && memory.MoveTable(root, at, to + (at - from)) {
+            at = memory.NextShown(root, at + memory.Reached, end)
+            continue
+        }
+        const place = memory.Leaf(root, at, false, &nothing)
+        const target = memory.Leaf(root, to + (at - from), false, &nothing)
+        if memory.EntryAt(place) != 0 { discard memory.SetEntryAt(target, memory.SetEntryAt(place, 0)) }
+        at += memory.FrameSize
+        if at % memory.Reached == 0 { at = memory.NextShown(root, at, end) }
+    }
+}
+
+fn rootOf(program *Program) usize {
+    // SAFETY: the caller keeps the program.
+    unsafe { return (*program).Root }
+}
+
+// Lets the last region of a stretch reach further. Gives a refusal or 0.
+fn growRegion(program *Program, end usize, more usize) usize {
+    if more == 0 return 0
+    var said = refused(Wrong)
+    // SAFETY: the lock guards the regions.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        const region = regionAt(program, end - memory.FrameSize)
+        if !isNull(region) && (*region).End == end && (*program).Ending.Load(.Acquire) == 0 &&
+            isFree(program, end, end + more) {
+            const shown = (*region).Memory
+            const pages = more / memory.FrameSize
+            if isNull(shown) || pages <= (*shown).Size - offsetAt(region, end) {
+                (*region).End = end + more
+                said = 0
+            }
+        }
+        memory.Drop(addressOf((*program).Lock))
+    }
+    said
+}
+
+// Moves a stretch and makes it longer, or only that when it stays where it is. A long one moves in parts.
+fn moveStretch(thread *Thread) usize {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        const program = (*thread).Program
+        const from = (*thread).Frame.Rdi
+        const end = (*thread).Frame.Rsi
+        const to = (*thread).Frame.Rdx
+        const more = (*thread).Frame.R8
+        if !isStretch(from, end) || more > memory.UserEnd || to > memory.UserEnd ||
+            !isStretch(to, to + (end - from) + more) return refused(Wrong)
+        if to == from return growRegion(program, end, more)
+        if to < end && to + (end - from) + more > from return refused(Wrong)
+        const moved = moveSome(program, from, end, to, more)
+        if moved > end - from return moved
+        if from + moved == end return growRegion(program, to + moved, more)
+        (*thread).Frame.Rdi = from + moved
+        (*thread).Frame.Rdx = to + moved
+        again(thread)
+        return (*thread).Frame.Rax
+    }
+}
