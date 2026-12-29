@@ -83,6 +83,7 @@ struct State {
     Current *Thread
     Ready Queue
     FreeBefore usize
+    Programs usize
     // One bit for each number of tables in use.
     Numbers [64]usize
 }
@@ -151,6 +152,11 @@ fn Next() *Thread {
     }
 }
 
+fn programs() usize {
+    // SAFETY: one processor runs in the core.
+    unsafe { return state.Programs }
+}
+
 fn freeBefore() usize {
     // SAFETY: one processor runs in the core.
     unsafe { return state.FreeBefore }
@@ -164,6 +170,12 @@ fn Begin() void {
 
 // Nothing can run, and nothing outside can wake anything up yet.
 fn finish() never {
+    if programs() != 0 {
+        machine.Say("nothing can run, programs that wait: ")
+        machine.SayNumber(programs())
+        machine.Say("\n")
+        machine.Leave(1)
+    }
     const free = memory.FreeFrames()
     const before = freeBefore()
     if free == before {
@@ -226,6 +238,7 @@ fn NewProgram(core usize, name String) *Program {
             memory.FreeObject(pointerCast<*void>(program))
             return null<*Program>()
         }
+        state.Programs += 1
         (*program).Root = root
         (*program).Number = takeNumber()
         (*program).Tables = root | (*program).Number
@@ -364,6 +377,7 @@ fn End(core usize) *Thread {
         memory.EndSpace((*program).Root)
         dropNumber((*program).Number)
         memory.FreeObject(pointerCast<*void>(program))
+        state.Programs -= 1
     }
     Next()
 }
