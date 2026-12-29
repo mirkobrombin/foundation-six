@@ -34,7 +34,7 @@ fn endGate(gate *Gate) void {
     unsafe {
         const door = (*gate).Door
         memory.Take(addressOf((*door).Lock))
-        const listener = takeListener(door)
+        const listener = takeHearer(door)
         const waits = (*door).Closed == 0 && isNull(listener)
         if waits {
             (*gate).NextLost = (*door).Lost
@@ -65,6 +65,17 @@ fn takeListener(door *Door) *Thread {
         const listener = takeFirst(addressOf((*door).Listeners))
         if !isNull(listener) { (*listener).State = Ready }
         return listener
+    }
+}
+
+// The first thread that hears of notes and lost gates, whether it takes calls or not.
+fn takeHearer(door *Door) *Thread {
+    // SAFETY: the lock guards the queues and the state of those in them.
+    unsafe {
+        const debtor = takeFirst(addressOf((*door).Debtors))
+        if isNull(debtor) return takeListener(door)
+        (*debtor).State = Ready
+        return debtor
     }
 }
 
@@ -210,7 +221,7 @@ fn leaveNote(door *Door, bits usize) bool {
     unsafe {
         memory.Take(addressOf((*door).Lock))
         const open = (*door).Closed == 0
-        const listener = takeListener(door)
+        const listener = takeHearer(door)
         if isNull(listener) {
             (*door).Notes = (*door).Notes | bits
         } else {
@@ -271,7 +282,7 @@ fn passAnswer(thread *Thread, caller *Thread) void {
 }
 
 // Takes the next thing to do, or waits for one. A thread that was just answered runs at once if
-// this one waits.
+// this one waits. One that still owes an answer hears only of notes and lost gates.
 fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
     // SAFETY: the epoch keeps the door, and its lock guards the queues.
     unsafe {
@@ -290,12 +301,13 @@ fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
         const notes = (*door).Notes
         const lost = (*door).Lost
         const quiet = notes == 0 && isNull(lost)
-        const caller = if quiet { takeFirst(addressOf((*door).Callers)) } else { noThread() }
+        const owes = !isNull((*thread).Serves)
+        const caller = if quiet && !owes { takeFirst(addressOf((*door).Callers)) } else { noThread() }
         if quiet && isNull(caller) {
             park(thread)
             (*thread).Door = door
-            (*thread).State = Listening
-            enqueue(addressOf((*door).Listeners), thread)
+            (*thread).State = if owes { Attending } else { Listening }
+            enqueue(if owes { addressOf((*door).Debtors) } else { addressOf((*door).Listeners) }, thread)
             memory.Drop(addressOf((*door).Lock))
             lastLook(thread)
             if isNull(answered) return Next()
@@ -326,14 +338,6 @@ fn answer(thread *Thread, asked usize) *Thread {
     listen(thread, asked, caller)
 }
 
-fn listenOnly(thread *Thread, asked usize) *Thread {
-    // SAFETY: the thread itself made the bond.
-    unsafe {
-        if !isNull((*thread).Serves) return result(thread, refused(Wrong))
-    }
-    listen(thread, asked, noThread())
-}
-
 // Nobody can listen at the door any more, so everybody who waits there goes on.
 fn closeDoor(door *Door) void {
     // SAFETY: the lock guards the queues, and the caller is still a user of the door.
@@ -349,7 +353,7 @@ fn closeDoor(door *Door) void {
             each = (*each).Next
         }
         while true {
-            const listener = takeListener(door)
+            const listener = takeHearer(door)
             if isNull(listener) break
             (*listener).Frame.Rax = refused(Gone)
             wake(listener)

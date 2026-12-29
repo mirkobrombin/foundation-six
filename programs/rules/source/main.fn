@@ -347,6 +347,60 @@ fn checkMessages() void {
     call.Say("rules: messages carry handles, and a lost gate is told\n")
 }
 
+// Calls through a gate, and leaves the answer where the thread that made it can read it.
+extern c fn asking(number usize) never as six_rules_asking {
+    // SAFETY: the gate was written before this thread began.
+    unsafe {
+        var message = call.Empty()
+        message.Words[0] = number
+        discard must(call.Call(shared.Gate, &message), "a call")
+        expect(message.Words[0] == number + 100, "somebody got the answer of another")
+        discard shared.Count.Add(1, .Release)
+        discard call.Wake(shared.Count, 1)
+    }
+    call.LeaveThread()
+}
+
+// A thread that owes an answer listens at doors, where only notes and lost gates reach it.
+fn checkDebts() void {
+    const step = call.TicksPerMillisecond()
+    // SAFETY: the threads read these numbers only after their start.
+    unsafe {
+        const door = must(call.NewDoor(), "a door")
+        const other = must(call.NewDoor(), "another door")
+        const notes = must(call.NewGate(other, 9), "a gate")
+        const ring = must(call.NewGate(door, 0), "a gate")
+        const timer = must(call.NewTimer(ring, 4), "a timer")
+        shared.Gate = must(call.NewGate(door, 44), "a gate")
+        const before = shared.Count.Load(.Relaxed)
+        for number in none..2 { discard must(call.Start(asking, newStack(number + 6), number), "a thread") }
+        var message = call.Empty()
+        expect(must(call.Listen(door, &message), "to listen") == 44, "a call came with a strange mark")
+        for turn in none..2 {
+            const asked = message.Words[0]
+            discard must(call.SetTimer(timer, call.Ticks() + step * 3, 0), "to set a timer")
+            expect(why(call.Listen(door, &message)) == 6 && message.Words[0] == 4, "a call came to a debtor")
+            if turn == 0 {
+                discard must(call.Note(notes, 16), "to leave a note")
+                expect(why(call.Listen(other, &message)) == 6 && message.Words[0] == 16, "a note is lost")
+                discard must(call.Drop(notes), "to drop a gate")
+                expect(why(call.Listen(other, &message)) == 7 && message.Words[0] == 9, "a gate is not lost")
+            } else {
+                discard must(call.SetTimer(timer, call.Ticks() + step, 0), "to set a timer")
+            }
+            message = call.Empty()
+            message.Words[0] = asked + 100
+            const next = why(call.Answer(door, &message))
+            expect(next == if turn == 0 { 0 } else { 6 }, "the next one did not come")
+        }
+        while shared.Count.Load(.Acquire) != before + 2 {
+            discard call.Wait(shared.Count, before + 1, 0)
+        }
+        for each in [timer, shared.Gate, ring, door, other] { discard must(call.Drop(each), "to drop a handle") }
+    }
+    call.Say("rules: a debtor heard only notes and lost gates\n")
+}
+
 // Counts how long it really runs: a pause shows as a jump of the counter.
 extern c fn busy(number usize) never as six_rules_busy {
     var before = call.Ticks()
@@ -533,6 +587,7 @@ extern c fn start() never as _start {
     checkPurses()
     checkFaults()
     checkMessages()
+    checkDebts()
     checkEnds()
     checkLoans()
     checkReturn()
