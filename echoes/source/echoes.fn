@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.echoes
+
+import six.store
+
+// Packets that ask the other end of a network for an echo, as `ping` does. QEMU answers them at 10.0.2.2.
+// The tests in SIX and on Linux send the same ones.
+
+const none usize = 0
+const ownAddress usize = 0x0f02000a
+const otherAddress usize = 0x0202000a
+
+/// Writes a byte into a packet.
+///
+/// SAFETY: the caller owns the place.
+fn PutByte(at usize, value usize) void {
+    const number = u8.From(value & 255) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers write into the place of a packet.
+    unsafe { *pointerFromAddress<*u8>(at) = number }
+}
+
+/// Writes a number of a network, which has the highest byte first.
+fn PutBig(at usize, value usize, size usize) void {
+    for byte in none..size { PutByte(at + byte, value >> (size - 1 - byte) * 8) }
+}
+
+/// Writes a number with the lowest byte first.
+fn PutSmall(at usize, value usize, size usize) void {
+    for byte in none..size { PutByte(at + byte, value >> byte * 8) }
+}
+
+/// Reads a number of a network.
+fn GetBig(piece store.Piece, at usize, size usize) usize {
+    var value usize = 0
+    for byte in none..size { value = value << 8 | piece.Byte(at + byte) }
+    value
+}
+
+/// Reads a number with the lowest byte first.
+fn GetSmall(piece store.Piece, at usize, size usize) usize {
+    var value usize = 0
+    for byte in none..size { value = value | piece.Byte(at + byte) << byte * 8 }
+    value
+}
+
+// The sum of the internet: 16 bit numbers with the carry added again.
+fn sumOf(piece store.Piece) usize {
+    var sum usize = 0
+    var at usize = 0
+    while at + 1 < piece.Size {
+        sum += GetBig(piece, at, 2)
+        at += 2
+    }
+    if at < piece.Size { sum += piece.Byte(at) << 8 }
+    while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
+    65535 - sum
+}
+
+/// Writes the question who has the address of the other end. Gives its size. The own address has its first
+/// byte in the lowest bits.
+fn Question(at usize, mine usize) usize {
+    for byte in none..6 { PutByte(at + byte, 255) }
+    PutSmall(at + 6, mine, 6)
+    PutBig(at + 12, 0x0806, 2)
+    PutBig(at + 14, 1, 2)
+    PutBig(at + 16, 0x0800, 2)
+    PutBig(at + 18, 0x0604, 2)
+    PutBig(at + 20, 1, 2)
+    PutSmall(at + 22, mine, 6)
+    PutSmall(at + 28, ownAddress, 4)
+    PutSmall(at + 32, 0, 6)
+    PutSmall(at + 38, otherAddress, 4)
+    42
+}
+
+/// The address of the other end, if a packet answers the question, or 0.
+fn AnswerIn(piece store.Piece) usize {
+    const isAnswer = piece.Size >= 42 && GetBig(piece, 12, 2) == 0x0806 && GetBig(piece, 20, 2) == 2 &&
+        GetSmall(piece, 28, 4) == otherAddress
+    if isAnswer { GetSmall(piece, 22, 6) } else { 0 }
+}
+
+/// Writes a request for an echo with so many bytes. Gives its size.
+fn Echo(at usize, mine usize, to usize, number usize, size usize) usize {
+    PutSmall(at, to, 6)
+    PutSmall(at + 6, mine, 6)
+    PutBig(at + 12, 0x0800, 2)
+    const ip = at + 14
+    PutBig(ip, 0x4500, 2)
+    PutBig(ip + 2, 28 + size, 2)
+    PutBig(ip + 4, number & 65535, 2)
+    PutBig(ip + 6, 0, 2)
+    PutBig(ip + 8, 0x4001, 2)
+    PutBig(ip + 10, 0, 2)
+    PutSmall(ip + 12, ownAddress, 4)
+    PutSmall(ip + 16, otherAddress, 4)
+    PutBig(ip + 10, sumOf(store.Piece { From = ip Size = 20 }), 2)
+    const echo = ip + 20
+    PutBig(echo, 0x0800, 2)
+    PutBig(echo + 2, 0, 2)
+    PutBig(echo + 4, 0x5136, 2)
+    PutBig(echo + 6, number & 65535, 2)
+    for byte in none..size { PutByte(echo + 8 + byte, byte + number) }
+    PutBig(echo + 2, sumOf(store.Piece { From = echo Size = 8 + size }), 2)
+    42 + size
+}
+
+/// The number of an echo with so many bytes, if a packet is one. All bytes have to be right.
+fn NumberIn(piece store.Piece, size usize) Option<usize> {
+    if piece.Size < 42 + size || GetBig(piece, 12, 2) != 0x0800 || piece.Byte(23) != 1 return .None
+    if piece.Byte(34) != 0 || GetBig(piece, 38, 2) != 0x5136 return .None
+    if sumOf(piece.Part(34, 8 + size)) != 0 { panic("an echo has a wrong sum") }
+    const number = GetBig(piece, 40, 2)
+    for byte in none..size {
+        if piece.Byte(42 + byte) != (byte + number & 255) { panic("an echo has other bytes") }
+    }
+    .Some(number)
+}

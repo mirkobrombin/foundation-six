@@ -2,6 +2,7 @@
 package six.wire
 
 import six.call
+import six.echoes
 import six.links
 import six.store
 
@@ -21,9 +22,6 @@ const listAt usize = 1 << 29
 const rings usize = 1
 const late usize = 2
 
-const ownAddress usize = 0x0f02000a
-const otherAddress usize = 0x0202000a
-
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
     match outcome {
         Ok(value): value
@@ -42,49 +40,6 @@ fn give(from usize, pages usize) usize {
         Rights = call.Read | call.Write Private = false
     }), "to show memory")
     memory
-}
-
-fn putByte(at usize, value usize) void {
-    const number = u8.From(value & 255) else error {
-        discard error
-        return
-    }
-    // SAFETY: the callers write into the place of a packet.
-    unsafe { *pointerFromAddress<*u8>(at) = number }
-}
-
-// Numbers of a network have the highest byte first.
-fn putBig(at usize, value usize, size usize) void {
-    for byte in none..size { putByte(at + byte, value >> (size - 1 - byte) * 8) }
-}
-
-fn putSmall(at usize, value usize, size usize) void {
-    for byte in none..size { putByte(at + byte, value >> byte * 8) }
-}
-
-fn getBig(piece store.Piece, at usize, size usize) usize {
-    var value usize = 0
-    for byte in none..size { value = value << 8 | piece.Byte(at + byte) }
-    value
-}
-
-fn getSmall(piece store.Piece, at usize, size usize) usize {
-    var value usize = 0
-    for byte in none..size { value = value | piece.Byte(at + byte) << byte * 8 }
-    value
-}
-
-// The sum of the internet: 16 bit numbers with the carry added again.
-fn sumOf(piece store.Piece) usize {
-    var sum usize = 0
-    var at usize = 0
-    while at + 1 < piece.Size {
-        sum += getBig(piece, at, 2)
-        at += 2
-    }
-    if at < piece.Size { sum += piece.Byte(at) << 8 }
-    while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
-    65535 - sum
 }
 
 fn all(packet links.Packet) store.Piece {
@@ -167,57 +122,12 @@ fn placeIn(&link links.Link, bed Bed) links.Packet {
 
 fn sendQuestion(&link links.Link, bed Bed) void {
     const packet = placeIn(&link, bed)
-    const at = packet.From
-    for byte in none..6 { putByte(at + byte, 255) }
-    putSmall(at + 6, link.Address, 6)
-    putBig(at + 12, 0x0806, 2)
-    putBig(at + 14, 1, 2)
-    putBig(at + 16, 0x0800, 2)
-    putBig(at + 18, 0x0604, 2)
-    putBig(at + 20, 1, 2)
-    putSmall(at + 22, link.Address, 6)
-    putSmall(at + 28, ownAddress, 4)
-    putSmall(at + 32, 0, 6)
-    putSmall(at + 38, otherAddress, 4)
-    link.Send(packet, 42)
+    link.Send(packet, echoes.Question(packet.From, link.Address))
 }
 
 fn sendEcho(&link links.Link, bed Bed, to usize, number usize, size usize) void {
     const packet = placeIn(&link, bed)
-    const at = packet.From
-    putSmall(at, to, 6)
-    putSmall(at + 6, link.Address, 6)
-    putBig(at + 12, 0x0800, 2)
-    const ip = at + 14
-    putBig(ip, 0x4500, 2)
-    putBig(ip + 2, 28 + size, 2)
-    putBig(ip + 4, number & 65535, 2)
-    putBig(ip + 6, 0, 2)
-    putBig(ip + 8, 0x4001, 2)
-    putBig(ip + 10, 0, 2)
-    putSmall(ip + 12, ownAddress, 4)
-    putSmall(ip + 16, otherAddress, 4)
-    putBig(ip + 10, sumOf(store.Piece { From = ip Size = 20 }), 2)
-    const echo = ip + 20
-    putBig(echo, 0x0800, 2)
-    putBig(echo + 2, 0, 2)
-    putBig(echo + 4, 0x5136, 2)
-    putBig(echo + 6, number & 65535, 2)
-    for byte in none..size { putByte(echo + 8 + byte, byte + number) }
-    putBig(echo + 2, sumOf(store.Piece { From = echo Size = 8 + size }), 2)
-    link.Send(packet, 42 + size)
-}
-
-// The number of an echo, if a packet is a right one.
-fn echoOf(piece store.Piece, size usize) Option<usize> {
-    if piece.Size < 42 + size || getBig(piece, 12, 2) != 0x0800 || piece.Byte(23) != 1 return .None
-    if piece.Byte(34) != 0 || getBig(piece, 38, 2) != 0x5136 return .None
-    if sumOf(piece.Part(34, 8 + size)) != 0 { panic("an echo has a wrong sum") }
-    const number = getBig(piece, 40, 2)
-    for byte in none..size {
-        if piece.Byte(42 + byte) != (byte + number & 255) { panic("an echo has other bytes") }
-    }
-    .Some(number)
+    link.Send(packet, echoes.Echo(packet.From, link.Address, to, number, size))
 }
 
 fn ping() void {
@@ -233,9 +143,7 @@ fn ping() void {
         turns += 1
         sendQuestion(&link, bed)
         const packet = waitFor(&link, bed) else { continue }
-        const piece = all(packet)
-        if getBig(piece, 12, 2) == 0x0806 && getBig(piece, 20, 2) == 2 &&
-            getSmall(piece, 28, 4) == otherAddress { to = getSmall(piece, 22, 6) }
+        to = echoes.AnswerIn(all(packet))
         link.Return(packet)
     }
     const count usize = 2000
@@ -248,7 +156,7 @@ fn ping() void {
         var isBack = false
         while !isBack {
             const packet = waitFor(&link, bed) else { break }
-            const found = echoOf(all(packet), 56) else { 65536 }
+            const found = echoes.NumberIn(all(packet), 56) else { 65536 }
             isBack = found == (number & 65535)
             link.Return(packet)
         }
@@ -285,10 +193,10 @@ fn sizeFor(number usize) usize {
 fn sendNumber(&link links.Link, packet links.Packet, to usize, number usize) void {
     const at = packet.From
     const size = sizeFor(number)
-    putSmall(at, to, 6)
-    putSmall(at + 6, link.Address, 6)
-    putBig(at + 12, 0x88b5, 2)
-    putSmall(at + 14, number, 8)
+    echoes.PutSmall(at, to, 6)
+    echoes.PutSmall(at + 6, link.Address, 6)
+    echoes.PutBig(at + 12, 0x88b5, 2)
+    echoes.PutSmall(at + 14, number, 8)
     // The rest is quick to make and to look at: numbers that follow from the first one.
     var place usize = 22
     while place + 8 <= size {
@@ -297,7 +205,7 @@ fn sendNumber(&link links.Link, packet links.Packet, to usize, number usize) voi
         place += 8
     }
     while place < size {
-        putByte(at + place, number + place)
+        echoes.PutByte(at + place, number + place)
         place += 1
     }
     link.Send(packet, size)
@@ -306,7 +214,7 @@ fn sendNumber(&link links.Link, packet links.Packet, to usize, number usize) voi
 fn check(piece store.Piece, number usize) void {
     // Short packets get zeros behind them on the way.
     const size = sizeFor(number)
-    if piece.Size < size || getSmall(piece, 14, 8) != number { panic("a packet is missing or cut") }
+    if piece.Size < size || echoes.GetSmall(piece, 14, 8) != number { panic("a packet is missing or cut") }
     var place usize = 22
     while place + 8 <= size {
         if piece.Long(place) != number * 1000003 + place { panic("a packet has other bytes") }
@@ -330,7 +238,7 @@ fn move(&mine links.Link, &other links.Link, &out Side, &back Side, count usize)
     while true {
         const packet = mine.Receive() else { break }
         const piece = all(packet)
-        if getBig(piece, 12, 2) == 0x88b5 {
+        if echoes.GetBig(piece, 12, 2) == 0x88b5 {
             check(piece, back.came)
             back.came += 1
             back.bytes += piece.Size

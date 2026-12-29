@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.echoes
+import six.store
+import six.system
+
+// Measures how long an echo takes through the network card of Linux, with a socket for whole packets, so
+// that nothing but the driver lies between this program and the card.
+
+fn measureEchoes() void {
+    const socket = system.Ask(41, 17, 3, 0x0300, 0, 0)
+    need(socket, "a socket")
+    // The name of the card, and behind it what is asked.
+    const card = system.Memory(store.PageSize)
+    const name = store.Piece {
+        From = system.Name("eth0")
+        Size = 4
+    }
+    name.CopyTo(card)
+    need(system.Ask(16, socket, 0x8933, card, 0, 0), "the card")
+    const about = store.Piece {
+        From = card
+        Size = 40
+    }
+    const index = about.Word(16)
+    need(system.Ask(16, socket, 0x8927, card, 0, 0), "the address of the card")
+    const mine = echoes.GetSmall(about, 18, 6)
+    putField(card + 16, 0x1043, 2)
+    need(system.Ask(16, socket, 0x8914, card, 0, 0), "to turn on the card")
+    const place = system.Memory(store.PageSize)
+    putField(place, 17, 2)
+    putField(place + 2, 0x0300, 2)
+    putField(place + 4, index, 4)
+    need(system.Ask(49, socket, place, 20, 0, 0), "to use the card")
+    // Half a second is the longest wait.
+    putField(place + 32, 0, 8)
+    putField(place + 40, 500000, 8)
+    need(system.Ask(54, socket, 1, 20, place + 32, 16), "to set a limit")
+    const out = system.Memory(store.PageSize)
+    const back = system.Memory(store.PageSize)
+    var to usize = 0
+    var turns usize = 0
+    while to == 0 && turns < 40 {
+        turns += 1
+        discard system.Ask(1, socket, out, echoes.Question(out, mine), 0, 0)
+        const size = system.Ask(0, socket, back, store.PageSize, 0, 0)
+        if system.Failed(size) { continue }
+        to = echoes.AnswerIn(store.Piece {
+            From = back
+            Size = size
+        })
+    }
+    if to == 0 { panic("nobody answers") }
+    const count usize = 2000
+    var lost usize = 0
+    var best usize = 1 << 60
+    const begin = system.Clock()
+    for number in none..count {
+        const from = system.Clock()
+        discard system.Ask(1, socket, out, echoes.Echo(out, mine, to, number, 56), 0, 0)
+        var isBack = false
+        while !isBack {
+            const size = system.Ask(0, socket, back, store.PageSize, 0, 0)
+            if system.Failed(size) { break }
+            const piece = store.Piece {
+                From = back
+                Size = size
+            }
+            const found = echoes.NumberIn(piece, 56) else { 65536 }
+            isBack = found == number
+        }
+        if !isBack { lost += 1 }
+        const time = system.Clock() - from
+        if time < best { best = time }
+    }
+    system.SayNumber(count)
+    system.Say(" echoes, ")
+    system.SayNumber(lost)
+    system.Say(" lost, there and back ")
+    system.SayNumber((system.Clock() - begin) / count / 1000)
+    system.Say(" us, best ")
+    system.SayNumber(best / 1000)
+    system.Say(" us\n")
+}
