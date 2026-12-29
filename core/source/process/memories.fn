@@ -372,12 +372,12 @@ fn protect(program *Program, from usize, end usize, rights usize) usize {
 
 // Takes rights away from entries. The next use gives back what the region allows.
 fn limitEntries(root usize, from usize, end usize, rights usize) bool {
-    const reach usize = 0x200000
     var at = from
     var changed = false
     var nothing usize = 0
+    at = memory.NextShown(root, at, end)
     while at < end {
-        const next = at / reach * reach + reach
+        const next = at / memory.Reached * memory.Reached + memory.Reached
         var place = memory.Leaf(root, at, false, &nothing)
         const last = if next < end { next } else { end }
         while place != 0 && at < last {
@@ -391,7 +391,7 @@ fn limitEntries(root usize, from usize, end usize, rights usize) bool {
             place += 8
             at += memory.FrameSize
         }
-        at = last
+        at = memory.NextShown(root, last, end)
     }
     changed
 }
@@ -416,7 +416,8 @@ fn cloneFrom(program *Program, to *Program, from usize) usize {
         }
         const start = if (*source).From > from { (*source).From } else { from }
         const whole = !isNull((*source).Memory) && (*source).Private == 0
-        const most = start + memory.FrameSize * 4096
+        const first = memory.NextShown((*program).Root, start, (*source).End)
+        const most = first + memory.FrameSize * 4096
         const end = if whole || (*source).End < most { (*source).End } else { most }
         if !isFree(to, start, end) {
             memory.Drop(addressOf((*to).Lock))
@@ -445,13 +446,13 @@ fn cloneFrom(program *Program, to *Program, from usize) usize {
 }
 
 fn shareEntries(program *Program, to *Program, from usize, end usize) bool {
-    const reach usize = 0x200000
     var at = from
     var nothing usize = 0
     // SAFETY: the caller holds both locks.
     unsafe {
+        at = memory.NextShown((*program).Root, at, end)
         while at < end {
-            const next = at / reach * reach + reach
+            const next = at / memory.Reached * memory.Reached + memory.Reached
             const last = if next < end { next } else { end }
             var place = memory.Leaf((*program).Root, at, false, &nothing)
             var target usize = 0
@@ -472,7 +473,7 @@ fn shareEntries(program *Program, to *Program, from usize, end usize) bool {
                 if target != 0 { target += 8 }
                 at += memory.FrameSize
             }
-            at = last
+            at = memory.NextShown((*program).Root, last, end)
         }
     }
     true

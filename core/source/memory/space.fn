@@ -100,7 +100,8 @@ fn FirmwareRoot() usize {
     unsafe { return found.Tables }
 }
 
-const reach usize = 0x200000
+/// The addresses that one table of pages covers.
+const Reached usize = 0x200000
 
 /// The place of the entry for an address, or 0 when its table is missing. With `make` it adds the
 /// tables and tells how many.
@@ -129,6 +130,37 @@ fn Leaf(root usize, address usize, make bool, &added usize) usize {
         level -= 1
     }
     Reach(table) + indexAt(address, 0) * 8
+}
+
+/// The first address from here on that has a table for its pages, or the end. Empty stretches cost one
+/// look for each table that is missing, however large they are.
+fn NextShown(root usize, from usize, end usize) usize {
+    var at = from
+    while at < end && at < UserEnd {
+        var level usize = 3
+        var table = root
+        while level != 0 {
+            var index = indexAt(at, level)
+            var entry = unsafeWord(Reach(table) + index * 8)
+            if (entry & Present) == 0 {
+                const step = FrameSize << level * 9
+                while (entry & Present) == 0 && index != 511 {
+                    index += 1
+                    at = (at / step + 1) * step
+                    entry = unsafeWord(Reach(table) + index * 8)
+                }
+                if (entry & Present) == 0 {
+                    at = (at / step + 1) * step
+                    break
+                }
+                if at >= end return end
+            }
+            table = frameOf(entry)
+            level -= 1
+        }
+        if level == 0 return at
+    }
+    end
 }
 
 /// What an entry says.
@@ -169,13 +201,12 @@ fn TakePages(root usize, from usize, end usize, &loose Loose) usize {
     var at = from
     var nothing usize = 0
     while at < end {
-        const next = at / reach * reach + reach
+        at = NextShown(root, at, end)
+        if at >= end return end
+        const next = at / Reached * Reached + Reached
         const place = Leaf(root, at, false, &nothing)
-        if place == 0 {
-            at = next
-            continue
-        }
-        if at % reach == 0 && next <= end {
+        if place == 0 return end
+        if at % Reached == 0 && next <= end {
             if loose.TableCount == 8 return at
             const above = entryAt(root, at, 1, false) else error {
                 discard error
@@ -237,34 +268,18 @@ fn freeLeaves(table usize) usize {
 fn EndSome(root usize, from usize, &paid usize) usize {
     var at = from
     var parts usize = 0
+    at = NextShown(root, at, UserEnd)
     while at < UserEnd {
-        var level usize = 3
-        var table = root
-        var missing = false
-        while level != 0 && !missing {
-            const place = Reach(table) + indexAt(at, level) * 8
-            const entry = unsafeWord(place)
-            if (entry & Present) == 0 {
-                missing = true
-            } else {
-                table = frameOf(entry)
-                level -= 1
-            }
-        }
-        if missing {
-            const step = FrameSize << level * 9
-            at = (at / step + 1) * step
-            continue
-        }
-        paid += freeLeaves(table)
         const above = entryAt(root, at, 1, false) else error {
             discard error
             return 0
         }
+        paid += freeLeaves(frameOf(EntryAt(above)))
         discard SetEntryAt(above, 0)
-        at += reach
+        at = at / Reached * Reached + Reached
         parts += 1
         if parts == 2 return at
+        at = NextShown(root, at, UserEnd)
     }
     0
 }
