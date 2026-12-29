@@ -9,15 +9,16 @@ failed=0
 
 # The processor time of all that ran so far, in seconds. It counts the work of a build, whatever else the
 # computer is doing. Processors that share a core with somebody still make it longer.
+# A shell only knows the time of its own children, so this must not run in a shell of its own.
 used() {
     times > "$clock"
-    tail -1 "$clock" | tr 'ms' '  ' | awk '{ print $1 * 60 + $2 + $3 * 60 + $4 }'
+    spent=$(tail -1 "$clock" | tr 'ms' '  ' | awk '{ print $1 * 60 + $2 + $3 * 60 + $4 }')
 }
 clock=$(mktemp); trap 'rm -f "$clock"' EXIT
 
 within() {
     most=$(awk -v name="$1" '$1 == name { print $2 }' limits)
-    if awk -v found="$2" -v most="$most" 'BEGIN { exit !(found <= most) }'
+    if awk -v found="$2" -v most="$most" 'BEGIN { exit !(found > 0 && found <= most) }'
     then echo "ok    $1 $2, at most $most"
     else echo "LIMIT $1 $2, at most $most"; failed=1
     fi
@@ -26,11 +27,11 @@ within() {
 between() { awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", to - from }'; }
 
 rm -rf build
-from=$(used); ./build.sh > /dev/null; to=$(used)
-within clean-build-seconds "$(between "$from" "$to")"
+used; from=$spent; ./build.sh > /dev/null; used
+within clean-build-seconds "$(between "$from" "$spent")"
 touch core/source/process/calls.fn
-from=$(used); ./build.sh > /dev/null; to=$(used)
-within one-change-seconds "$(between "$from" "$to")"
+used; from=$spent; ./build.sh > /dev/null; used
+within one-change-seconds "$(between "$from" "$spent")"
 within build-folder-bytes "$(du -sb build | cut -f1)"
 within core-bytes "$(stat -c %s build/six)"
 within core-lines "$(cat $(find core -name '*.fn') | wc -l)"
