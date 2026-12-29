@@ -7,18 +7,23 @@ cd "$(dirname "$0")"
 compiler=${FOUNDATIONC:-foundationc}
 mkdir -p build/bundle
 
-# The programs lock the text of the package that they share.
+shared='archive call load'
+
+# Everybody locks the text of the packages that they share.
 lock() {
-    if [ -n "$(find call -newer "$1/foundation.lock" -type f | head -1)" ]
-    then "$compiler" package resolve "$1" --target freestanding > /dev/null
+    if [ ! -e "$1/foundation.lock" ] ||
+        [ -n "$(find $shared "$1/foundation.package" -newer "$1/foundation.lock" -type f | head -1)" ]
+    then
+        "$compiler" package resolve "$1" --target freestanding > /dev/null
+        touch "$1/foundation.lock"
     fi
 }
 
-# image NAME OUTPUT PROJECT SCRIPT INPUTS -- ARGUMENTS
+# image OUTPUT PROJECT SCRIPT ARGUMENTS
 image() {
     output=$1 project=$2 script=$3
     shift 3
-    if [ -e "$output" ] && [ -z "$(find "$project" call "$script" -newer "$output" -type f | head -1)" ]
+    if [ -e "$output" ] && [ -z "$(find "$project" $shared "$script" -newer "$output" -type f | head -1)" ]
     then return
     fi
     "$compiler" build-image "$project" -o "$output" --script "$script" \
@@ -26,13 +31,15 @@ image() {
     echo "built $output"
 }
 
-programs='ask answer many'
+lock load
+programs='first ask answer many rules'
 jobs=
 for program in $programs; do
     lock "programs/$program"
     image "build/bundle/$program" "programs/$program" programs/program.ld &
     jobs="$jobs $!"
 done
+lock core
 image build/six core core/core.ld --kernel --native core/start.S
 for job in $jobs; do wait "$job"; done
 (cd build/bundle && printf '%s\n' $programs | cpio -o -H newc --quiet --reproducible) > build/bundle.cpio

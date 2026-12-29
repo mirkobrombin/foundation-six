@@ -3,22 +3,59 @@ package six.call
 
 import std.atomic
 import std.bare
+import std.text
 
 // What a program asks of the core, and how it tells about its own failure.
 
-/// Eight numbers that go to another program in registers.
+/// Eight numbers that go to another program in registers, and one handle.
 @layout(c)
 struct Message {
     Words [8]usize
+    // The handle that goes along, one more than its number, with its rights in the upper half.
+    // Sending clears it.
+    Given usize
+    // The handle that came, one more than its number.
+    Got usize
 }
+
+const none usize = 0
 
 /// How many numbers a message has.
 const Words usize = 8
 
 /// A message of zeros.
 fn Empty() Message {
-    Message { Words = [0; 8] }
+    Message { Words = [0; 8] Given = 0 Got = 0 }
 }
+
+/// Lets a message take a handle along. The other side gets at most these rights, and the handle
+/// stays here as well.
+fn Attach(&message Message, handle usize, rights usize) void {
+    message.Given = rights << 32 | handle + 1
+}
+
+/// The handle that came with a message, or `None` when none did.
+fn Attached(&message Message) usize {
+    if message.Got == 0 { None } else { message.Got - 1 }
+}
+
+/// Reading what an object holds.
+const Read usize = 1
+/// Changing what an object holds.
+const Write usize = 2
+/// Running what an object holds.
+const Run usize = 4
+/// Passing the handle on.
+const Give usize = 8
+/// Listening at a door.
+const Serve usize = 16
+/// Deciding about a program, or taking from a purse.
+const Control usize = 32
+
+/// The number of no handle. Requests that take a program read it as the program itself.
+const None usize = 0xffffffff
+/// The size of a page.
+const PageSize usize = 4096
 
 /// Why a request failed.
 enum Refusal {
@@ -34,14 +71,16 @@ enum Refusal {
     Full
     /// A listener got bits instead of a call. They are the first number of the message.
     Noted
+    /// A gate lost its last user. Its mark is the first number of the message.
+    Lost
 }
 
 fn exchange(asked usize, message *Message) usize {
     // SAFETY: the core changes only the registers of the message, the first one, and the two that
     // every call loses.
     unsafe {
-        return asm<usize>("mov (%2), %%rdi; mov 8(%2), %%rsi; mov 16(%2), %%rdx; mov 24(%2), %%r8; mov 32(%2), %%r9; mov 40(%2), %%r10; mov 48(%2), %%r12; mov 56(%2), %%r13; syscall; mov %%rdi, (%2); mov %%rsi, 8(%2); mov %%rdx, 16(%2); mov %%r8, 24(%2); mov %%r9, 32(%2); mov %%r10, 40(%2); mov %%r12, 48(%2); mov %%r13, 56(%2)",
-            "={rax},{rax},{r14},~rcx,~r11,~rdi,~rsi,~rdx,~r8,~r9,~r10,~r12,~r13,~memory",
+        return asm<usize>("mov (%2), %%rdi; mov 8(%2), %%rsi; mov 16(%2), %%rdx; mov 24(%2), %%r8; mov 32(%2), %%r9; mov 40(%2), %%r10; mov 48(%2), %%r12; mov 56(%2), %%r13; mov 64(%2), %%r15; movq $0, 64(%2); syscall; mov %%rdi, (%2); mov %%rsi, 8(%2); mov %%rdx, 16(%2); mov %%r8, 24(%2); mov %%r9, 32(%2); mov %%r10, 40(%2); mov %%r12, 48(%2); mov %%r13, 56(%2); mov %%r15, 72(%2)",
+            "={rax},{rax},{r14},~rcx,~r11,~rdi,~rsi,~rdx,~r8,~r9,~r10,~r12,~r13,~r15,~memory",
             asked, message)
     }
 }
@@ -55,14 +94,15 @@ fn request(asked usize, first usize, second usize, third usize) usize {
 }
 
 fn outcome(value usize) Result<usize, Refusal> {
-    const none usize = 0
-    match ~none - value {
+    const zero usize = 0
+    match ~zero - value {
         1: .Err(.Gone)
         2: .Err(.Wrong)
         3: .Err(.Late)
         4: .Err(.Changed)
         5: .Err(.Full)
         6: .Err(.Noted)
+        7: .Err(.Lost)
         _: .Ok(value)
     }
 }
@@ -115,7 +155,149 @@ fn Sleep(until usize) void {
 /// SAFETY: the stack ends at the address and belongs to the new thread alone.
 fn Start(first extern c fn(usize) never, stackEnd usize, number usize) Result<usize, Refusal> {
     // SAFETY: the function lives as long as the program.
-    unsafe { return outcome(request(10, pointerAddress(first), stackEnd - 8, number)) }
+    unsafe { return StartIn(None, pointerAddress(first), stackEnd, number) }
+}
+
+/// Starts a thread of a program at an address of it, with a stack of it and a first number.
+fn StartIn(program usize, first usize, stackEnd usize, number usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 10, first, stackEnd - 8, number))
+}
+
+/// A new door of this program. The handle can listen.
+fn NewDoor() Result<usize, Refusal> {
+    outcome(request(13, 0, 0, 0))
+}
+
+/// A way to a door of this program, for others. Every call through it arrives with the mark.
+fn NewGate(door usize, mark usize) Result<usize, Refusal> {
+    outcome(request(door << 32 | 14, mark, 0, 0))
+}
+
+/// Forgets a handle. The last one of an object ends it.
+fn Drop(handle usize) Result<usize, Refusal> {
+    outcome(request(handle << 32 | 15, 0, 0, 0))
+}
+
+/// Another handle for the same object with at most these rights.
+fn Copy(handle usize, rights usize) Result<usize, Refusal> {
+    outcome(request(handle << 32 | 16, rights, 0, 0))
+}
+
+/// Memory of a number of pages, which begin as zeros.
+fn NewMemory(pages usize) Result<usize, Refusal> {
+    outcome(request(17, pages, 0, 0))
+}
+
+/// A stretch of addresses: what it shows, or `None` for memory of its own, from which page on, and
+/// where. A private one keeps its changes to itself.
+struct Stretch {
+    Memory usize
+    Offset usize
+    From usize
+    End usize
+    Rights usize
+    Private bool
+}
+
+/// Lets a program use a stretch of addresses where it has nothing yet.
+fn Map(program usize, stretch Stretch) Result<usize, Refusal> {
+    const alone usize = if stretch.Private { 1 } else { 0 }
+    // SAFETY: the core changes only the first register and the two that every call loses.
+    unsafe {
+        return outcome(asm<usize>("syscall",
+            "={rax},{rax},{rdi},{rsi},{rdx},{r8},{r9},~rcx,~r11,~memory", program << 32 | 18,
+            stretch.Memory, stretch.Offset, stretch.From, stretch.End,
+            alone << 32 | stretch.Rights))
+    }
+}
+
+/// Takes a stretch of addresses away from a program.
+fn TakeAway(program usize, from usize, end usize) Result<usize, Refusal> {
+    // SAFETY: a long stretch takes several turns, which move the first number.
+    unsafe {
+        return outcome(asm<usize>("mov %2, %%rdi; syscall",
+            "={rax},{rax},r,{rsi},~rdi,~rcx,~r11,~memory", program << 32 | 19, from, end))
+    }
+}
+
+/// Changes what a program may do with a stretch of addresses that it has.
+fn Protect(program usize, from usize, end usize, rights usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 20, from, end, rights))
+}
+
+/// A purse with a limit in bytes, which takes from another one.
+fn NewPurse(above usize, limit usize) Result<usize, Refusal> {
+    outcome(request(above << 32 | 21, limit, 0, 0))
+}
+
+/// A program that has nothing yet. The purse pays for everything that it uses.
+fn NewProgram(purse usize, name String) Result<usize, Refusal> {
+    var bytes [16]u8 = [0; 16]
+    const length = if len(name) < 15 { len(name) } else { 15 }
+    for at in none..length {
+        match text.ByteAt(name, u64.From(at)) {
+            Ok(value): {
+                const letter = u8.From(value) else error {
+                    discard error
+                    return .Err(.Wrong)
+                }
+                bytes[at] = letter
+            }
+            Err(error): {
+                discard error
+                return .Err(.Wrong)
+            }
+        }
+    }
+    // SAFETY: the bytes live as long as the call.
+    unsafe {
+        return outcome(request(purse << 32 | 22, pointerAddress(addressOf(bytes[0])), length, 0))
+    }
+}
+
+/// Gives a program a handle with at most these rights. Gives the number that it has there.
+fn GiveTo(program usize, handle usize, rights usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 23, handle, rights, 0))
+}
+
+/// Ends a program.
+fn End(program usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 24, 0, 0, 0))
+}
+
+/// Leaves bits at the door behind a gate when a program has ended.
+fn Watch(program usize, gate usize, bits usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 25, gate, bits, 0))
+}
+
+/// Sends the faults of a program through a gate, whose door decides with its answer: 0 lets the
+/// thread try again, and another first number ends the program.
+fn Keep(program usize, gate usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 25, gate, 0, 1))
+}
+
+/// Gives a program that never ran the memory of this one. Both see the same until one changes it.
+fn Clone(program usize) Result<usize, Refusal> {
+    // SAFETY: the copy takes several turns, which move the first number.
+    unsafe {
+        return outcome(asm<usize>("xor %%edi, %%edi; syscall",
+            "={rax},{rax},~rdi,~rcx,~r11,~memory", program << 32 | 26))
+    }
+}
+
+/// Sets the highest priority that threads of a program can have, at most that of this program.
+fn SetCeiling(program usize, priority usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 27, priority, 0, 0))
+}
+
+/// Sets the priority of this thread, from 0 to 31.
+fn SetPriority(priority usize) Result<usize, Refusal> {
+    outcome(request(28, priority, 0, 0))
+}
+
+/// The bytes that a purse gave out, the pages of a memory, or 1 while a program lives.
+fn Look(handle usize) Result<usize, Refusal> {
+    outcome(request(handle << 32 | 29, 0, 0, 0))
 }
 
 /// Ends the thread that asks for it.

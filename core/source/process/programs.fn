@@ -83,6 +83,7 @@ fn Begun() void {
 }
 
 const usual usize = 8
+const none usize = 0
 
 /// A thread that starts at an address with a stack and a first number, or null when memory is
 /// short or the program ends.
@@ -149,10 +150,11 @@ fn endProgram(program *Program) void {
 fn rouseAll(program *Program) void {
     // SAFETY: the lock guards the list of threads, and none leaves it while it is held.
     unsafe {
-        // Whoever is in the core for this program has not seen that it ends. After an interrupt
-        // of its processor it has, so each thread either waits for good or comes along itself.
+        // The interrupt brings those who run to the core. Those on their way to a wait look once more
+        // when they are there (lastLook), so either they see the end or this loop finds them.
         memory.Take(addressOf((*program).Lock))
         forgetEverywhere(program)
+        atomic.Fence(.SequentiallyConsistent)
         var thread = (*program).Threads
         while !isNull(thread) {
             rouse(thread)
@@ -160,6 +162,15 @@ fn rouseAll(program *Program) void {
         }
         memory.Drop(addressOf((*program).Lock))
     }
+}
+
+// What a thread does right after it began to wait. Its program may have begun to end after the look
+// at the start of the request, and then nobody else would end this wait. Another processor may run
+// the thread by now, but the epoch keeps it.
+fn lastLook(thread *Thread) void {
+    atomic.Fence(.SequentiallyConsistent)
+    // SAFETY: the epoch keeps the thread and its program.
+    unsafe { if (*(*thread).Program).Ending.Load(.Acquire) != 0 { rouse(thread) } }
 }
 
 // Ends the wait of a thread, if it waits.
@@ -299,15 +310,16 @@ fn finish(program *Program) void {
         const keeper = (*program).Keeper
         (*program).Watcher = null<*Gate>()
         (*program).Keeper = null<*Gate>()
+        const bits = (*program).WatcherBits
+        if !isNull(keeper) { letGo(addressOf((*keeper).Object)) }
         settleCredit(program)
+        discard works.Programs.Subtract(1, .Release)
+        // The life of the program was one of its users.
+        letGo(addressOf((*program).Object))
+        // The news comes last, so whoever hears it finds nothing of the program but its own handle.
         if !isNull(watcher) {
-            discard leaveNote((*watcher).Door, (*program).WatcherBits)
+            discard leaveNote((*watcher).Door, bits)
             letGo(addressOf((*watcher).Object))
         }
-        if !isNull(keeper) { letGo(addressOf((*keeper).Object)) }
-        discard works.Programs.Subtract(1, .Release)
     }
-    // The life of the program was one of its users.
-    // SAFETY: the object lives until this call.
-    unsafe { letGo(addressOf((*program).Object)) }
 }

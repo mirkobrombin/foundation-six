@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.rules
+
+import std.atomic
+import six.call
+
+// Checks what the core allows and what it refuses: handles, rights, purses, shared memory, copies
+// of a program, faults that another program decides about, and handles in messages.
+
+const purse usize = 0
+const none usize = 0
+const page usize = 4096
+const place usize = 1 << 40
+const other usize = 2 << 40
+const stacks usize = 3 << 40
+
+@layout(c)
+struct Shared {
+    Door usize
+    Gate usize
+    Count atomic.Atomic<u32>
+}
+
+export c var shared Shared as six_rules_shared = Shared {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("rules: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn expect(good bool, what String) void {
+    if !good { panic(what) }
+}
+
+// The number of a refusal, or 0.
+fn why(outcome Result<usize, call.Refusal>) usize {
+    match outcome {
+        Ok(value): {
+            discard value
+            0
+        }
+        Err(error): match error {
+            Gone: 1
+            Wrong: 2
+            Late: 3
+            Changed: 4
+            Full: 5
+            Noted: 6
+            Lost: 7
+        }
+    }
+}
+
+fn read(address usize) usize {
+    // SAFETY: the caller names memory that this program has.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(address)) }
+}
+
+fn write(address usize, value usize) void {
+    // SAFETY: the caller names memory that this program has.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(address), value) }
+}
+
+fn show(memory usize, from usize, pages usize, rights usize, private bool) Result<usize, call.Refusal> {
+    call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page Rights = rights
+        Private = private
+    })
+}
+
+fn hide(from usize, pages usize) void {
+    discard must(call.TakeAway(call.None, from, from + pages * page), "to take pages away")
+}
+
+fn checkHandles() void {
+    const memory = must(call.NewMemory(4), "memory")
+    const weak = must(call.Copy(memory, call.Read), "a copy")
+    expect(why(call.Drop(12345)) == 2, "a number without an object was accepted")
+    expect(why(call.NewGate(memory, 1)) == 2, "memory was used as a door")
+    expect(why(show(weak, place, 4, call.Read | call.Write, false)) == 2, "a right came from nowhere")
+    discard must(show(weak, place, 4, call.Read, false), "to show memory")
+    expect(why(call.Protect(call.None, place, place + page, call.Read | call.Write)) == 2,
+        "a right came back")
+    expect(why(show(memory, place + page, 1, call.Read, false)) == 2, "two stretches overlap")
+    hide(place, 4)
+    const strong = must(call.Copy(weak, call.Read | call.Write), "a copy")
+    expect(why(show(strong, place, 4, call.Write | call.Read, false)) == 2, "a copy got stronger")
+    discard must(call.Drop(strong), "to drop a copy")
+    discard must(call.Drop(weak), "to drop a copy")
+    expect(why(call.Copy(weak, call.Read)) == 2, "a dropped number still works")
+    // More handles than one table holds.
+    var count usize = 0
+    while count < 1500 {
+        discard must(call.Copy(memory, call.Read), "many copies")
+        count += 1
+    }
+    while count > 0 {
+        count -= 1
+        discard must(call.Drop(weak + count), "to drop many copies")
+    }
+    discard must(call.Drop(memory), "to drop memory")
+    call.Say("rules: handles have only their rights\n")
+}
+
+fn checkMemory() void {
+    const memory = must(call.NewMemory(600), "memory")
+    const both = call.Read | call.Write
+    discard must(show(memory, place, 600, both, false), "to show memory")
+    discard must(show(memory, other, 600, both, false), "to show memory twice")
+    for at in none..600 { write(place + at * page, at + 1) }
+    for at in none..600 { expect(read(other + at * page) == at + 1, "shared memory differs") }
+    hide(other, 600)
+    // A private view reads the same, and its changes stay in it.
+    discard must(show(memory, other, 600, both, true), "a private view")
+    for at in none..600 { expect(read(other + at * page) == at + 1, "a private view differs") }
+    for at in none..600 { write(other + at * page, 7) }
+    for at in none..600 { expect(read(place + at * page) == at + 1, "a private change got out") }
+    // Pages in the middle go away, and what comes there later is new.
+    hide(other + 100 * page, 400)
+    discard must(show(call.None, other + 200 * page, 100, both, false), "memory of its own")
+    expect(read(other + 250 * page) == 0, "new memory is not empty")
+    expect(read(other + 99 * page) == 7 && read(other + 500 * page) == 7, "a cut took too much")
+    hide(other, 600)
+    hide(place, 600)
+    discard must(call.Drop(memory), "to drop memory")
+    call.Say("rules: memory is shared, private, and cut\n")
+}
+
+fn newStack(number usize) usize {
+    const end = stacks + (number + 1) * 0x10000
+    discard must(show(call.None, end - 0x8000, 8, call.Read | call.Write, false), "a stack")
+    end
+}
+
+// What the copy of this program does. Its handles are the ones that it was given.
+extern c fn copied(number usize) never as six_rules_copied {
+    expect(read(place) == 11 && read(place + 700 * page) == 12, "the copy lost something")
+    write(place, 21)
+    write(place + 700 * page, 22)
+    expect(read(place) == 21 && read(place + 700 * page) == 22, "the copy cannot change")
+    discard must(call.Note(0, number), "to tell the end")
+    // The parent reads its own numbers after the copy changed them, and then lets this one end.
+    call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 1000000)
+    call.Leave()
+}
+
+fn waitForNote(door usize, wanted usize) void {
+    var message = call.Empty()
+    expect(why(call.Listen(door, &message)) == 6, "something else than a note came")
+    expect(message.Words[0] == wanted, "the note is wrong")
+}
+
+fn newCopy(from usize) usize {
+    const program = must(call.NewProgram(from, "copy"), "a program")
+    discard must(call.Clone(program), "a copy of this program")
+    program
+}
+
+fn checkCopies() void {
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    discard must(show(call.None, place, 1000, call.Read | call.Write, false), "memory of its own")
+    write(place, 11)
+    write(place + 700 * page, 12)
+    const stack = newStack(0)
+    for round in none..20 {
+        const program = newCopy(purse)
+        discard must(call.GiveTo(program, gate, none), "to give a gate")
+        discard must(call.Watch(program, gate, 64), "to watch a program")
+        discard must(call.StartIn(program, address(copied), stack, 5), "to start a copy")
+        waitForNote(door, 5)
+        expect(read(place) == 11 && read(place + 700 * page) == 12, "the copy changed its parent")
+        write(place, 11)
+        discard must(call.End(program), "to end a copy")
+        waitForNote(door, 64)
+        discard must(call.Drop(program), "to forget a copy")
+    }
+    hide(place, 1000)
+    hide(stack - 0x8000, 8)
+    discard must(call.Drop(gate), "to drop a gate")
+    discard must(call.Drop(door), "to drop a door")
+    call.Say("rules: 20 copies changed only themselves\n")
+}
+
+fn address(work extern c fn(usize) never) usize {
+    // SAFETY: only the address is used.
+    unsafe { return pointerAddress(work) }
+}
+
+// Uses memory until the purse is empty.
+extern c fn hungry(number usize) never as six_rules_hungry {
+    var at = place
+    while true {
+        write(at, number)
+        at += page
+    }
+    call.Leave()
+}
+
+fn checkPurses() void {
+    const before = must(call.Look(purse), "to look at a purse")
+    const small = must(call.NewPurse(purse, 4 << 20), "a purse")
+    const smaller = must(call.NewPurse(small, 64 << 20), "a purse in a purse")
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    discard must(show(call.None, place, 20000, call.Read | call.Write, false), "many addresses")
+    const stack = newStack(0)
+    const program = newCopy(smaller)
+    discard must(call.Watch(program, gate, 9), "to watch a program")
+    discard must(call.StartIn(program, address(hungry), stack, 1), "to start a copy")
+    waitForNote(door, 9)
+    write(place, 1)
+    const used = must(call.Look(small), "to look at a purse")
+    expect(used < 0x10000, "an ended program still costs memory")
+    discard must(call.Drop(program), "to forget a program")
+    discard must(call.Drop(smaller), "to drop a purse")
+    expect(must(call.Look(small), "to look at a purse") == 0, "a purse did not get all back")
+    expect(why(call.NewPurse(door, 1)) == 2, "a door was used as a purse")
+    hide(place, 20000)
+    hide(stack - 0x8000, 8)
+    discard must(call.Drop(small), "to drop a purse")
+    discard must(call.Drop(gate), "to drop a gate")
+    discard must(call.Drop(door), "to drop a door")
+    expect(must(call.Look(purse), "to look at a purse") < before + 0x80000, "memory got lost")
+    call.Say("rules: an empty purse stopped only its program\n")
+}
+
+// Writes where nothing is, and goes on when somebody puts a page there.
+extern c fn careless(number usize) never as six_rules_careless {
+    write(other, number)
+    write(other + page, read(other) + 1)
+    call.Leave()
+}
+
+fn checkFaults() void {
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 3), "a gate")
+    const stack = newStack(0)
+    const program = newCopy(purse)
+    discard must(call.Keep(program, gate), "to keep a program")
+    discard must(call.Watch(program, gate, 32), "to watch a program")
+    discard must(call.StartIn(program, address(careless), stack, 77), "to start a copy")
+    var message = call.Empty()
+    expect(must(call.Listen(door, &message), "a fault") == 3, "the mark is wrong")
+    expect(message.Words[0] == 15 && message.Words[1] == other, "the fault is wrong")
+    const memory = must(call.NewMemory(1), "memory")
+    discard must(call.Map(program, call.Stretch {
+        Memory = memory Offset = 0 From = other End = other + page
+        Rights = call.Read | call.Write Private = false
+    }), "to give a page")
+    message.Words[0] = 0
+    expect(must(call.Answer(door, &message), "a second fault") == 3, "the mark is wrong")
+    expect(message.Words[1] == other + page, "the second fault is wrong")
+    discard must(show(memory, other, 1, call.Read, false), "to see the page")
+    expect(read(other) == 77, "the program did not go on")
+    hide(other, 1)
+    message.Words[0] = 1
+    expect(why(call.Answer(door, &message)) == 6, "the program did not end")
+    expect(message.Words[0] == 32, "the end is wrong")
+    discard must(call.Drop(program), "to forget a program")
+    discard must(call.Drop(memory), "to drop memory")
+    hide(stack - 0x8000, 8)
+    discard must(call.Drop(gate), "to drop a gate")
+    discard must(call.Drop(door), "to drop a door")
+    call.Say("rules: a fault went to whoever keeps the program\n")
+}
+
+// Hands out memory through messages, until the last gate is gone.
+extern c fn lending(number usize) never as six_rules_lending {
+    // SAFETY: the numbers were written before this thread began.
+    unsafe {
+        var message = call.Empty()
+        var told = why(call.Listen(shared.Door, &message))
+        while told == 0 {
+            const got = call.Attached(&message)
+            expect(got != call.None, "no handle came along")
+            expect(why(show(got, other, 1, call.Read | call.Write, false)) == 2, "too many rights")
+            discard must(show(got, other, 1, call.Read, false), "to show what came")
+            message.Words[0] = read(other)
+            hide(other, 1)
+            discard must(call.Drop(got), "to drop what came")
+            const back = must(call.NewMemory(1), "memory")
+            call.Attach(&message, back, call.Read | call.Write)
+            told = why(call.Answer(shared.Door, &message))
+            discard must(call.Drop(back), "to drop what went")
+        }
+        expect(told == 7 && message.Words[0] == number, "the end of the gate is unknown")
+        discard shared.Count.Add(1, .Release)
+        discard call.Wake(shared.Count, 1)
+    }
+    call.LeaveThread()
+}
+
+fn checkMessages() void {
+    // SAFETY: the thread reads these numbers only after its start.
+    unsafe {
+        shared.Door = must(call.NewDoor(), "a door")
+        shared.Gate = must(call.NewGate(shared.Door, 44), "a gate")
+        const stack = newStack(0)
+        discard must(call.Start(lending, stack, 44), "a thread")
+        const memory = must(call.NewMemory(1), "memory")
+        discard must(show(memory, place, 1, call.Read | call.Write, false), "to show memory")
+        for round in none..200 {
+            write(place, round * 3)
+            var message = call.Empty()
+            call.Attach(&message, memory, call.Read)
+            discard must(call.Call(shared.Gate, &message), "a call")
+            expect(message.Words[0] == round * 3, "the other side read something else")
+            const got = call.Attached(&message)
+            expect(got != call.None, "no handle came back")
+            discard must(call.Drop(got), "to drop what came back")
+        }
+        hide(place, 1)
+        discard must(call.Drop(memory), "to drop memory")
+        discard must(call.Drop(shared.Gate), "to drop the last gate")
+        while shared.Count.Load(.Acquire) == 0 { discard call.Wait(shared.Count, 0, 0) }
+        const gate = must(call.NewGate(shared.Door, 45), "a gate")
+        discard must(call.Drop(shared.Door), "to close a door")
+        var message = call.Empty()
+        expect(why(call.Call(gate, &message)) == 1, "a closed door answered")
+        discard must(call.Drop(gate), "to drop a gate")
+    }
+    call.Say("rules: messages carry handles, and a lost gate is told\n")
+}
+
+fn checkPriorities() void {
+    expect(why(call.SetPriority(32)) == 2, "a priority above the ceiling was accepted")
+    const program = must(call.NewProgram(purse, "low"), "a program")
+    discard must(call.SetCeiling(program, 3), "a ceiling")
+    discard must(call.Drop(program), "to forget a program")
+    discard must(call.SetPriority(20), "a high priority")
+    discard must(call.SetPriority(8), "the usual priority")
+}
+
+extern c fn start() never as _start {
+    checkHandles()
+    checkMemory()
+    checkCopies()
+    checkPurses()
+    checkFaults()
+    checkMessages()
+    checkPriorities()
+    call.Leave()
+}

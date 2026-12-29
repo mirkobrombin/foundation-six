@@ -220,19 +220,30 @@ fn useTables(here *Work, program *Program) void {
     }
 }
 
-// Continues with a thread that nobody else can reach.
+// Continues with a thread that nobody else can reach, or with another one if its program ends.
 fn run(thread *Thread) *Thread {
+    if begin(thread) { thread } else { Next() }
+}
+
+// Puts a thread on this processor. Gives false when its program ends and the thread is gone.
+fn begin(thread *Thread) bool {
     // SAFETY: the places belong to this processor.
     unsafe {
         const here = work()
         (*thread).State = Running
         (*thread).Home = (*here).Index
         load((*thread).Program)
+        // Whoever ends the program says so first and then interrupts every processor that uses its
+        // tables. This one either gets that interrupt or sees the end here.
+        if (*(*thread).Program).Ending.Load(.SequentiallyConsistent) != 0 {
+            retire(thread)
+            return false
+        }
         machine.LoadVectors(pointerAddress(thread) + vectorsAt)
         machine.SetPlaces((*thread).OwnPlace, (*thread).OtherPlace)
         (*here).Current = thread
     }
-    thread
+    true
 }
 
 fn turnTicks() usize {
@@ -255,12 +266,8 @@ fn Next() *Thread {
                 rest(here)
                 continue
             }
-            if (*(*next).Program).Ending.Load(.Acquire) != 0 {
-                retire(next)
-                continue
-            }
             (*here).TurnEnd = machine.Ticks() + turnTicks()
-            discard run(next)
+            if !begin(next) continue
             if (*here).Bits != 0 || !isNull((*here).Sleepers) || !isNull((*here).FirstEnded) {
                 setTimer(here)
             }
@@ -286,11 +293,12 @@ fn letGoLater(object *Object) void {
 fn tidy(here *Work) void {
     // SAFETY: the lists belong to this processor.
     unsafe {
+        if !isNull((*here).FirstEnded) { discard reap(here) }
+        // An object can lead to the next one, so this ends when nothing is left.
         while (*here).LaterCount != 0 {
             (*here).LaterCount -= 1
             letGo((*here).Later[(*here).LaterCount])
         }
-        if !isNull((*here).FirstEnded) { discard reap(here) }
     }
 }
 
@@ -318,6 +326,7 @@ fn rest(here *Work) void {
     load(noProgram())
     // SAFETY: the list belongs to this processor.
     unsafe {
+        tidy(here)
         while !isNull((*here).FirstEnded) && (*here).Bits == 0 {
             tidy(here)
             serveForget(here)
@@ -414,7 +423,7 @@ fn setTimer(here *Work) void {
 }
 
 // Takes an interrupt that came while a program ran.
-fn interrupted(thread *Thread, vector usize) *Thread {
+fn interrupted(vector usize) void {
     machine.Accept(vector)
     // SAFETY: the places belong to this processor.
     unsafe {
@@ -424,7 +433,6 @@ fn interrupted(thread *Thread, vector usize) *Thread {
         expire(here)
         // Whoever sent the interrupt queued a thread here, or the turn is over.
         (*here).Again = 1
-        return thread
     }
 }
 

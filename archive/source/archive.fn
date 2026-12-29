@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.archive
+
+import std.text
+
+// The first programs come in one archive of the "newc" kind of cpio, and each is a file of the ELF
+// kind for x86-64 whose addresses are fixed. Every number in either is checked against the bytes
+// that are there. The core reads the first program with this, and the first program the others.
+
+/// Bytes at an address that the reader can use.
+@layout(c)
+struct Bytes {
+    From usize
+    Size usize
+}
+
+const none usize = 0
+
+// A number of the size at a place of the machine's memory. Bytes past the end read as zeros.
+fn Number(bytes Bytes, at usize, size usize) usize {
+    if at > bytes.Size || size > bytes.Size - at return 0
+    var value usize = 0
+    var left = size
+    while left != 0 {
+        left -= 1
+        // SAFETY: bounds: the number ends within the bytes.
+        unsafe {
+            const next = pointerFromAddress<*const u8>(bytes.From + at + left)
+            value = value << 8 | usize.From(*next)
+        }
+    }
+    value
+}
+
+// Eight digits in sixteens, as the archive writes its numbers.
+fn digits(bytes Bytes, at usize) usize {
+    var value usize = 0
+    var place usize = 0
+    while place < 8 {
+        const digit = Number(bytes, at + place, 1)
+        value = value << 4 | if digit > 57 { (digit | 32) - 87 } else { digit & 15 }
+        place += 1
+    }
+    value
+}
+
+fn sameName(bytes Bytes, at usize, name String) bool {
+    var place usize = 0
+    while place < len(name) {
+        if Number(bytes, at + place, 1) != letter(name, place) return false
+        place += 1
+    }
+    Number(bytes, at + place, 1) == 0
+}
+
+// Each entry begins with the digits 070701.
+fn magic(archive Bytes, at usize) bool {
+    Number(archive, at, 4) == 0x37303730 && Number(archive, at + 4, 2) == 0x3130
+}
+
+/// Finds a program in the archive. A missing one has no bytes.
+fn Find(archive Bytes, name String) Bytes {
+    var at usize = 0
+    while at + 110 <= archive.Size && magic(archive, at) {
+        const size = digits(archive, at + 54)
+        const nameSize = digits(archive, at + 94)
+        const data = (at + 110 + nameSize + 3) / 4 * 4
+        if size > archive.Size || data > archive.Size - size return Bytes { From = 0 Size = 0 }
+        if sameName(archive, at + 110, name) {
+            return Bytes { From = archive.From + data Size = size }
+        }
+        at = (data + size + 3) / 4 * 4
+    }
+    Bytes { From = 0 Size = 0 }
+}
+
+/// Reading, writing, and running what a part holds. The core uses the same bits.
+const Read usize = 1
+const Write usize = 2
+const Run usize = 4
+
+/// The size of a page.
+const PageSize usize = 4096
+const addressEnd usize = 1 << 47
+
+/// A part of a file that goes to the memory of a program: where it begins in the file and in the
+/// memory, how many bytes the file holds, and how many there are in all.
+@layout(c)
+struct Part {
+    From usize
+    Address usize
+    Held usize
+    Size usize
+    Rights usize
+}
+
+fn partAt(file Bytes, at usize) Option<Part> {
+    const flags = Number(file, at + 4, 4)
+    const write = (flags & 2) != 0
+    const run = (flags & 1) != 0
+    const found = Part {
+        From = Number(file, at + 8, 8)
+        Address = Number(file, at + 16, 8)
+        Held = Number(file, at + 32, 8)
+        Size = Number(file, at + 40, 8)
+        Rights = Read | if write { Write } else { 0 } | if run { Run } else { 0 }
+    }
+    const good = !(write && run) && found.Held <= found.Size && found.From <= file.Size &&
+        found.Held <= file.Size - found.From && found.Address % PageSize == 0 &&
+        found.Address < addressEnd && found.Size < addressEnd - found.Address
+    if !good return .None
+    .Some(found)
+}
+
+/// How many parts a program has, or 0 when it is none that can run here.
+fn Parts(file Bytes) usize {
+    // The mark of ELF, 64 bits, this byte order; a program with fixed addresses, for x86-64.
+    const known = Number(file, 0, 4) == 0x464c457f && Number(file, 4, 2) == 0x0102 &&
+        Number(file, 16, 4) == 0x3e0002 && Number(file, 54, 2) == 56
+    if known { Number(file, 56, 2) } else { 0 }
+}
+
+/// Where a program begins.
+fn Entry(file Bytes) usize {
+    Number(file, 24, 8)
+}
+
+/// One of the parts. One without a size needs no memory, and nothing says that the file is broken.
+fn PartOf(file Bytes, index usize) Option<Part> {
+    const place = Number(file, 32, 8) + index * 56
+    if Number(file, place, 4) == 1 return partAt(file, place)
+    .Some(Part { From = 0 Address = 0 Held = 0 Size = 0 Rights = 0 })
+}
+
+fn letter(name String, at usize) usize {
+    const place = u64.From(at)
+    match text.ByteAt(name, place) {
+        Ok(value): same(value)
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn same(value u64) usize {
+    match usize.From(value) {
+        Ok(size): size
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}

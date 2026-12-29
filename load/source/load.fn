@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.load
+
+import six.archive
+import six.call
+
+// Starts programs from an archive that this program can read.
+
+/// Why a program could not be started.
+enum Problem {
+    /// The archive has no such program, or one that cannot run here.
+    Broken
+    /// A request to the core failed, for example because the purse is empty.
+    Refused
+}
+
+/// A program that has its memory but no thread yet.
+struct Loaded {
+    Program usize
+    Entry usize
+}
+
+const none usize = 0
+const stackEnd usize = 0x7fff << 20
+const stackSize usize = 0x100000
+// Where this program sees the memory of another one while it fills it.
+const window usize = 0x5fff << 32
+
+/// Makes a program from the archive. The purse pays for it.
+fn Load(all archive.Bytes, name String, purse usize) Result<Loaded, Problem> {
+    const file = archive.Find(all, name)
+    const count = archive.Parts(file)
+    if count == 0 return .Err(.Broken)
+    const program = call.NewProgram(purse, name) else error {
+        discard error
+        return .Err(.Refused)
+    }
+    for index in none..count {
+        const part = archive.PartOf(file, index) else {
+            discard call.Drop(program)
+            return .Err(.Broken)
+        }
+        if part.Size != 0 && !fill(program, file, part) {
+            discard call.Drop(program)
+            return .Err(.Refused)
+        }
+    }
+    const stack = call.Map(program, call.Stretch {
+        Memory = call.None Offset = 0 From = stackEnd - stackSize End = stackEnd
+        Rights = call.Read | call.Write Private = false
+    })
+    match stack {
+        Ok(value): { discard value }
+        Err(error): {
+            discard error
+            discard call.Drop(program)
+            return .Err(.Refused)
+        }
+    }
+    .Ok(Loaded { Program = program Entry = archive.Entry(file) })
+}
+
+/// Lets a loaded program run with a first number.
+fn Run(loaded Loaded, number usize) bool {
+    match call.StartIn(loaded.Program, loaded.Entry, stackEnd, number) {
+        Ok(done): {
+            discard done
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn fill(program usize, file archive.Bytes, part archive.Part) bool {
+    const pages = (part.Size + archive.PageSize - 1) / archive.PageSize
+    const memory = call.NewMemory(pages) else error {
+        discard error
+        return false
+    }
+    const size = pages * archive.PageSize
+    var good = part.Held == 0 || copyIn(memory, file, part, size)
+    if good {
+        good = done(call.Map(program, call.Stretch {
+            Memory = memory Offset = 0 From = part.Address End = part.Address + size
+            Rights = part.Rights Private = false
+        }))
+    }
+    done(call.Drop(memory)) && good
+}
+
+fn copyIn(memory usize, file archive.Bytes, part archive.Part, size usize) bool {
+    const seen = done(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = window End = window + size
+        Rights = call.Read | call.Write Private = false
+    }))
+    if !seen return false
+    // SAFETY: bounds: the part ends within the file and within the memory.
+    unsafe {
+        copyMemory(pointerFromAddress<*u8>(window),
+            pointerFromAddress<*const u8>(file.From + part.From), part.Held)
+    }
+    done(call.TakeAway(call.None, window, window + size))
+}
+
+fn done(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}

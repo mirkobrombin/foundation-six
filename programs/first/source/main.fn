@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.first
+
+import six.archive
+import six.call
+import six.load
+
+// The first program. The core gives it all the memory in a purse and the archive of the other
+// programs. It runs them one after the other, and looks whether each one gave everything back.
+
+const purse usize = 0
+const files usize = 1
+const none usize = 0
+const place usize = 1 << 40
+const share usize = 48 << 20
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("first: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn loaded(all archive.Bytes, name String, from usize) load.Loaded {
+    match load.Load(all, name, from) {
+        Ok(program): program
+        Err(error): match error {
+            Broken: panic("a program is missing or broken")
+            Refused: panic("a program could not be loaded")
+        }
+    }
+}
+
+fn run(program load.Loaded) void {
+    if !load.Run(program, 0) { panic("a program did not start") }
+}
+
+// Waits until all the programs of the bits have ended.
+fn waitFor(news usize, wanted usize) void {
+    var message = call.Empty()
+    var left = wanted
+    while left != 0 {
+        match call.Listen(news, &message) {
+            Ok(mark): {
+                discard mark
+                panic("somebody calls the first program")
+            }
+            Err(error): match error {
+                Noted: { left = left & ~message.Words[0] }
+                _: panic("no news of a program")
+            }
+        }
+    }
+}
+
+fn finish(program load.Loaded, from usize) void {
+    discard must(call.Drop(program.Program), "to forget a program")
+    // The core takes the memory apart in small steps, and the object goes last.
+    const end = call.Ticks() + call.TicksPerMillisecond() * 1000
+    while must(call.Look(from), "to look at a purse") != 0 {
+        if call.Ticks() > end { panic("a program did not give all its memory back") }
+        call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+    }
+    discard must(call.Drop(from), "to forget a purse")
+}
+
+fn runAlone(all archive.Bytes, name String, news usize, gate usize) void {
+    const from = must(call.NewPurse(purse, share), "a purse")
+    const program = loaded(all, name, from)
+    discard must(call.GiveTo(program.Program, from, call.Control | call.Give), "to give a purse")
+    discard must(call.Watch(program.Program, gate, 1), "to watch a program")
+    run(program)
+    waitFor(news, 1)
+    finish(program, from)
+}
+
+fn runPair(all archive.Bytes, news usize, gate usize) void {
+    const asking = must(call.NewPurse(purse, share), "a purse")
+    const answering = must(call.NewPurse(purse, share), "a purse")
+    const door = must(call.NewDoor(), "a door")
+    const way = must(call.NewGate(door, 7), "a gate")
+    const answer = loaded(all, "answer", answering)
+    const ask = loaded(all, "ask", asking)
+    discard must(call.GiveTo(answer.Program, door, call.Serve), "to give a door")
+    discard must(call.GiveTo(ask.Program, way, none), "to give a gate")
+    // The door closes when the program that answers ends, because nobody else can listen.
+    discard must(call.Drop(way), "to forget a gate")
+    discard must(call.Drop(door), "to forget a door")
+    discard must(call.Watch(answer.Program, gate, 2), "to watch a program")
+    discard must(call.Watch(ask.Program, gate, 4), "to watch a program")
+    run(answer)
+    run(ask)
+    waitFor(news, 6)
+    finish(ask, asking)
+    finish(answer, answering)
+}
+
+extern c fn start(size usize) never as _start {
+    const end = place + (size + call.PageSize - 1) / call.PageSize * call.PageSize
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = files Offset = 0 From = place End = end Rights = call.Read Private = false
+    }), "to see the archive")
+    const all = archive.Bytes { From = place Size = size }
+    const news = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(news, 1), "a gate")
+    runPair(all, news, gate)
+    runAlone(all, "rules", news, gate)
+    runAlone(all, "many", news, gate)
+    call.Say("first: every program gave its memory back\n")
+    call.Leave()
+}

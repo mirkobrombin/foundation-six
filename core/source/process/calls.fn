@@ -92,12 +92,19 @@ fn sayName(thread *Thread) void {
     }
 }
 
+// What start.S gives in place of a vector when a program asks for something.
+const request usize = 256
+
 /// Where start.S goes with the registers of a thread, and which thread it continues.
 extern c fn enter(thread *Thread) *Thread as six_enter {
     const here = work()
     enterEpoch(here)
     // SAFETY: the running thread keeps its program alive.
     unsafe {
+        // A processor that does not accept an interrupt gets no other, so this comes before all
+        // that can lead away from the thread.
+        const vector = (*thread).Frame.Vector
+        if vector >= 32 && vector != request { interrupted(vector) }
         const ending = (*(*thread).Program).Ending.Load(.Acquire) != 0
         const next = if ending { End(thread) } else { settle(serve(thread)) }
         tidy(here)
@@ -110,10 +117,8 @@ fn serve(thread *Thread) *Thread {
     // SAFETY: the registers of the running thread are saved in it.
     unsafe {
         const vector = (*thread).Frame.Vector
-        if vector != 256 {
-            if vector >= 32 return interrupted(thread, vector)
-            return fault(thread, vector)
-        }
+        if vector < 32 return fault(thread, vector)
+        if vector != request return thread
         const asked = (*thread).Frame.Rax
         return match asked & 0xffffffff {
             askAnswer: answer(thread, asked)
@@ -145,7 +150,7 @@ fn manage(thread *Thread, asked usize) usize {
         const third = (*thread).Frame.Rdx
         return match asked & 0xffffffff {
             askDrop: dropNumber(program, at)
-            askCopy: orFull(copyHandle(program, at, first, program))
+            askCopy: give(program, self, at, first)
             askMap: map(thread, at)
             askTakeAway: takeStretch(thread, at, first, second)
             askProtect: limit(program, at, first, second, third)

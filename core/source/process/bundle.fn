@@ -1,120 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.process
 
+import six.archive
 import six.memory
 
-// The first programs come in one archive of the "newc" kind of cpio, and each is a file of the ELF
-// kind for x86-64 whose addresses are fixed. Every number in either is checked against the bytes
-// that are there.
-
-@layout(c)
-struct Bytes {
-    From usize
-    Size usize
-}
-
-const none usize = 0
-
-// A number of the size at a place of the machine's memory. Bytes past the end read as zeros.
-fn number(bytes Bytes, at usize, size usize) usize {
-    if at > bytes.Size || size > bytes.Size - at return 0
-    var value usize = 0
-    var left = size
-    while left != 0 {
-        left -= 1
-        // SAFETY: bounds: the number ends within the bytes.
-        unsafe {
-            const next = pointerFromAddress<*const u8>(memory.Reach(bytes.From + at + left))
-            value = value << 8 | usize.From(*next)
-        }
-    }
-    value
-}
-
-// Eight digits in sixteens, as the archive writes its numbers.
-fn digits(bytes Bytes, at usize) usize {
-    var value usize = 0
-    var place usize = 0
-    while place < 8 {
-        const digit = number(bytes, at + place, 1)
-        value = value << 4 | if digit > 57 { (digit | 32) - 87 } else { digit & 15 }
-        place += 1
-    }
-    value
-}
-
-fn sameName(bytes Bytes, at usize, name String) bool {
-    var place usize = 0
-    while place < len(name) {
-        if number(bytes, at + place, 1) != usize.From(letter(name, place)) return false
-        place += 1
-    }
-    number(bytes, at + place, 1) == 0
-}
-
-// Each entry begins with the digits 070701.
-fn magic(archive Bytes, at usize) bool {
-    number(archive, at, 4) == 0x37303730 && number(archive, at + 4, 2) == 0x3130
-}
-
-/// Finds a program in the archive. A missing one has no bytes.
-fn Find(archive Bytes, name String) Bytes {
-    var at usize = 0
-    while at + 110 <= archive.Size && magic(archive, at) {
-        const size = digits(archive, at + 54)
-        const nameSize = digits(archive, at + 94)
-        const data = (at + 110 + nameSize + 3) / 4 * 4
-        if size > archive.Size || data > archive.Size - size return Bytes { From = 0 Size = 0 }
-        if sameName(archive, at + 110, name) {
-            return Bytes { From = archive.From + data Size = size }
-        }
-        at = (data + size + 3) / 4 * 4
-    }
-    Bytes { From = 0 Size = 0 }
-}
-
-// A part of the file that goes to the memory of the program.
-struct part {
-    from usize
-    address usize
-    held usize
-    size usize
-    rights usize
-}
-
-fn partAt(file Bytes, at usize) Option<part> {
-    const flags = number(file, at + 4, 4)
-    const write = (flags & 2) != 0
-    const run = (flags & 1) != 0
-    const found = part {
-        from = number(file, at + 8, 8)
-        address = number(file, at + 16, 8)
-        held = number(file, at + 32, 8)
-        size = number(file, at + 40, 8)
-        rights = RightRead | if write { RightWrite } else { 0 } | if run { RightRun } else { 0 }
-    }
-    const good = !(write && run) && found.held <= found.size && found.from <= file.Size &&
-        found.held <= file.Size - found.from && found.address % memory.FrameSize == 0 &&
-        found.address < memory.UserEnd && found.size < memory.UserEnd - found.address
-    if !good return .None
-    .Some(found)
-}
+// The first program gets its memory from the core. It starts all the others itself.
 
 // Copies what the file holds, and leaves the rest to the first use.
-fn loadPart(program *Program, file Bytes, loaded part) bool {
-    const pages = (loaded.size + memory.FrameSize - 1) / memory.FrameSize
+fn loadPart(program *Program, file archive.Bytes, loaded archive.Part) bool {
+    const pages = (loaded.Size + memory.FrameSize - 1) / memory.FrameSize
     if pages == 0 return true
-    const end = loaded.address + pages * memory.FrameSize
-    if !AddOwn(program, loaded.address, end, loaded.rights) return false
+    const end = loaded.Address + pages * memory.FrameSize
+    if !AddOwn(program, loaded.Address, end, loaded.Rights) return false
     var done usize = 0
-    while done < loaded.held {
-        const place = reachFor(program, loaded.address + done, 0) else { return false }
-        const left = loaded.held - done
+    while done < loaded.Held {
+        const place = reachFor(program, loaded.Address + done, 0) else { return false }
+        const left = loaded.Held - done
         const size = if left < memory.FrameSize { left } else { memory.FrameSize }
         // SAFETY: bounds: the bytes end within the file and within the frame.
         unsafe {
             copyMemory(pointerFromAddress<*u8>(memory.Reach(place)),
-                pointerFromAddress<*const u8>(memory.Reach(file.From + loaded.from + done)), size)
+                pointerFromAddress<*const u8>(file.From + loaded.From + done), size)
         }
         done += memory.FrameSize
     }
@@ -125,28 +31,19 @@ const stackEnd usize = 0x7fff << 20
 const stackSize usize = 0x100000
 
 /// Fills a program from its file and gives it a stack.
-fn Load(program *Program, file Bytes) bool {
-    // The mark of ELF, 64 bits, this byte order; a program with fixed addresses, for x86-64.
-    const known = number(file, 0, 4) == 0x464c457f &&
-        number(file, 4, 2) == 0x0102 && number(file, 16, 4) == 0x3e0002 &&
-        number(file, 54, 2) == 56
-    if !known return false
-    const count = number(file, 56, 2)
-    var at usize = 0
-    while at < count {
-        const place = number(file, 32, 8) + at * 56
-        if number(file, place, 4) == 1 {
-            const loaded = partAt(file, place) else { return false }
-            if !loadPart(program, file, loaded) return false
-        }
-        at += 1
+fn Load(program *Program, file archive.Bytes) bool {
+    const count = archive.Parts(file)
+    if count == 0 return false
+    for at in none..count {
+        const loaded = archive.PartOf(file, at) else { return false }
+        if !loadPart(program, file, loaded) return false
     }
     AddOwn(program, stackEnd - stackSize, stackEnd, RightRead | RightWrite)
 }
 
 /// Lets a filled program run with a first number. It has to have everything by now, because
 /// another processor may begin with it at once.
-fn Run(program *Program, file Bytes, first usize) bool {
+fn Run(program *Program, file archive.Bytes, first usize) bool {
     // SAFETY: a null pointer says that memory is short.
-    unsafe { return !isNull(NewThread(program, number(file, 24, 8), stackEnd - 8, first)) }
+    unsafe { return !isNull(NewThread(program, archive.Entry(file), stackEnd - 8, first)) }
 }

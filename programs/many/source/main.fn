@@ -11,6 +11,10 @@ const threads usize = 16
 const stackSize usize = 65536
 const stacks usize = 1 << 40
 const none usize = 0
+// The door and the gate that the program makes first, after the purse that it was given.
+const door usize = 1
+const gate usize = 2
+const both usize = 3
 const rounds usize = 20000
 
 @layout(c)
@@ -144,13 +148,13 @@ fn caller(outcome Result<usize, call.Refusal>) usize {
 // Serves calls until a note comes, and tells how many there were.
 extern c fn serving(number usize) never as six_many_serving {
     var message = call.Empty()
-    var mark = caller(call.Listen(0, &message))
+    var mark = caller(call.Listen(door, &message))
     var count usize = 0
     while mark != 0 {
         expect(mark == 3, "the mark is wrong")
         message.Words[1] = message.Words[0] * 2
         count += 1
-        mark = caller(call.Answer(0, &message))
+        mark = caller(call.Answer(door, &message))
     }
     expect(message.Words[0] == number, "the note is wrong")
     // SAFETY: the shared numbers live as long as the program.
@@ -165,7 +169,7 @@ extern c fn asking(number usize) never as six_many_asking {
     var message = call.Empty()
     for index in none..rounds {
         message.Words[0] = number * index
-        discard must(call.Call(0, &message), "a call")
+        discard must(call.Call(gate, &message), "a call")
         expect(message.Words[1] == number * index * 2, "an answer went to the wrong thread")
     }
     // SAFETY: the shared numbers live as long as the program.
@@ -183,7 +187,7 @@ fn checkDoors() void {
         reach(shared.Done, 13)
         report("a call while 13 threads call 3", call.Ticks() - from, 13 * rounds)
         for index in none..servers {
-            discard must(call.Note(0, 6), "a note")
+            discard must(call.Note(gate, 6), "a note")
             // Bits add up, so each listener has to take its note before the next one.
             const wanted u32 = if index == 0 { 14 } else { if index == 1 { 15 } else { 16 } }
             reach(shared.Done, wanted)
@@ -309,13 +313,23 @@ extern c fn waiting(number usize) never as six_many_waiting {
     unsafe {
         arrive(shared.Done)
         var message = call.Empty()
-        if number % 2 == 0 { discard call.Listen(0, &message) }
+        if number % 2 == 0 { discard call.Listen(door, &message) }
         discard call.Wait(shared.Gate, shared.Gate.Load(.Relaxed), 0)
     }
     call.LeaveThread()
 }
 
+fn begins() void {
+    expect(must(call.NewDoor(), "a door") == door, "the door has another number")
+    expect(must(call.NewGate(door, 3), "a gate") == gate, "the gate has another number")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = call.None Offset = 0 From = stacks End = stacks + 0x4000000 Rights = both
+        Private = false
+    }), "memory for stacks")
+}
+
 extern c fn begin() never as _start {
+    begins()
     checkLock()
     checkTime()
     checkDoors()
@@ -330,6 +344,5 @@ extern c fn begin() never as _start {
         reach(shared.Done, 12)
     }
     call.Say("many: ending with threads that run, sleep, and wait\n")
-    discard must(call.Note(1, 1), "the last note")
     call.Leave()
 }
