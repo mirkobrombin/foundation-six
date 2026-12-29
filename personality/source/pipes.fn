@@ -154,7 +154,7 @@ fn heldIn(pipe *Pipe) usize {
 fn takeBytes(pipe *Pipe, at usize, size usize) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
-        take(addressOf((*pipe).ReadLock))
+        takeShared(addressOf((*pipe).ReadLock))
         const held = heldIn(pipe)
         const part = if size < held { size } else { held }
         if part != 0 {
@@ -162,7 +162,7 @@ fn takeBytes(pipe *Pipe, at usize, size usize) usize {
             ring(pointerAddress(pipe), position, at, part, false)
             (*pipe).Read.Store(position + part, .SequentiallyConsistent)
         }
-        drop(addressOf((*pipe).ReadLock))
+        dropShared(addressOf((*pipe).ReadLock))
         // A writer goes on when a page is free.
         if part != 0 && heldIn(pipe) <= pipeRoom - page {
             rouse(addressOf((*pipe).WritersWait), addressOf((*pipe).ForWriters))
@@ -175,7 +175,7 @@ fn takeBytes(pipe *Pipe, at usize, size usize) usize {
 fn putBytes(pipe *Pipe, at usize, size usize) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
-        take(addressOf((*pipe).WriteLock))
+        takeShared(addressOf((*pipe).WriteLock))
         const room = pipeRoom - heldIn(pipe)
         const part usize = if size <= room { size } else { if size <= page { 0 } else { room } }
         if part != 0 {
@@ -183,7 +183,7 @@ fn putBytes(pipe *Pipe, at usize, size usize) usize {
             ring(pointerAddress(pipe), position, at, part, true)
             (*pipe).Written.Store(position + part, .SequentiallyConsistent)
         }
-        drop(addressOf((*pipe).WriteLock))
+        dropShared(addressOf((*pipe).WriteLock))
         if part != 0 { rouse(addressOf((*pipe).ReadersWait), addressOf((*pipe).ForReaders)) }
         return part
     }
@@ -288,6 +288,18 @@ fn shareFiles(program usize) bool {
     true
 }
 
+// Shows every open file, since a new process begins with the memory of this one, and with no handles.
+fn showAll() bool {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        for index in none..mostOpen {
+            const open = addressOf(files.All[index])
+            if (*open).Kind == isFile && (*open).End != 0 && isNull(headOf(open)) return false
+        }
+    }
+    true
+}
+
 fn hasPosition(open *Open) bool {
     // SAFETY: the caller holds the lock of the files.
     unsafe { return (*open).Kind == isFile || (*open).Kind == isDirectory }
@@ -300,6 +312,7 @@ fn takeEnds() void {
         for index in none..mostOpen {
             const open = addressOf(files.All[index])
             if (*open).Kind == isReader || (*open).Kind == isWriter { (*open).End = (*open).ChildEnd }
+            if (*open).Kind == isFile { (*open).End = 0 }
         }
     }
 }

@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import six.call
+
+// Room for names and other texts that come and go. Each has a place that is a multiple of 16 bytes long.
+// A place that is free again waits in a list for the next text of its size.
+
+const textsFrom usize = 5 << 40
+const textsEnd usize = textsFrom + (1 << 32)
+const textStep usize = 16
+const mostText usize = 4096
+
+@layout(c)
+struct Texts {
+    Next usize
+    Free [257]usize
+}
+
+export c var texts Texts as six_linux_texts = Texts {}
+
+fn beginTexts() void {
+    // SAFETY: only one thread exists.
+    unsafe { texts.Next = textsFrom }
+    if !fine(call.Map(call.None, call.Stretch {
+        Memory = call.None Offset = 0 From = textsFrom End = textsEnd Rights = call.Read | call.Write
+        Private = false
+    })) { panic("no room for names") }
+}
+
+// Keeps a copy of a text. Gives its address, or 0.
+fn keepText(from usize, size usize) usize {
+    if size == 0 || size > mostText return 0
+    const kind = (size + textStep - 1) / textStep
+    // SAFETY: bounds: a size has at most 256 steps, and a free place holds the address of the next.
+    unsafe {
+        var at = texts.Free[kind]
+        if at != 0 { texts.Free[kind] = word(at) } else {
+            at = texts.Next
+            if at + kind * textStep > textsEnd return 0
+            texts.Next += kind * textStep
+        }
+        copy(at, from, size)
+        return at
+    }
+}
+
+// Texts of the archive stay where they are.
+fn dropText(at usize, size usize) void {
+    if at < textsFrom || at >= textsEnd return
+    const kind = (size + textStep - 1) / textStep
+    // SAFETY: bounds: the text came from here.
+    unsafe {
+        setWord(at, texts.Free[kind])
+        texts.Free[kind] = at
+    }
+}

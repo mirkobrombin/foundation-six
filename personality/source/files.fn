@@ -5,9 +5,9 @@ import std.atomic
 import six.call
 import six.session
 
-// Open files. A number of the program names an opening, and several numbers can name the same one. A
-// file is shown in memory when it is opened, so reading it asks nobody. A pipe is memory that the
-// processes with an end of it share.
+// Open files. A number of the program names an opening, and several numbers can name the same one. The
+// memory of a file is shown to all that have it open, so reading and writing it asks nobody. A pipe is
+// memory that the processes with an end of it share.
 
 const mostNumbers usize = 1024
 const mostOpen usize = 1024
@@ -24,6 +24,8 @@ const isZeros usize = 7
 const isCounter usize = 8
 const isClock usize = 9
 const isSet usize = 10
+const isRandom usize = 11
+const isFull usize = 12
 
 @layout(c)
 struct Open {
@@ -37,7 +39,8 @@ struct Open {
     // Where the position lies: in here, or since a fork in memory that both processes have.
     Position usize
     Shared usize
-    // Where a pipe lies, and the handle of the end, which a new process gets under another number.
+    // Where a pipe or a file lies, or 0 as long as the file is not shown. The handle of the end of a
+    // pipe, which a new process gets under another number, or one more than that of the file.
     At usize
     End usize
     ChildEnd usize
@@ -61,12 +64,15 @@ const closesAtExec usize = 1 << 32
 const flagWrite usize = 1
 const flagBoth usize = 2
 const flagCreate usize = 0x40
+const flagOnlyNew usize = 0x80
 const flagTruncate usize = 0x200
 const flagAppend usize = 0x400
 const flagNoWait usize = 0x800
 const flagDirectory usize = 0x10000
 const flagNoFollow usize = 0x20000
 const flagClose usize = 0x80000
+const flagPath usize = 0x200000
+const flagNoName usize = 0x400000
 
 fn filesLock() *const atomic.Atomic<u32> {
     // SAFETY: the data of this part stays.
@@ -154,7 +160,11 @@ fn positionOf(open *Open) *atomic.Atomic<usize> {
 // Writes a whole name to the desk: one that begins elsewhere starts in the folder. Gives its length,
 // or an error. The caller holds the lock of the desk.
 fn layName(folder usize, name usize) usize {
-    const desk = session.DeskFrom + session.DeskData
+    layNameAt(folder, name, session.DeskFrom + session.DeskData)
+}
+
+// The same for a second name, which begins half a room later.
+fn layNameAt(folder usize, name usize, desk usize) usize {
     const length = textLength(name)
     if length == 0 return fail(session.NoFile)
     if length >= 4096 return fail(session.TooLong)
@@ -173,6 +183,9 @@ fn layName(folder usize, name usize) usize {
                 const why = ask(&message)
                 if why != 0 return fail(why)
                 at = message.Words[1]
+                const first = session.DeskFrom + session.DeskData
+                // The service writes to the first place, where another name may already lie.
+                if desk != first { copy(desk, first, at) }
             } else {
                 at = files.FolderLength
                 copy(desk, pointerAddress(addressOf(files.Folder[0])), at)
@@ -198,105 +211,164 @@ struct Found {
     Size usize
     Mode usize
     Identity usize
+    Links usize
+    Changed usize
+    Owners usize
+    Altered usize
     Memory usize
 }
 
-// Asks the service for a file by its name. With `shown` its memory comes along.
-fn look(folder usize, name usize, follow bool, shown bool) Found {
+fn unknownFile(why usize) Found {
+    Found {
+        Why = why Size = 0 Mode = 0 Identity = 0 Links = 0 Changed = 0 Owners = 0 Altered = 0 Memory = call.None
+    }
+}
+
+// Asks the service for a file by its name, with wishes and the mode for a new one.
+fn look(folder usize, name usize, wishes usize, mode usize) Found {
     var message = call.Empty()
     take(deskLock())
     const length = layName(folder, name)
     if failed(length) {
         drop(deskLock())
-        return Found { Why = length Size = 0 Mode = 0 Identity = 0 Memory = call.None }
+        return unknownFile(length)
     }
     message.Words[0] = session.AskOpen
     message.Words[1] = length
-    message.Words[2] = if follow { 1 } else { 0 } | if shown { 2 } else { 0 }
+    message.Words[2] = wishes
+    message.Words[3] = mode
+    message.Words[4] = now(0)
     const why = ask(&message)
     drop(deskLock())
+    if why != 0 return unknownFile(fail(why))
     Found {
-        Why = if why == 0 { 0 } else { fail(why) } Size = message.Words[1] Mode = message.Words[2]
-        Identity = message.Words[3] Memory = call.Attached(&message)
+        Why = 0 Size = message.Words[1] Mode = message.Words[2] Identity = message.Words[3]
+        Links = message.Words[4] Changed = message.Words[5] Owners = message.Words[6]
+        Altered = message.Words[7] Memory = call.Attached(&message)
     }
 }
 
-fn sameText(at usize, wanted String) bool {
-    const length = textLength(at)
-    if length != len(wanted) return false
-    for index in none..length { if byte(at + index) != call.Letter(wanted, index) return false }
-    true
+// What a program may do with a file that it opened with some flags.
+fn canRead(open *Open) bool {
+    // SAFETY: a number of the program names the opening.
+    unsafe { return ((*open).Flags & (flagWrite | flagPath)) == 0 }
 }
 
-fn openFile(folder usize, name usize, flags usize) usize {
-    const closes = (flags & flagClose) != 0
-    if sameText(name, "/dev/null") || sameText(name, "/dev/zero") || sameText(name, "/dev/tty") ||
-        sameText(name, "/dev/console") {
-        const kind = if sameText(name, "/dev/null") { isNothing } else {
-            if sameText(name, "/dev/zero") { isZeros } else { isConsole }
-        }
-        take(filesLock())
-        const at = number(Open {
-            Kind = kind Users = 1 Size = 0 Mode = session.KindDevice | 0x1b6 Identity = 2
-            Flags = flags Position = 0 Shared = 0 At = 0 End = 0 ChildEnd = 0
-        }, closes)
-        drop(filesLock())
-        return at
+fn canWrite(open *Open) bool {
+    // SAFETY: a number of the program names the opening.
+    unsafe { return ((*open).Flags & (flagWrite | flagBoth)) != 0 && ((*open).Flags & flagPath) == 0 }
+}
+
+fn deviceKind(number usize) usize {
+    match number {
+        0x103: isNothing
+        0x105: isZeros
+        0x107: isFull
+        0x108: isRandom
+        0x109: isRandom
+        0x500: isConsole
+        0x501: isConsole
+        _: isNone
     }
-    const found = look(folder, name, (flags & flagNoFollow) == 0, true)
-    if found.Why != 0 {
-        if found.Why == fail(session.NoFile) && (flags & flagCreate) != 0 { return fail(session.ReadOnly) }
-        return found.Why
-    }
-    const directory = (found.Mode & session.KindMask) == session.KindDirectory
+}
+
+fn openFile(folder usize, name usize, flags usize, mode usize) usize {
+    const writes = (flags & 3) != 0 && (flags & flagPath) == 0
+    if (flags & 3) == 3 || (flags & flagNoName) == flagNoName return fail(session.Invalid)
+    const follow usize = if (flags & flagNoFollow) == 0 { session.WishFollow } else { 0 }
+    const makes usize = if (flags & flagCreate) != 0 && (flags & flagPath) == 0 { session.WishNew } else { 0 }
+    const only usize = if makes != 0 && (flags & flagOnlyNew) != 0 { session.WishOnlyNew } else { 0 }
+    const write usize = if writes { session.WishWrite } else { 0 }
+    const found = look(folder, name, follow | makes | only | write | session.WishMemory, masked(mode))
+    if found.Why != 0 return found.Why
+    const kind = found.Mode & session.KindMask
+    const directory = kind == session.KindDirectory
     var why usize = 0
+    var opened = if directory { isDirectory } else { isFile }
+    if kind == session.KindDevice {
+        opened = deviceKind(found.Size)
+        if opened == isNone { why = session.NoDevice }
+    }
     if (flags & flagDirectory) != 0 && !directory { why = session.NoDirectory }
-    if (flags & 3) != 0 { why = if directory { session.IsDirectory } else { session.ReadOnly } }
-    if (found.Mode & session.KindMask) == session.KindLink { why = session.TooDeep }
+    if directory && (writes || makes != 0) { why = session.IsDirectory }
+    if kind == session.KindLink && (flags & flagPath) == 0 { why = session.TooDeep }
     if why != 0 {
         if found.Memory != call.None { discard call.Drop(found.Memory) }
         return fail(why)
     }
     take(filesLock())
     const at = number(Open {
-        Kind = if directory { isDirectory } else { isFile } Users = 1 Size = found.Size
-        Mode = found.Mode Identity = found.Identity Flags = flags Position = 0 Shared = 0 At = 0 End = 0 ChildEnd = 0
-    }, closes)
-    if !failed(at) && !directory && found.Memory != call.None && found.Size != 0 {
-        const from = shownAt(indexOf(openAt(at)))
-        if !fine(call.Map(call.None, call.Stretch {
-            Memory = found.Memory Offset = 0 From = from End = from + pagesUp(found.Size)
-            Rights = call.Read Private = false
-        })) { why = session.NoMemory }
-    }
+        Kind = opened Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
+        Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose) Position = 0 Shared = 0 At = 0
+        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0
+    }, (flags & flagClose) != 0)
     drop(filesLock())
-    if found.Memory != call.None { discard call.Drop(found.Memory) }
-    if why != 0 {
-        discard closeNumber(at)
-        return fail(why)
+    if failed(at) {
+        if found.Memory != call.None { discard call.Drop(found.Memory) }
+        return at
+    }
+    if opened == isFile && writes && (flags & flagTruncate) != 0 && found.Size != 0 {
+        const cut = setSize(openAt(at), 0)
+        if cut != 0 {
+            discard closeNumber(at)
+            return cut
+        }
     }
     at
 }
 
-/// The memory of an open file, for a stretch of the program.
+// The first page of an open file, which lies before its bytes. Null when there is no room for it.
+fn headOf(open *Open) *session.File {
+    // SAFETY: the program keeps its number open meanwhile. Two threads may both come here first.
+    unsafe {
+        if (*open).At == 0 {
+            take(spaceLock())
+            if (*open).At == 0 {
+                const from = shownAt(indexOf(open))
+                const rights = call.Read | if canWrite(open) { call.Write } else { 0 }
+                if (*open).End != 0 && fine(call.Map(call.None, call.Stretch {
+                    Memory = (*open).End - 1 Offset = 0 From = from End = from + session.FilePages * page
+                    Rights = rights Private = false
+                })) { (*open).At = from }
+            }
+            drop(spaceLock())
+        }
+        return pointerFromAddress<*session.File>((*open).At)
+    }
+}
+
+fn sizeOfOpen(open *Open) usize {
+    // SAFETY: the first page is shown as long as the file is open.
+    unsafe {
+        if (*open).Kind != isFile return (*open).Size
+        const head = headOf(open)
+        if isNull(head) return 0
+        const size = (*head).Size.Load(.Acquire)
+        // Another process may write there what it likes.
+        return if size < session.MostFile { size } else { session.MostFile }
+    }
+}
+
+/// The memory of an open file, for a stretch of the program. Its bytes begin a page later.
 struct Shown {
     Memory usize
     Size usize
+    Zeros bool
 }
 
 fn memoryOf(number usize) Shown {
     const open = openAt(number)
-    var message = call.Empty()
     // SAFETY: the program keeps its number open meanwhile, or gets what it asked for.
     unsafe {
-        if isNull(open) return Shown { Memory = fail(session.BadNumber) Size = 0 }
-        if (*open).Kind == isZeros return Shown { Memory = call.None Size = 0 }
-        if (*open).Kind != isFile return Shown { Memory = fail(session.NotAllowed) Size = 0 }
-        message.Words[0] = session.AskMemory
-        message.Words[1] = (*open).Identity
-        const why = ask(&message)
-        if why != 0 return Shown { Memory = fail(why) Size = 0 }
-        return Shown { Memory = call.Attached(&message) Size = (*open).Size }
+        if isNull(open) return Shown { Memory = fail(session.BadNumber) Size = 0 Zeros = false }
+        if (*open).Kind == isZeros return Shown { Memory = call.None Size = 0 Zeros = true }
+        if (*open).Kind != isFile || !canRead(open) && ((*open).Flags & flagBoth) == 0 {
+            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false }
+        }
+        if isNull(headOf(open)) return Shown { Memory = fail(session.NoMemory) Size = 0 Zeros = false }
+        const memory = valueOr(call.HandleAt((*open).At, call.Read | call.Write | call.Run), call.None)
+        if memory == call.None return Shown { Memory = fail(session.NoMemory) Size = 0 Zeros = false }
+        return Shown { Memory = memory Size = sizeOfOpen(open) Zeros = false }
     }
 }
 
@@ -324,9 +396,11 @@ fn closeNumber(at usize) usize {
 fn endOpen(open *Open) void {
     // SAFETY: the caller holds the lock, and no number names the opening.
     unsafe {
-        if (*open).Kind == isFile && (*open).Size != 0 {
-            const from = shownAt(indexOf(open))
-            discard call.TakeAway(call.None, from, from + pagesUp((*open).Size))
+        if (*open).Kind == isFile {
+            if (*open).At != 0 {
+                discard call.TakeAway(call.None, (*open).At, (*open).At + session.FilePages * page)
+            }
+            if (*open).End != 0 { discard call.Drop((*open).End - 1) }
         }
         if (*open).Kind == isReader || (*open).Kind == isWriter { leavePipe(open) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
@@ -381,7 +455,7 @@ fn read(number usize, at usize, size usize) usize {
                 const position = positionOf(open)
                 const from = (*position).Load(.Relaxed)
                 const part = readAt(open, at, size, from)
-                (*position).Store(from + part, .Relaxed)
+                if !failed(part) { (*position).Store(from + part, .Relaxed) }
                 return part
             }
             isDirectory: { return fail(session.IsDirectory) }
@@ -392,6 +466,14 @@ fn read(number usize, at usize, size usize) usize {
                 clear(at, size)
                 return size
             }
+            isFull: {
+                clear(at, size)
+                return size
+            }
+            isRandom: {
+                fillRandom(at, size)
+                return size
+            }
             isNothing: { return 0 }
             isConsole: { return 0 }
             _: { return fail(session.BadNumber) }
@@ -400,14 +482,88 @@ fn read(number usize, at usize, size usize) usize {
 }
 
 fn readAt(open *Open, at usize, size usize, from usize) usize {
-    // SAFETY: the file is shown as far as its size.
+    if !canRead(open) && !isBoth(open) return fail(session.BadNumber)
+    const whole = sizeOfOpen(open)
+    if from >= whole return 0
+    const part = if size < whole - from { size } else { whole - from }
+    // SAFETY: the file is shown as far as the largest one goes.
+    unsafe { copy(at, (*open).At + page + from, part) }
+    part
+}
+
+fn isBoth(open *Open) bool {
+    // SAFETY: a number of the program names the opening.
+    unsafe { return ((*open).Flags & (flagBoth | flagPath)) == flagBoth }
+}
+
+// Writes at a place of a file, or at its end. Gives how much.
+fn writeAt(open *Open, at usize, size usize, wanted usize, atEnd bool) usize {
+    if !canWrite(open) return fail(session.BadNumber)
+    if size == 0 return 0
+    const head = headOf(open)
+    if isNull(head) return fail(session.NoMemory)
+    // SAFETY: the file is shown as far as the largest one goes.
     unsafe {
-        if from >= (*open).Size return 0
-        const left = (*open).Size - from
-        const part = if size < left { size } else { left }
-        copy(at, shownAt(indexOf(open)) + from, part)
-        return part
+        var from = wanted
+        if atEnd {
+            takeShared(addressOf((*head).Lock))
+            from = sizeOfOpen(open)
+        }
+        const room = if from < session.MostFile { session.MostFile - from } else { 0 }
+        const part = if size < room { size } else { room }
+        // The bytes come first, so nobody who reads as far as the end sees less.
+        if part != 0 {
+            copy((*open).At + page + from, at, part)
+            growTo(head, from + part)
+            (*head).Changed.Store(now(0), .Relaxed)
+        }
+        if atEnd { dropShared(addressOf((*head).Lock)) }
+        return if part == 0 { fail(session.TooLarge) } else { part }
     }
+}
+
+// Lets a file be at least so large.
+fn growTo(head *session.File, size usize) void {
+    // SAFETY: the first page stays as long as the file is open.
+    unsafe {
+        var before = (*head).Size.Load(.Relaxed)
+        while before < size {
+            const seen = (*head).Size.CompareExchange(before, size, .Release)
+            if seen == before return
+            before = seen
+        }
+    }
+}
+
+// Sets the size of a file. What it loses becomes 0, for it may grow again.
+fn setSize(open *Open, size usize) usize {
+    // SAFETY: the file is shown as far as the largest one goes.
+    unsafe {
+        if (*open).Kind != isFile || !canWrite(open) return fail(session.Invalid)
+        if size > session.MostFile return fail(session.TooLarge)
+        const head = headOf(open)
+        if isNull(head) return fail(session.NoMemory)
+        takeShared(addressOf((*head).Lock))
+        const before = sizeOfOpen(open)
+        (*head).Size.Store(size, .Release)
+        if before > size { clear((*open).At + page + size, before - size) }
+        (*head).Changed.Store(now(0), .Relaxed)
+        dropShared(addressOf((*head).Lock))
+    }
+    0
+}
+
+fn setSizeOf(number usize, size usize) usize {
+    const open = openAt(number)
+    if isNull(open) { fail(session.BadNumber) } else { setSize(open, size) }
+}
+
+fn setSizeNamed(name usize, size usize) usize {
+    const at = openFile(here(), name, flagWrite, 0)
+    if failed(at) return at
+    const said = setSizeOf(at, size)
+    discard closeNumber(at)
+    said
 }
 
 fn write(number usize, at usize, size usize) usize {
@@ -416,11 +572,23 @@ fn write(number usize, at usize, size usize) usize {
     unsafe {
         if isNull(open) return fail(session.BadNumber)
         match (*open).Kind {
+            isFile: {
+                const position = positionOf(open)
+                const atEnd = ((*open).Flags & flagAppend) != 0
+                const from = (*position).Load(.Relaxed)
+                const part = writeAt(open, at, size, from, atEnd)
+                if !failed(part) {
+                    (*position).Store(if atEnd { sizeOfOpen(open) } else { from + part }, .Relaxed)
+                }
+                return part
+            }
             isConsole: { return writeConsole(at, size) }
             isWriter: { return writePipe(open, at, size) }
             isCounter: { return addCount(open, at, size) }
             isNothing: { return size }
             isZeros: { return size }
+            isRandom: { return size }
+            isFull: { return fail(session.NoSpace) }
             _: { return fail(session.BadNumber) }
         }
     }
@@ -443,15 +611,21 @@ fn writeConsole(at usize, size usize) usize {
     done
 }
 
-// Several pieces in one request, each an address and a size.
-fn pieces(number usize, at usize, count usize, writes bool) usize {
+// Several pieces in one request, each an address and a size. They go to the position of the file, or with
+// a place to that one.
+fn pieces(number usize, at usize, count usize, writes bool, place usize) usize {
     if count > 1024 return fail(session.Invalid)
+    const placed = place != ~none
     var done usize = 0
     for index in none..count {
         const size = word(at + index * 16 + 8)
         if size == 0 continue
         const from = word(at + index * 16)
-        const part = if writes { write(number, from, size) } else { read(number, from, size) }
+        const part = if writes {
+            if placed { writeTo(number, from, size, place + done) } else { write(number, from, size) }
+        } else {
+            if placed { readFrom(number, from, size, place + done) } else { read(number, from, size) }
+        }
         if failed(part) return if done != 0 { done } else { part }
         done += part
         if part < size break
@@ -469,7 +643,7 @@ fn seek(number usize, offset usize, from usize) usize {
         const base usize = match from {
             0: 0
             1: (*position).Load(.Relaxed)
-            2: (*open).Size
+            2: sizeOfOpen(open)
             _: ~none
         }
         if base == ~none return fail(session.Invalid)
@@ -482,36 +656,125 @@ fn seek(number usize, offset usize, from usize) usize {
     }
 }
 
-// Writes what Linux tells about a file, in 144 bytes.
-fn putStat(at usize, size usize, mode usize, identity usize) void {
-    clear(at, 144)
-    setWord(at, 1)
-    setWord(at + 8, identity)
-    setWord(at + 16, 1)
-    setHalf(at + 24, mode)
-    setWord(at + 48, size)
-    setWord(at + 56, page)
-    setWord(at + 64, (size + 511) / 512)
+// What is known about an open file.
+fn knownOf(open *Open) Found {
+    var found = unknownFile(0)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        found.Size = (*open).Size
+        found.Mode = (*open).Mode
+        found.Identity = (*open).Identity
+        found.Links = 1
+        if (*open).Kind == isDirectory {
+            // The service knows whether it changed.
+            var message = call.Empty()
+            message.Words[0] = session.AskStat
+            message.Words[1] = (*open).Identity
+            if ask(&message) == 0 {
+                found.Mode = message.Words[2]
+                found.Links = message.Words[4]
+                found.Changed = message.Words[5]
+                found.Owners = message.Words[6]
+                found.Altered = message.Words[7]
+            }
+        }
+        if (*open).Kind != isFile return found
+        const head = headOf(open)
+        if isNull(head) return found
+        found.Size = sizeOfOpen(open)
+        found.Mode = (*open).Mode & session.KindMask | (*head).Mode & 0xfff
+        found.Links = (*head).Links
+        found.Owners = (*head).Owners
+        found.Changed = (*head).Changed.Load(.Relaxed)
+        found.Altered = (*head).Altered.Load(.Relaxed)
+    }
+    if found.Altered < found.Changed { found.Altered = found.Changed }
+    found
 }
 
-fn stat(folder usize, name usize, at usize, follow bool) usize {
-    if sameText(name, "/dev/null") || sameText(name, "/dev/tty") || sameText(name, "/dev/zero") {
-        putStat(at, 0, session.KindDevice | 0x1b6, 2)
-        return 0
+// Writes what Linux tells about a file, in 144 bytes.
+fn putStat(at usize, found Found) void {
+    const device = (found.Mode & session.KindMask) == session.KindDevice
+    clear(at, 144)
+    setWord(at, 1)
+    setWord(at + 8, found.Identity)
+    setWord(at + 16, found.Links)
+    setHalf(at + 24, found.Mode)
+    setHalf(at + 28, found.Owners & 0xffffffff)
+    setHalf(at + 32, found.Owners >> 32)
+    if device { setWord(at + 40, found.Size) } else {
+        setWord(at + 48, found.Size)
+        setWord(at + 64, (found.Size + 511) / 512)
     }
-    const found = look(folder, name, follow, false)
+    setWord(at + 56, page)
+    putTime(at + 72, found.Changed)
+    putTime(at + 88, found.Changed)
+    putTime(at + 104, if found.Altered < found.Changed { found.Changed } else { found.Altered })
+}
+
+// The newer form, in 256 bytes.
+fn putWideStat(at usize, found Found) void {
+    const device = (found.Mode & session.KindMask) == session.KindDevice
+    clear(at, 256)
+    setHalf(at, 0x7ff)
+    setHalf(at + 4, page)
+    setHalf(at + 16, found.Links)
+    setHalf(at + 20, found.Owners & 0xffffffff)
+    setHalf(at + 24, found.Owners >> 32)
+    setHalf(at + 28, found.Mode)
+    setWord(at + 32, found.Identity)
+    if device {
+        setHalf(at + 128, found.Size >> 8)
+        setHalf(at + 132, found.Size & 255)
+    } else {
+        setWord(at + 40, found.Size)
+        setWord(at + 48, (found.Size + 511) / 512)
+    }
+    const altered = if found.Altered < found.Changed { found.Changed } else { found.Altered }
+    putTime(at + 64, found.Changed)
+    putTime(at + 96, altered)
+    putTime(at + 112, found.Changed)
+    setHalf(at + 140, 1)
+}
+
+const statNoFollow usize = 0x100
+const statNoName usize = 0x1000
+
+fn describe(folder usize, name usize, flags usize) Found {
+    if (flags & statNoName) != 0 && (name == 0 || byte(name) == 0) {
+        if folder == here() || folder == 0xffffff9c return look(here(), dot(), session.WishFollow, 0)
+        const open = openAt(folder & 0xffffffff)
+        return if isNull(open) { unknownFile(fail(session.BadNumber)) } else { knownOf(open) }
+    }
+    look(folder, name, if (flags & statNoFollow) != 0 { 0 } else { session.WishFollow }, 0)
+}
+
+export c var point [2]u8 as six_linux_point = [46, 0]
+
+// The name of the folder of the process.
+fn dot() usize {
+    // SAFETY: the text stays.
+    unsafe { return pointerAddress(addressOf(point[0])) }
+}
+
+fn stat(folder usize, name usize, at usize, flags usize) usize {
+    const found = describe(folder, name, flags)
     if found.Why != 0 return found.Why
-    putStat(at, found.Size, found.Mode, found.Identity)
+    putStat(at, found)
+    0
+}
+
+fn statWide(folder usize, name usize, flags usize, at usize) usize {
+    const found = describe(folder, name, flags)
+    if found.Why != 0 return found.Why
+    putWideStat(at, found)
     0
 }
 
 fn statOpen(number usize, at usize) usize {
     const open = openAt(number)
-    // SAFETY: the program keeps its number open meanwhile.
-    unsafe {
-        if isNull(open) return fail(session.BadNumber)
-        putStat(at, (*open).Size, (*open).Mode, (*open).Identity)
-    }
+    if isNull(open) return fail(session.BadNumber)
+    putStat(at, knownOf(open))
     0
 }
 
@@ -540,7 +803,7 @@ fn list(number usize, at usize, size usize) usize {
 }
 
 fn readLink(folder usize, name usize, at usize, size usize) usize {
-    const found = look(folder, name, false, false)
+    const found = look(folder, name, 0, 0)
     if found.Why != 0 return found.Why
     if (found.Mode & session.KindMask) != session.KindLink return fail(session.Invalid)
     take(deskLock())
@@ -555,13 +818,25 @@ fn readLink(folder usize, name usize, at usize, size usize) usize {
 }
 
 fn changeFolder(name usize) usize {
-    const found = look(here(), name, true, false)
-    if found.Why != 0 return found.Why
-    if (found.Mode & session.KindMask) != session.KindDirectory return fail(session.NoDirectory)
+    const found = look(here(), name, session.WishFollow, 0)
+    if found.Why != 0 { found.Why } else { goTo(found.Mode, found.Identity) }
+}
+
+fn changeFolderTo(number usize) usize {
+    const open = openAt(number)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        return goTo((*open).Mode, (*open).Identity)
+    }
+}
+
+fn goTo(mode usize, identity usize) usize {
+    if (mode & session.KindMask) != session.KindDirectory return fail(session.NoDirectory)
     take(deskLock())
     var message = call.Empty()
     message.Words[0] = session.AskLink
-    message.Words[1] = found.Identity
+    message.Words[1] = identity
     const why = ask(&message)
     // SAFETY: bounds: the service gives names below 4096 letters, and this looks again.
     unsafe {

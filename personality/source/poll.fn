@@ -436,7 +436,7 @@ fn changeSet(number usize, what usize, file usize, event usize) usize {
         if (*wanted).Kind == isFile || (*wanted).Kind == isDirectory return fail(session.NotAllowed)
         const set = setAt(open)
         const member = addressOf((*set).Files[file])
-        take(addressOf((*set).Head.WriteLock))
+        takeShared(addressOf((*set).Head.WriteLock))
         var why usize = 0
         match what {
             1: { if (*member).Used != 0 { why = session.Exists } }
@@ -451,7 +451,7 @@ fn changeSet(number usize, what usize, file usize, event usize) usize {
                 if file >= (*set).High.Load(.Relaxed) { (*set).High.Store(file + 1, .Release) }
             }
         }
-        drop(addressOf((*set).Head.WriteLock))
+        dropShared(addressOf((*set).Head.WriteLock))
         if why != 0 return fail(why)
         // Whoever waits now has to look at the new list.
         rouse(addressOf((*set).Head.ReadersWait), addressOf((*set).Head.ForReaders))
@@ -568,7 +568,7 @@ fn takeCount(open *Open) usize {
     // SAFETY: the memory stays while the number is open.
     unsafe {
         const pipe = pipeAt(open)
-        take(addressOf((*pipe).ReadLock))
+        takeShared(addressOf((*pipe).ReadLock))
         var value usize = 0
         if (*open).Kind == isClock {
             const clock = clockAt(open)
@@ -584,7 +584,7 @@ fn takeCount(open *Open) usize {
             if value != 0 && (*open).Size != 0 { value = 1 }
             if value != 0 { discard (*pipe).Written.Subtract(value, .SequentiallyConsistent) }
         }
-        drop(addressOf((*pipe).ReadLock))
+        dropShared(addressOf((*pipe).ReadLock))
         if value != 0 { rouse(addressOf((*pipe).WritersWait), addressOf((*pipe).ForWriters)) }
         return value
     }
@@ -599,13 +599,13 @@ fn addCount(open *Open, at usize, size usize) usize {
         const pipe = pipeAt(open)
         while true {
             const seen = (*pipe).ForWriters.Load(.SequentiallyConsistent)
-            take(addressOf((*pipe).ReadLock))
+            takeShared(addressOf((*pipe).ReadLock))
             const good = (*pipe).Written.Load(.Acquire) < ~none - value
             if good {
                 discard (*pipe).Written.Add(value, .SequentiallyConsistent)
                 discard (*pipe).Read.Add(1, .Relaxed)
             }
-            drop(addressOf((*pipe).ReadLock))
+            dropShared(addressOf((*pipe).ReadLock))
             if good break
             if ((*open).Flags & flagNoWait) != 0 return fail(session.Again)
             discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
@@ -660,7 +660,7 @@ fn setClock(number usize, flags usize, wish usize, old usize) usize {
             return fail(session.Invalid)
         }
         const clock = clockAt(open)
-        take(addressOf((*clock).Head.ReadLock))
+        takeShared(addressOf((*clock).Head.ReadLock))
         if old != 0 { putClock(clock, old) }
         const never = word(wish + 16) == 0 && word(wish + 24) == 0
         const date usize = if never { 0 } else {
@@ -669,7 +669,7 @@ fn setClock(number usize, flags usize, wish usize, old usize) usize {
         const every = toTicks(lengthAt(wish))
         (*clock).Every.Store(every, .Release)
         (*clock).Date.Store(date, .Release)
-        drop(addressOf((*clock).Head.ReadLock))
+        dropShared(addressOf((*clock).Head.ReadLock))
         rouse(addressOf((*clock).Head.ReadersWait), addressOf((*clock).Head.ForReaders))
     }
     0

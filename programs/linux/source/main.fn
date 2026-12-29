@@ -497,45 +497,45 @@ fn answer(slot usize, &message call.Message) usize {
     // SAFETY: a node is null or lies in the table.
     unsafe {
         match message.Words[0] {
-            session.AskOpen: {
-                const found = find(data, first, (second & 1) != 0)
-                if found.Why != 0 return found.Why
-                const node = nodeAt(found.Node)
-                message.Words[1] = (*node).Size
-                message.Words[2] = (*node).Mode
-                message.Words[3] = found.Node
-                if (second & 2) != 0 && ((*node).Mode & session.KindMask) == session.KindFile {
-                    return attach(node, &message)
-                }
+            session.AskOpen: { return open(data, first, second, &message) }
+            session.AskMake: { return make(data, first, second, third, message.Words[4]) }
+            session.AskRemove: { return remove(data, first, second == 1, third) }
+            session.AskName: { return giveName(data, first, second, third, message.Words[4]) }
+            session.AskChange: { return change(first, second, third, message.Words[4], message.Words[5]) }
+            session.AskStat: {
+                const known = fileWith(first)
+                if isNull(known) return session.NoFile
+                tell(indexOfFile(known), &message)
                 return 0
             }
-            session.AskMemory: {
-                const node = nodeAt(first)
-                if isNull(node) || ((*node).Mode & session.KindMask) != session.KindFile return session.Invalid
-                return attach(node, &message)
-            }
             session.AskList: {
-                const node = nodeAt(first)
-                if isNull(node) || ((*node).Mode & session.KindMask) != session.KindDirectory {
-                    return session.NoDirectory
-                }
+                const folder = fileWith(first)
+                if isNull(folder) || (*folder).Node == 0 return session.NoDirectory
                 const room = if third < session.DeskRoom { third } else { session.DeskRoom }
-                const listed = list(first, second, data, room)
+                const listed = list((*folder).Node, second, data, room)
                 message.Words[1] = listed.Size
                 message.Words[2] = listed.Position
                 return 0
             }
             session.AskLink: {
-                const node = nodeAt(first)
-                if isNull(node) return session.NoFile
-                const kind = (*node).Mode & session.KindMask
-                if kind == session.KindDirectory {
-                    message.Words[1] = writeName(first, data)
+                const known = fileWith(first)
+                if isNull(known) return session.NoFile
+                if (*known).Node != 0 {
+                    message.Words[1] = writeName((*known).Node, data)
                     return if message.Words[1] == 0 { session.TooLong } else { 0 }
                 }
-                if kind != session.KindLink || (*node).Size > mostName return session.Invalid
-                copy(data, (*node).Data, (*node).Size)
-                message.Words[1] = (*node).Size
+                if ((*known).Mode & session.KindMask) != session.KindLink || (*known).Size > mostName {
+                    return session.Invalid
+                }
+                copy(data, (*known).Data, (*known).Size)
+                message.Words[1] = (*known).Size
+                return 0
+            }
+            session.AskLives: {
+                const other = slotOf(first)
+                message.Words[1] = if other != mostProcesses && state.Processes[other].State == isRunning {
+                    1
+                } else { 0 }
                 return 0
             }
             session.AskWrite: {
@@ -573,17 +573,6 @@ fn answer(slot usize, &message call.Message) usize {
             _: { return session.NoRequest }
         }
     }
-}
-
-fn attach(node *Node, &message call.Message) usize {
-    // SAFETY: the node lies in the table.
-    unsafe {
-        if (*node).Size == 0 return 0
-        const memory = memoryOf(node)
-        if memory == call.None return session.NoMemory
-        call.Attach(&message, memory, call.Read | call.Run)
-    }
-    0
 }
 
 // Writes what the first process runs to its desk: each line of the file is one text. They lie after the

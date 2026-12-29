@@ -82,11 +82,11 @@ fn answer(frame *Frame, asked usize) usize {
         return match asked {
             0: read(first, second, third)
             1: write(first, second, third)
-            2: openFile(here(), first, second)
+            2: openFile(here(), first, second, third)
             3: closeNumber(first)
-            4: stat(here(), first, second, true)
+            4: stat(here(), first, second, 0)
             5: statOpen(first, second)
-            6: stat(here(), first, second, false)
+            6: stat(here(), first, second, statNoFollow)
             7: poll(first, second, dateIn(third))
             8: seek(first, second, third)
             9: map(first, second, third, fourth, (*frame).R8, (*frame).R9)
@@ -98,8 +98,9 @@ fn answer(frame *Frame, asked usize) usize {
             15: comeBack(frame)
             16: fail(session.NotTerminal)
             17: readFrom(first, second, third, fourth)
-            19: pieces(first, second, third, false)
-            20: pieces(first, second, third, true)
+            18: writeTo(first, second, third, fourth)
+            19: pieces(first, second, third, false, ~none)
+            20: pieces(first, second, third, true, ~none)
             21: access(here(), first)
             22: makePipe(first, 0)
             23: selectOld(first, second, third, fourth, (*frame).R8)
@@ -110,6 +111,7 @@ fn answer(frame *Frame, asked usize) usize {
             34: fail(pauseUntil(0))
             35: sleep(first, second, false, false)
             39: pid()
+            40: sendFile(first, second, third, fourth)
             56: clone(frame, first, second, third, fourth, (*frame).R8)
             57: clone(frame, 17, 0, 0, 0, 0)
             58: clone(frame, 17 | cloneWait, 0, 0, 0, 0)
@@ -119,12 +121,29 @@ fn answer(frame *Frame, asked usize) usize {
             62: send(signed(first), second)
             63: nameSystem(first)
             72: control(first, second, third)
+            74: synced(first)
+            75: synced(first)
+            76: setSizeNamed(first, second)
+            77: setSizeOf(first, second)
             79: folderName(first, second)
             80: changeFolder(first)
+            81: changeFolderTo(first)
+            82: rename(here(), first, here(), second, 0)
+            83: make(here(), first, session.KindDirectory | second & 0xfff, 0)
+            84: remove(here(), first, true)
+            85: openFile(here(), first, flagWrite | flagCreate | flagTruncate, second)
+            86: giveName(here(), first, here(), second, 1)
+            87: remove(here(), first, false)
+            88: makeLink(first, here(), second)
             89: readLink(here(), first, second, third)
             41: fail(session.NoFamily)
             52: fail(session.NotSocket)
-            95: 18
+            90: changeMode(describe(here(), first, 0), second)
+            91: changeMode(describe(first, 0, statNoName), second)
+            92: changeOwners(describe(here(), first, 0), second, third)
+            93: changeOwners(describe(first, 0, statNoName), second, third)
+            94: changeOwners(describe(here(), first, statNoFollow), second, third)
+            95: setNewMask(first)
             96: {
                 const time = now(0)
                 if first != 0 {
@@ -147,6 +166,8 @@ fn answer(frame *Frame, asked usize) usize {
             121: groupOf(first, 1)
             124: groupOf(first, 2)
             127: waiting(first)
+            133: make(here(), first, second, third)
+            162: 0
             137: statSystem(second)
             138: if isNull(openAt(first)) { fail(session.BadNumber) } else { statSystem(second) }
             157: aboutSelf(first, second, third)
@@ -181,9 +202,17 @@ fn answer(frame *Frame, asked usize) usize {
             232: waitSet(first, second, third, dateIn(fourth))
             233: changeSet(first, second, third, fourth)
             234: raiseIn(second, third)
-            257: openFile(first, second, third)
-            262: statAt(first, second, third, fourth)
+            257: openFile(first, second, third, fourth)
+            258: make(first, second, session.KindDirectory | third & 0xfff, 0)
+            259: make(first, second, third, fourth)
+            260: changeOwners(describe(first, second, (*frame).R8), third, fourth)
+            262: stat(first, second, third, fourth)
+            263: remove(first, second, (third & 0x200) != 0)
+            264: rename(first, second, third, fourth, 0)
+            265: giveName(first, second, third, fourth, 1)
+            266: makeLink(first, second, third)
             267: readLink(first, second, third, fourth)
+            268: changeMode(describe(first, second, 0), third)
             269: access(first, second)
             270: {
                 const mask = (*frame).R9
@@ -201,6 +230,7 @@ fn answer(frame *Frame, asked usize) usize {
                 ready
             }
             273: 0
+            280: changeTime(first, second, third, fourth)
             281: {
                 changeMask((*frame).R8)
                 waitSet(first, second, third, dateIn(fourth))
@@ -215,15 +245,21 @@ fn answer(frame *Frame, asked usize) usize {
                 copyNumber(first, second, 0, (third & flagClose) != 0)
             }
             293: makePipe(first, second)
+            295: pieces(first, second, third, false, fourth)
+            296: pieces(first, second, third, true, fourth)
             302: {
                 if second != 0 && third == 0 { 0 } else { limit(second, fourth) }
             }
+            316: rename(first, second, third, fourth, (*frame).R8)
             318: {
                 fillRandom(first, second)
                 second
             }
             334: fail(session.NoRequest)
+            332: statWide(first, second, third, (*frame).R8)
+            435: fail(session.NoRequest)
             439: access(first, second)
+            452: changeMode(describe(first, second, fourth), third)
             _: unknown(asked)
         }
     }
@@ -309,16 +345,13 @@ fn pause() usize {
 }
 
 fn access(folder usize, name usize) usize {
-    const found = look(folder, name, true, false)
+    const found = look(folder, name, session.WishFollow, 0)
     found.Why
 }
 
-fn statAt(folder usize, name usize, at usize, flags usize) usize {
-    if (flags & 0x1000) != 0 && byte(name) == 0 {
-        if folder == here() return stat(here(), name, at, true)
-        return statOpen(folder & 0xffffffff, at)
-    }
-    stat(folder, name, at, (flags & 0x100) == 0)
+// All bytes are where everybody finds them.
+fn synced(number usize) usize {
+    if isNull(openAt(number)) { fail(session.BadNumber) } else { 0 }
 }
 
 fn readFrom(number usize, at usize, size usize, from usize) usize {
@@ -328,6 +361,16 @@ fn readFrom(number usize, at usize, size usize, from usize) usize {
         if isNull(open) return fail(session.BadNumber)
         if (*open).Kind != isFile return fail(session.BadSeek)
         return readAt(open, at, size, from)
+    }
+}
+
+fn writeTo(number usize, at usize, size usize, from usize) usize {
+    const open = openAt(number)
+    // SAFETY: the program keeps its number open while it writes.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind != isFile return fail(session.BadSeek)
+        return writeAt(open, at, size, from, false)
     }
 }
 

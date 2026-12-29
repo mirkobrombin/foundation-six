@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.session
 
+import std.atomic
+
 // What a program for Linux and the service behind it agree on. Each process is a program of SIX with a
 // part of ours at fixed addresses. That part answers most requests alone; the service knows the
 // processes and the files, and trusts nothing that comes from one.
@@ -49,9 +51,17 @@ const NoStatus usize = 0xffffffff
 const Gate usize = 0
 
 /// The requests to the service. The first number names one, and the answer begins with 0 or an error.
-/// Opens the file whose name lies on the desk. Asks for its length and 1 to follow a link at the end,
-/// with 2 more for its memory. Gives size, mode, identity, and the memory.
+/// Opens the file whose name lies on the desk. Asks for its length, the wishes below, the mode of a new
+/// file, and the time. Gives size, mode, identity, links, the time of the last change, and the owners,
+/// with the group in the upper half. A device has its number as size.
 const AskOpen usize = 1
+/// To follow a link at the end, to get the memory, to make a file that is missing, to fail when it is
+/// there, and to write into the memory.
+const WishFollow usize = 1
+const WishMemory usize = 2
+const WishNew usize = 4
+const WishOnlyNew usize = 8
+const WishWrite usize = 16
 /// Makes a process that has no memory yet. Gives its number and its program.
 const AskFork usize = 2
 /// Starts it with the stack in the first number, after the caller copied its memory.
@@ -61,8 +71,6 @@ const AskGo usize = 3
 const AskWait usize = 4
 /// Writes that many letters of the desk to the console.
 const AskWrite usize = 5
-/// Gives the memory of a file by its identity.
-const AskMemory usize = 6
 /// Lists a folder by its identity from a position on, in so many bytes. Gives bytes and position.
 const AskList usize = 7
 /// Writes the whole name of a folder, or what a link says, to the desk. Gives its length.
@@ -84,9 +92,33 @@ const AskStop usize = 14
 const AskGroup usize = 15
 const AskSetGroup usize = 16
 const AskNewSession usize = 17
+/// Makes a folder, a device, or a link that is a text: the length of the name, the mode, the length of
+/// the text, which lies half a room behind the name, or the number of a device, and the time.
+const AskMake usize = 18
+/// Takes a name away: its length, 1 for a folder, and the time.
+const AskRemove usize = 19
+/// Gives a file another name (0), a further one (1), or swaps two (2), and refuses names that are taken
+/// (4): both lengths, the kind, and the time. The second name lies half a room behind the first.
+const AskName usize = 20
+/// Changes what is known about a file: its identity, what of it, mode, owners, and time.
+const AskChange usize = 21
+const ChangeMode usize = 1
+const ChangeUser usize = 2
+const ChangeGroup usize = 4
+const ChangeTime usize = 8
+/// Tells about a file by its identity, like AskOpen.
+const AskStat usize = 23
+/// Says whether a process still runs.
+const AskLives usize = 22
 
 /// Errors as Linux counts them.
 const NotAllowed usize = 1
+const Busy usize = 16
+const NoDevice usize = 6
+const TooLarge usize = 27
+const OtherDevice usize = 18
+const NoSpace usize = 28
+const NotEmpty usize = 39
 const NoFile usize = 2
 const NoProcess usize = 3
 const Interrupted usize = 4
@@ -121,6 +153,27 @@ const KindFile usize = 0x8000
 const KindLink usize = 0xa000
 const KindDevice usize = 0x2000
 const KindPipe usize = 0x1000
+
+/// The page that lies before the bytes of a file in its memory. Everybody who opens the file sees it, and
+/// who may write there keeps it true. Bytes after the end are always 0.
+@layout(c)
+struct File {
+    Size atomic.Atomic<usize>
+    // When the bytes changed last, in nanoseconds since 1970, and when anything else did.
+    Changed atomic.Atomic<usize>
+    Altered atomic.Atomic<usize>
+    Mode usize
+    // The group is in the upper half.
+    Owners usize
+    Links usize
+    Identity usize
+    // The process that writes at the end now.
+    Lock atomic.Atomic<u32>
+}
+
+/// The largest file, and the pages of its memory with the one before it.
+const MostFile usize = 1 << 35
+const FilePages usize = 1 + MostFile / 4096
 
 /// What the memory of a pipe begins with. The bytes follow a page later.
 const PipeRoom usize = 65536

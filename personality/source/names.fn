@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Requests that change names and what is known about files. The service does them all.
+
+export c const newMask atomic.Atomic<usize> as six_linux_mask = atomic.New<usize>(18)
+
+// The mode for something new, without what the process never wants.
+fn masked(mode usize) usize {
+    // SAFETY: the number stays.
+    unsafe { return mode & 0xfff & ~newMask.Load(.Relaxed) }
+}
+
+fn setNewMask(mask usize) usize {
+    // SAFETY: the number stays.
+    unsafe { return newMask.Swap(mask & 0x1ff, .Relaxed) }
+}
+
+fn answered(&message call.Message) usize {
+    const why = ask(&message)
+    drop(deskLock())
+    if why == 0 { 0 } else { fail(why) }
+}
+
+fn make(folder usize, name usize, mode usize, device usize) usize {
+    var message = call.Empty()
+    const kind = if (mode & session.KindMask) == 0 { session.KindFile } else { mode & session.KindMask }
+    if kind != session.KindFile && kind != session.KindDirectory return fail(session.NotAllowed)
+    take(deskLock())
+    const length = layName(folder, name)
+    if failed(length) {
+        drop(deskLock())
+        return length
+    }
+    message.Words[0] = session.AskMake
+    message.Words[1] = length
+    message.Words[2] = kind | masked(mode)
+    message.Words[3] = device
+    message.Words[4] = now(0)
+    answered(&message)
+}
+
+fn makeLink(text usize, folder usize, name usize) usize {
+    var message = call.Empty()
+    const size = textLength(text)
+    if size >= 4096 return fail(session.TooLong)
+    take(deskLock())
+    const length = layName(folder, name)
+    if failed(length) {
+        drop(deskLock())
+        return length
+    }
+    copy(secondName(), text, size)
+    message.Words[0] = session.AskMake
+    message.Words[1] = length
+    message.Words[2] = session.KindLink | 0x1ff
+    message.Words[3] = size
+    message.Words[4] = now(0)
+    answered(&message)
+}
+
+fn secondName() usize {
+    session.DeskFrom + session.DeskData + session.DeskRoom / 2
+}
+
+fn remove(folder usize, name usize, isFolder bool) usize {
+    var message = call.Empty()
+    take(deskLock())
+    const length = layName(folder, name)
+    if failed(length) {
+        drop(deskLock())
+        return length
+    }
+    message.Words[0] = session.AskRemove
+    message.Words[1] = length
+    message.Words[2] = if isFolder { 1 } else { 0 }
+    message.Words[3] = now(0)
+    answered(&message)
+}
+
+// Another name for a file: 0 instead of the first, 1 besides it, 2 to swap both, and 4 with 0 only when
+// nobody has it.
+fn giveName(folder usize, name usize, other usize, second usize, kind usize) usize {
+    var message = call.Empty()
+    take(deskLock())
+    // The second name goes first, because finding its folder uses the first place.
+    const after = layNameAt(other, second, secondName())
+    const length = if failed(after) { after } else { layName(folder, name) }
+    if failed(length) {
+        drop(deskLock())
+        return length
+    }
+    message.Words[0] = session.AskName
+    message.Words[1] = length
+    message.Words[2] = after
+    message.Words[3] = kind
+    message.Words[4] = now(0)
+    answered(&message)
+}
+
+fn rename(folder usize, name usize, other usize, second usize, flags usize) usize {
+    match flags {
+        0: giveName(folder, name, other, second, 0)
+        1: giveName(folder, name, other, second, 4)
+        2: giveName(folder, name, other, second, 2)
+        _: fail(session.Invalid)
+    }
+}
+
+fn change(found Found, what usize, mode usize, owners usize, time usize) usize {
+    if found.Why != 0 return found.Why
+    var message = call.Empty()
+    message.Words[0] = session.AskChange
+    message.Words[1] = found.Identity
+    message.Words[2] = what
+    message.Words[3] = mode
+    message.Words[4] = owners
+    message.Words[5] = time
+    const why = ask(&message)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+fn changeMode(found Found, mode usize) usize {
+    change(found, session.ChangeMode, mode, 0, 0)
+}
+
+// The number below 0 leaves an owner as it is.
+fn changeOwners(found Found, user usize, group usize) usize {
+    const nobody usize = 0xffffffff
+    const small = user & nobody
+    const other = group & nobody
+    const first usize = if small == nobody { 0 } else { session.ChangeUser }
+    const what = first | if other == nobody { 0 } else { session.ChangeGroup }
+    if what == 0 return found.Why
+    change(found, what, 0, small | other << 32, 0)
+}
+
+// The times of the last use and of the last change. Only the second one is kept.
+fn changeTime(folder usize, name usize, times usize, flags usize) usize {
+    const found = if name == 0 { describe(folder, 0, statNoName) } else { describe(folder, name, flags) }
+    if found.Why != 0 return found.Why
+    if times == 0 return change(found, session.ChangeTime, 0, 0, now(0))
+    const part = word(times + 24)
+    if part == 0x3ffffffe return found.Why
+    if part != 0x3fffffff && part >= second return fail(session.Invalid)
+    change(found, session.ChangeTime, 0, 0, if part == 0x3fffffff { now(0) } else { lengthAt(times + 16) })
+}
+
+// Copies from one open file to another without the program in between.
+fn sendFile(to usize, from usize, offset usize, size usize) usize {
+    const open = openAt(from)
+    // SAFETY: the program keeps its numbers open meanwhile, and the position is a place of its own.
+    unsafe {
+        if isNull(open) || isNull(openAt(to)) return fail(session.BadNumber)
+        if (*open).Kind != isFile || !(canRead(open) || isBoth(open)) return fail(session.Invalid)
+        const position = positionOf(open)
+        const start = if offset != 0 { word(offset) } else { (*position).Load(.Relaxed) }
+        const whole = sizeOfOpen(open)
+        if start >= whole return 0
+        const part = if size < whole - start { size } else { whole - start }
+        const said = write(to, (*open).At + page + start, part)
+        if failed(said) return said
+        if offset != 0 { setWord(offset, start + said) } else { (*position).Store(start + said, .Relaxed) }
+        return said
+    }
+}

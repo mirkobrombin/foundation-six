@@ -40,27 +40,88 @@ fn take(lock *const atomic.Atomic<u32>) void {
         if (*lock).CompareExchange(0, 1, .Acquire) != 0 {
             while (*lock).Swap(2, .Acquire) != 0 { discard call.Wait(*lock, 2, 0) }
         }
+        holds(pointerAddress(lock))
+    }
+}
+
+// Notes a lock that this thread has.
+fn holds(lock usize) void {
+    // SAFETY: bounds: the count is looked at first.
+    unsafe {
         const mine = area()
         if (*mine).HeldCount == mostHeld { panic("too many locks") }
-        (*mine).Held[(*mine).HeldCount] = pointerAddress(lock)
+        (*mine).Held[(*mine).HeldCount] = lock
         (*mine).HeldCount += 1
+    }
+}
+
+fn holdsNot(lock usize) void {
+    // SAFETY: bounds: the count is at most the length.
+    unsafe {
+        const mine = area()
+        var at = (*mine).HeldCount
+        while at != 0 {
+            at -= 1
+            if (*mine).Held[at] != lock continue
+            (*mine).HeldCount -= 1
+            (*mine).Held[at] = (*mine).Held[(*mine).HeldCount]
+            return
+        }
     }
 }
 
 fn drop(lock *const atomic.Atomic<u32>) void {
     // SAFETY: the lock stays where it is.
     unsafe {
-        const mine = area()
-        var at = (*mine).HeldCount
-        while at != 0 {
-            at -= 1
-            if (*mine).Held[at] != pointerAddress(lock) continue
-            (*mine).HeldCount -= 1
-            (*mine).Held[at] = (*mine).Held[(*mine).HeldCount]
-            break
-        }
+        holdsNot(pointerAddress(lock))
         if (*lock).Swap(0, .Release) == 2 { discard call.Wake(*lock, 1) }
     }
+}
+
+const waited u32 = 1 << 31
+
+// A lock in memory that several processes see. It has the number of the process, so that nobody waits for
+// one that was ended with it.
+fn takeShared(lock *const atomic.Atomic<u32>) void {
+    const mine = low(pid())
+    // SAFETY: the lock stays as long as this process sees its memory.
+    unsafe {
+        var seen = (*lock).CompareExchange(0, mine, .Acquire)
+        while seen != 0 {
+            const marked = seen | waited
+            if seen != marked && (*lock).CompareExchange(seen, marked, .Relaxed) != seen {
+                seen = (*lock).CompareExchange(0, mine | waited, .Acquire)
+                continue
+            }
+            const late = match call.Wait(*lock, marked, call.Ticks() + rate() * 20) {
+                Ok(value): {
+                    discard value
+                    false
+                }
+                Err(error): match error {
+                    Late: true
+                    _: false
+                }
+            }
+            if late && !lives(usize.From(seen & ~waited)) &&
+                (*lock).CompareExchange(marked, mine | waited, .Acquire) == marked { break }
+            seen = (*lock).CompareExchange(0, mine | waited, .Acquire)
+        }
+        holds(pointerAddress(lock) | 1)
+    }
+}
+
+fn dropShared(lock *const atomic.Atomic<u32>) void {
+    holdsNot(pointerAddress(lock) | 1)
+    // SAFETY: the lock stays as long as this process sees its memory.
+    unsafe { if ((*lock).Swap(0, .Release) & waited) != 0 { discard call.Wake(*lock, 1) } }
+}
+
+fn lives(process usize) bool {
+    var message = call.Empty()
+    message.Words[0] = session.AskLives
+    message.Words[1] = process
+    ask(&message) == 0 && message.Words[1] != 0
 }
 
 // Drops every lock of this thread, whose request ends in the middle.
@@ -68,7 +129,10 @@ fn dropAll() void {
     // SAFETY: bounds: the count is at most the length. The locks stay where they are.
     unsafe {
         const mine = area()
-        while (*mine).HeldCount != 0 { drop(counter((*mine).Held[(*mine).HeldCount - 1])) }
+        while (*mine).HeldCount != 0 {
+            const lock = (*mine).Held[(*mine).HeldCount - 1]
+            if lock % 2 == 1 { dropShared(counter(lock - 1)) } else { drop(counter(lock)) }
+        }
     }
 }
 
@@ -217,12 +281,20 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
     if fixed && isOurs(at, at + size) return fail(session.NoMemory)
     var memory = call.None
     var held usize = 0
+    // The bytes of a file begin after its first page.
+    var first usize = 0
     if (flags & mapAnonymous) == 0 {
         const file = memoryOf(number)
         if failed(file.Memory) return file.Memory
         memory = file.Memory
+        if offset > session.MostFile - size {
+            if memory != call.None { discard call.Drop(memory) }
+            return fail(session.Invalid)
+        }
+        first = 1
         const whole = pagesUp(file.Size)
-        if offset < whole { held = if size < whole - offset { size } else { whole - offset } }
+        // A stretch that shares the file sees what comes to its end later.
+        if (flags & mapShared) != 0 && !file.Zeros { held = size } else { if offset < whole { held = if size < whole - offset { size } else { whole - offset } } }
     } else {
         // Anonymous memory that processes share after a fork is an object of its own.
         if (flags & mapShared) != 0 {
@@ -249,7 +321,7 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
         const rights = rightsFrom(protection)
         const alone = (flags & mapShared) == 0
         var good = held == 0 || fine(call.Map(call.None, call.Stretch {
-            Memory = memory Offset = offset / page From = from End = from + held
+            Memory = memory Offset = first + offset / page From = from End = from + held
             Rights = rights Private = alone
         }))
         if good && held < size {
