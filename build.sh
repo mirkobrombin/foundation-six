@@ -26,10 +26,13 @@ image() {
     echo "built $output"
 }
 
-for program in ask answer; do
+programs='ask answer many'
+jobs=
+for program in $programs; do
     lock "programs/$program"
     image "build/bundle/$program" "programs/$program" programs/program.ld &
+    jobs="$jobs $!"
 done
 image build/six core core/core.ld --kernel --native core/start.S
-for job in $(jobs -p); do wait "$job"; done
-(cd build/bundle && printf '%s\n' ask answer | cpio -o -H newc --quiet --reproducible) > build/bundle.cpio
+for job in $jobs; do wait "$job"; done
+(cd build/bundle && printf '%s\n' $programs | cpio -o -H newc --quiet --reproducible) > build/bundle.cpio

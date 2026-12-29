@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// Waiting for time, waiting for a number in memory, and what processors ask of each other.
+
+const placeCount usize = 1024
+
+@layout(c)
+struct Places {
+    All [1024]Place
+}
+
+export c var places Places as six_places = Places {}
+
+// The heap of sleepers: each has the earlier date than those below it.
+fn meld(left *Thread, right *Thread) *Thread {
+    // SAFETY: exclusivity: the caller holds the lock of the heap.
+    unsafe {
+        if isNull(left) return right
+        if isNull(right) return left
+        const first = if (*right).Until < (*left).Until { right } else { left }
+        const second = if first == left { right } else { left }
+        const child = (*first).Child
+        (*second).Brother = child
+        if !isNull(child) { (*child).Before = second }
+        (*second).Before = first
+        (*first).Child = second
+        (*first).Brother = noThread()
+        (*first).Before = noThread()
+        return first
+    }
+}
+
+// One heap of the children of a thread that leaves.
+fn meldAll(first *Thread) *Thread {
+    var left = first
+    var pairs = noThread()
+    // SAFETY: exclusivity: the caller holds the lock of the heap.
+    unsafe {
+        while !isNull(left) {
+            const one = left
+            const two = (*one).Brother
+            left = if isNull(two) { two } else { (*two).Brother }
+            (*one).Brother = noThread()
+            if !isNull(two) { (*two).Brother = noThread() }
+            const pair = meld(one, two)
+            (*pair).Brother = pairs
+            pairs = pair
+        }
+        var whole = noThread()
+        while !isNull(pairs) {
+            const next = (*pairs).Brother
+            (*pairs).Brother = noThread()
+            whole = meld(whole, pairs)
+            pairs = next
+        }
+        return whole
+    }
+}
+
+// Lets a thread that is about to wait give up at a date.
+fn addSleeper(thread *Thread) void {
+    // SAFETY: exclusivity: the thread is in no heap, and the lock guards this one.
+    unsafe {
+        const here = work()
+        memory.Take(addressOf((*here).SleepLock))
+        (*thread).Home = (*here).Index
+        (*thread).Child = noThread()
+        (*thread).Brother = noThread()
+        (*thread).Before = noThread()
+        (*here).Sleepers = meld((*here).Sleepers, thread)
+        memory.Drop(addressOf((*here).SleepLock))
+    }
+}
+
+// Takes a thread out of the heap where it went to wait, if it is still there.
+fn dropSleeper(thread *Thread) void {
+    // SAFETY: exclusivity: the lock guards the heap. Home stays while the thread waits.
+    unsafe {
+        if (*thread).Until == 0 return
+        const home = addressOf(works.All[(*thread).Home])
+        memory.Take(addressOf((*home).SleepLock))
+        if (*thread).Until != 0 { unlink(home, thread) }
+        memory.Drop(addressOf((*home).SleepLock))
+    }
+}
+
+fn unlink(home *Work, thread *Thread) void {
+    // SAFETY: exclusivity: the caller holds the lock of the heap, and the thread is in it.
+    unsafe {
+        const rest = meldAll((*thread).Child)
+        if (*home).Sleepers == thread {
+            (*home).Sleepers = rest
+        } else {
+            const before = (*thread).Before
+            const brother = (*thread).Brother
+            if (*before).Child == thread {
+                (*before).Child = brother
+            } else {
+                (*before).Brother = brother
+            }
+            if !isNull(brother) { (*brother).Before = before }
+            (*home).Sleepers = meld((*home).Sleepers, rest)
+        }
+        (*thread).Until = 0
+    }
+}
+
+// Wakes those whose date has come.
+fn expire(here *Work) void {
+    // SAFETY: exclusivity: the locks guard the heap and each place.
+    unsafe {
+        while !isNull((*here).Sleepers) {
+            memory.Take(addressOf((*here).SleepLock))
+            const first = (*here).Sleepers
+            if isNull(first) || (*first).Until > machine.Ticks() {
+                memory.Drop(addressOf((*here).SleepLock))
+                return
+            }
+            unlink(here, first)
+            // The thread may wait for something else before the next line gets to it.
+            const turn = (*first).Turn
+            memory.Drop(addressOf((*here).SleepLock))
+            giveUp(first, turn)
+        }
+    }
+}
+
+// Ends the wait of a thread whose date has come, unless somebody else just did.
+fn giveUp(thread *Thread, turn usize) void {
+    // SAFETY: the epoch keeps the thread, and the lock of its place guards the state.
+    unsafe {
+        const place = (*thread).Place
+        if isNull(place) return
+        memory.Take(addressOf((*place).Lock))
+        const waits = (*thread).State == Waiting && (*thread).Turn == turn
+        if waits {
+            dequeue(addressOf((*place).Waiting), thread)
+            (*thread).Place = null<*Place>()
+            (*thread).Frame.Rax = if (*thread).Key == 0 { 0 } else { refused(Late) }
+        }
+        memory.Drop(addressOf((*place).Lock))
+        if waits { wake(thread) }
+    }
+}
+
+fn placeOf(key usize) *Place {
+    const mixed = key >> 2 ^ key >> 12 ^ key >> 22
+    // SAFETY: bounds: the rest is below the count.
+    unsafe { return addressOf(places.All[mixed % placeCount]) }
+}
+
+// Waits while the number of 32 bits at an address is the expected one, at most until a date.
+fn waitFor(thread *Thread) *Thread {
+    // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
+    unsafe {
+        const address = (*thread).Frame.Rdi
+        const expected = (*thread).Frame.Rsi & 0xffffffff
+        const until = (*thread).Frame.Rdx
+        if address % 4 != 0 return result(thread, refused(Wrong))
+        const key = reachWord(thread, address, 0) else { return result(thread, refused(Wrong)) }
+        if until != 0 && until <= machine.Ticks() return result(thread, refused(Late))
+        const place = placeOf(key)
+        // Whoever changes the number and then finds nobody coming did so before the look below.
+        discard (*place).Coming.Add(1, .SequentiallyConsistent)
+        memory.Take(addressOf((*place).Lock))
+        const now = volatileRead(pointerFromAddress<*const u32>(memory.Reach(key)))
+        if usize.From(now) != expected {
+            discard (*place).Coming.Subtract(1, .Release)
+            memory.Drop(addressOf((*place).Lock))
+            return result(thread, refused(Changed))
+        }
+        park(thread)
+        (*thread).Frame.Rax = 0
+        (*thread).Key = key
+        (*thread).Place = place
+        (*thread).State = Waiting
+        (*thread).Turn += 1
+        (*thread).Until = until
+        enqueue(addressOf((*place).Waiting), thread)
+        discard (*place).Coming.Subtract(1, .Release)
+        if until != 0 { addSleeper(thread) }
+        memory.Drop(addressOf((*place).Lock))
+    }
+    Next()
+}
+
+// Waits until a date.
+fn sleep(thread *Thread) *Thread {
+    // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
+    unsafe {
+        const until = (*thread).Frame.Rdi
+        if until <= machine.Ticks() return result(thread, 0)
+        const place = placeOf(pointerAddress(thread))
+        park(thread)
+        memory.Take(addressOf((*place).Lock))
+        (*thread).Key = 0
+        (*thread).Place = place
+        (*thread).State = Waiting
+        (*thread).Turn += 1
+        (*thread).Until = until
+        enqueue(addressOf((*place).Waiting), thread)
+        addSleeper(thread)
+        memory.Drop(addressOf((*place).Lock))
+    }
+    Next()
+}
+
+// Wakes up to a count of those who wait for the number at an address.
+fn wakeAt(thread *Thread) *Thread {
+    var woken usize = 0
+    // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
+    unsafe {
+        const most = (*thread).Frame.Rsi
+        const key = reachWord(thread, (*thread).Frame.Rdi, 0) else {
+            return result(thread, refused(Wrong))
+        }
+        const place = placeOf(key)
+        // Whoever comes after this look reads the changed number and does not wait. The queue comes
+        // second, because a thread counts as coming until it is there.
+        atomic.Fence(.SequentiallyConsistent)
+        const coming = (*place).Coming.Load(.Acquire)
+        if coming == 0 && isNull(volatileRead(addressOf((*place).Waiting.First))) {
+            return result(thread, 0)
+        }
+        memory.Take(addressOf((*place).Lock))
+        var next = (*place).Waiting.First
+        while !isNull(next) && woken < most {
+            const sleeper = next
+            next = (*sleeper).Next
+            if (*sleeper).Key == key {
+                dequeue(addressOf((*place).Waiting), sleeper)
+                (*sleeper).Place = null<*Place>()
+                dropSleeper(sleeper)
+                wake(sleeper)
+                woken += 1
+            }
+        }
+        memory.Drop(addressOf((*place).Lock))
+    }
+    result(thread, woken)
+}
+
+// Where a number of a program lies, after its page got its memory if it had none.
+fn reachWord(thread *Thread, address usize, rights usize) Option<usize> {
+    // SAFETY: the program of a running thread is alive.
+    unsafe {
+        const program = (*thread).Program
+        match memory.Find((*program).Root, address, rights) {
+            Some(found): { return .Some(found) }
+            None: {}
+        }
+        if !fill(program, address) return .None
+        return memory.Find((*program).Root, address, rights)
+    }
+}
+
+// Forgets what this processor knows about pages that went away.
+fn serveForget(here *Work) void {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const wanted = (*here).Wanted.Load(.Acquire)
+        if wanted == (*here).Served.Load(.Relaxed) return
+        const program = (*here).Loaded
+        if !isNull(program) { useTables(here, program) }
+        (*here).Served.Store(wanted, .Release)
+    }
+}
+
+extern c fn serveOthers() void as six_serve_others {
+    serveForget(work())
+}
+
+// Makes every processor forget the pages that the caller took out of the tables, whose lock it
+// holds. Afterwards the frames can go to somebody else.
+fn forgetEverywhere(program *Program) void {
+    var tickets [4]usize = [0; 4]
+    // SAFETY: bounds: an index is below 256.
+    unsafe {
+        const here = work()
+        discard (*program).Generation.Add(1, .SequentiallyConsistent)
+        var word usize = 0
+        while word < 4 {
+            var bits = (*program).Active[word].Load(.SequentiallyConsistent)
+            tickets[word] = bits
+            while bits != 0 {
+                const index = word * 64 + machine.LowestBit(bits)
+                bits = bits & bits - 1
+                if index != (*here).Index {
+                    const other = addressOf(works.All[index])
+                    discard (*other).Wanted.Add(1, .SequentiallyConsistent)
+                    machine.Send((*other).Name, machine.ForgetVector)
+                }
+            }
+            word += 1
+        }
+        if (*here).Loaded == program { useTables(here, program) }
+        word = 0
+        while word < 4 {
+            var bits = tickets[word]
+            while bits != 0 {
+                const index = word * 64 + machine.LowestBit(bits)
+                bits = bits & bits - 1
+                if index != (*here).Index { awaitForget(addressOf(works.All[index])) }
+            }
+            word += 1
+        }
+    }
+}
+
+fn awaitForget(other *Work) void {
+    // SAFETY: the counters are atomic.
+    unsafe {
+        const wanted = (*other).Wanted.Load(.Acquire)
+        while (*other).Served.Load(.Acquire) < wanted {
+            machine.Pause()
+            serveOthers()
+        }
+    }
+}

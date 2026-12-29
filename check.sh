@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # Builds from nothing, holds the build to the limits, and starts the machine BOOTS times (50).
-# Every start has to say the same, apart from the lines with speeds.
+# Every start has to say the same lines, apart from those with speeds. Programs run at the same
+# time, so only the lines of one program have an order.
 set -eu
 cd "$(dirname "$0")"
 failed=0
@@ -30,11 +31,14 @@ within core-lines "$(cat $(find core -name '*.fn') | wc -l)"
 within core-assembly-lines "$(wc -l < core/start.S)"
 echo "      blocks of unsafe in the core: $(cat $(find core -name '*.fn') | grep -c 'unsafe {')"
 
+sorted() { grep -v '^speed: ' "$1" | sort -s -t: -k1,1; }
+sorted expected.txt > build/expected
+
 # start NAME SETTINGS: one start whose text goes to build/said.NAME
 start() {
     name=$1; shift
     if ! env "$@" ./run.sh > "build/said.$name" 2> "build/errors.$name" ||
-        ! grep -v '^speed: ' "build/said.$name" | cmp -s - expected.txt
+        ! sorted "build/said.$name" | cmp -s - build/expected
     then
         echo "WRONG start $name:"; cat "build/said.$name" "build/errors.$name"; failed=1
         return 1
@@ -49,6 +53,9 @@ done
 echo "$good of $boots starts said the expected text"
 start small MEMORY=80 && echo "ok    80 MB of memory"
 start large MEMORY=6144 && echo "ok    6 GB of memory"
+for count in 1 2 3 8 16; do
+    start "on$count" PROCESSORS=$count && echo "ok    $count processors"
+done
 start plain ACCEL=tcg && echo "ok    without the help of the processor"
 grep -h '^speed: ' "build/said.$boots"
 exit $failed

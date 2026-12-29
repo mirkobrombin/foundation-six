@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.call
 
+import std.atomic
 import std.bare
 
 // What a program asks of the core, and how it tells about its own failure.
@@ -25,6 +26,14 @@ enum Refusal {
     Gone
     /// The request makes no sense.
     Wrong
+    /// The date came first.
+    Late
+    /// The number was another one already.
+    Changed
+    /// Nothing is left to do it with.
+    Full
+    /// A listener got bits instead of a call. They are the first number of the message.
+    Noted
 }
 
 fn exchange(asked usize, message *Message) usize {
@@ -37,19 +46,25 @@ fn exchange(asked usize, message *Message) usize {
     }
 }
 
-fn request(asked usize, first usize, second usize) usize {
+fn request(asked usize, first usize, second usize, third usize) usize {
     // SAFETY: the core changes only the first register and the two that every call loses.
     unsafe {
-        return asm<usize>("syscall", "={rax},{rax},{rdi},{rsi},~rcx,~r11,~memory",
-            asked, first, second)
+        return asm<usize>("syscall", "={rax},{rax},{rdi},{rsi},{rdx},~rcx,~r11,~memory",
+            asked, first, second, third)
     }
 }
 
 fn outcome(value usize) Result<usize, Refusal> {
     const none usize = 0
-    if value == ~none - 1 return .Err(.Gone)
-    if value == ~none - 2 return .Err(.Wrong)
-    .Ok(value)
+    match ~none - value {
+        1: .Err(.Gone)
+        2: .Err(.Wrong)
+        3: .Err(.Late)
+        4: .Err(.Changed)
+        5: .Err(.Full)
+        6: .Err(.Noted)
+        _: .Ok(value)
+    }
 }
 
 /// Sends a message through a door and waits for the answer, which takes its place.
@@ -70,14 +85,58 @@ fn Answer(door usize, &message Message) Result<usize, Refusal> {
     unsafe { return outcome(exchange(door << 32 | 4, addressOf(message))) }
 }
 
+/// Leaves bits at a door without waiting.
+fn Note(door usize, bits usize) Result<usize, Refusal> {
+    outcome(request(door << 32 | 6, bits, 0, 0))
+}
+
+/// Waits while a number is the expected one, until somebody calls `Wake` for it. A date of 0 waits
+/// for good, another one is a value of `Ticks`.
+fn Wait(number atomic.Atomic<u32>, expected u32, until usize) Result<usize, Refusal> {
+    // SAFETY: the number stays where it is as long as it is lent.
+    unsafe {
+        return outcome(request(7, pointerAddress(addressOf(number)), usize.From(expected), until))
+    }
+}
+
+/// Wakes up to a count of those who wait for a number. Gives how many there were.
+fn Wake(number atomic.Atomic<u32>, most usize) Result<usize, Refusal> {
+    // SAFETY: the number stays where it is as long as it is lent.
+    unsafe { return outcome(request(8, pointerAddress(addressOf(number)), most, 0)) }
+}
+
+/// Waits until the counter reaches a value.
+fn Sleep(until usize) void {
+    discard request(9, until, 0, 0)
+}
+
+/// Starts a thread at a function that gets a number and never returns.
+///
+/// SAFETY: the stack ends at the address and belongs to the new thread alone.
+fn Start(first extern c fn(usize) never, stackEnd usize, number usize) Result<usize, Refusal> {
+    // SAFETY: the function lives as long as the program.
+    unsafe { return outcome(request(10, pointerAddress(first), stackEnd - 8, number)) }
+}
+
+/// Ends the thread that asks for it.
+fn LeaveThread() never {
+    discard request(11, 0, 0, 0)
+    panic("a thread went on after its end")
+}
+
 /// How often the counter of the processor goes up in a millisecond.
 fn TicksPerMillisecond() usize {
-    request(5, 0, 0)
+    request(5, 0, 0, 0)
 }
 
 /// An empty request, which measures the way into the core and back.
 fn Nothing() void {
-    discard request(5, 0, 0)
+    discard request(5, 0, 0, 0)
+}
+
+/// How many processors the machine has.
+fn Processors() usize {
+    request(12, 0, 0, 0)
 }
 
 /// The counter of the processor.
@@ -88,19 +147,39 @@ fn Ticks() usize {
 
 /// Ends the program.
 fn Leave() never {
-    discard request(0, 0, 0)
+    discard request(0, 0, 0, 0)
     panic("a program went on after its end")
 }
 
+// Text goes to the core line by line, so that lines of different programs do not mix.
+const lineSize usize = 128
+
+@layout(c)
+struct Line {
+    Taken atomic.Atomic<u32>
+    Length usize
+    Bytes [128]u8
+}
+
+export c var line Line as six_call_line = Line {}
+
 extern c fn write(bytes *const u8, length usize) void as foundation_image_write {
-    var done usize = 0
-    // SAFETY: bounds: each part ends with the bytes.
+    var at usize = 0
+    // SAFETY: bounds: the line goes out when it is full, and one thread at a time adds to it.
     unsafe {
-        while done < length {
-            const part = if length - done < 128 { length - done } else { 128 }
-            discard request(1, pointerAddress(bytes + done), part)
-            done += part
+        while line.Taken.Swap(1, .Acquire) != 0 { discard Wait(line.Taken, 1, Ticks() + 100000) }
+        while at < length {
+            const byte = *(bytes + at)
+            line.Bytes[line.Length] = byte
+            line.Length += 1
+            if byte == 10 || line.Length == lineSize {
+                discard request(1, pointerAddress(addressOf(line.Bytes[0])), line.Length, 0)
+                line.Length = 0
+            }
+            at += 1
         }
+        line.Taken.Store(0, .Release)
+        discard Wake(line.Taken, 1)
     }
 }
 

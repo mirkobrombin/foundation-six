@@ -44,6 +44,13 @@ fn setModel(number u32, value usize) void {
     }
 }
 
+fn model(number u32) usize {
+    // SAFETY: the caller names a register that every processor of this kind has.
+    unsafe {
+        return asm<usize>("rdmsr; shl $32, %%rdx; or %%rdx, %0", "={rax},{ecx},~rdx", number)
+    }
+}
+
 // One of the four numbers that the processor tells about itself: 0 is EAX, 3 is EDX.
 fn feature(leaf u32, part u32, which u32) u32 {
     // SAFETY: the instruction only reads.
@@ -79,6 +86,18 @@ fn Ticks() usize {
     unsafe { return asm<usize>("rdtsc; shl $32, %%rdx; or %%rdx, %0", "={rax},~rdx") }
 }
 
+/// Waits for the next interrupt and takes it.
+fn Rest() void {
+    // SAFETY: the interrupt comes only between these two instructions, on the stack of the core.
+    unsafe { asm("sti; hlt; cli", "~memory") }
+}
+
+/// Tells the processor that a loop waits for another one.
+fn Pause() void {
+    // SAFETY: the instruction only waits a moment.
+    unsafe { asm("pause", "~memory") }
+}
+
 /// Stops this processor for good.
 fn Stop() never {
     while true {
@@ -86,4 +105,16 @@ fn Stop() never {
         unsafe { asm("cli; hlt", "~memory") }
     }
     panic("a stopped processor went on")
+}
+
+/// The place of the highest bit of a number that is not 0.
+fn HighestBit(value usize) usize {
+    // SAFETY: the instruction only reads the number.
+    unsafe { return asm<usize>("bsr %1, %0", "=r,r", value) }
+}
+
+/// The place of the lowest bit of a number that is not 0.
+fn LowestBit(value usize) usize {
+    // SAFETY: the instruction only reads the number.
+    unsafe { return asm<usize>("bsf %1, %0", "=r,r", value) }
 }

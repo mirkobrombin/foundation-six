@@ -38,17 +38,7 @@ six_boot:
     add $8, %edi
     loop 1b
 
-    mov %cr4, %eax
-    or $0x6a0, %eax                 // PAE, PGE, FXSAVE, vector exceptions
-    mov %eax, %cr4
-    mov $0xc0000080, %ecx
-    rdmsr
-    or $0x901, %eax                 // SYSCALL, 64 bits, no-execute
-    wrmsr
-    mov $top_table, %eax
-    mov %eax, %cr3
-    mov $0x80050033, %eax           // pages, write protection, native x87 errors
-    mov %eax, %cr0
+    call long_mode
     lgdt early_segments_pointer
     ljmp $8, $1f
 
@@ -64,11 +54,65 @@ six_boot:
     movabs $six_started, %rax
     jmp *%rax
 
+// The other processors begin here with 16 bits. The core copies these bytes to the first megabyte.
+.section .rodata.low, "a"
+.code16
+.global six_low_start, six_low_end
+six_low_start:
+    cli
+    cld
+    mov %cs, %ax
+    mov %ax, %ds
+    lgdtl low_pointer - six_low_start
+    mov $1, %eax
+    mov %eax, %cr0
+    data32 ljmp $24, $joining
+.balign 8
+low_pointer:
+    .word 31
+    .long early_segments
+six_low_end:
+
+.section .boot, "awx"
+.code32
+joining:
+    mov $16, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov $early_stack, %esp
+    call long_mode
+    ljmp $8, $1f
+.code64
+1:  xor %eax, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov %eax, %fs
+    mov %eax, %gs
+    movabs $six_joined, %rax
+    jmp *%rax
+
+.code32
+long_mode:
+    mov %cr4, %eax
+    or $0x6a0, %eax                 // PAE, PGE, FXSAVE, vector exceptions
+    mov %eax, %cr4
+    mov $0xc0000080, %ecx
+    rdmsr
+    or $0x901, %eax                 // SYSCALL, 64 bits, no-execute
+    wrmsr
+    mov $top_table, %eax
+    mov %eax, %cr3
+    mov $0x80050033, %eax           // pages, write protection, native x87 errors
+    mov %eax, %cr0
+    ret
+
 .balign 8
 early_segments:
-    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff, 0x00cf9a000000ffff
 early_segments_pointer:
-    .word 23
+    .word 31
     .long early_segments
 .balign 16
     .skip 64
@@ -89,9 +133,19 @@ six_stack_end:
 six_fault_stack_end:
 
 .section .text.entry, "ax"
+.code64
 six_started:
     xor %ebp, %ebp
     call six_main
+    jmp leave
+
+// Another processor is here. The core left the tables and the stack for it, one at a time.
+six_joined:
+    mov six_next_tables(%rip), %rax
+    mov %rax, %cr3
+    mov six_next_stack(%rip), %rsp
+    xor %ebp, %ebp
+    call six_join
     jmp leave
 
 // A program calls the core. The processor saved nothing but the address and the flags.

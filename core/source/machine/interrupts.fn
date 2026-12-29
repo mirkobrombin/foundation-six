@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+import std.atomic
+
+// The part of each processor that takes interrupts: its timer, and what the others send to it.
+
+/// The time of a thread is over, or something that sleeps wakes up.
+const TimerVector usize = 0xf0
+/// Another processor left work here.
+const WakeVector usize = 0xf1
+/// Another processor took pages away.
+const ForgetVector usize = 0xf2
+const strayVector usize = 0xff
+
+const endOfInterrupt usize = 0xb0
+const strayRegister usize = 0xf0
+const commandRegister usize = 0x300
+const timerRegister usize = 0x320
+const timerStart usize = 0x380
+const timerLeft usize = 0x390
+const timerDivider usize = 0x3e0
+const deadlineModel u32 = 0x6e0
+
+export c var interruptPage usize as six_interrupt_page = 0
+
+/// Where the registers lie on a processor that has no short names for them.
+fn InterruptRegisters() usize {
+    const one usize = 1
+    model(0x1b) >> 12 << 12 & ~(one << 63)
+}
+
+/// Lets the core reach the registers at an address of its own.
+fn UseInterruptRegisters(at usize) void {
+    // SAFETY: one processor runs.
+    unsafe { interruptPage = at }
+}
+
+fn shortNames() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return common.ShortNames != 0 }
+}
+
+fn setInterrupt(register usize, value usize) void {
+    if shortNames() {
+        setModel(Half(0x800 + register / 16), value)
+        return
+    }
+    // SAFETY: the page holds the registers of the processor that runs this code.
+    unsafe {
+        if register == commandRegister {
+            volatileWrite(pointerFromAddress<*u32>(interruptPage + 0x310), Half(value >> 32))
+        }
+        volatileWrite(pointerFromAddress<*u32>(interruptPage + register), Half(value))
+    }
+}
+
+fn interrupt(register usize) usize {
+    if shortNames() return model(Half(0x800 + register / 16))
+    // SAFETY: the page holds the registers of the processor that runs this code.
+    unsafe {
+        return usize.From(volatileRead(pointerFromAddress<*const u32>(interruptPage + register)))
+    }
+}
+
+/// Whether the registers have to be reached through memory.
+fn NeedsInterruptPage() bool {
+    !has(feature(1, 0, 2), 21)
+}
+
+/// Switches the interrupts of this processor on. Afterwards its timer can run.
+fn StartInterrupts() void {
+    const enabled = model(0x1b) | 0x800
+    if NeedsInterruptPage() {
+        setModel(0x1b, enabled)
+    } else {
+        setModel(0x1b, enabled | 0x400)
+        // SAFETY: every processor writes the same.
+        unsafe { common.ShortNames = 1 }
+    }
+    setInterrupt(strayRegister, 0x100 | strayVector)
+    setInterrupt(timerDivider, 11)
+    // SAFETY: every processor writes the same.
+    unsafe { common.HasDeadline = if has(feature(1, 0, 2), 24) { 1 } else { 0 } }
+    const mode usize = if hasDeadline() { 0x40000 } else { 0 }
+    setInterrupt(timerRegister, mode | TimerVector)
+    if !hasDeadline() && timerRate() == 0 { measureTimer() }
+    // SAFETY: the places belong to this processor.
+    unsafe { (*Here()).Name = OwnName() }
+}
+
+fn hasDeadline() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return common.HasDeadline != 0 }
+}
+
+fn timerRate() usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return common.TimerRate }
+}
+
+// How far the timer goes in a millisecond, on a processor whose timer knows no dates.
+fn measureTimer() void {
+    const until = Ticks() + TicksPerMillisecond() * 10
+    setInterrupt(timerStart, 0xffffffff)
+    while Ticks() < until { Pause() }
+    // SAFETY: one processor runs.
+    unsafe { common.TimerRate = (0xffffffff - interrupt(timerLeft)) / 10 }
+    setInterrupt(timerStart, 0)
+}
+
+/// The name of this processor for the others.
+fn OwnName() usize {
+    if shortNames() { interrupt(0x20) } else { interrupt(0x20) >> 24 }
+}
+
+/// Asks for the timer interrupt when the counter reaches a value. 0 asks for none.
+fn WakeAt(ticks usize) void {
+    if hasDeadline() {
+        setModel(deadlineModel, ticks)
+        return
+    }
+    if ticks == 0 {
+        setInterrupt(timerStart, 0)
+        return
+    }
+    const now = Ticks()
+    const left = if ticks > now { ticks - now } else { 0 }
+    const most usize = 0x7fffffff
+    const steps = left / TicksPerMillisecond() * timerRate() +
+        left % TicksPerMillisecond() * timerRate() / TicksPerMillisecond()
+    setInterrupt(timerStart, if steps > most { most } else { steps + 1 })
+}
+
+/// Tells the processor that an interrupt was taken.
+fn Accept(vector usize) void {
+    if vector != strayVector { setInterrupt(endOfInterrupt, 0) }
+}
+
+fn command(name usize, what usize) void {
+    if shortNames() {
+        // Writes of memory have to be seen before the other processor looks.
+        atomic.Fence(.SequentiallyConsistent)
+        setInterrupt(commandRegister, name << 32 | what)
+        return
+    }
+    while (interrupt(commandRegister) & 0x1000) != 0 { Pause() }
+    setInterrupt(commandRegister, name << 56 | what)
+    while (interrupt(commandRegister) & 0x1000) != 0 { Pause() }
+}
+
+/// Interrupts another processor.
+fn Send(name usize, vector usize) void {
+    command(name, 0x4000 | vector)
+}
+
+fn waitMicroseconds(count usize) void {
+    const until = Ticks() + TicksPerMillisecond() * count / 1000
+    while Ticks() < until { Pause() }
+}
+
+/// Starts another processor at the first instructions, which lie at an address below a megabyte.
+fn StartOther(name usize, at usize) void {
+    command(name, 0x4500)
+    waitMicroseconds(10000)
+    command(name, 0x4600 | at / 4096)
+    waitMicroseconds(200)
+    command(name, 0x4600 | at / 4096)
+}

@@ -10,16 +10,23 @@ import six.process
 const heap usize = 1 << 40
 const heapEnd usize = heap + 0x4000000
 
+fn fileOf(name String) process.Bytes {
+    process.Find(process.Bytes { From = memory.Bundle() Size = memory.BundleSize() }, name)
+}
+
 fn give(name String) *process.Program {
-    const archive = process.Bytes { From = memory.Bundle() Size = memory.BundleSize() }
-    const program = process.NewProgram(memory.Core(), name)
+    const program = process.NewProgram(name)
     // SAFETY: a null pointer says that memory is short.
     unsafe { if isNull(program) { panic("too little memory for the first programs") } }
-    if !process.Load(program, process.Program(archive, name)) {
+    if !process.Load(program, fileOf(name)) {
         panic("a first program is missing or broken")
     }
     discard process.AddRegion(program, heap, heapEnd, memory.Write | memory.NoExecute())
     program
+}
+
+fn letRun(program *process.Program, name String) void {
+    if !process.Run(program, fileOf(name)) { panic("too little memory for the first programs") }
 }
 
 extern c fn begin(start usize) *process.Thread as six_main {
@@ -36,14 +43,43 @@ extern c fn begin(start usize) *process.Thread as six_main {
         }
         None: {}
     }
+    startInterrupts()
     process.Begin()
+    process.Join()
+    process.StartProcessors()
+    process.RememberFree()
+    const many = give("many")
+    const rooms = process.NewDoor(many)
     const asks = give("ask")
     const answers = give("answer")
     const door = process.NewDoor(answers)
     // SAFETY: a null pointer says that memory is short.
-    unsafe { if isNull(door) { panic("too little memory for the first programs") } }
+    unsafe {
+        if isNull(door) || isNull(rooms) { panic("too little memory for the first programs") }
+    }
+    process.Hold(many, 0, rooms, 3)
     process.Hold(answers, 0, door, 0)
     process.Hold(asks, 0, door, 7)
-    machine.Say("two programs start\n")
-    process.Next()
+    machine.Say("three programs start\n")
+    letRun(many, "many")
+    letRun(asks, "ask")
+    letRun(answers, "answer")
+    process.Begun()
+    process.Work()
+}
+
+fn startInterrupts() void {
+    if machine.NeedsInterruptPage() {
+        const at = memory.Show(machine.InterruptRegisters(), memory.FrameSize, memory.Write | memory.Device) else error {
+            discard error
+            panic("too little memory for the interrupts")
+        }
+        machine.UseInterruptRegisters(at)
+    }
+    machine.StartInterrupts()
+}
+
+extern c fn join() *process.Thread as six_join {
+    process.PrepareOther()
+    process.Work()
 }

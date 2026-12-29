@@ -23,6 +23,7 @@ struct range {
 
 @layout(c)
 struct Pool {
+    Lock Lock
     Ranges [64]range
     Count usize
     First usize
@@ -30,6 +31,23 @@ struct Pool {
 }
 
 export c var pool Pool as six_pool = Pool {}
+
+// Free frames that one processor keeps, so that most requests need no lock.
+@layout(c)
+struct Store {
+    Count usize
+    Frames [64]usize
+}
+
+const storeSize usize = 64
+const group usize = 32
+
+@layout(c)
+struct Stores {
+    All [256]Store
+}
+
+export c var stores Stores as six_stores = Stores {}
 
 /// The address at which the core reaches an address of the machine.
 fn Reach(physical usize) usize {
@@ -72,21 +90,41 @@ fn Give(from usize, end usize) void {
     }
 }
 
-/// The number of free frames.
+/// The number of free frames, with those that processors keep.
 fn FreeFrames() usize {
-    // SAFETY: one processor runs in the core.
-    unsafe { return pool.Free }
+    Take(poolLock())
+    // SAFETY: a store changes meanwhile only when its processor works, which the caller rules out.
+    unsafe {
+        var count = pool.Free
+        var at usize = 0
+        while at < 256 {
+            count += stores.All[at].Count
+            at += 1
+        }
+        Drop(poolLock())
+        return count
+    }
 }
 
-// A frame with whatever was in it.
-fn takeFrame() Result<usize, Refusal> {
-    // SAFETY: one processor runs in the core, and a free frame belongs to nobody else.
+fn poolLock() *Lock {
+    // SAFETY: the lock lives as long as the core.
+    unsafe { return addressOf(pool.Lock) }
+}
+
+fn store() *Store {
+    // SAFETY: bounds: there is a store for each of the 256 processors.
+    unsafe { return addressOf(stores.All[(*machine.Here()).Index]) }
+}
+
+// One frame of the pool, whose lock the caller holds. 0 says that there is none.
+fn fromPool() usize {
+    // SAFETY: exclusivity: the caller holds the lock, and a free frame belongs to nobody else.
     unsafe {
         if pool.First != 0 {
             const taken = pool.First
             pool.First = *wordAt(Reach(taken))
             pool.Free -= 1
-            return .Ok(taken)
+            return taken
         }
         while pool.Count != 0 {
             const last = pool.Count - 1
@@ -94,12 +132,33 @@ fn takeFrame() Result<usize, Refusal> {
             if next < pool.Ranges[last].End {
                 pool.Ranges[last].Next = next + FrameSize
                 pool.Free -= 1
-                return .Ok(next)
+                return next
             }
             pool.Count = last
         }
     }
-    .Err(.OutOfMemory)
+    0
+}
+
+// A frame with whatever was in it.
+fn takeFrame() Result<usize, Refusal> {
+    const kept = store()
+    // SAFETY: exclusivity: only this processor uses its store, and interrupts are off.
+    unsafe {
+        if (*kept).Count == 0 {
+            Take(poolLock())
+            while (*kept).Count < group {
+                const frame = fromPool()
+                if frame == 0 break
+                (*kept).Frames[(*kept).Count] = frame
+                (*kept).Count += 1
+            }
+            Drop(poolLock())
+            if (*kept).Count == 0 return .Err(.OutOfMemory)
+        }
+        (*kept).Count -= 1
+        return .Ok((*kept).Frames[(*kept).Count])
+    }
 }
 
 /// A frame of zeros.
@@ -115,10 +174,21 @@ fn NewFrame() Result<usize, Refusal> {
 
 /// Gives a frame back. The caller made sure that no table leads to it.
 fn FreeFrame(frame usize) void {
+    const kept = store()
     // SAFETY: the frame belongs to the caller, which gives it away here.
     unsafe {
-        *wordAt(Reach(frame)) = pool.First
-        pool.First = frame
-        pool.Free += 1
+        if (*kept).Count == storeSize {
+            Take(poolLock())
+            while (*kept).Count > group {
+                (*kept).Count -= 1
+                const old = (*kept).Frames[(*kept).Count]
+                *wordAt(Reach(old)) = pool.First
+                pool.First = old
+                pool.Free += 1
+            }
+            Drop(poolLock())
+        }
+        (*kept).Frames[(*kept).Count] = frame
+        (*kept).Count += 1
     }
 }

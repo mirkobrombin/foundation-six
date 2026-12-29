@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.machine
 
+import std.atomic
 import std.bare
 
 // The serial line, which is where the core tells what happens.
 
 const line u16 = 0x3f8
+const none usize = 0
 
 fn startLine() void {
     PortOut(line + 1, 0)
@@ -24,22 +26,48 @@ fn sendByte(value u8) void {
     PortOut(line, value)
 }
 
-/// Writes bytes of the core to the serial line.
-fn Send(bytes *const u8, length usize) void {
+export c var sending atomic.Atomic<u32> as six_sending = atomic.New<u32>(0)
+
+/// Adds bytes of the core to the line of this processor, which goes out as a whole.
+fn SendBytes(bytes *const u8, length usize) void {
     var at usize = 0
     while at < length {
         // SAFETY: bounds: the caller gives the length of the bytes.
-        unsafe { sendByte(*(bytes + at)) }
+        unsafe { addByte(*(bytes + at)) }
         at += 1
     }
 }
 
+fn addByte(value u8) void {
+    // SAFETY: the line belongs to this processor, and nothing interrupts the core.
+    unsafe {
+        if common.HasLines == 0 {
+            sendByte(value)
+            return
+        }
+        const here = Here()
+        (*here).Line[(*here).LineLength] = value
+        (*here).LineLength += 1
+        if value == 10 || (*here).LineLength == 160 { sendLine(here) }
+    }
+}
+
+fn sendLine(here *Processor) void {
+    // SAFETY: bounds: the line has as many bytes as its length says. One processor sends at a time.
+    unsafe {
+        while sending.Swap(1, .Acquire) != 0 { Pause() }
+        for at in none..(*here).LineLength { sendByte((*here).Line[at]) }
+        (*here).LineLength = 0
+        sending.Store(0, .Release)
+    }
+}
+
 extern c fn write(bytes *const u8, length usize) void as foundation_image_write {
-    Send(bytes, length)
+    SendBytes(bytes, length)
 }
 
 fn sendName(value *const u8) void {
-    Send(value, bare.NameLength(value))
+    SendBytes(value, bare.NameLength(value))
 }
 
 /// Writes a text without ending the line.
@@ -50,7 +78,7 @@ fn Say(value String) void {
 /// Writes a number in tens.
 fn SayNumber(value usize) void {
     if value > 9 { SayNumber(value / 10) }
-    sendByte(Byte(value % 10 + 48))
+    addByte(Byte(value % 10 + 48))
 }
 
 /// Writes an address.
@@ -62,7 +90,7 @@ fn SayAddress(value usize) void {
         left -= 4
         const digit = (value >> left) & 15
         if digit != 0 || left == 0 { begun = true }
-        if begun { sendByte(Byte(digit + if digit < 10 { 48 } else { 87 })) }
+        if begun { addByte(Byte(digit + if digit < 10 { 48 } else { 87 })) }
     }
 }
 
@@ -92,7 +120,7 @@ extern c fn failed(failure *const bare.Failure) never as foundation_image_failed
     // SAFETY: lifetime: the failure and its place live until the processor stops.
     unsafe {
         Say("core stopped: ")
-        Send((*failure).Message, (*failure).Length)
+        SendBytes((*failure).Message, (*failure).Length)
         const place = (*failure).Place
         if !isNull(place) {
             Say(" in ")

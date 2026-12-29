@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.many
+
+import std.atomic
+import six.call
+
+// Many threads of one program: they wait for numbers, for time, for messages and notes, and the
+// program ends while some of them run, wait, and sleep.
+
+const threads usize = 16
+const stackSize usize = 65536
+const stacks usize = 1 << 40
+const none usize = 0
+const rounds usize = 20000
+
+@layout(c)
+struct Shared {
+    Started atomic.Atomic<u32>
+    Go atomic.Atomic<u32>
+    Done atomic.Atomic<u32>
+    Sum atomic.Atomic<usize>
+    Gate atomic.Atomic<u32>
+    Guarded usize
+    Ball atomic.Atomic<u32>
+    Served atomic.Atomic<usize>
+}
+
+export c var shared Shared as six_many_shared = Shared {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("many: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn expect(good bool, what String) void {
+    if !good { panic(what) }
+}
+
+fn start(work extern c fn(usize) never, stack usize, number usize) void {
+    discard must(call.Start(work, stacks + (stack + 1) * stackSize, number), "a thread")
+}
+
+// Waits until the number is at least the wanted one.
+fn reach(number atomic.Atomic<u32>, wanted u32) void {
+    while true {
+        const now = number.Load(.Acquire)
+        if now >= wanted return
+        discard call.Wait(number, now, 0)
+    }
+}
+
+fn arrive(number atomic.Atomic<u32>) void {
+    discard number.Add(1, .Release)
+    discard call.Wake(number, 1000)
+}
+
+// A lock of three states: free, taken, and taken with somebody who waits.
+fn lock(gate atomic.Atomic<u32>) void {
+    if gate.CompareExchange(0, 1, .Acquire) == 0 return
+    while gate.Swap(2, .Acquire) != 0 { discard call.Wait(gate, 2, 0) }
+}
+
+fn unlock(gate atomic.Atomic<u32>) void {
+    if gate.Swap(0, .Release) == 2 { discard call.Wake(gate, 1) }
+}
+
+extern c fn counting(number usize) never as six_many_counting {
+    // SAFETY: the lock guards the one number that is not atomic.
+    unsafe {
+        arrive(shared.Started)
+        reach(shared.Go, 1)
+        for index in none..rounds {
+            lock(shared.Gate)
+            shared.Guarded += 1
+            unlock(shared.Gate)
+        }
+        discard shared.Sum.Add(number, .Relaxed)
+        arrive(shared.Done)
+    }
+    call.LeaveThread()
+}
+
+fn checkLock() void {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        for index in none..threads { start(counting, index, index) }
+        reach(shared.Started, 16)
+        arrive(shared.Go)
+        reach(shared.Done, 16)
+        expect(shared.Guarded == threads * rounds, "the lock let two in")
+        expect(shared.Sum.Load(.Relaxed) == 120, "a thread got a wrong number")
+        shared.Done.Store(0, .Relaxed)
+    }
+    call.Say("many: 16 threads shared a lock\n")
+}
+
+fn checkTime() void {
+    const step = call.TicksPerMillisecond() * 3
+    const from = call.Ticks()
+    call.Sleep(from + step)
+    const slept = call.Ticks() - from
+    expect(slept >= step, "the sleep was too short")
+    const number = atomic.New<u32>(5)
+    match call.Wait(number, 5, call.Ticks() + step) {
+        Ok(value): {
+            discard value
+            panic("somebody woke a wait that nobody knows")
+        }
+        Err(error): match error {
+            Late: {}
+            _: panic("the wait ended for another reason")
+        }
+    }
+    match call.Wait(number, 6, 0) {
+        Ok(value): {
+            discard value
+            panic("a wait for an old number waited")
+        }
+        Err(error): match error {
+            Changed: {}
+            _: panic("the wait ended for another reason")
+        }
+    }
+    call.Say("many: sleeping and giving up work\n")
+}
+
+// The mark of the next caller, or 0 when a note came instead.
+fn caller(outcome Result<usize, call.Refusal>) usize {
+    match outcome {
+        Ok(mark): mark
+        Err(error): match error {
+            Noted: 0
+            _: panic("listening was refused")
+        }
+    }
+}
+
+// Serves calls until a note comes, and tells how many there were.
+extern c fn serving(number usize) never as six_many_serving {
+    var message = call.Empty()
+    var mark = caller(call.Listen(0, &message))
+    var count usize = 0
+    while mark != 0 {
+        expect(mark == 3, "the mark is wrong")
+        message.Words[1] = message.Words[0] * 2
+        count += 1
+        mark = caller(call.Answer(0, &message))
+    }
+    expect(message.Words[0] == number, "the note is wrong")
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        discard shared.Served.Add(count, .Relaxed)
+        arrive(shared.Done)
+    }
+    call.LeaveThread()
+}
+
+extern c fn asking(number usize) never as six_many_asking {
+    var message = call.Empty()
+    for index in none..rounds {
+        message.Words[0] = number * index
+        discard must(call.Call(0, &message), "a call")
+        expect(message.Words[1] == number * index * 2, "an answer went to the wrong thread")
+    }
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe { arrive(shared.Done) }
+    call.LeaveThread()
+}
+
+fn checkDoors() void {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        const servers usize = 3
+        const from = call.Ticks()
+        for index in none..servers { start(serving, index, 6) }
+        for index in servers..threads { start(asking, index, index) }
+        reach(shared.Done, 13)
+        report("a call while 13 threads call 3", call.Ticks() - from, 13 * rounds)
+        for index in none..servers {
+            discard must(call.Note(0, 6), "a note")
+            // Bits add up, so each listener has to take its note before the next one.
+            const wanted u32 = if index == 0 { 14 } else { if index == 1 { 15 } else { 16 } }
+            reach(shared.Done, wanted)
+        }
+        expect(shared.Served.Load(.Relaxed) == 13 * rounds, "calls were lost")
+        shared.Done.Store(0, .Relaxed)
+    }
+    call.Say("many: 13 threads called 3 others\n")
+}
+
+extern c fn filling(number usize) never as six_many_filling {
+    // SAFETY: all threads use the same addresses, and the core gives each page once.
+    unsafe {
+        for page in none..rounds / 5 {
+            const place = pointerFromAddress<*atomic.Atomic<usize>>(
+                stacks + 0x1000000 + page * 4096)
+            discard (*place).Add(number, .Relaxed)
+        }
+        arrive(shared.Done)
+    }
+    call.LeaveThread()
+}
+
+fn checkPages() void {
+    // SAFETY: the addresses belong to the program.
+    unsafe {
+        for index in none..threads { start(filling, index, index) }
+        reach(shared.Done, 16)
+        for page in none..rounds / 5 {
+            const place = pointerFromAddress<*atomic.Atomic<usize>>(
+                stacks + 0x1000000 + page * 4096)
+            expect((*place).Load(.Relaxed) == 120, "two threads got different pages")
+        }
+        shared.Done.Store(0, .Relaxed)
+    }
+    call.Say("many: 16 threads filled the same pages\n")
+}
+
+fn report(name String, ticks usize, count usize) void {
+    call.Say("speed: ")
+    call.Say(name)
+    call.Say(" ")
+    call.SayNumber(ticks * 1000000 / call.TicksPerMillisecond() / count)
+    call.Say(" ns\n")
+}
+
+// Two threads pass a number back and forth, each waiting for the other.
+extern c fn returning(number usize) never as six_many_returning {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        var expected u32 = 1
+        while true {
+            while shared.Ball.Load(.Acquire) != expected {
+                discard call.Wait(shared.Ball, expected - 1, 0)
+            }
+            shared.Ball.Store(expected + 1, .Release)
+            discard call.Wake(shared.Ball, 1)
+            expected += 2
+        }
+    }
+    call.LeaveThread()
+}
+
+fn measureBall() void {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        start(returning, 0, 0)
+        var value u32 = 0
+        const from = call.Ticks()
+        while value < 40000 {
+            shared.Ball.Store(value + 1, .Release)
+            discard call.Wake(shared.Ball, 1)
+            while shared.Ball.Load(.Acquire) != value + 2 {
+                discard call.Wait(shared.Ball, value + 1, 0)
+            }
+            value += 2
+        }
+        report("wait and wake there and back", call.Ticks() - from, 20000)
+    }
+}
+
+extern c fn shortLife(number usize) never as six_many_short {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe { arrive(shared.Done) }
+    call.LeaveThread()
+}
+
+fn measureThreads() void {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        var made u32 = 0
+        const from = call.Ticks()
+        while made < 5000 {
+            start(shortLife, 1, 0)
+            made += 1
+            reach(shared.Done, made)
+        }
+        report("a thread from start to end", call.Ticks() - from, 5000)
+        shared.Done.Store(0, .Relaxed)
+    }
+}
+
+extern c fn spinning(number usize) never as six_many_spinning {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        arrive(shared.Done)
+        while true { discard shared.Sum.Add(1, .Relaxed) }
+    }
+    call.LeaveThread()
+}
+
+extern c fn sleeping(number usize) never as six_many_sleeping {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        arrive(shared.Done)
+        call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 100000)
+    }
+    call.LeaveThread()
+}
+
+extern c fn waiting(number usize) never as six_many_waiting {
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        arrive(shared.Done)
+        var message = call.Empty()
+        if number % 2 == 0 { discard call.Listen(0, &message) }
+        discard call.Wait(shared.Gate, shared.Gate.Load(.Relaxed), 0)
+    }
+    call.LeaveThread()
+}
+
+extern c fn begin() never as _start {
+    checkLock()
+    checkTime()
+    checkDoors()
+    checkPages()
+    measureBall()
+    measureThreads()
+    // SAFETY: the shared numbers live as long as the program.
+    unsafe {
+        for index in none..4 { start(spinning, index + 1, index) }
+        for index in none..4 { start(sleeping, index + 5, index) }
+        for index in none..4 { start(waiting, index + 9, index) }
+        reach(shared.Done, 12)
+    }
+    call.Say("many: ending with threads that run, sleep, and wait\n")
+    call.Leave()
+}

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.memory
+
+import std.atomic
+import six.machine
+
+// Locks of the core. Interrupts are off while one is held, and those who wait go in the order in
+// which they came, except in a virtual machine.
+
+@layout(c)
+struct Lock {
+    Next atomic.Atomic<u32>
+    Serving atomic.Atomic<u32>
+}
+
+// What a processor does for the others while it waits, so that two never wait for each other.
+extern c fn serveOthers() void as six_serve_others
+
+/// Waits for the lock and takes it.
+fn Take(lock *Lock) void {
+    if TryTake(lock) return
+    if machine.IsGuest() {
+        // The host may have stopped the processor whose turn it is, and everybody would wait for
+        // it. So whoever is awake when the lock gets free takes it.
+        while !TryTake(lock) { waitALittle() }
+        return
+    }
+    // SAFETY: the object around the lock lives as long as anybody can reach it.
+    unsafe {
+        const turn = (*lock).Next.Add(1, .Relaxed)
+        while (*lock).Serving.Load(.Acquire) != turn { waitALittle() }
+    }
+}
+
+fn waitALittle() void {
+    machine.Pause()
+    // SAFETY: the function belongs to this core.
+    unsafe { serveOthers() }
+}
+
+/// Takes the lock if nobody has it.
+fn TryTake(lock *Lock) bool {
+    // SAFETY: the object around the lock lives as long as anybody can reach it.
+    unsafe {
+        const turn = (*lock).Serving.Load(.Acquire)
+        // A look before the exchange keeps the memory of the lock shared among those who wait.
+        if (*lock).Next.Load(.Relaxed) != turn return false
+        // The numbers start again at 0 after the last one.
+        const next u32 = if turn == 0xffffffff { 0 } else { turn + 1 }
+        return (*lock).Next.CompareExchange(turn, next, .Acquire) == turn
+    }
+}
+
+/// Lets the next one have the lock.
+fn Drop(lock *Lock) void {
+    // SAFETY: the caller holds the lock, so nobody else changes this number.
+    unsafe {
+        discard (*lock).Serving.Add(1, .Release)
+    }
+}

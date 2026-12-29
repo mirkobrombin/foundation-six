@@ -31,18 +31,36 @@ struct Frame {
     Ss usize
 }
 
-/// The fields up to the task have fixed places in start.S.
+/// One processor. The fields up to the task have fixed places in start.S.
 @layout(c)
 struct Processor {
     FrameEnd usize
     Stack usize
     Saved usize
-    VectorSize usize
+    Self *Processor
     Task [26]u32
     Segments [7]usize
-    // Bits of table numbers, or none when the processor has no such numbers.
+    Index usize
+    // The name of the processor for interrupts that others send to it.
+    Name usize
+    // The line of text that this processor puts together.
+    LineLength usize
+    Line [160]u8
+}
+
+// What every processor has, because the core refuses to start one that differs.
+@layout(c)
+struct Common {
+    VectorSize usize
     HasNumbers usize
+    IsGuest usize
+    HasLines usize
     TicksPerMillisecond usize
+    ShortNames usize
+    HasDeadline usize
+    TimerRate usize
+    Found usize
+    Names [256]u32
 }
 
 @layout(c)
@@ -58,7 +76,8 @@ struct Pointer {
     Address usize
 }
 
-export c var processor Processor as six_processor = Processor {}
+export c var firstProcessor Processor as six_processor = Processor {}
+export c var common Common as six_common = Common {}
 export c var gates Gates as six_gates = Gates {}
 
 extern c var vectorCode u8 as six_vectors
@@ -81,24 +100,43 @@ fn missing() String {
     ""
 }
 
-/// Prepares this processor. Gives the name of a feature that is missing, or an empty text.
+/// The processor that runs this code.
+fn Here() *Processor {
+    // SAFETY: every processor sets the segment before it runs anything else of the core.
+    unsafe { return asm<*Processor>("mov %%gs:24, %0", "=r") }
+}
+
+/// Prepares the first processor. Gives the name of a feature that is missing, or an empty text.
 fn Start() String {
     startLine()
     const lacks = missing()
     if len(lacks) != 0 return lacks
-    startControl()
-    startSegments()
-    startGates()
-    // SAFETY: one processor runs, and nothing reads these places before they are complete.
+    fillGates()
+    // SAFETY: the first processor has its places in the core itself.
     unsafe {
-        processor.Stack = pointerAddress(addressOf(stackEnd))
-        setModel(0xc0000101, pointerAddress(addressOf(processor)))
-        setModel(0xc0000102, 0)
+        Prepare(addressOf(firstProcessor), pointerAddress(addressOf(stackEnd)),
+            pointerAddress(addressOf(faultStackEnd)))
+        startInterrupts()
+        measureTicks()
     }
-    startCalls()
-    startInterrupts()
-    measureTicks()
     ""
+}
+
+/// Lets the processor that runs this code use its places and its two stacks.
+fn Prepare(processor *Processor, stack usize, faultStack usize) void {
+    startControl()
+    startSegments(processor, faultStack)
+    useGates()
+    // SAFETY: the places belong to this processor alone and live as long as the core.
+    unsafe {
+        (*processor).Stack = stack
+        (*processor).Self = processor
+        setModel(0xc0000101, pointerAddress(processor))
+    }
+    setModel(0xc0000102, 0)
+    // SAFETY: every processor writes the same.
+    unsafe { common.HasLines = 1 }
+    startCalls()
 }
 
 fn startControl() void {
@@ -112,8 +150,11 @@ fn startControl() void {
     const numbers = has(feature(1, 0, 2), 17)
     if numbers { bits = bits | 1 << 17 }
     setControl(bits)
-    // SAFETY: one processor runs.
-    unsafe { processor.HasNumbers = if numbers { 1 } else { 0 } }
+    // SAFETY: every processor writes the same.
+    unsafe {
+        common.HasNumbers = if numbers { 1 } else { 0 }
+        common.IsGuest = if has(feature(1, 0, 2), 31) { 1 } else { 0 }
+    }
     startVectors()
 }
 
@@ -124,8 +165,8 @@ fn startVectors() void {
     const size = usize.From(kinds)
     // SAFETY: the processor offers each of these kinds.
     unsafe { asm("xsetbv", "{ecx},{eax},{edx}", 0, size, 0) }
-    // SAFETY: one processor runs.
-    unsafe { processor.VectorSize = usize.From(feature(13, 0, 1)) }
+    // SAFETY: every processor writes the same.
+    unsafe { common.VectorSize = usize.From(feature(13, 0, 1)) }
 }
 
 // The word of a segment that covers everything: its rights stand in the upper half.
@@ -133,26 +174,25 @@ fn segment(rights usize) usize {
     rights << 32 | 0xffff
 }
 
-fn startSegments() void {
-    // SAFETY: one processor runs. The numbers are those of the manual: code and
+fn startSegments(processor *Processor, faultStack usize) void {
+    // SAFETY: the places belong to this processor. The numbers are those of the manual: code and
     // data of the core, data and code of programs, and the task in two words.
     unsafe {
-        const held = pointerAddress(addressOf(processor.Task[0]))
-        const fault = pointerAddress(addressOf(faultStackEnd))
-        processor.Task[9] = Half(fault)
-        processor.Task[10] = Half(fault >> 32)
-        processor.Task[25] = 104 << 16
-        processor.Segments[0] = 0
-        processor.Segments[1] = segment(0x00af9b00)
-        processor.Segments[2] = segment(0x00cf9300)
-        processor.Segments[3] = segment(0x00cff300)
-        processor.Segments[4] = segment(0x00affb00)
+        const held = pointerAddress(addressOf((*processor).Task[0]))
+        (*processor).Task[9] = Half(faultStack)
+        (*processor).Task[10] = Half(faultStack >> 32)
+        (*processor).Task[25] = 104 << 16
+        (*processor).Segments[0] = 0
+        (*processor).Segments[1] = segment(0x00af9b00)
+        (*processor).Segments[2] = segment(0x00cf9300)
+        (*processor).Segments[3] = segment(0x00cff300)
+        (*processor).Segments[4] = segment(0x00affb00)
         const present usize = 0x89
-        processor.Segments[5] = ((held >> 24) & 255) << 56 | present << 40 |
+        (*processor).Segments[5] = ((held >> 24) & 255) << 56 | present << 40 |
             (held & 0xffffff) << 16 | 103
-        processor.Segments[6] = held >> 32
+        (*processor).Segments[6] = held >> 32
         const table = Pointer {
-            Length = 55 Address = pointerAddress(addressOf(processor.Segments[0]))
+            Length = 55 Address = pointerAddress(addressOf((*processor).Segments[0]))
         }
         loadSegments(addressOf(table), 40)
     }
@@ -170,7 +210,7 @@ fn setGate(vector usize, stack usize) void {
     }
 }
 
-fn startGates() void {
+fn fillGates() void {
     var vector usize = 0
     while vector < 256 {
         setGate(vector, 0)
@@ -181,6 +221,9 @@ fn startGates() void {
     setGate(2, 1)
     setGate(8, 1)
     setGate(18, 1)
+}
+
+fn useGates() void {
     // SAFETY: the table lives as long as the core.
     unsafe {
         const table = Pointer { Length = 4095 Address = pointerAddress(addressOf(gates)) }
@@ -223,25 +266,31 @@ fn measureTicks() void {
     const from = Ticks()
     while (PortIn(0x61) & 0x20) == 0 {}
     // SAFETY: one processor runs.
-    unsafe { processor.TicksPerMillisecond = (Ticks() - from) / 10 }
+    unsafe { common.TicksPerMillisecond = (Ticks() - from) / 10 }
+}
+
+/// Whether the machine is a virtual one, whose processors may stand still at any time.
+fn IsGuest() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return common.IsGuest != 0 }
 }
 
 /// Whether tables of pages can have numbers, so that a change of tables forgets nothing.
 fn HasNumbers() bool {
     // SAFETY: the value changes only at the start.
-    unsafe { return processor.HasNumbers != 0 }
+    unsafe { return common.HasNumbers != 0 }
 }
 
 /// How often the counter goes up in a millisecond.
 fn TicksPerMillisecond() usize {
     // SAFETY: the value changes only at the start.
-    unsafe { return processor.TicksPerMillisecond }
+    unsafe { return common.TicksPerMillisecond }
 }
 
 /// The bytes that the vector registers of a thread take.
 fn VectorSize() usize {
     // SAFETY: the value changes only at the start.
-    unsafe { return processor.VectorSize }
+    unsafe { return common.VectorSize }
 }
 
 /// Puts the vector registers into memory at an address that 64 divides.
@@ -264,28 +313,4 @@ fn Probe(address usize) Option<usize> {
         if probe(address, addressOf(found)) != 0 return .None
     }
     .Some(found)
-}
-
-extern c fn ownFault(frame *Frame) void as six_own_fault {
-    // SAFETY: start.S gives the registers that it saved.
-    unsafe {
-        const fault = (*frame).Vector
-        if fault == 14 && (*frame).Rip == pointerAddress(addressOf(probeRead)) {
-            Say("page fault of the core at ")
-            SayAddress(FaultAddress())
-            Say(", wanted\n")
-            (*frame).Rip = pointerAddress(addressOf(probeFailed))
-            return
-        }
-        Say("core stopped: fault ")
-        SayNumber(fault)
-        Say(" at ")
-        SayAddress((*frame).Rip)
-        Say(", address ")
-        SayAddress(FaultAddress())
-        Say(", code ")
-        SayAddress((*frame).Error)
-        Say("\n")
-    }
-    Leave(1)
 }

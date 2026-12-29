@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// Finds the other processors and starts them one after the other.
+
+const most usize = 256
+// Where the first instructions of the others lie. Nothing else uses the first megabyte.
+const lowPage usize = 0x8000
+const stackPages usize = 4
+// Stacks lie apart in a place of their here, with a hole below each.
+const stackRoom usize = 0x10000
+
+export c var nextStack usize as six_next_stack = 0
+export c var nextTables usize as six_next_tables = 0
+export c var nextProcessor usize as six_next_processor = 0
+export c const joined atomic.Atomic<usize> as six_joined_count = atomic.New<usize>(1)
+
+extern c var lowStart u8 as six_low_start
+extern c var lowEnd u8 as six_low_end
+
+fn stacksAt() usize {
+    const one usize = 1
+    ~((one << 46) - 1)
+}
+
+/// How many processors run.
+fn Processors() usize {
+    joined.Load(.Acquire)
+}
+
+// Maps the two stacks of a processor and gives the end of the first. The second follows it.
+fn newStacks(index usize) Result<usize, memory.Refusal> {
+    const base = stacksAt() + index * stackRoom
+    var page usize = 0
+    while page < stackPages * 2 + 1 {
+        // The page between the two stays free as well.
+        if page != stackPages {
+            const frame = memory.NewFrame() else error { return .Err(error) }
+            const at = base + (page + 1) * memory.FrameSize
+            const added = memory.MapOwn(at, frame)
+            match added {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+        }
+        page += 1
+    }
+    .Ok(base + (stackPages + 1) * memory.FrameSize)
+}
+
+fn startOne(name usize) bool {
+    const index = Processors()
+    if index >= most return false
+    const stack = newStacks(index) else error {
+        discard error
+        return false
+    }
+    // SAFETY: the processor that starts reads these places before anybody changes them again.
+    unsafe {
+        const processor = pointerCast<*machine.Processor>(
+            memory.NewObject(sizeOf<machine.Processor>()))
+        if isNull(processor) return false
+        (*processor).Index = index
+        nextStack = stack
+        nextTables = memory.Core()
+        nextProcessor = pointerAddress(processor)
+    }
+    machine.StartOther(name, lowPage)
+    // A processor that does not answer within a tenth of a second is left alone.
+    const until = machine.Ticks() + machine.TicksPerMillisecond() * 100
+    while Processors() == index && machine.Ticks() < until { machine.Pause() }
+    Processors() != index
+}
+
+/// Starts every processor that the firmware names.
+fn StartProcessors() void {
+    // The letters APIC.
+    const table = memory.FirmwareTable(0x43495041)
+    // SAFETY: bounds: the instructions fit into the page, which nobody else uses.
+    unsafe {
+        const size = pointerAddress(addressOf(lowEnd)) - pointerAddress(addressOf(lowStart))
+        copyMemory(pointerFromAddress<*u8>(memory.Reach(lowPage)), addressOf(lowStart), size)
+    }
+    const here = machine.OwnName()
+    var at usize = 44
+    while at + 2 <= table.Size {
+        const kind = memory.Field(table, at, 1)
+        const size = memory.Field(table, at + 1, 1)
+        if size < 2 return
+        if kind == 0 { startNamed(memory.Field(table, at + 3, 1), memory.Field(table, at + 4, 4), here) }
+        if kind == 9 { startNamed(memory.Field(table, at + 4, 4), memory.Field(table, at + 8, 4), here) }
+        at += size
+    }
+}
+
+fn startNamed(name usize, flags usize, first usize) void {
+    if (flags & 1) == 0 || name == first return
+    if startOne(name) return
+    machine.Say("a processor does not answer: ")
+    machine.SayNumber(name)
+    machine.Say("\n")
+}
+
+/// What a processor does before it takes part, on the stack that the first one gave it.
+fn PrepareOther() void {
+    // SAFETY: the first processor waits until this one is counted, and changes nothing before.
+    unsafe {
+        const processor = pointerFromAddress<*machine.Processor>(nextProcessor)
+        machine.Prepare(processor, nextStack, nextStack + (stackPages + 1) * memory.FrameSize)
+    }
+    machine.StartInterrupts()
+    discard joined.Add(1, .Release)
+}

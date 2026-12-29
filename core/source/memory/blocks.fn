@@ -19,6 +19,7 @@ struct Head {
 // For each size, the frames that still have a free block.
 @layout(c)
 struct Kinds {
+    Lock Lock
     Open [6]*Head
 }
 
@@ -41,7 +42,7 @@ fn sizeOfKind(kind usize) usize {
 
 // Puts a frame in front of those with a free block.
 fn openHead(head *Head) void {
-    // SAFETY: exclusivity: one processor runs in the core, and the frame is on no list.
+    // SAFETY: exclusivity: the caller holds the lock, and the frame is on no list.
     unsafe {
         const kind = (*head).Kind
         const next = kinds.Open[kind]
@@ -53,7 +54,7 @@ fn openHead(head *Head) void {
 }
 
 fn closeHead(head *Head) void {
-    // SAFETY: exclusivity: one processor runs in the core, and the frame is on its list.
+    // SAFETY: exclusivity: the caller holds the lock, and the frame is on its list.
     unsafe {
         const next = (*head).Next
         const previous = (*head).Previous
@@ -86,8 +87,20 @@ fn cut(kind usize) bool {
 }
 
 extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate {
+    Take(kindsLock())
+    const block = allocateLocked(length, alignment)
+    Drop(kindsLock())
+    block
+}
+
+fn kindsLock() *Lock {
+    // SAFETY: the lock lives as long as the core.
+    unsafe { return addressOf(kinds.Lock) }
+}
+
+fn allocateLocked(length usize, alignment usize) *void {
     const wanted = if length < alignment { alignment } else { length }
-    // SAFETY: one processor runs in the core, and a free block belongs to nobody else.
+    // SAFETY: the caller holds the lock, and a free block belongs to nobody else.
     unsafe {
         if wanted > FrameSize return null<*void>()
         if wanted > 1984 || alignment > headBytes {
@@ -109,6 +122,12 @@ extern c fn allocate(length usize, alignment usize) *void as foundation_image_al
 }
 
 extern c fn release(block *void) void as foundation_image_release {
+    Take(kindsLock())
+    releaseLocked(block)
+    Drop(kindsLock())
+}
+
+fn releaseLocked(block *void) void {
     // SAFETY: the block came from allocate and has no user left.
     unsafe {
         const address = pointerAddress(block)

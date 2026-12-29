@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// When the memory of an object may be used again. A processor notes the epoch when it enters the
+// core. The epoch moves on when every processor in the core has seen it, so two epochs after an
+// object lost its last user nobody can still hold its address.
+
+@layout(c)
+struct Heap {
+    First *Trash
+    Epoch usize
+}
+
+export c const epoch atomic.Atomic<usize> as six_epoch = atomic.New<usize>(1)
+
+fn enterEpoch(here *Work) void {
+    // SAFETY: the place belongs to this processor.
+    unsafe { discard (*here).Epoch.Swap(epoch.Load(.Acquire), .SequentiallyConsistent) }
+}
+
+fn leaveEpoch(here *Work) void {
+    // SAFETY: the place belongs to this processor.
+    unsafe { (*here).Epoch.Store(0, .Release) }
+}
+
+fn empty(heap *Heap) void {
+    // SAFETY: exclusivity: nobody holds these objects any more.
+    unsafe {
+        while !isNull((*heap).First) {
+            const trash = (*heap).First
+            (*heap).First = (*trash).Next
+            memory.FreeObject((*trash).Block)
+        }
+    }
+}
+
+// Moves the epoch on if no processor in the core still has an older one.
+fn advance() void {
+    const now = epoch.Load(.SequentiallyConsistent)
+    const count = Processors()
+    var at usize = 0
+    // SAFETY: bounds: an index is below the count of processors.
+    unsafe {
+        while at < count {
+            const seen = works.All[at].Epoch.Load(.SequentiallyConsistent)
+            if seen != 0 && seen != now return
+            at += 1
+        }
+    }
+    discard epoch.CompareExchange(now, now + 1, .AcquireRelease)
+}
+
+// Frees an object once nobody can look at it any more.
+fn throwAway(trash *Trash, block *void) void {
+    advance()
+    const now = epoch.Load(.Acquire)
+    // SAFETY: the lists belong to this processor, and the caller was the last user.
+    unsafe {
+        const here = work()
+        var at usize = 0
+        while at < 3 {
+            const heap = addressOf((*here).Gone[at])
+            if (*heap).Epoch + 2 <= now { empty(heap) }
+            at += 1
+        }
+        const heap = addressOf((*here).Gone[now % 3])
+        (*heap).Epoch = now
+        (*trash).Block = block
+        (*trash).Next = (*heap).First
+        (*heap).First = trash
+    }
+}
+
+// Frees everything that waits, when no program is left.
+fn drainEpochs() void {
+    const count = Processors()
+    var at usize = 0
+    // SAFETY: bounds: an index is below the count of processors.
+    unsafe {
+        while at < count {
+            // A processor that is on its way out of the core gets there without this one.
+            while works.All[at].Epoch.Load(.Acquire) != 0 { machine.Pause() }
+            empty(addressOf(works.All[at].Gone[0]))
+            empty(addressOf(works.All[at].Gone[1]))
+            empty(addressOf(works.All[at].Gone[2]))
+            at += 1
+        }
+    }
+}

@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// Which thread a processor runs. Each processor has its own queues, one for each priority.
+
+const priorities usize = 32
+const known usize = 8
+
+// The tables of a program that a processor still knows, under a number of its own.
+@layout(c)
+struct Known {
+    Name usize
+    Generation usize
+}
+
+@layout(c)
+struct Work {
+    Lock memory.Lock
+    // One bit for each priority with a ready thread.
+    Bits usize
+    Ready [32]Queue
+    Current *Thread
+    // The program whose tables are loaded.
+    Loaded *Program
+    // When the turn of the running thread ends, and the date that the timer is set to.
+    TurnEnd usize
+    TimerSet usize
+    // Another thread should run before this processor leaves the core.
+    Again usize
+    Known [8]Known
+    NextKnown usize
+    // Those who give up waiting at some time, the earliest first.
+    SleepLock memory.Lock
+    Sleepers *Thread
+    // Requests of the others to forget pages, and how many this one has served.
+    Wanted atomic.Atomic<usize>
+    Served atomic.Atomic<usize>
+    // This processor looks for work by itself, so nobody has to interrupt it.
+    Looking atomic.Atomic<u32>
+    // The epoch in which this processor entered the core, or 0 outside.
+    Epoch atomic.Atomic<usize>
+    Gone [3]Heap
+    Name usize
+    Index usize
+}
+
+@layout(c)
+struct Works {
+    All [256]Work
+    // One bit for each processor that rests.
+    Resting [4]atomic.Atomic<usize>
+    Programs atomic.Atomic<usize>
+    NextName atomic.Atomic<usize>
+    FreeBefore usize
+}
+
+export c var works Works as six_works = Works {}
+
+fn work() *Work {
+    // SAFETY: bounds: there is a place for each of the 256 processors.
+    unsafe { return addressOf(works.All[(*machine.Here()).Index]) }
+}
+
+fn bit(at usize) usize {
+    const one usize = 1
+    one << (at % 64)
+}
+
+// Who runs on this processor.
+fn current() *Thread {
+    // SAFETY: the place belongs to this processor.
+    unsafe { return (*work()).Current }
+}
+
+/// Lets a processor take part.
+fn Join() void {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const here = work()
+        (*here).Index = (*machine.Here()).Index
+        (*here).Name = machine.OwnName()
+    }
+}
+
+// Saves the vector registers of the running thread, so that another processor can continue it.
+// Everything that makes a thread wait comes here first.
+fn park(thread *Thread) void {
+    machine.SaveVectors(pointerAddress(thread) + vectorsAt)
+    // SAFETY: the place belongs to this processor.
+    unsafe { (*work()).Current = null<*Thread>() }
+}
+
+// Puts a thread at the end of the queue of its priority. The caller holds the lock.
+fn queueReady(target *Work, thread *Thread) void {
+    // SAFETY: bounds: a priority is below 32.
+    unsafe {
+        const priority = (*thread).Priority
+        (*thread).State = Ready
+        (*thread).Home = (*target).Index
+        enqueue(addressOf((*target).Ready[priority]), thread)
+        (*target).Bits = (*target).Bits | bit(priority)
+    }
+}
+
+// The first ready thread with the highest priority, if that is at least the lowest wanted.
+fn takeReady(target *Work, lowest usize) *Thread {
+    // SAFETY: exclusivity: the caller holds the lock.
+    unsafe {
+        if (*target).Bits >> lowest == 0 return null<*Thread>()
+        const priority = machine.HighestBit((*target).Bits)
+        const queue = addressOf((*target).Ready[priority])
+        const thread = takeFirst(queue)
+        if isNull((*queue).First) { (*target).Bits = (*target).Bits & ~bit(priority) }
+        return thread
+    }
+}
+
+// A resting processor, or this many when all have work.
+fn anyResting() usize {
+    var word usize = 0
+    // SAFETY: bounds: there are four words.
+    unsafe {
+        while word < 4 {
+            const bits = works.Resting[word].Load(.Relaxed)
+            if bits != 0 return word * 64 + machine.LowestBit(bits)
+            word += 1
+        }
+    }
+    256
+}
+
+fn rests(index usize) bool {
+    // SAFETY: bounds: an index is below 256.
+    unsafe { return (works.Resting[index / 64].Load(.Relaxed) & bit(index)) != 0 }
+}
+
+// Makes a thread that waited run again: where it ran last, or on a processor that rests.
+fn wake(thread *Thread) void {
+    // SAFETY: the thread waits nowhere any more, so this processor alone reaches it.
+    unsafe {
+        const here = work()
+        var at = (*thread).Home
+        if !rests(at) {
+            const free = anyResting()
+            if free < 256 { at = free }
+        }
+        const target = addressOf(works.All[at])
+        memory.Take(addressOf((*target).Lock))
+        queueReady(target, thread)
+        const running = (*target).Current
+        const first = isNull(running) || (*running).Priority < (*thread).Priority
+        // Somebody of the same priority waits now, so turns have to end.
+        const same = !first && (*running).Priority == (*thread).Priority
+        memory.Drop(addressOf((*target).Lock))
+        if target == here {
+            if first || same { (*here).Again = 1 }
+            return
+        }
+        if first && (*target).Looking.Swap(0, .SequentiallyConsistent) == 1 return
+        if first || same { machine.Send((*target).Name, machine.WakeVector) }
+    }
+}
+
+// Loads the tables of a program, or those of the core alone.
+fn load(program *Program) void {
+    // SAFETY: the places belong to this processor, and a program with a thread is alive.
+    unsafe {
+        const here = work()
+        const before = (*here).Loaded
+        if before == program return
+        const index = (*here).Index
+        if isNull(program) {
+            machine.UseTables(memory.Core())
+        } else {
+            // Those who take a page away look at this bit after they raised the generation.
+            discard (*program).Active[index / 64].Or(bit(index), .SequentiallyConsistent)
+            useTables(here, program)
+        }
+        (*here).Loaded = program
+        if !isNull(before) {
+            discard (*before).Active[index / 64].And(~bit(index), .Release)
+        }
+    }
+}
+
+// Uses the tables under a number that this processor gave to the program. What it still knows
+// about them stays, unless a page went away since.
+fn useTables(here *Work, program *Program) void {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const generation = (*program).Generation.Load(.SequentiallyConsistent)
+        if !machine.HasNumbers() {
+            machine.UseTables((*program).Root)
+            return
+        }
+        var at usize = 0
+        while at < known && (*here).Known[at].Name != (*program).Name { at += 1 }
+        const fresh = at < known && (*here).Known[at].Generation == generation
+        if at == known {
+            at = (*here).NextKnown
+            (*here).NextKnown = (at + 1) % known
+        }
+        (*here).Known[at] = Known { Name = (*program).Name Generation = generation }
+        const keep = if fresh { memory.NoExecute() } else { 0 }
+        machine.UseTables((*program).Root | at + 1 | keep)
+    }
+}
+
+// Continues with a thread that nobody else can reach.
+fn run(thread *Thread) *Thread {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const here = work()
+        (*thread).State = Running
+        (*thread).Home = (*here).Index
+        load((*thread).Program)
+        machine.LoadVectors(pointerAddress(thread) + vectorsAt)
+        (*here).Current = thread
+    }
+    thread
+}
+
+fn turnTicks() usize {
+    machine.TicksPerMillisecond() * 4
+}
+
+/// Continues with the next thread. The one before has been parked.
+fn Next() *Thread {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const here = work()
+        while true {
+            (*here).Again = 0
+            memory.Take(addressOf((*here).Lock))
+            var next = takeReady(here, 0)
+            memory.Drop(addressOf((*here).Lock))
+            if isNull(next) { next = steal(here) }
+            if isNull(next) {
+                rest(here)
+                continue
+            }
+            if (*(*next).Program).Ending.Load(.Acquire) != 0 {
+                retire(next)
+                continue
+            }
+            (*here).TurnEnd = machine.Ticks() + turnTicks()
+            discard run(next)
+            if (*here).Bits != 0 || !isNull((*here).Sleepers) { setTimer(here) }
+            return next
+        }
+    }
+    panic("a processor lost its loop")
+}
+
+// Takes a ready thread of another processor.
+fn steal(here *Work) *Thread {
+    const count = Processors()
+    var step usize = 1
+    // SAFETY: bounds: an index is below the count of processors.
+    unsafe {
+        while step < count {
+            const other = addressOf(works.All[((*here).Index + step) % count])
+            if (*other).Bits != 0 && memory.TryTake(addressOf((*other).Lock)) {
+                const thread = takeReady(other, 0)
+                memory.Drop(addressOf((*other).Lock))
+                if !isNull(thread) return thread
+            }
+            step += 1
+        }
+        return null<*Thread>()
+    }
+}
+
+// Waits until something happens. The tables of the last program go first, so that it can end.
+fn rest(here *Work) void {
+    load(noProgram())
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const index = (*here).Index
+        discard works.Resting[index / 64].Or(bit(index), .SequentiallyConsistent)
+        // A thread that became ready before the bit was seen would wait for nobody.
+        if (*here).Bits == 0 {
+            leaveEpoch(here)
+            setTimer(here)
+            finishIfDone()
+            if !look(here) { machine.Rest() }
+            enterEpoch(here)
+        }
+        discard works.Resting[index / 64].And(~bit(index), .Release)
+    }
+    serveForget(here)
+    expire(here)
+}
+
+// Looks for work for a moment before the processor sleeps, because an interrupt from another one
+// costs both of them more than that. Says whether there is something to do.
+fn look(here *Work) bool {
+    // SAFETY: the places belong to this processor, and others only make them say more.
+    unsafe {
+        (*here).Looking.Store(1, .SequentiallyConsistent)
+        var end = machine.Ticks() + machine.TicksPerMillisecond() / 50
+        const set = (*here).TimerSet
+        if set != 0 && set < end { end = set }
+        while (*here).Looking.Load(.Acquire) == 1 && machine.Ticks() < end {
+            if (*here).Wanted.Load(.Acquire) != (*here).Served.Load(.Relaxed) break
+            machine.Pause()
+        }
+        // Whoever queued a thread and found a 1 here sends no interrupt, so look once more.
+        discard (*here).Looking.Swap(0, .SequentiallyConsistent)
+        return volatileRead(addressOf((*here).Bits)) != 0
+    }
+}
+
+fn noProgram() *Program {
+    // SAFETY: a null pointer names no program.
+    unsafe { return null<*Program>() }
+}
+
+fn noThread() *Thread {
+    // SAFETY: a null pointer names no thread.
+    unsafe { return null<*Thread>() }
+}
+
+/// Decides who runs when an entry into the core ends: the same thread, or a better one.
+fn settle(thread *Thread) *Thread {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const here = work()
+        if (*here).Again == 0 return thread
+        (*here).Again = 0
+        const over = machine.Ticks() >= (*here).TurnEnd
+        const lowest = if over { (*thread).Priority } else { (*thread).Priority + 1 }
+        if (*here).Bits >> lowest == 0 {
+            if over { (*here).TurnEnd = machine.Ticks() + turnTicks() }
+            setTimer(here)
+            return thread
+        }
+        park(thread)
+        memory.Take(addressOf((*here).Lock))
+        queueReady(here, thread)
+        memory.Drop(addressOf((*here).Lock))
+    }
+    Next()
+}
+
+// Sets the timer to the end of the turn if somebody waits for it, or to the first sleeper.
+fn setTimer(here *Work) void {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        var date usize = 0
+        if !isNull((*here).Current) && (*here).Bits != 0 { date = (*here).TurnEnd }
+        memory.Take(addressOf((*here).SleepLock))
+        const first = (*here).Sleepers
+        if !isNull(first) && (date == 0 || (*first).Until < date) { date = (*first).Until }
+        memory.Drop(addressOf((*here).SleepLock))
+        const set = (*here).TimerSet
+        // A timer that rings too early asks again, which costs less than setting it each time.
+        // One whose date is over has rung, perhaps while nobody was in the core.
+        if date != 0 && (set > date || set <= machine.Ticks()) {
+            (*here).TimerSet = date
+            machine.WakeAt(date)
+        }
+    }
+}
+
+// Takes an interrupt that came while a program ran.
+fn interrupted(thread *Thread, vector usize) *Thread {
+    machine.Accept(vector)
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        const here = work()
+        serveForget(here)
+        if vector == machine.TimerVector { (*here).TimerSet = 0 }
+        expire(here)
+        // Whoever sent the interrupt queued a thread here, or the turn is over.
+        (*here).Again = 1
+        return thread
+    }
+}
+
+// Nothing runs and nothing can wake anything up: the machine is done.
+fn finishIfDone() void {
+    // SAFETY: the counter is atomic, and the last value was written before any program ran.
+    unsafe {
+        if works.Programs.Load(.Acquire) != 0 return
+        // One processor says so, the others rest for good.
+        if works.Programs.CompareExchange(0, 1, .AcquireRelease) != 0 return
+        drainEpochs()
+        const free = memory.FreeFrames()
+        if free == works.FreeBefore {
+            machine.Say("no program is left, all their memory came back\n")
+            machine.Leave(0)
+        }
+        machine.Say("no program is left, frames before and after: ")
+        machine.SayNumber(works.FreeBefore)
+        machine.Say(" ")
+        machine.SayNumber(free)
+        machine.Say("\n")
+    }
+    machine.Leave(1)
+}
+
+/// The start itself counts as a program until the first ones are there, so nobody stops.
+fn Begin() void {
+    // SAFETY: the counter is atomic.
+    unsafe { works.Programs.Store(1, .Release) }
+}
+
+/// Remembers how much memory is free before the first program.
+fn RememberFree() void {
+    // SAFETY: the other processors rest.
+    unsafe { works.FreeBefore = memory.FreeFrames() }
+}

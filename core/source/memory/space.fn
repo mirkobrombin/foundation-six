@@ -11,6 +11,8 @@ const Write usize = 2
 const User usize = 4
 const large usize = 0x80
 const global usize = 0x100
+/// Neither kept nor reordered by the processor, as registers of a device need it.
+const Device usize = 0x18
 
 /// The first address past what a program can have. One page below the end of the lower half stays
 /// free, because the processor trips over a call from the last bytes there.
@@ -195,6 +197,30 @@ fn MapDirect(root usize, from usize, end usize) Result<void, Refusal> {
         }
     }
     .Ok
+}
+
+/// Lets the core reach memory of the machine that is not in the view yet, such as tables of the
+/// firmware or the registers of a device. Gives its address there.
+fn Show(from usize, size usize, rights usize) Result<usize, Refusal> {
+    var at = from / FrameSize * FrameSize
+    while at < from + size {
+        const added = setEntry(Core(), Reach(at), 0, at | rights | Present | global | NoExecute())
+        match added {
+            Ok: {}
+            Err(error): match error {
+                // Somebody asked for this page before.
+                BadAddress: {}
+                OutOfMemory: { return .Err(.OutOfMemory) }
+            }
+        }
+        at += FrameSize
+    }
+    .Ok(Reach(from))
+}
+
+/// Gives the core a frame at an address of its own.
+fn MapOwn(address usize, frame usize) Result<void, Refusal> {
+    setEntry(Core(), address, 0, frame | Present | Write | global | NoExecute())
 }
 
 /// Maps the core: code that nobody writes, and data that nobody runs.

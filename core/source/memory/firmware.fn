@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.memory
+
+// The tables in which the firmware describes the machine (ACPI). The core reads only the fixed
+// ones that it needs before any program runs. Each length is checked before it is used.
+
+/// The bytes of one table, past which nobody reads.
+@layout(c)
+struct Table {
+    From usize
+    Size usize
+}
+
+const headSize usize = 36
+
+/// A number of up to eight bytes in a table. Bytes past the end read as zeros.
+fn Field(table Table, at usize, size usize) usize {
+    if at > table.Size || size > table.Size - at return 0
+    var value usize = 0
+    var left = size
+    while left != 0 {
+        left -= 1
+        // SAFETY: bounds: the number ends within the table, which the core reaches.
+        unsafe {
+            value = value << 8 | usize.From(*pointerFromAddress<*const u8>(table.From + at + left))
+        }
+    }
+    value
+}
+
+fn noTable() Table {
+    Table { From = 0 Size = 0 }
+}
+
+fn shown(from usize, size usize) Table {
+    if from == 0 return noTable()
+    const at = Show(from, size, 0) else error {
+        discard error
+        return noTable()
+    }
+    Table { From = at Size = size }
+}
+
+fn whole(from usize) Table {
+    const head = shown(from, headSize)
+    const size = Field(head, 4, 4)
+    if size < headSize || size > 0x100000 return noTable()
+    const table = shown(from, size)
+    var sum usize = 0
+    var at usize = 0
+    while at < table.Size {
+        sum += Field(table, at, 1)
+        at += 1
+    }
+    if (sum & 255) != 0 return noTable()
+    table
+}
+
+/// Finds a table by the four letters of its name, given as a number. A missing one has no bytes.
+fn FirmwareTable(name usize) Table {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        const root = shown(found.Tables, headSize)
+        const wide = Field(root, 15, 1) >= 2 && Field(root, 24, 8) != 0
+        const width usize = if wide { 8 } else { 4 }
+        const list = whole(if wide { Field(root, 24, 8) } else { Field(root, 16, 4) })
+        var at = headSize
+        while at < list.Size {
+            const table = whole(Field(list, at, width))
+            if Field(table, 0, 4) == name return table
+            at += width
+        }
+    }
+    noTable()
+}
