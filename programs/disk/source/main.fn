@@ -10,7 +10,7 @@ import six.store
 import six.virtio
 
 // The disk of a virtual machine (virtio-blk). It reads and writes straight between the disk and the
-// memory of the programs that use it. Several threads serve, each with a queue of its own.
+// memory of the programs that use it. Several threads serve, each with a queue and a door for its interrupts.
 //
 // It begins with a purse, the board, and a door. Its first number says which disk it takes.
 
@@ -31,6 +31,7 @@ const hasMostParts usize = 1 << 2
 
 const rang usize = 1
 const strayed usize = 2
+const late usize = 4
 
 // Where this program has its things. Each worker and each client gets a stretch.
 const workersAt usize = 2 << 40
@@ -57,9 +58,10 @@ struct Place {
     Size usize
     Features usize
     MostParts usize
-    // One for each worker: how often its bell rang.
-    Rings [4]atomic.Atomic<u32>
+    // One for each worker.
     Bells [4]usize
+    Doors [4]usize
+    Timers [4]usize
     Lines [4]usize
     Queues [4]usize
 }
@@ -228,6 +230,9 @@ struct Worker {
     control usize
     controlSeen usize
     parts usize
+    door usize
+    timer usize
+    isTimed bool
 }
 
 fn newWorker(index usize) Worker {
@@ -243,6 +248,9 @@ fn newWorker(index usize) Worker {
             control = from + 3 * page
             controlSeen = get(from + 4 * page + 24)
             parts = from + 6 * page
+            door = here.Doors[index]
+            timer = here.Timers[index]
+            isTimed = false
         }
     }
 }
@@ -280,23 +288,40 @@ methods Worker {
             }
             return .Some(used)
         }
-        // SAFETY: the numbers are atomic.
-        unsafe {
-            while !self.queue.IsBroken {
-                const rings = here.Rings[self.index].Load(.Acquire)
-                if !self.queue.AskForNext() {
-                    // A device that lost an interrupt is looked at again after a while.
-                    const date = call.Ticks() + call.TicksPerMillisecond() * 1000
-                    discard call.Wait(here.Rings[self.index], rings, date)
-                }
-                const used = self.queue.Take() else {
-                    if device.IsLost() return .None
-                    continue
-                }
-                return .Some(used)
+        while !self.queue.IsBroken {
+            if !self.queue.AskForNext() { self.sleep() }
+            const used = self.queue.Take() else {
+                // SAFETY: the device stays as it is.
+                unsafe { if device.IsLost() return .None }
+                continue
             }
+            return .Some(used)
         }
         .None
+    }
+
+    // Waits for an interrupt, while the caller waits for the answer.
+    fn sleep(&self) void {
+        // A device that lost an interrupt is looked at again after a while. The timer rings at most once in
+        // that time, also when there are many interrupts.
+        if !self.isTimed {
+            const date = call.Ticks() + call.TicksPerMillisecond() * 1000
+            discard must(call.SetTimer(self.timer, date, 0), "to set a timer")
+            self.isTimed = true
+        }
+        var message = call.Empty()
+        const mark = call.Listen(self.door, &message) else error {
+            if error != .Noted { panic("the interrupts of the disk are gone") }
+            self.hear(message.Words[0])
+            return
+        }
+        discard mark
+    }
+
+    fn hear(&self, bits usize) void {
+        if (bits & late) != 0 { self.isTimed = false }
+        // SAFETY: the lines never change.
+        unsafe { if (bits & rang) != 0 { discard call.Arm(here.Lines[self.index]) } }
     }
 
     fn move(&self, client Client, table usize, what usize, first usize, count usize,
@@ -405,7 +430,8 @@ extern c fn work(index usize) never as six_disk_work {
             }
             Err(error): match error {
                 Lost: { forget(message.Words[0]) }
-                Noted: {}
+                // Every client can leave a note here, so the device itself is asked.
+                Noted: { checkDevice() }
                 _: { call.Leave() }
             }
         }
@@ -414,21 +440,9 @@ extern c fn work(index usize) never as six_disk_work {
     call.Leave()
 }
 
-// Brings the interrupts of one queue to its worker, which cannot listen while it owes an answer.
-extern c fn ring(index usize) never as six_disk_ring {
-    var message = call.Empty()
-    const bellDoor = get(workersAt + index * workerStep + 4 * page + 32)
-    while true {
-        discard call.Listen(bellDoor, &message)
-        if (message.Words[0] & strayed) != 0 { panic("the device reached for memory of others") }
-        // SAFETY: the numbers are atomic, and the lines never change.
-        unsafe {
-            discard here.Rings[index].Add(1, .Release)
-            discard call.Wake(here.Rings[index], 1)
-            discard call.Arm(here.Lines[index])
-        }
-    }
-    call.LeaveThread()
+fn checkDevice() void {
+    // SAFETY: the device stays as it is.
+    unsafe { if device.HasStrayed() { panic("the device reached for memory of others") } }
 }
 
 fn startThread(first extern c fn(usize) never, stackEnd usize, index usize) void {
@@ -453,12 +467,13 @@ fn start(wanted usize) void {
             const memory = give(from, 7)
             discard memory
             const bellDoor = must(call.NewDoor(), "a door")
-            put(from + 4 * page + 32, bellDoor)
             put(from + 4 * page + 40, memory)
             gates[index] = must(call.NewGate(bellDoor, 1), "a gate")
+            here.Doors[index] = bellDoor
+            here.Timers[index] = must(call.NewTimer(gates[index], late), "a timer")
         }
         const features = virtio.Events | readsOnly | hasFlush | hasQueues | hasMostParts
-        device = virtio.Open(board, bus, number, features, gates[0], strayed)
+        device = virtio.Open(board, bus, number, features, must(call.NewGate(door, 1), "a gate"), strayed)
         here.Features = device.Features
         here.Size = (device.Setting(4, 4) << 32 | device.Setting(0, 4)) * 512
         const most = if device.Has(hasMostParts) { device.Setting(12, 4) } else { 1 }
@@ -492,8 +507,7 @@ fn start(wanted usize) void {
         call.Say(" queues\n")
         for index in none..workers {
             const from = workersAt + index * workerStep
-            startThread(ring, from + (1 << 20), index)
-            if index != 0 { startThread(work, from + (2 << 20), index) }
+            if index != 0 { startThread(work, from + (1 << 20), index) }
         }
     }
     work(0)
