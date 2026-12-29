@@ -7,7 +7,13 @@ set -eu
 cd "$(dirname "$0")"
 failed=0
 
-now() { date +%s%N; }
+# The processor time of all that ran so far, in seconds. It counts the work of a build, whatever else the
+# computer is doing. Processors that share a core with somebody still make it longer.
+used() {
+    times > "$clock"
+    tail -1 "$clock" | tr 'ms' '  ' | awk '{ print $1 * 60 + $2 + $3 * 60 + $4 }'
+}
+clock=$(mktemp); trap 'rm -f "$clock"' EXIT
 
 within() {
     most=$(awk -v name="$1" '$1 == name { print $2 }' limits)
@@ -17,14 +23,14 @@ within() {
     fi
 }
 
-seconds() { awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", (to - from) / 1e9 }'; }
+between() { awk -v from="$1" -v to="$2" 'BEGIN { printf "%.1f", to - from }'; }
 
 rm -rf build
-from=$(now); ./build.sh > /dev/null; to=$(now)
-within clean-build-seconds "$(seconds "$from" "$to")"
+from=$(used); ./build.sh > /dev/null; to=$(used)
+within clean-build-seconds "$(between "$from" "$to")"
 touch core/source/process/calls.fn
-from=$(now); ./build.sh > /dev/null; to=$(now)
-within one-change-seconds "$(seconds "$from" "$to")"
+from=$(used); ./build.sh > /dev/null; to=$(used)
+within one-change-seconds "$(between "$from" "$to")"
 within build-folder-bytes "$(du -sb build | cut -f1)"
 within core-bytes "$(stat -c %s build/six)"
 within core-lines "$(cat $(find core -name '*.fn') | wc -l)"

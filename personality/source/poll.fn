@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Waiting for several open files at once: poll, select, and the sets of epoll. Whether a file is ready
+// is known from memory of this process, so asking costs no request to the core. Only a thread that has
+// to wait goes there, once for all numbers.
+
+const readyIn usize = 1
+const readyOut usize = 4
+const readyError usize = 8
+const readyEnd usize = 16
+const readyWrong usize = 32
+const readyRead usize = 0x40
+const readyWrite usize = 0x100
+const readyHalfEnd usize = 0x2000
+
+const setOnce usize = 1 << 30
+const setEdge usize = 1 << 31
+
+/// A file and what somebody wants to know about it.
+@layout(c)
+struct Interest {
+    Number usize
+    Events usize
+    // What it is now, out of the wanted.
+    Ready usize
+    // With `setEdge` only what changed since the age that was told counts.
+    Told usize
+}
+
+/// The memory of a set of epoll, which begins like a pipe.
+@layout(c)
+struct Set {
+    Head Pipe
+    // One more than the highest number in it.
+    High atomic.Atomic<usize>
+    // The numbers that are free have no events at all.
+    Files [1024]Member
+}
+
+@layout(c)
+struct Member {
+    Used usize
+    Events usize
+    Data usize
+    Told usize
+}
+
+/// The memory of a counter or a clock with a number, which begins like a pipe. A counter has its value
+/// in `Written` and how often it was written in `Read`.
+@layout(c)
+struct Clock {
+    Head Pipe
+    Date atomic.Atomic<usize>
+    Every atomic.Atomic<usize>
+    // Whether it counts the time of day.
+    RealTime usize
+}
+
+const mostWaits usize = 256
+
+// Memory of this thread for lists, with room for an interest in each number and then for the core.
+fn scratch() usize {
+    // SAFETY: the area is that of this thread.
+    unsafe { return session.AreasFrom + (*area()).Slot * session.AreaStep + page }
+}
+
+fn interestAt(index usize) *Interest {
+    // SAFETY: bounds: the index is below the most numbers.
+    unsafe { return pointerFromAddress<*Interest>(scratch() + index * sizeOf<Interest>()) }
+}
+
+fn clockAt(open *Open) *Clock {
+    // SAFETY: the opening is a counter or a clock.
+    unsafe { return pointerFromAddress<*Clock>((*open).At) }
+}
+
+fn setAt(open *Open) *Set {
+    // SAFETY: the opening is a set.
+    unsafe { return pointerFromAddress<*Set>((*open).At) }
+}
+
+// How often a clock rang since it was last read.
+fn rings(clock *Clock) usize {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const date = (*clock).Date.Load(.Acquire)
+        const present = call.Ticks()
+        if date == 0 || present < date return 0
+        const every = (*clock).Every.Load(.Acquire)
+        return if every == 0 { 1 } else { 1 + (present - date) / every }
+    }
+}
+
+// What an open file is ready for.
+fn readiness(open *Open) usize {
+    // SAFETY: the memory of the opening stays while the number is open.
+    unsafe {
+        match (*open).Kind {
+            isReader: {
+                const pipe = pipeAt(open)
+                const held usize = if heldIn(pipe) != 0 { readyIn | readyRead } else { 0 }
+                return held | if (*pipe).NoWriters.Load(.Acquire) != 0 { readyEnd } else { 0 }
+            }
+            isWriter: {
+                const pipe = pipeAt(open)
+                const room usize = if heldIn(pipe) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
+                return room | if (*pipe).NoReaders.Load(.Acquire) != 0 { readyError } else { 0 }
+            }
+            isCounter: {
+                const held = (*pipeAt(open)).Written.Load(.Acquire)
+                const some usize = if held != 0 { readyIn | readyRead } else { 0 }
+                return some | if held < ~none - 1 { readyOut | readyWrite } else { 0 }
+            }
+            isClock: { return if rings(clockAt(open)) != 0 { readyIn | readyRead } else { 0 } }
+            isSet: { return if anyReady(open) { readyIn | readyRead } else { 0 } }
+            _: { return readyIn | readyOut | readyRead | readyWrite }
+        }
+    }
+}
+
+// A number that changes whenever something happens to a file.
+fn ageOf(open *Open) usize {
+    // SAFETY: the memory of the opening stays while the number is open.
+    unsafe {
+        match (*open).Kind {
+            isClock: {
+                const clock = clockAt(open)
+                return (*clock).Date.Load(.Acquire) + rings(clock)
+            }
+            isReader: {}
+            isWriter: {}
+            isCounter: {}
+            _: { return 1 }
+        }
+        const pipe = pipeAt(open)
+        const ends = usize.From((*pipe).NoReaders.Load(.Acquire)) + usize.From((*pipe).NoWriters.Load(.Acquire))
+        return (*pipe).Written.Load(.Acquire) + (*pipe).Read.Load(.Acquire) + ends + 1
+    }
+}
+
+// Whether a set has something to tell. A set in a set looks one deep only, so they may form a ring.
+fn anyReady(open *Open) bool {
+    const set = setAt(open)
+    // SAFETY: bounds: the highest number is at most the most.
+    unsafe {
+        for number in none..highIn(set) {
+            const member = addressOf((*set).Files[number])
+            const file = openAt(number)
+            if (*member).Used == 0 || isNull(file) || (*file).Kind == isSet continue
+            const wanted = (*member).Events & 0xffff | readyError | readyEnd
+            const news = ((*member).Events & setEdge) == 0 || ageOf(file) != (*member).Told
+            if news && (readiness(file) & wanted) != 0 return true
+        }
+    }
+    false
+}
+
+fn highIn(set *Set) usize {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const high = (*set).High.Load(.Acquire)
+        return if high < mostNumbers { high } else { mostNumbers }
+    }
+}
+
+// Looks at all files of the list. Gives how many are ready.
+fn lookAll(count usize) usize {
+    var ready usize = 0
+    // SAFETY: bounds: the count is at most the most numbers.
+    unsafe {
+        for index in none..count {
+            const interest = interestAt(index)
+            (*interest).Ready = 0
+            // The files that a program does not want to know about have numbers below 0.
+            if ((*interest).Number >> 31 & 1) != 0 continue
+            const open = openAt((*interest).Number)
+            if isNull(open) { (*interest).Ready = readyWrong } else {
+                const wanted = (*interest).Events & 0xffff | readyError | readyEnd
+                const news = ((*interest).Events & setEdge) == 0 || ageOf(open) != (*interest).Told
+                if news { (*interest).Ready = readiness(open) & wanted }
+            }
+            if (*interest).Ready != 0 { ready += 1 }
+        }
+    }
+    ready
+}
+
+// The number that changes when a file gets ready for what somebody wants, or 0 when it always is.
+fn bellOf(open *Open, events usize) usize {
+    // SAFETY: the memory of the opening stays while the number is open.
+    unsafe {
+        const kind = (*open).Kind
+        if kind == isWriter || (kind == isCounter && (events & readyIn) == 0) return (*open).At + bellForWriters
+        if kind == isReader || kind == isCounter || kind == isClock || kind == isSet {
+            return (*open).At + bellForReaders
+        }
+    }
+    0
+}
+
+const bellForReaders usize = session.PipeForReaders
+const bellForWriters usize = session.PipeForWriters
+// From such a number to the one that says how many wait for it.
+const fromBell usize = 32
+
+// Waits until something in the list is ready, a date comes (0 for never), a signal arrives, or a number
+// changes that the caller names. Gives how many are ready, or an error; `Again` for that number.
+fn waitReady(count usize, until usize, bell usize, heard usize) usize {
+    var ready = lookAll(count)
+    if ready != 0 || until == 1 return ready
+    const list = scratch() + mostNumbers * sizeOf<Interest>()
+    var waits usize = 0
+    var others = false
+    // SAFETY: bounds: the list has room for the most waits.
+    unsafe {
+        if bell != 0 {
+            setWord(list, bell)
+            waits = 1
+        }
+        for index in none..count {
+            const interest = interestAt(index)
+            const open = openAt((*interest).Number)
+            if ((*interest).Number >> 31 & 1) != 0 || isNull(open) continue
+            const at = bellOf(open, (*interest).Events)
+            if (*open).Kind == isSet || waits == mostWaits { others = true }
+            if at == 0 || waits == mostWaits continue
+            setWord(list + waits * 16, at)
+            waits += 1
+        }
+        for index in none..waits {
+            discard (*counter(word(list + index * 16) + fromBell)).Add(1, .SequentiallyConsistent)
+        }
+        while true {
+            for index in none..waits {
+                const seen = (*counter(word(list + index * 16))).Load(.SequentiallyConsistent)
+                setWord(list + index * 16 + 8, usize.From(seen))
+            }
+            ready = lookAll(count)
+            if ready != 0 break
+            if bell != 0 && word(list + 8) != heard {
+                ready = fail(session.Again)
+                break
+            }
+            const present = call.Ticks()
+            if until != 0 && present >= until break
+            if hasSignal() {
+                ready = fail(session.Interrupted)
+                break
+            }
+            var date = earliest(count, until)
+            // More files than the core looks after at once, or a set among them: look again soon.
+            const soon = present + rate() * 5
+            if others && (date == 0 || date > soon) { date = soon }
+            if waits == 0 {
+                discard call.Wait(*addressOf((*area()).Park), 0, date)
+            } else {
+                discard call.WaitAny(list, waits, date)
+            }
+        }
+        for index in none..waits {
+            discard (*counter(word(list + index * 16) + fromBell)).Subtract(1, .Relaxed)
+        }
+    }
+    ready
+}
+
+// The first date at which a clock in the list rings, or the given one.
+fn earliest(count usize, until usize) usize {
+    var date = until
+    // SAFETY: bounds: the count is at most the most numbers.
+    unsafe {
+        for index in none..count {
+            const open = openAt((*interestAt(index)).Number)
+            if isNull(open) || (*open).Kind != isClock continue
+            const clock = clockAt(open)
+            const rang = rings(clock)
+            const next = (*clock).Date.Load(.Acquire) + rang * (*clock).Every.Load(.Acquire)
+            if next != 0 && next > call.Ticks() && (date == 0 || next < date) { date = next }
+        }
+    }
+    date
+}
+
+// The date for a wait of so many milliseconds: 0 for ever, 1 for not at all.
+fn dateIn(milliseconds usize) usize {
+    if milliseconds == 0 return 1
+    if (milliseconds >> 31 & 1) != 0 return 0
+    call.Ticks() + (milliseconds & 0x7fffffff) * rate()
+}
+
+fn dateFor(time usize) usize {
+    if time == 0 return 0
+    if word(time) == 0 && word(time + 8) == 0 { 1 } else { dateAfter(time) }
+}
+
+// Tells a program how much of its time is left.
+fn putLeft(time usize, until usize) void {
+    if time == 0 return
+    const present = call.Ticks()
+    putTime(time, if until > present { fromTicks(until - present) } else { 0 })
+}
+
+// Another mask of signals while a request waits. The old one comes back when the request is over.
+fn changeMask(mask usize) void {
+    if mask == 0 return
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const mine = area()
+        (*mine).OldMask = (*mine).Mask
+        (*mine).HasOldMask = 1
+        (*mine).Mask = word(mask) & ~always()
+    }
+}
+
+fn poll(list usize, count usize, until usize) usize {
+    if count > mostNumbers return fail(session.Invalid)
+    // SAFETY: bounds: the count is at most the most numbers.
+    unsafe {
+        for index in none..count {
+            *interestAt(index) = Interest {
+                Number = half(list + index * 8) Events = half(list + index * 8 + 4) & 0xffff Ready = 0
+                Told = 0
+            }
+        }
+        const ready = waitReady(count, until, 0, 0)
+        if failed(ready) return ready
+        for index in none..count {
+            setHalf(list + index * 8 + 4, (*interestAt(index)).Events | (*interestAt(index)).Ready << 16)
+        }
+        return ready
+    }
+}
+
+fn bitIn(bits usize, number usize) bool {
+    bits != 0 && (word(bits + number / 64 * 8) >> number % 64 & 1) != 0
+}
+
+const selectRead usize = readyIn | readyRead | readyEnd | readyError
+const selectWrite usize = readyOut | readyWrite | readyError
+
+fn choose(count usize, reads usize, writes usize, rest usize, until usize) usize {
+    if count > mostNumbers return fail(session.Invalid)
+    var used usize = 0
+    // SAFETY: bounds: the count is at most the most numbers.
+    unsafe {
+        for number in none..count {
+            const wantsIn usize = if bitIn(reads, number) { readyIn } else { 0 }
+            const events = wantsIn | if bitIn(writes, number) { readyOut } else { 0 }
+            if events == 0 && !bitIn(rest, number) continue
+            if isNull(openAt(number)) return fail(session.BadNumber)
+            *interestAt(used) = Interest { Number = number Events = events Ready = 0 Told = 0 }
+            used += 1
+        }
+        const ready = waitReady(used, until, 0, 0)
+        if failed(ready) return ready
+        for at in none..(count + 63) / 64 {
+            if reads != 0 { setWord(reads + at * 8, 0) }
+            if writes != 0 { setWord(writes + at * 8, 0) }
+            if rest != 0 { setWord(rest + at * 8, 0) }
+        }
+        var told usize = 0
+        const one usize = 1
+        for index in none..used {
+            const interest = interestAt(index)
+            const at = (*interest).Number / 64 * 8
+            const bit = one << (*interest).Number % 64
+            if ((*interest).Events & readyIn) != 0 && ((*interest).Ready & selectRead) != 0 {
+                setWord(reads + at, word(reads + at) | bit)
+                told += 1
+            }
+            if ((*interest).Events & readyOut) != 0 && ((*interest).Ready & selectWrite) != 0 {
+                setWord(writes + at, word(writes + at) | bit)
+                told += 1
+            }
+        }
+        return told
+    }
+}
+
+// The old form has millionths of seconds, and learns how much time is left.
+fn selectOld(count usize, reads usize, writes usize, rest usize, time usize) usize {
+    var until usize = 0
+    if time != 0 {
+        const length = word(time) * second + word(time + 8) * 1000
+        until = if length == 0 { 1 } else { call.Ticks() + toTicks(length) + 1 }
+    }
+    const ready = choose(count, reads, writes, rest, until)
+    if time != 0 {
+        const present = call.Ticks()
+        const left usize = if until > present { fromTicks(until - present) } else { 0 }
+        setWord(time, left / second)
+        setWord(time + 8, left % second / 1000)
+    }
+    ready
+}
+
+// A new opening with memory of its own that a fork shares.
+fn newShared(kind usize, size usize, flags usize) usize {
+    const memory = valueOr(call.NewMemory(pagesUp(size) / page), call.None)
+    if memory == call.None return fail(session.NoMemory)
+    take(filesLock())
+    const from = showShared(memory, pagesUp(size))
+    const made = if from == 0 { fail(session.NoMemory) } else {
+        number(Open {
+            Kind = kind Users = 1 Size = 0 Mode = 0x180 Identity = from Flags = flagBoth | flags & flagNoWait
+            Position = 0 Shared = 0 At = from End = 0 ChildEnd = 0
+        }, (flags & flagClose) != 0)
+    }
+    if failed(made) && from != 0 { discard call.TakeAway(call.None, from, from + pagesUp(size)) }
+    drop(filesLock())
+    discard call.Drop(memory)
+    made
+}
+
+fn sizeOfShared(kind usize) usize {
+    if kind == isSet { pagesUp(sizeOf<Set>()) } else { page }
+}
+
+fn makeSet(flags usize) usize {
+    if (flags & ~flagClose) != 0 return fail(session.Invalid)
+    newShared(isSet, sizeOf<Set>(), flags)
+}
+
+fn changeSet(number usize, what usize, file usize, event usize) usize {
+    const open = openAt(number)
+    const wanted = openAt(file)
+    // SAFETY: bounds: an open number is below the most.
+    unsafe {
+        if isNull(open) || isNull(wanted) return fail(session.BadNumber)
+        if (*open).Kind != isSet || open == wanted return fail(session.Invalid)
+        if (*wanted).Kind == isFile || (*wanted).Kind == isDirectory return fail(session.NotAllowed)
+        const set = setAt(open)
+        const member = addressOf((*set).Files[file])
+        take(addressOf((*set).Head.WriteLock))
+        var why usize = 0
+        match what {
+            1: { if (*member).Used != 0 { why = session.Exists } }
+            2: { if (*member).Used == 0 { why = session.NoFile } }
+            3: { if (*member).Used == 0 { why = session.NoFile } }
+            _: { why = session.Invalid }
+        }
+        if why == 0 {
+            if what == 2 { *member = Member { Used = 0 Events = 0 Data = 0 Told = 0 } } else {
+                *member = Member { Used = 1 Events = half(event) Data = half(event + 4) | half(event + 8) << 32
+                    Told = 0 }
+                if file >= (*set).High.Load(.Relaxed) { (*set).High.Store(file + 1, .Release) }
+            }
+        }
+        drop(addressOf((*set).Head.WriteLock))
+        if why != 0 return fail(why)
+        // Whoever waits now has to look at the new list.
+        rouse(addressOf((*set).Head.ReadersWait), addressOf((*set).Head.ForReaders))
+    }
+    0
+}
+
+fn waitSet(number usize, events usize, most usize, until usize) usize {
+    const open = openAt(number)
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind != isSet || most == 0 || (most >> 31 & 1) != 0 return fail(session.Invalid)
+        const set = setAt(open)
+        while true {
+            const heard = usize.From((*set).Head.ForReaders.Load(.SequentiallyConsistent))
+            const count = listSet(set)
+            const ready = waitReady(count, until, pointerAddress(addressOf((*set).Head.ForReaders)), heard)
+            if ready == fail(session.Again) continue
+            if failed(ready) || ready == 0 return ready
+            const told = tellSet(set, count, events, most)
+            if told != 0 return told
+        }
+    }
+    0
+}
+
+// Writes the files of a set to the list. One that the program closed is out of it.
+fn listSet(set *Set) usize {
+    var count usize = 0
+    // SAFETY: bounds: the highest number is at most the most.
+    unsafe {
+        for number in none..highIn(set) {
+            const member = addressOf((*set).Files[number])
+            if (*member).Used == 0 continue
+            if isNull(openAt(number)) {
+                (*member).Used = 0
+                continue
+            }
+            // One that was told once is quiet until the program changes it.
+            if (*member).Events == 0 continue
+            *interestAt(count) = Interest {
+                Number = number Events = (*member).Events Ready = 0 Told = (*member).Told
+            }
+            count += 1
+        }
+    }
+    count
+}
+
+fn tellSet(set *Set, count usize, events usize, most usize) usize {
+    var told usize = 0
+    // SAFETY: bounds: the count is at most the most numbers, and the program has room for its most.
+    unsafe {
+        for index in none..count {
+            const interest = interestAt(index)
+            if (*interest).Ready == 0 || (*interest).Ready == readyWrong || told == most continue
+            const member = addressOf((*set).Files[(*interest).Number])
+            const open = openAt((*interest).Number)
+            if isNull(open) || (*member).Used == 0 continue
+            (*member).Told = ageOf(open)
+            if ((*member).Events & setOnce) != 0 { (*member).Events = 0 }
+            setHalf(events + told * 12, (*interest).Ready)
+            setHalf(events + told * 12 + 4, (*member).Data & 0xffffffff)
+            setHalf(events + told * 12 + 8, (*member).Data >> 32)
+            told += 1
+        }
+    }
+    told
+}
+
+const countsOne usize = 1
+
+fn makeCounter(value usize, flags usize) usize {
+    if (flags & ~(flagClose | flagNoWait | countsOne)) != 0 return fail(session.Invalid)
+    const made = newShared(isCounter, page, flags)
+    if failed(made) return made
+    // SAFETY: the number was given a moment ago.
+    unsafe {
+        const open = openAt(made)
+        (*open).Size = flags & countsOne
+        (*pipeAt(open)).Written.Store(value & 0xffffffff, .Release)
+    }
+    made
+}
+
+// Reads a counter or a clock: 8 bytes, or waits.
+fn readCount(open *Open, at usize, size usize) usize {
+    if size < 8 return fail(session.Invalid)
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const pipe = pipeAt(open)
+        var value = takeCount(open)
+        if value == 0 && ((*open).Flags & flagNoWait) != 0 return fail(session.Again)
+        if value == 0 {
+            discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
+            var why usize = 0
+            while why != session.Interrupted {
+                const seen = (*pipe).ForReaders.Load(.SequentiallyConsistent)
+                value = takeCount(open)
+                if value != 0 break
+                const date usize = if (*open).Kind == isClock { (*clockAt(open)).Date.Load(.Acquire) } else { 0 }
+                why = pauseOn(addressOf((*pipe).ForReaders), seen, date)
+            }
+            discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
+            if value == 0 return fail(session.Interrupted)
+        }
+        setWord(at, value)
+    }
+    8
+}
+
+fn takeCount(open *Open) usize {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const pipe = pipeAt(open)
+        take(addressOf((*pipe).ReadLock))
+        var value usize = 0
+        if (*open).Kind == isClock {
+            const clock = clockAt(open)
+            value = rings(clock)
+            const every = (*clock).Every.Load(.Relaxed)
+            if value != 0 {
+                (*clock).Date.Store(if every == 0 { 0 } else {
+                    (*clock).Date.Load(.Relaxed) + value * every
+                }, .Release)
+            }
+        } else {
+            value = (*pipe).Written.Load(.Acquire)
+            if value != 0 && (*open).Size != 0 { value = 1 }
+            if value != 0 { discard (*pipe).Written.Subtract(value, .SequentiallyConsistent) }
+        }
+        drop(addressOf((*pipe).ReadLock))
+        if value != 0 { rouse(addressOf((*pipe).WritersWait), addressOf((*pipe).ForWriters)) }
+        return value
+    }
+}
+
+fn addCount(open *Open, at usize, size usize) usize {
+    if size < 8 return fail(session.Invalid)
+    const value = word(at)
+    if value == ~none return fail(session.Invalid)
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const pipe = pipeAt(open)
+        while true {
+            const seen = (*pipe).ForWriters.Load(.SequentiallyConsistent)
+            take(addressOf((*pipe).ReadLock))
+            const good = (*pipe).Written.Load(.Acquire) < ~none - value
+            if good {
+                discard (*pipe).Written.Add(value, .SequentiallyConsistent)
+                discard (*pipe).Read.Add(1, .Relaxed)
+            }
+            drop(addressOf((*pipe).ReadLock))
+            if good break
+            if ((*open).Flags & flagNoWait) != 0 return fail(session.Again)
+            discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
+            const why = pauseOn(addressOf((*pipe).ForWriters), seen, call.Ticks() + rate() * 5)
+            discard (*pipe).WritersWait.Subtract(1, .Relaxed)
+            if why == session.Interrupted return fail(why)
+        }
+        rouse(addressOf((*pipe).ReadersWait), addressOf((*pipe).ForReaders))
+    }
+    8
+}
+
+fn makeClock(which usize, flags usize) usize {
+    if which > 9 || (flags & ~(flagClose | flagNoWait)) != 0 return fail(session.Invalid)
+    const made = newShared(isClock, page, flags)
+    // SAFETY: the number was given a moment ago.
+    unsafe {
+        if !failed(made) { (*clockAt(openAt(made))).RealTime = if which == 0 || which == 8 { 1 } else { 0 } }
+    }
+    made
+}
+
+fn putClock(clock *Clock, at usize) void {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const every = (*clock).Every.Load(.Acquire)
+        const date = (*clock).Date.Load(.Acquire)
+        const present = call.Ticks()
+        const next = if date != 0 && every != 0 { date + rings(clock) * every } else { date }
+        putTime(at, fromTicks(every))
+        putTime(at + 16, if next > present { fromTicks(next - present) } else { 0 })
+    }
+}
+
+fn lookClock(number usize, at usize) usize {
+    const open = openAt(number)
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind != isClock return fail(session.Invalid)
+        putClock(clockAt(open), at)
+    }
+    0
+}
+
+fn setClock(number usize, flags usize, wish usize, old usize) usize {
+    const open = openAt(number)
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind != isClock || word(wish + 8) >= second || word(wish + 24) >= second {
+            return fail(session.Invalid)
+        }
+        const clock = clockAt(open)
+        take(addressOf((*clock).Head.ReadLock))
+        if old != 0 { putClock(clock, old) }
+        const never = word(wish + 16) == 0 && word(wish + 24) == 0
+        const date usize = if never { 0 } else {
+            if (flags & 1) != 0 { dateFrom(wish + 16, (*clock).RealTime != 0) } else { dateAfter(wish + 16) }
+        }
+        const every = toTicks(lengthAt(wish))
+        (*clock).Every.Store(every, .Release)
+        (*clock).Date.Store(date, .Release)
+        drop(addressOf((*clock).Head.ReadLock))
+        rouse(addressOf((*clock).Head.ReadersWait), addressOf((*clock).Head.ForReaders))
+    }
+    0
+}

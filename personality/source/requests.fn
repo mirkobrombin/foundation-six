@@ -41,7 +41,33 @@ extern c fn request(frame *Frame) usize as six_linux_request {
     // SAFETY: the registers lie on the stack of this thread.
     unsafe {
         const asked = (*frame).Rax
+        const mine = area()
+        (*mine).Answers = 1
         (*frame).Rax = answer(frame, asked)
+        (*mine).Answers = 0
+        return finish(frame, asked)
+    }
+}
+
+// A request whose program named memory that it does not have. Whatever a lock guards is changed only after
+// the memory of the program was read or written, so all locks can go.
+extern c fn abandoned(frame *Frame) usize as six_linux_abandoned {
+    // SAFETY: the registers of the program still lie at the start of the stack of our part.
+    unsafe {
+        const mine = area()
+        const asked = (*frame).Rax
+        (*mine).Answers = 0
+        dropAll()
+        match asked {
+            // The registers before a signal are gone.
+            15: { endProcess(11) }
+            60: {
+                (*mine).ClearTid = 0
+                endThread((*frame).Rdi)
+            }
+            _: {}
+        }
+        (*frame).Rax = fail(session.BadAddress)
         return finish(frame, asked)
     }
 }
@@ -61,6 +87,7 @@ fn answer(frame *Frame, asked usize) usize {
             4: stat(here(), first, second, true)
             5: statOpen(first, second)
             6: stat(here(), first, second, false)
+            7: poll(first, second, dateIn(third))
             8: seek(first, second, third)
             9: map(first, second, third, fourth, (*frame).R8, (*frame).R9)
             10: protect(first, second, third)
@@ -75,6 +102,7 @@ fn answer(frame *Frame, asked usize) usize {
             20: pieces(first, second, third, true)
             21: access(here(), first)
             22: makePipe(first, 0)
+            23: selectOld(first, second, third, fourth, (*frame).R8)
             24: pause()
             28: 0
             32: copyNumber(first, ~none, 0, false)
@@ -94,6 +122,8 @@ fn answer(frame *Frame, asked usize) usize {
             79: folderName(first, second)
             80: changeFolder(first)
             89: readLink(here(), first, second, third)
+            41: fail(session.NoFamily)
+            52: fail(session.NotSocket)
             95: 18
             96: {
                 const time = now(0)
@@ -112,9 +142,14 @@ fn answer(frame *Frame, asked usize) usize {
             109: setGroup(first, second)
             111: groupOf(0, 1)
             112: newSession()
+            118: putThree(first, second, third)
+            120: putThree(first, second, third)
             121: groupOf(first, 1)
             124: groupOf(first, 2)
             127: waiting(first)
+            137: statSystem(second)
+            138: if isNull(openAt(first)) { fail(session.BadNumber) } else { statSystem(second) }
+            157: aboutSelf(first, second, third)
             128: waitSignal(first, second, third)
             130: suspend(first)
             131: setStack(first, second)
@@ -132,6 +167,7 @@ fn answer(frame *Frame, asked usize) usize {
                 (*area()).ClearTid = first
                 (*area()).Tid
             }
+            213: makeSet(0)
             228: {
                 putTime(second, now(first))
                 0
@@ -142,12 +178,39 @@ fn answer(frame *Frame, asked usize) usize {
             }
             230: sleep(third, fourth, (second & 1) != 0, first == 0)
             231: endProcess((first & 255) << 8)
+            232: waitSet(first, second, third, dateIn(fourth))
+            233: changeSet(first, second, third, fourth)
             234: raiseIn(second, third)
             257: openFile(first, second, third)
             262: statAt(first, second, third, fourth)
             267: readLink(first, second, third, fourth)
             269: access(first, second)
+            270: {
+                const mask = (*frame).R9
+                changeMask(if mask == 0 { 0 } else { word(mask) })
+                const until = dateFor((*frame).R8)
+                const ready = choose(first, second, third, fourth, until)
+                putLeft((*frame).R8, until)
+                ready
+            }
+            271: {
+                changeMask(fourth)
+                const until = dateFor(third)
+                const ready = poll(first, second, until)
+                putLeft(third, until)
+                ready
+            }
             273: 0
+            281: {
+                changeMask((*frame).R8)
+                waitSet(first, second, third, dateIn(fourth))
+            }
+            283: makeClock(first, second)
+            284: makeCounter(first, 0)
+            286: setClock(first, second, third, fourth)
+            287: lookClock(first, second)
+            290: makeCounter(first, second)
+            291: makeSet(first)
             292: if first == second { fail(session.Invalid) } else {
                 copyNumber(first, second, 0, (third & flagClose) != 0)
             }
@@ -181,6 +244,63 @@ fn unknown(asked usize) usize {
     call.SayNumber(asked)
     call.Say("\n")
     fail(session.NoRequest)
+}
+
+// Everybody is the first user so far.
+fn putThree(first usize, second usize, third usize) usize {
+    setHalf(first, 0)
+    setHalf(second, 0)
+    setHalf(third, 0)
+    0
+}
+
+fn statSystem(at usize) usize {
+    clear(at, 120)
+    // The number of a file system in memory.
+    setWord(at, 0x01021994)
+    setWord(at + 8, page)
+    setWord(at + 64, 255)
+    setWord(at + 72, page)
+    0
+}
+
+// What a process or a thread asks about itself.
+fn aboutSelf(what usize, first usize, second usize) usize {
+    // SAFETY: the name belongs to this process, and the area to this thread.
+    unsafe {
+        const name = pointerAddress(addressOf((*area()).Name[0]))
+        match what {
+            2: {
+                setHalf(first, 0)
+                return 0
+            }
+            3: { return 1 }
+            4: { return 0 }
+            15: {
+                clear(name, 16)
+                var at usize = 0
+                while at < 15 && byte(first + at) != 0 {
+                    setByte(name + at, byte(first + at))
+                    at += 1
+                }
+                return 0
+            }
+            16: {
+                copy(first, name, 16)
+                return 0
+            }
+            // The numbers that a program found behind its texts.
+            0x41555856: {
+                const size = pairs * 16
+                copy(first, pointerAddress(addressOf(beginning[0])), if second < size { second } else { size })
+                return size
+            }
+            // Nothing here gives a program more rights than it has.
+            38: { return 0 }
+            39: { return 1 }
+            _: { return fail(session.Invalid) }
+        }
+    }
 }
 
 fn pause() usize {

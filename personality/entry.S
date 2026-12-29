@@ -8,6 +8,9 @@
 #define TLS 24
 #define FRAME 128
 #define RESUME 64
+// What is only used after the alert has been looked at.
+#define SPARE 72
+#define PART_ROOM 0x1f000
 
 .section .text.entry, "ax"
 .global six_linux_entry, six_linux_return, six_linux_continue, six_linux_enter, six_linux_switch
@@ -81,7 +84,15 @@ six_linux_resume:
 .balign 16
 six_linux_alert:
     mov %rsp, %gs:USER_STACK
+    mov %rax, %gs:SPARE
+    mov %gs:PART_STACK, %rax
+    sub %rsp, %rax
+    cmp $PART_ROOM, %rax
+    mov %gs:SPARE, %rax
+    // With a fault in our part, the registers of the program still lie at the start of its stack.
+    jb 1f
     mov %gs:PART_STACK, %rsp
+1:  and $-16, %rsp
     push %gs:USER_STACK
     push %r11
     push %rcx
@@ -103,6 +114,16 @@ six_linux_alert:
     cld
     call six_linux_alerted
     jmp six_linux_resume
+
+// Gives up a request in the middle: %rdi has the registers of the program.
+.global six_linux_abandon
+six_linux_abandon:
+    mov %rdi, %rsp
+    xor %ebp, %ebp
+    call six_linux_abandoned
+    test %eax, %eax
+    jnz six_linux_resume
+    jmp six_linux_return
 
 // A new thread, or the thread of a new process. %rdi has its place, and its registers lie below that.
 six_linux_continue:

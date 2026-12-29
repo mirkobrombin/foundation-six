@@ -37,14 +37,39 @@ export c var space Memory as six_linux_space = Memory {}
 fn take(lock *const atomic.Atomic<u32>) void {
     // SAFETY: the lock stays where it is.
     unsafe {
-        if (*lock).CompareExchange(0, 1, .Acquire) == 0 return
-        while (*lock).Swap(2, .Acquire) != 0 { discard call.Wait(*lock, 2, 0) }
+        if (*lock).CompareExchange(0, 1, .Acquire) != 0 {
+            while (*lock).Swap(2, .Acquire) != 0 { discard call.Wait(*lock, 2, 0) }
+        }
+        const mine = area()
+        if (*mine).HeldCount == mostHeld { panic("too many locks") }
+        (*mine).Held[(*mine).HeldCount] = pointerAddress(lock)
+        (*mine).HeldCount += 1
     }
 }
 
 fn drop(lock *const atomic.Atomic<u32>) void {
     // SAFETY: the lock stays where it is.
-    unsafe { if (*lock).Swap(0, .Release) == 2 { discard call.Wake(*lock, 1) } }
+    unsafe {
+        const mine = area()
+        var at = (*mine).HeldCount
+        while at != 0 {
+            at -= 1
+            if (*mine).Held[at] != pointerAddress(lock) continue
+            (*mine).HeldCount -= 1
+            (*mine).Held[at] = (*mine).Held[(*mine).HeldCount]
+            break
+        }
+        if (*lock).Swap(0, .Release) == 2 { discard call.Wake(*lock, 1) }
+    }
+}
+
+// Drops every lock of this thread, whose request ends in the middle.
+fn dropAll() void {
+    // SAFETY: bounds: the count is at most the length. The locks stay where they are.
+    unsafe {
+        const mine = area()
+        while (*mine).HeldCount != 0 { drop(counter((*mine).Held[(*mine).HeldCount - 1])) }
+    }
 }
 
 fn spaceLock() *const atomic.Atomic<u32> {
