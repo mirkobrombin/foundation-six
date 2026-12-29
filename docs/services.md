@@ -16,8 +16,19 @@ The loader gives the core one archive (cpio). In it are
 | `release.system` | the name of the system that this machine takes |
 
 `sinit` starts nothing when the signature, the name, the sequence, the size or the sum is wrong. The key lies
-next to what it checks, so it is only worth as much as the check of the archive itself: the loader has to check
-the signature of the whole archive before it starts the core.
+next to what it checks, so it is only worth as much as the check of the archive itself. That is the work of the
+loader.
+
+## The loader
+
+    boot/build.sh ARCHIVE OUTPUT.efi [KEY.pem CERTIFICATE.pem]
+
+makes one file for the firmware of a PC, `EFI/BOOT/BOOTX64.EFI` on the first partition. It holds the loader, the
+core and the archive, so one signature covers all three. With Secure Boot the firmware refuses the file when a
+byte of it changed. The first line on the serial port says whether the firmware checks signatures.
+
+The compiler needs `build-image --pic`: the firmware puts the loader anywhere, and the loader is linked twice in
+order to find out which of its numbers depend on the place.
 
 ## The text `services`
 
@@ -47,7 +58,7 @@ One line for each service, in the order in which they start. A line that begins 
 | Program | What it does | Its number |
 | --- | --- | --- |
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
-| `files` | EROFS and F2FS on a disk, read only, protocol in `paths` | bit 0: check every page against an anchor. From bit 8 on: megabytes of cache |
+| `files` | EROFS and F2FS on a disk, read only, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. From bit 8 on: megabytes of cache |
 | `net` | a virtio network card, protocol in `links` | which card, from 0 |
 
 `look`, `wire` and `frail` are tests: they read every file, send packets, and let another service die at work.

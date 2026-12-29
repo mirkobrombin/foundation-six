@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.store
+import six.system
+
+// Changes a full disk after everything on it was written, and makes some of the changes safe with `fsync`.
+// Then the power goes. What Linux recovers from such a disk is compared with what this reader sees.
+
+const madeFiles usize = 40
+
+struct Change {
+    Path usize
+    Buffer usize
+    Random usize
+}
+
+// The path of a file by its number, in one of the folders of the disk.
+fn pathOf(change Change, folder usize, number usize) usize {
+    const start = store.Piece {
+        From = if folder == 0 { system.Name("/mnt/made/file") } else { system.Name("/mnt/other/file") }
+        Size = if folder == 0 { 14 } else { 15 }
+    }
+    // SAFETY: bounds: the room is much larger than such a path.
+    start.CopyTo(change.Path)
+    setByte(change.Path + start.Size, 48 + number / 10)
+    setByte(change.Path + start.Size + 1, 48 + number % 10)
+    setByte(change.Path + start.Size + 2, 0)
+    change.Path
+}
+
+fn openChanged(change Change, folder usize, number usize) usize {
+    const file = system.Ask(257, ~none - 99, pathOf(change, folder, number), 0x42, 0x1a4, 0)
+    need(file, "a file to change")
+    file
+}
+
+fn writeAt(change Change, file usize, at usize, size usize, letter usize) void {
+    for index in none..size { setByte(change.Buffer + index, letter + index % 23) }
+    need(system.Ask(18, file, change.Buffer, size, at, 0), "a change")
+}
+
+fn makeSafe(file usize) void { need(system.Ask(74, file, 0, 0, 0, 0), "to make a file safe") }
+
+// An even digit also takes names away, after which Linux writes a checkpoint, so less is left to recover.
+fn changeSafely(digit usize) void {
+    const change = Change {
+        Path = system.Memory(4096)
+        Buffer = system.Memory(1 << 20)
+        Random = 0
+    }
+    need(system.Ask(83, system.Name("/mnt/made"), 0x1ed, 0, 0, 0), "a folder")
+    need(system.Ask(83, system.Name("/mnt/other"), 0x1ed, 0, 0, 0), "a folder")
+    for number in none..madeFiles {
+        const file = openChanged(change, 0, number)
+        writeAt(change, file, 0, 200 + number * 3000, 65)
+        // Some of them reach into nodes of their own.
+        if number % 4 == 0 { writeAt(change, file, 5 << 20, 300000, 66) }
+        system.CloseFile(file)
+    }
+    discard system.Ask(162, 0, 0, 0, 0, 0)
+    // From here on nothing but `fsync` keeps a change. A node is written far behind the start, the file becomes
+    // short, and then long again, so that those bytes have to stay away. Linux itself shows them again.
+    for number in none..2 {
+        const file = openChanged(change, 0, number + 90)
+        const far usize = if number == 0 { 5 << 20 } else { 13 << 20 }
+        writeAt(change, file, 0, 5000, 74)
+        writeAt(change, file, far, 9000, 75)
+        makeSafe(file)
+        need(system.Ask(77, file, 3000, 0, 0, 0), "another size")
+        makeSafe(file)
+        writeAt(change, file, far + (6 << 20), 9000, 76)
+        makeSafe(file)
+        system.CloseFile(file)
+    }
+    var now = digit * 7919 + 0x7f4a7c15
+    const kinds usize = if digit % 2 == 0 { 8 } else { 6 }
+    // Because of that, no other file grows after it became shorter.
+    var isShort [80]bool = [false; 80]
+    for round in none..200 {
+        const number = random(&now, madeFiles)
+        const kind = random(&now, kinds)
+        const folder = random(&now, 2)
+        const which = folder * madeFiles + number
+        if isShort[which] && (kind < 3 || kind == 4) { continue }
+        const file = openChanged(change, folder, number)
+        if kind < 3 {
+            writeAt(change, file, random(&now, 200000), random(&now, 60000) + 1, 97 + round % 5)
+        } else if kind == 3 {
+            need(system.Ask(77, file, random(&now, 150000), 0, 0, 0), "another size")
+            isShort[which] = true
+        } else if kind == 4 {
+            writeAt(change, file, (5 << 20) + random(&now, 9 << 20), 9000, 97)
+        } else if kind == 5 {
+            need(system.Ask(91, file, 0x180 + round % 64, 0, 0, 0), "other rights")
+        } else if kind == 6 {
+            // The name goes, and another file takes it.
+            need(system.Ask(87, pathOf(change, folder, number), 0, 0, 0, 0), "to take a name away")
+            const other = openChanged(change, folder, number)
+            writeAt(change, other, 0, 5000 + round, 70)
+            isShort[which] = false
+            if random(&now, 3) != 0 { makeSafe(other) }
+            system.CloseFile(other)
+        } else {
+            const value = system.Name("a value of some length")
+            need(system.Ask(190, file, system.Name("user.new"), value, 8 + round % 14, 0), "an attribute")
+        }
+        if random(&now, 3) != 0 { makeSafe(file) }
+        system.CloseFile(file)
+    }
+    system.Say("200 changes\n")
+}

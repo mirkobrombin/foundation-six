@@ -32,6 +32,7 @@ const known usize = 0x7fff
 // How the last checkpoint was written.
 const wasClosed usize = 0x01
 const hasShortSums usize = 0x04
+const marksNodes usize = 0x40
 const hasLargeMap usize = 0x400
 
 const recordsInBlock usize = 455
@@ -52,8 +53,8 @@ struct Volume {
     /// The name of the disk in letters of two bytes, and its number.
     Name [128]u8
     Mark [16]u8
-    /// Somebody still had the disk open when the machine stopped. What was written after the last
-    /// checkpoint is not seen.
+    /// Somebody still had the disk open when the machine stopped. Of what was written after the last
+    /// checkpoint, only files that a program made safe with `fsync` are seen.
     WasOpen bool
     features usize
     tableAt usize
@@ -65,6 +66,11 @@ struct Volume {
     // Memory for the map of the copies that count, and to unpack a file.
     work usize
     mapSize usize
+    hasRecovered bool
+    // How many files may miss their names.
+    newNames usize
+    pairCount usize
+    cuts usize
 }
 
 /// A volume that nobody opened.
@@ -85,11 +91,17 @@ fn NoVolume() Volume {
         changedCount = 0
         work = 0
         mapSize = 0
+        hasRecovered = false
+        newNames = 0
+        pairCount = 0
+        cuts = 0
     }
 }
 
 /// How much memory a volume needs.
-const WorkSize usize = mapRoom + 2 * mostCluster + blockSize + unpack.WorkSize
+const WorkSize usize = recoveredAt + recoveredRoom
+// Behind the room to unpack, at a place that eight divides.
+const recoveredAt usize = (mapRoom + 2 * mostCluster + blockSize + unpack.WorkSize + 7) / 8 * 8
 
 fn blockAt(&disk store.Store, number usize) Result<store.Piece, files.Problem> {
     const page = disk.Page(number)
@@ -165,6 +177,10 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
         changedCount = 0
         work = work
         mapSize = 0
+        hasRecovered = false
+        newNames = 0
+        pairCount = 0
+        cuts = 0
     }
     // SAFETY: both places have as many bytes.
     unsafe {
@@ -191,6 +207,9 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
     volume.Used = head.Long(16)
     volume.Files = head.Word(148)
     volume.WasOpen = (how & wasClosed) == 0
+    const version = head.Long(0) | (if (how & marksNodes) != 0 { head.Word(head.Word(164)) } else { none }) << 32
+    // New nodes for files go behind those that the second log has.
+    const nodesAt = volume.mainAt + head.Word(40) * segmentBlocks + head.Half(70)
     // The map says for each block of the table whether its second copy counts.
     const segmentsSize = head.Word(156)
     const mapSize = head.Word(160)
@@ -232,6 +251,7 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
         volume.changed[index * 2 + 1] = sums.Word(record + 9)
         index += 1
     }
+    if volume.WasOpen return recover(&disk, &volume, nodesAt, version)
     .Ok
 }
 
@@ -239,6 +259,10 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
 fn placeOf(&disk store.Store, &volume Volume, number usize) Result<usize, files.Problem> {
     const index = number / recordsInBlock
     if number == 0 || index >= volume.tableBlocks return .Err(.Broken)
+    if volume.hasRecovered {
+        const value = recalled(&volume, number)
+        if value != 0 return .Ok(blockOf(value))
+    }
     var place usize = 0
     var isChanged = false
     var at usize = 0
@@ -374,12 +398,17 @@ fn addressesOf(&disk store.Store, &volume Volume, node files.Node, index usize) 
     var rest = index - node.More
     var from usize = 4052
     var deep usize = 0
+    // The place of the wanted node, when all nodes of a file are counted from the first one on.
+    var place usize = 0
     if rest < 2 * each {
         from += rest / each * 4
+        place = 1 + rest / each
         rest = rest % each
     } else if rest - 2 * each < 2 * each * addressesInBlock {
         rest -= 2 * each
-        from += 8 + rest / (each * addressesInBlock) * 4
+        const which = rest / (each * addressesInBlock)
+        from += 8 + which * 4
+        place = 4 + which * (addressesInBlock + 1) + rest % (each * addressesInBlock) / each
         rest = rest % (each * addressesInBlock)
         deep = 1
     } else {
@@ -387,8 +416,26 @@ fn addressesOf(&disk store.Store, &volume Volume, node files.Node, index usize) 
         if rest >= each * addressesInBlock * addressesInBlock return .Err(.Broken)
         from += 16
         deep = 2
+        const middle = rest / (each * addressesInBlock)
+        place = 7 + 2 * addressesInBlock + middle * (addressesInBlock + 1) + rest % (each * addressesInBlock) / each
     }
     var next = top.Word(from)
+    const nodeStart = (index - rest % each) * blockSize
+    if volume.hasRecovered {
+        const known = recalled(&volume, placeKey | place << 32 | node.Number)
+        const isNewer = next != 0 || turnOf(known) > turnOf(recalled(&volume, node.Number))
+        if known != 0 && isNewer && !wasCut(&volume, node.Number, nodeStart, turnOf(known)) {
+            const page = blockAt(&disk, blockOf(known)) else error {
+                return .Err(error)
+            }
+            const at = rest % each
+            return .Ok(list {
+                Node = page
+                From = at * 4
+                Left = each - at
+            })
+        }
+    }
     while true {
         const hole = list {
             Node = store.NoPiece()
@@ -396,7 +443,13 @@ fn addressesOf(&disk store.Store, &volume Volume, node files.Node, index usize) 
             Left = each - rest % each
         }
         if next == 0 return .Ok(hole)
+        if deep == 0 && volume.hasRecovered {
+            const written = turnOf(recalled(&volume, next))
+            if wasCut(&volume, node.Number, nodeStart, written) return .Ok(hole)
+        }
         const found = nodeAt(&disk, &volume, next, node.Number) else error {
+            // The power went before a node was written that others would have named.
+            if volume.hasRecovered && error == .Missing return .Ok(hole)
             return .Err(error)
         }
         if deep == 0 {

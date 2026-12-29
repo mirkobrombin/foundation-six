@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Files that a program made safe with `fsync` after the last checkpoint. Their nodes follow each other from the
+// place where the checkpoint left off, each names the next one, and they carry the number of that checkpoint.
+// The table does not know them yet, so they are found here and remembered beside it. Nothing is written.
+
+// The end of a node: its number, the one of its file, these bits, the checkpoint, and the next node. Above
+// the bits stands the place of the node, when all nodes of a file are counted from the first one on.
+const numberAt usize = 4072
+const ownerAt usize = 4076
+const bitsAt usize = 4080
+const versionAt usize = 4084
+const nextAt usize = 4092
+// The file was made safe with this node, and its name may be missing in its folder.
+const isSafe usize = 2
+const isNamed usize = 4
+
+// What is remembered are pairs of a key and a value, found through a part of the key. The key of a node is
+// its number, and its value the turn in which it was written, and its block. The other keys have a bit of
+// their own, together with the number of a file:
+// - the turn of the last node that is safe,
+// - with the place of a node, the same as for its number. A node that lists other nodes is not written by
+//   `fsync`, so those below it are found by their places,
+// - that the name of the file may be missing,
+// - the last time that the file became shorter.
+// The last key is made of a folder and a name, for the names that may be missing.
+const pairs usize = 1 << 18
+const mostPairs usize = pairs / 4 * 3
+const placeKey usize = 1 << 58
+const safeKey usize = 1 << 59
+const namedKey usize = 1 << 60
+const cutKey usize = 1 << 61
+const nameKey usize = 1 << 62
+const mostPlaces usize = 1 << 24
+// A name: the number of the file, its folder above the number of the name, and the next name of the same key.
+const nameSize usize = 24
+const mostNames usize = 1 << 16
+const namesAt usize = pairs * 16
+// The turn in which a file became shorter, its new size, and the time before that.
+const cutSize usize = 24
+const mostCuts usize = 1 << 14
+const cutsAt usize = namesAt + mostNames * nameSize
+const recoveredRoom usize = cutsAt + mostCuts * cutSize
+
+fn longAt(at usize) usize {
+    const piece = store.Piece {
+        From = at
+        Size = 8
+    }
+    piece.Long(0)
+}
+
+fn putLong(at usize, value usize) void {
+    // SAFETY: bounds: the callers stay within the room for what was recovered.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+// The table always has free pairs, so this ends.
+fn pairAt(&volume Volume, key usize) usize {
+    const table = volume.work + recoveredAt
+    // The factor spreads numbers that follow each other.
+    var slot = ((key ^ key >> 32) & 0xffffffff) * golden >> 14 & pairs - 1
+    while true {
+        const place = table + slot * 16
+        const found = longAt(place)
+        if found == key || found == 0 return place
+        slot = slot + 1 & pairs - 1
+    }
+    0
+}
+
+fn remember(&volume Volume, key usize, value usize) Result<void, files.Problem> {
+    const place = pairAt(&volume, key)
+    if longAt(place) == 0 {
+        if volume.pairCount == mostPairs return .Err(.Small)
+        volume.pairCount += 1
+        putLong(place, key)
+    }
+    putLong(place + 8, value)
+    .Ok
+}
+
+// The value of a key, or 0.
+fn recalled(&volume Volume, key usize) usize {
+    const place = pairAt(&volume, key)
+    if longAt(place) == 0 { 0 } else { longAt(place + 8) }
+}
+
+fn turnOf(value usize) usize { value >> 32 }
+
+fn blockOf(value usize) usize { value & low }
+
+fn recover(&disk store.Store, &volume Volume, start usize, version usize) Result<void, files.Problem> {
+    // First it is found out up to which turn each file is safe, then those nodes are taken, and at last the
+    // names, because only the last node of a file has the right one.
+    for step in none..3 {
+        var block = start
+        var turn usize = 0
+        // A damaged disk can have nodes that follow each other in a circle.
+        var mark = start
+        var nextMark usize = 64
+        while isIn(&volume, block) {
+            const node = blockAt(&disk, block) else error {
+                return .Err(error)
+            }
+            if node.Long(versionAt) != version { break }
+            if !volume.hasRecovered {
+                store.Clear(volume.work + recoveredAt, recoveredRoom)
+                volume.hasRecovered = true
+            }
+            turn += 1
+            match takeNode(&disk, &volume, node, block, turn, step) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+            const next = node.Word(nextAt)
+            if next == mark return .Err(.Broken)
+            if turn == nextMark {
+                mark = next
+                nextMark = nextMark * 2
+            }
+            block = next
+        }
+        if !volume.hasRecovered return .Ok
+    }
+    .Ok
+}
+
+fn takeNode(&disk store.Store, &volume Volume, node store.Piece, block usize, turn usize,
+    step usize) Result<void, files.Problem> {
+    const number = node.Word(numberAt)
+    const owner = node.Word(ownerAt)
+    const bits = node.Word(bitsAt)
+    if step == 0 {
+        if number == 0 || owner == 0 || bits >> 3 >= mostPlaces return .Err(.Broken)
+        if (bits & isSafe) == 0 return .Ok
+        return remember(&volume, safeKey | owner, turn)
+    }
+    if turn > recalled(&volume, safeKey | owner) return .Ok
+    if step == 2 {
+        const isLast = blockOf(recalled(&volume, number)) == block
+        if number != owner || !isLast || recalled(&volume, namedKey | owner) == 0 return .Ok
+        return addName(&volume, node, number)
+    }
+    if number == owner {
+        match noteCut(&disk, &volume, owner, node.Long(16), turn) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+        if (bits & isNamed) != 0 {
+            match remember(&volume, namedKey | owner, 1) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+        }
+    }
+    const value = turn << 32 | block
+    match remember(&volume, placeKey | bits >> 3 << 32 | owner, value) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    remember(&volume, number, value)
+}
+
+// A file that became shorter lost the nodes behind its new end, also when it grew again later. Of the times
+// before, only those with a smaller size still matter.
+fn noteCut(&disk store.Store, &volume Volume, owner usize, size usize, turn usize) Result<void, files.Problem> {
+    const before = nodeAt(&disk, &volume, owner, owner) else error {
+        // The file is new.
+        return if error == .Failed { .Err(error) } else { .Ok }
+    }
+    if before.Long(16) <= size return .Ok
+    const list = volume.work + recoveredAt + cutsAt
+    var last = recalled(&volume, cutKey | owner)
+    while last != 0 && longAt(list + (last - 1) * cutSize + 8) >= size {
+        last = longAt(list + (last - 1) * cutSize + 16)
+    }
+    if volume.cuts == mostCuts return .Err(.Small)
+    const place = list + volume.cuts * cutSize
+    putLong(place, turn)
+    putLong(place + 8, size)
+    putLong(place + 16, last)
+    const count = volume.cuts + 1
+    volume.cuts = count
+    remember(&volume, cutKey | owner, count)
+}
+
+// Whether a file ended before a byte at some time after a turn.
+fn wasCut(&volume Volume, owner usize, at usize, turn usize) bool {
+    if volume.cuts == 0 return false
+    const list = volume.work + recoveredAt + cutsAt
+    var last = recalled(&volume, cutKey | owner)
+    while last != 0 {
+        const place = list + (last - 1) * cutSize
+        if longAt(place) <= turn return false
+        if longAt(place + 8) <= at return true
+        last = longAt(place + 16)
+    }
+    false
+}
+
+fn keyOfName(folder usize, hash usize) usize { nameKey | (folder * golden & low ^ hash) }
+
+fn addName(&volume Volume, node store.Piece, number usize) Result<void, files.Problem> {
+    if volume.newNames == mostNames return .Err(.Small)
+    const size = node.Word(88)
+    if size == 0 || size > 255 return .Err(.Broken)
+    const folder = node.Word(84)
+    const hash = hashOf(node.Part(92, size))
+    const key = keyOfName(folder, hash)
+    const place = volume.work + recoveredAt + namesAt + volume.newNames * nameSize
+    putLong(place, number)
+    putLong(place + 8, folder << 32 | hash)
+    putLong(place + 16, recalled(&volume, key))
+    const count = volume.newNames + 1
+    volume.newNames = count
+    remember(&volume, key, count)
+}
+
+// One of the files whose names may be missing, if it belongs to a folder.
+fn newEntry(&disk store.Store, &volume Volume, folder usize, index usize) files.Entry {
+    const place = volume.work + recoveredAt + namesAt + index * nameSize
+    if longAt(place + 8) >> 32 != folder return files.NoEntry()
+    const number = longAt(place)
+    const node = nodeAt(&disk, &volume, number, number) else error {
+        discard error
+        return files.NoEntry()
+    }
+    files.Entry {
+        Name = node.Part(92, node.Word(88))
+        Number = number
+    }
+}
+
+// The number of a file with a name that may be missing in its folder, or 0.
+fn newNumber(&disk store.Store, &volume Volume, folder usize, name store.Piece) usize {
+    const hash = hashOf(name)
+    const wanted = folder << 32 | hash
+    const list = volume.work + recoveredAt + namesAt
+    var last = recalled(&volume, keyOfName(folder, hash))
+    while last != 0 {
+        const place = list + (last - 1) * nameSize
+        // Few pages are read, so a name that lies in one stays there.
+        if longAt(place + 8) == wanted {
+            const entry = newEntry(&disk, &volume, folder, last - 1)
+            if entry.Name.Size != 0 && entry.Name.Same(name) return entry.Number
+        }
+        last = longAt(place + 16)
+    }
+    0
+}

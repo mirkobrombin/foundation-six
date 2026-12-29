@@ -107,6 +107,14 @@ fn searched(names table, name store.Piece, hash usize, isHashed bool) usize {
 fn Find(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
     if name.Size == 0 || name.Size > 255 return .Err(.Missing)
+    if volume.newNames != 0 {
+        const number = newNumber(&disk, &volume, folder.Number, name)
+        if number != 0 return .Ok(number)
+    }
+    onDisk(&disk, &volume, folder, name)
+}
+
+fn onDisk(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     const hash = hashOf(name)
     if (folder.Layout & keptNames) != 0 {
         const names = tableInside(&disk, &volume, folder) else error {
@@ -166,10 +174,27 @@ fn Next(&disk store.Store, &volume Volume, folder files.Node, &place usize) Resu
             continue
         }
         place = block * slotsInBlock + slot + (name.Size + slotBytes - 1) / slotBytes
+        const number = numberIn(names, slot)
+        if volume.newNames != 0 {
+            // Another file took the name after the checkpoint.
+            const other = newNumber(&disk, &volume, folder.Number, name)
+            if other != 0 && other != number { continue }
+        }
         return .Ok(files.Entry {
             Name = name
-            Number = numberIn(names, slot)
+            Number = number
         })
+    }
+    // Behind all places of the folder stand the names that it misses.
+    while place - end * slotsInBlock < volume.newNames {
+        const entry = newEntry(&disk, &volume, folder.Number, place - end * slotsInBlock)
+        place += 1
+        if entry.Name.Size == 0 { continue }
+        const known = onDisk(&disk, &volume, folder, entry.Name) else error {
+            discard error
+            return .Ok(entry)
+        }
+        if known != entry.Number return .Ok(entry)
     }
     .Err(.Missing)
 }
