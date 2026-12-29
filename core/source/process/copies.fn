@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.machine
+import six.memory
+
+// Reading memory without showing it first. For a few bytes that is much less work than new entries in the
+// tables, which every processor has to forget afterwards.
+
+@layout(c)
+struct Part {
+    // From which byte of the memory on, to which address, and how many.
+    Offset usize
+    To usize
+    Size usize
+}
+
+const mostParts usize = 4
+const mostCopied usize = 65536
+
+// Copies parts of memory into the running program, in their order. Pages that nobody used yet are zeros.
+fn readMemory(program *Program, at usize, list usize, count usize) usize {
+    const word = entryFor(program, at, kindMemory, RightRead)
+    if word == 0 || count > mostParts return refused(Wrong)
+    var parts [4]Part = [Part { Offset = 0 To = 0 Size = 0 }; 4]
+    // SAFETY: the epoch keeps the memory, and the list fits.
+    unsafe {
+        const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+        const places = pointerCast<*u8>(addressOf(parts[0]))
+        if (*shown).Fixed != 0 || !readFrom(program, list, places, count * 24) return refused(Wrong)
+        const whole = (*shown).Size * memory.FrameSize
+        var all usize = 0
+        for index in none..count {
+            const part = parts[index]
+            if part.Size > mostCopied || part.Offset > whole || part.Size > whole - part.Offset {
+                return refused(Wrong)
+            }
+            all += part.Size
+        }
+        if all > mostCopied return refused(Wrong)
+        for index in none..count {
+            if !copyPart(program, shown, parts[index]) return refused(Wrong)
+        }
+    }
+    0
+}
+
+fn copyPart(program *Program, shown *Memory, part Part) bool {
+    var done usize = 0
+    while done < part.Size {
+        const from = part.Offset + done
+        const inside = from % memory.FrameSize
+        var length = memory.FrameSize - inside
+        if part.Size - done < length { length = part.Size - done }
+        // SAFETY: a user of the frame keeps it. A frame of the program stays until this processor forgets
+        // it, which it does not between finding it and the end of the copy, since it waits for nothing.
+        unsafe {
+            memory.Take(addressOf((*shown).Lock))
+            const frame = frameIn(shown, from / memory.FrameSize, false)
+            if frame != 0 { memory.ShareFrame(frame) }
+            memory.Drop(addressOf((*shown).Lock))
+            var good = true
+            var moved usize = 0
+            while good && moved < length {
+                match reachFor(program, part.To + done + moved, 2) {
+                    Some(to): {
+                        var size = memory.FrameSize - to % memory.FrameSize
+                        if length - moved < size { size = length - moved }
+                        copyTo(memory.Reach(to), frame, inside + moved, size)
+                        moved += size
+                    }
+                    None: { good = false }
+                }
+            }
+            if frame != 0 { memory.DropFrame(frame) }
+            if !good return false
+        }
+        done += length
+    }
+    true
+}
+
+fn copyTo(to usize, frame usize, inside usize, size usize) void {
+    // SAFETY: bounds: the caller cuts at the ends of both frames.
+    unsafe {
+        const target = pointerFromAddress<*u8>(to)
+        if frame == 0 {
+            for index in none..size { *(target + index) = 0 }
+            return
+        }
+        const source = memory.Reach(frame) + inside
+        // A number in its place is read at once, for somebody may change it now.
+        if size == 8 && source % 8 == 0 && to % 8 == 0 {
+            *pointerFromAddress<*usize>(to) = volatileRead(pointerFromAddress<*const usize>(source))
+            return
+        }
+        copyMemory(target, pointerFromAddress<*const u8>(source), size)
+    }
+}

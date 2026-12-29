@@ -134,10 +134,47 @@ fn checkLargeMemory() void {
     }), "to show it once more")
     expect(read(other) == half + 6 && read(place) == 1 && read(place + 2 * page) == 701, "large memory lost a page")
     expect(why(call.HandleAt(0x1000, call.Read)) == 2, "memory that is not there has a handle")
+    checkReads(again, half)
     discard must(call.Drop(again), "to drop memory")
     discard must(call.Drop(large), "to drop memory")
     hide(other, 1)
     hide(place, 4)
+}
+
+// Reads the large memory, whose first and third shown page have numbers, without showing it.
+fn checkReads(large usize, half usize) void {
+    var numbers [4]usize = [9; 4]
+    var parts [4]call.Part = [call.Part { Offset = 0 To = 0 Size = 8 }; 4]
+    // SAFETY: bounds: all parts go to the numbers or to pages that are shown.
+    unsafe {
+        const to = pointerAddress(addressOf(numbers[0]))
+        const first = addressOf(parts[0])
+        parts[1] = call.Part { Offset = (half + 5) * page To = to + 8 Size = 8 }
+        parts[2] = call.Part { Offset = page * 3 To = to + 16 Size = 8 }
+        parts[0].To = to
+        expect(must(call.ReadMemory(large, first, 3), "to read memory") == 0, "to read memory")
+        expect(numbers[0] == 1 && numbers[1] == half + 6 && numbers[2] == 0 && numbers[3] == 9, "wrong numbers")
+        // Over the end of a page on both sides, into a page that has no memory yet.
+        const pages = other + 8 * page
+        discard must(show(call.None, pages, 3, call.Read | call.Write, false), "three pages")
+        parts[0] = call.Part { Offset = 699 * page + 100 To = pages + 50 Size = page * 2 }
+        discard must(call.ReadMemory(large, first, 1), "to read over pages")
+        expect(read(pages + 50 + page - 100) == 701, "the wrong place was read")
+        parts[0].Size = 65537
+        expect(why(call.ReadMemory(large, first, 1)) == 2, "too much was read at once")
+        parts[0] = call.Part { Offset = half * 2 * page - 8 To = to Size = 16 }
+        expect(why(call.ReadMemory(large, first, 1)) == 2, "memory was read after its end")
+        parts[0] = call.Part { Offset = 0 To = 0x1000 Size = 8 }
+        expect(why(call.ReadMemory(large, first, 1)) == 2, "it was copied to where nothing is")
+        parts[0].To = 1 << 63
+        expect(why(call.ReadMemory(large, first, 1)) == 2, "it was copied to the core")
+        expect(why(call.ReadMemory(large, first, 5)) == 2, "too many parts were read")
+        expect(why(call.ReadMemory(purse, first, 1)) == 2, "a purse was read")
+        discard must(call.Protect(call.None, pages, pages + page, call.Read), "to protect")
+        parts[0].To = pages
+        expect(why(call.ReadMemory(large, first, 1)) == 2, "a page that is only read was written")
+        hide(pages, 3)
+    }
 }
 
 fn checkMemory() void {
@@ -432,12 +469,22 @@ fn checkSeveral() void {
     unsafe {
         for round in none..1000 {
             const wanted = round * 7 % count
-            match call.WaitAny(list, count, 0) {
-                Ok(index): {
-                    expect(index == wanted, "another number was told")
-                    slept += 1
+            var met = false
+            while !met {
+                match call.WaitAny(list, count, 0) {
+                    Ok(index): {
+                        // This thread may have seen the number before without waiting. Then the call that
+                        // wakes for that one can still come in this round, and it tells the truth.
+                        const late = round != 0 && index == (round - 1) * 7 % count
+                        expect(index == wanted || late, "another number was told")
+                        met = index == wanted
+                        if met { slept += 1 }
+                    }
+                    Err(error): {
+                        expect(match error { Changed: true _: false }, "waiting for many is refused")
+                        met = true
+                    }
                 }
-                Err(error): expect(match error { Changed: true _: false }, "waiting for many is refused")
             }
             const value = read(nudged + wanted * 64)
             expect(value == read(list + wanted * 16 + 8) + 1, "a number changed twice")
