@@ -36,24 +36,24 @@ fn NewFixed(purse *Purse, from usize, size usize, rights usize) *Memory {
     }
 }
 
-// How many levels of tables a size needs.
-fn levelsFor(size usize) usize {
-    var levels usize = 1
-    var room usize = 512
-    while room < size {
-        levels += 1
-        room *= 512
-    }
-    levels
-}
-
-// The frame of a page, or 0. With `make` a missing one is added. The caller holds the lock.
+// The frame of a page, or 0. With `make` a missing one is added. The caller holds the lock. The tables
+// get one more level when a page needs it, so large memory with little in it costs little.
 fn frameIn(shown *Memory, index usize, make bool) usize {
     // SAFETY: bounds: each index stays within its table. The core reaches all frames.
     unsafe {
         if index >= (*shown).Size return 0
         if (*shown).Fixed != 0 return (*shown).Root + index * memory.FrameSize
-        var level = levelsFor((*shown).Size)
+        while index >> (*shown).Levels * 9 != 0 {
+            if !make return 0
+            if (*shown).Root != 0 {
+                const above = paidFrame((*shown).Object.Purse)
+                if above == 0 return 0
+                *pointerFromAddress<*usize>(memory.Reach(above)) = (*shown).Root
+                (*shown).Root = above
+            }
+            (*shown).Levels += 1
+        }
+        var level = (*shown).Levels
         var place = addressOf((*shown).Root)
         while true {
             if *place == 0 {
@@ -95,11 +95,11 @@ fn endMemory(shown *Memory) void {
             bury(object)
             return
         }
-        if (*shown).Size > roomSize {
+        if (*shown).Levels > 1 {
             endLater(object)
             return
         }
-        discard endPart(object, addressOf((*shown).Root), levelsFor((*shown).Size))
+        discard endPart(object, addressOf((*shown).Root), (*shown).Levels)
         bury(object)
     }
 }
@@ -110,7 +110,12 @@ fn endPart(object *Object, root *usize, levels usize) bool {
     unsafe {
         if *root == 0 return true
         var count usize = 0
-        const over = memory.EndTree(*root, levels, &count)
+        var over = true
+        // Without tables there is a single page, which programs may still show.
+        if levels == 0 {
+            memory.DropFrame(*root)
+            count = 1
+        } else { over = memory.EndTree(*root, levels, &count) }
         if over { *root = 0 }
         const purse = (*object).Purse
         if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }

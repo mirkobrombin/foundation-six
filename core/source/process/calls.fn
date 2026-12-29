@@ -54,6 +54,7 @@ const askTranslate usize = 43
 const askAlert usize = 44
 const askTellAlert usize = 45
 const askWaitAny usize = 46
+const askHandleAt usize = 47
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -209,6 +210,7 @@ fn manage(thread *Thread, asked usize) usize {
             askSetTimer: setTimerOf(program, at, first, second)
             askTranslate: translate(program, at, first, second, third, (*thread).Frame.R8)
             askAlert: alert(program, at, first)
+            askHandleAt: handleAt(program, first, second)
             _: refused(Wrong)
         }
     }
@@ -289,6 +291,28 @@ fn map(thread *Thread, at usize) usize {
         const said = if (rights & ~most) != 0 { refused(Wrong) } else { addRegion(program, wanted) }
         if said != 0 && !isNull(shown) { letGoLater(addressOf((*shown).Object)) }
         return said
+    }
+}
+
+// A handle for the memory that a program shows at an address. It has no more rights than the program has
+// there, and cannot be given away.
+fn handleAt(program *Program, address usize, rights usize) usize {
+    if address >= memory.UserEnd - memory.FrameSize return refused(Wrong)
+    // SAFETY: the lock keeps the region, and the region its memory until the handle does.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        const region = regionAt(program, address / memory.FrameSize * memory.FrameSize)
+        var shown = noMemory()
+        var most usize = 0
+        if !isNull(region) && !isNull((*region).Memory) {
+            // What a private region writes is a copy.
+            const never usize = if (*region).Private != 0 { RightWrite } else { 0 }
+            most = (*region).Most & ~never
+            if tryKeep(addressOf((*(*region).Memory).Object)) { shown = (*region).Memory }
+        }
+        memory.Drop(addressOf((*program).Lock))
+        if isNull(shown) return refused(Wrong)
+        return named(program, pointerCast<*void>(shown), rights & most)
     }
 }
 

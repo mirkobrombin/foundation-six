@@ -107,6 +107,39 @@ fn checkHandles() void {
     call.Say("rules: handles have only their rights\n")
 }
 
+// Memory of half a terabyte costs only the pages that somebody used, and those that lead there.
+fn checkLargeMemory() void {
+    const half usize = 1 << 26
+    const large = must(call.NewMemory(half * 2), "large memory")
+    const both = call.Read | call.Write
+    const before = must(call.Look(purse), "to look at the purse")
+    var at usize = place
+    for offset in [none, half + 5, 700, half * 2 - 1] {
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = large Offset = offset From = at End = at + page Rights = both Private = false
+        }), "a page of large memory")
+        write(at, offset + 1)
+        at += page
+    }
+    const used = must(call.Look(purse), "to look at the purse") - before
+    expect(used < 24 * page, "large memory costs too much")
+    // What a program shows is enough to show it once more, with no more rights.
+    const again = must(call.HandleAt(place + page, call.Read | call.Give), "a handle for shown memory")
+    const nobody = must(call.NewProgram(purse, "nobody"), "a program")
+    expect(why(call.GiveTo(nobody, again, call.Read)) != 0, "a handle for shown memory was given")
+    discard must(call.Drop(nobody), "to drop a program")
+    expect(why(show(again, other, 1, both, false)) == 2, "it can be written")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = again Offset = half + 5 From = other End = other + page Rights = call.Read Private = false
+    }), "to show it once more")
+    expect(read(other) == half + 6 && read(place) == 1 && read(place + 2 * page) == 701, "large memory lost a page")
+    expect(why(call.HandleAt(0x1000, call.Read)) == 2, "memory that is not there has a handle")
+    discard must(call.Drop(again), "to drop memory")
+    discard must(call.Drop(large), "to drop memory")
+    hide(other, 1)
+    hide(place, 4)
+}
+
 fn checkMemory() void {
     const memory = must(call.NewMemory(600), "memory")
     const both = call.Read | call.Write
@@ -128,6 +161,7 @@ fn checkMemory() void {
     hide(other, 600)
     hide(place, 600)
     discard must(call.Drop(memory), "to drop memory")
+    checkLargeMemory()
     call.Say("rules: memory is shared, private, and cut\n")
 }
 
