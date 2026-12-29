@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.call
+import six.session
+
+// Small files that were closed a moment ago. Programs often open the same ones again, such as headers,
+// settings, and libraries. The memory of a file stays the same as long as it has a name, so whoever finds
+// that name again needs nobody to open it.
+
+const mostKept usize = 16
+const mostKeptSize usize = 1 << 20
+
+@layout(c)
+struct Kept {
+    // One more than the handle, or 0.
+    Handles [16]usize
+    Identities [16]usize
+    Next usize
+}
+
+export c var kept Kept as six_linux_kept = Kept {}
+
+// Keeps the handle of a file that was only read. The caller holds the lock of the files.
+fn keepFile(open *Open) void {
+    var old usize = 0
+    // SAFETY: bounds: the next place is below the most.
+    unsafe {
+        if (*open).End == 0 return
+        const small = (*open).Size <= mostKeptSize && ((*open).Flags & 3) == 0
+        if small {
+            old = kept.Handles[kept.Next]
+            kept.Handles[kept.Next] = (*open).End
+            kept.Identities[kept.Next] = (*open).Identity
+            kept.Next = (kept.Next + 1) % mostKept
+        } else { old = (*open).End }
+        (*open).End = 0
+    }
+    if old != 0 { discard call.Drop(old - 1) }
+}
+
+// Takes the handle of a file back, or None. The caller holds the lock of the files.
+fn takeKept(identity usize) usize {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        for index in none..mostKept {
+            if kept.Handles[index] == 0 || kept.Identities[index] != identity continue
+            const handle = kept.Handles[index] - 1
+            kept.Handles[index] = 0
+            return handle
+        }
+    }
+    call.None
+}
+
+// A copy of this process has none of them.
+fn forgetKept() void {
+    // SAFETY: bounds: only one thread exists.
+    unsafe { for index in none..mostKept { kept.Handles[index] = 0 } }
+}

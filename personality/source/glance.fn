@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Finding files without asking anybody. The names of all files lie in memory that this process can read.
+// Whoever finds the service in the middle of a change asks it instead.
+
+const mostHeads usize = 64
+const linkRoomFrom usize = 0x8000
+
+// The files whose first page this process sees, because it asked for one of them.
+@layout(c)
+struct Heads {
+    Lock atomic.Atomic<u32>
+    Count usize
+    Shown [4096]usize
+}
+
+export c var heads Heads as six_linux_heads = Heads { Lock = atomic.New<u32>(0) }
+
+fn headsLock() *const atomic.Atomic<u32> {
+    // SAFETY: the lock stays.
+    unsafe { return addressOf(heads.Lock) }
+}
+
+fn headOfRecord(index usize) usize {
+    session.HeadsFrom + index * page
+}
+
+// Takes the first pages of all files away. The caller holds the lock, or is alone.
+fn hideHeads() void {
+    // SAFETY: bounds: an index is below the length.
+    unsafe {
+        if heads.Count == 0 return
+        for index in none..4096 { heads.Shown[index] = 0 }
+        heads.Count = 0
+    }
+    discard call.TakeAway(call.None, session.HeadsFrom, session.HeadsEnd)
+}
+
+// Shows the first page of a file, which the service gives only to be read.
+fn showHead(identity usize) bool {
+    const index = identity % session.MostFiles
+    const one usize = 1
+    const bit = one << index % 64
+    const from = headOfRecord(index)
+    var message = call.Empty()
+    message.Words[0] = session.AskHead
+    message.Words[1] = identity
+    if ask(&message) != 0 return false
+    const memory = call.Attached(&message)
+    if memory == call.None return false
+    // SAFETY: bounds: an index of a file is below the most, which are 4096 numbers of 64 bits.
+    unsafe {
+        if (heads.Shown[index / 64] & bit) != 0 {
+            discard call.TakeAway(call.None, from, from + page)
+            heads.Count -= 1
+        } else { if heads.Count == mostHeads { hideHeads() } }
+        const good = fine(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = from End = from + page Rights = call.Read Private = false
+        }))
+        heads.Shown[index / 64] = if good { heads.Shown[index / 64] | bit } else { heads.Shown[index / 64] & ~bit }
+        if good { heads.Count += 1 }
+        discard call.Drop(memory)
+        return good
+    }
+}
+
+// What the first page of a file says, which belongs to a file with memory. False when nobody knows.
+fn readHead(&found Found) bool {
+    const index = found.Identity % session.MostFiles
+    const one usize = 1
+    const bit = one << index % 64
+    const at = headOfRecord(index)
+    var good = false
+    take(headsLock())
+    // SAFETY: bounds: an index of a file is below the most. The page is shown while the lock is held.
+    unsafe {
+        good = (heads.Shown[index / 64] & bit) != 0 && word(at + 48) == found.Identity
+        if !good { good = showHead(found.Identity) && word(at + 48) == found.Identity }
+        if good {
+            found.Size = word(at)
+            found.Changed = word(at + 8)
+            found.Altered = word(at + 16)
+            found.Mode = found.Mode & session.KindMask | word(at + 24) & 0xfff
+        }
+    }
+    drop(headsLock())
+    good
+}
+
+/// What a glance gave: whether it counts, what it found, and whether the file has memory.
+struct Glance {
+    Good bool
+    Found Found
+    HasMemory bool
+}
+
+fn noGlance() Glance {
+    Glance { Good = false Found = unknownFile(0) HasMemory = false }
+}
+
+// The folder where a name begins. Gives why not, when that is none.
+fn folderFor(folder usize, name usize) Laid {
+    const length = textLength(name)
+    if length == 0 return Laid { Length = fail(session.NoFile) Folder = 0 }
+    if length >= 4096 return Laid { Length = fail(session.TooLong) Folder = 0 }
+    var from usize = 0
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if byte(name) != 47 {
+            from = files.Folder
+            if folder != here() && folder != 0xffffff9c {
+                const open = openAt(folder)
+                if isNull(open) return Laid { Length = fail(session.BadNumber) Folder = 0 }
+                if (*open).Kind != isDirectory return Laid { Length = fail(session.NoDirectory) Folder = 0 }
+                from = (*open).Identity
+            }
+        }
+    }
+    Laid { Length = length Folder = from }
+}
+
+fn linkRoom() usize {
+    // SAFETY: the area is that of this thread.
+    unsafe { return session.AreasFrom + (*area()).Slot * session.AreaStep + linkRoomFrom }
+}
+
+// Looks for a file. The name lies in memory of the program, which other threads of it may change: then
+// they get an answer for one or the other.
+fn glance(laid Laid, name usize, follow bool) Glance {
+    const names = session.AllNames()
+    var seen = noGlance()
+    // SAFETY: the names stay, and each number in them is held to its limit.
+    unsafe {
+        const change = addressOf((*names).Change)
+        for turn in none..3 {
+            const before = (*change).Load(.Acquire)
+            if before % 2 != 0 return seen
+            var node usize = 1
+            var why usize = 0
+            if laid.Folder != 0 {
+                const folder = session.RecordWith(laid.Folder)
+                if isNull(folder) { why = session.NoFile } else { node = volatileRead(addressOf((*folder).Node)) }
+            }
+            if why == 0 {
+                const found = session.Walk(node, name, laid.Length, follow, linkRoom())
+                why = found.Why
+                node = found.Node
+            }
+            if why == 0 {
+                const at = session.RecordOf(node)
+                const file = *at
+                const index = (pointerAddress(at) - pointerAddress(addressOf((*names).Files[0]))) /
+                    sizeOf<session.Record>()
+                seen.Found = Found {
+                    Why = 0 Size = file.Size Mode = file.Mode Identity = file.Age << 32 | index
+                    Links = file.Links Changed = file.Changed Owners = file.Owners Altered = file.Altered
+                    Memory = call.None
+                }
+                seen.HasMemory = file.Memory != 0
+            } else { seen.Found = unknownFile(fail(why)) }
+            atomic.Fence(.Acquire)
+            if (*change).Load(.Relaxed) != before continue
+            seen.Good = true
+            return seen
+        }
+    }
+    seen
+}
+
+// All that is known about a file by its name, if nobody has to be asked.
+fn glanceAt(folder usize, name usize, follow bool) Glance {
+    const laid = folderFor(folder, name)
+    if failed(laid.Length) return Glance { Good = true Found = unknownFile(laid.Length) HasMemory = false }
+    var seen = glance(laid, name, follow)
+    if !seen.Good || !seen.HasMemory return seen
+    seen.Good = readHead(&seen.Found)
+    seen
+}

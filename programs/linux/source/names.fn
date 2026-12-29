@@ -2,17 +2,20 @@
 package six.linux
 
 import six.call
+import six.session
 
 // Room for names and other texts that come and go. Each has a place that is a multiple of 16 bytes long.
 // A place that is free again waits in a list for the next text of its size.
 
-const textsFrom usize = 5 << 40
-const textsEnd usize = textsFrom + (1 << 32)
+const textsFrom usize = session.TextsFrom
+const textsEnd usize = session.TextsEnd
 const textStep usize = 16
 const mostText usize = 4096
 
 @layout(c)
 struct Texts {
+    // The memory for the names and all texts, which every process reads.
+    Memory usize
     Next usize
     Free [257]usize
 }
@@ -22,10 +25,26 @@ export c var texts Texts as six_linux_texts = Texts {}
 fn beginTexts() void {
     // SAFETY: only one thread exists.
     unsafe { texts.Next = textsFrom }
-    if !fine(call.Map(call.None, call.Stretch {
-        Memory = call.None Offset = 0 From = textsFrom End = textsEnd Rights = call.Read | call.Write
-        Private = false
-    })) { panic("no room for names") }
+}
+
+// The memory for the names comes first, with that for the texts right behind it.
+fn beginNames() void {
+    const size = session.TextsEnd - session.NamesFrom
+    const memory = valueOr(call.NewMemory(size / page), call.None)
+    if memory == call.None || !show(memory, session.NamesFrom, size) { panic("no room for names") }
+    // SAFETY: only one thread exists.
+    unsafe { texts.Memory = memory }
+}
+
+// Lets a new process read them.
+fn giveNames(program usize) bool {
+    // SAFETY: the handle stays.
+    unsafe {
+        return fine(call.Map(program, call.Stretch {
+            Memory = texts.Memory Offset = 0 From = session.NamesFrom End = session.TextsEnd
+            Rights = call.Read Private = false
+        }))
+    }
 }
 
 // Keeps a copy of a text. Gives its address, or 0.

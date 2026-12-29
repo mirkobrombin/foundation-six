@@ -171,24 +171,9 @@ fn layName(folder usize, name usize) Laid {
 
 // The same for a second name, which begins half a room later.
 fn layNameAt(folder usize, name usize, desk usize) Laid {
-    const length = textLength(name)
-    if length == 0 return Laid { Length = fail(session.NoFile) Folder = 0 }
-    if length >= 4096 return Laid { Length = fail(session.TooLong) Folder = 0 }
-    var from usize = 0
-    // SAFETY: the program keeps its number open meanwhile.
-    unsafe {
-        if byte(name) != 47 {
-            from = files.Folder
-            if folder != here() && folder != 0xffffff9c {
-                const open = openAt(folder)
-                if isNull(open) return Laid { Length = fail(session.BadNumber) Folder = 0 }
-                if (*open).Kind != isDirectory return Laid { Length = fail(session.NoDirectory) Folder = 0 }
-                from = (*open).Identity
-            }
-        }
-    }
-    copy(desk, name, length)
-    Laid { Length = length Folder = from }
+    const laid = folderFor(folder, name)
+    if !failed(laid.Length) { copy(desk, name, laid.Length) }
+    laid
 }
 
 export c const desk atomic.Atomic<u32> as six_linux_desk = atomic.New<u32>(0)
@@ -219,6 +204,23 @@ fn unknownFile(why usize) Found {
 
 // Asks the service for a file by its name, with wishes and the mode for a new one.
 fn look(folder usize, name usize, wishes usize, mode usize) Found {
+    if (wishes & session.WishNew) == 0 {
+        const seen = glanceAt(folder, name, (wishes & session.WishFollow) != 0)
+        if seen.Good {
+            if seen.Found.Why != 0 || (wishes & session.WishMemory) == 0 return seen.Found
+            if (seen.Found.Mode & session.KindMask) != session.KindFile return seen.Found
+            if (wishes & session.WishWrite) == 0 {
+                take(filesLock())
+                const memory = takeKept(seen.Found.Identity)
+                drop(filesLock())
+                if memory != call.None {
+                    var found = seen.Found
+                    found.Memory = memory
+                    return found
+                }
+            }
+        }
+    }
     var message = call.Empty()
     take(deskLock())
     const laid = layName(folder, name)
@@ -430,7 +432,7 @@ fn endOpen(open *Open) void {
             if (*open).At != 0 {
                 discard call.TakeAway(call.None, (*open).At, (*open).At + session.FilePages * page)
             }
-            if (*open).End != 0 { discard call.Drop((*open).End - 1) }
+            keepFile(open)
         }
         if (*open).Kind == isReader || (*open).Kind == isWriter { leavePipe(open) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {

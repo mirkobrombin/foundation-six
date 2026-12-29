@@ -10,64 +10,34 @@ import six.session
 // is a node in a folder, and names a file. Processes see the memory of a file themselves, so this only
 // deals with names, and with files that nobody has opened yet.
 
-const mostNodes usize = 262144
-const mostFiles usize = 262144
-const mostName usize = 4096
-const mostPart usize = 255
-const mostLinks usize = 40
-const headsFrom usize = 6 << 40
+const mostNodes usize = session.MostNodes
+const mostFiles usize = session.MostFiles
+const mostName usize = session.MostName
+const headsFrom usize = session.HeadsFrom
 const nodeBits usize = 20
 
+/// Room for a name with the links in it.
 @layout(c)
-struct Node {
-    Name usize
-    Length usize
-    Parent usize
-    // The names in a folder, in the order in which they came, and the number of the newest.
-    First usize
-    Last usize
-    Next usize
-    Before usize
-    // The next name in the same place of the table.
-    Same usize
-    Age usize
-    File usize
+struct Room {
+    Letters [16384]u8
 }
 
-@layout(c)
-struct File {
-    // What is known as long as the file has no memory.
-    Mode usize
-    Size usize
-    Owners usize
-    Changed usize
-    Altered usize
-    Links usize
-    // The bytes in the archive, or the text of a link.
-    Data usize
-    // One more than the handle of its memory, once somebody asked for it.
-    Memory usize
-    // The node of a folder.
-    Node usize
-    // How often this place was used, so that an old identity names nothing.
-    Age usize
+export c var room Room as six_linux_room = Room {}
+
+fn tree() *session.Names {
+    session.AllNames()
 }
 
-@layout(c)
-struct Tree {
-    NodeCount usize
-    FreeNode usize
-    FileCount usize
-    FreeFile usize
-    Age usize
-    Nodes [262144]Node
-    Files [262144]File
-    Places [262144]u32
-    Walk [8192]u8
-    Rest [8192]u8
+// Everything between these two is one change for those who read the names.
+fn beginChange() void {
+    // SAFETY: the names stay, and only this thread changes them.
+    unsafe { discard (*tree()).Change.Add(1, .SequentiallyConsistent) }
 }
 
-export c var tree Tree as six_linux_tree = Tree {}
+fn endChange() void {
+    // SAFETY: the names stay, and only this thread changes them.
+    unsafe { discard (*tree()).Change.Add(1, .SequentiallyConsistent) }
+}
 
 fn byte(at usize) usize {
     // SAFETY: the caller names memory of this program.
@@ -77,11 +47,6 @@ fn byte(at usize) usize {
 fn copy(to usize, from usize, size usize) void {
     // SAFETY: the caller names memory of this program that does not overlap.
     unsafe { copyMemory(pointerFromAddress<*u8>(to), pointerFromAddress<*const u8>(from), size) }
-}
-
-fn sameBytes(left usize, right usize, length usize) bool {
-    for index in none..length { if byte(left + index) != byte(right + index) return false }
-    true
 }
 
 fn low(value usize) u32 {
@@ -94,31 +59,9 @@ fn low(value usize) u32 {
     }
 }
 
-// The place in the table for a name in a folder.
-fn placeOf(parent usize, name usize, length usize) usize {
-    var value usize = parent * 2654435761 + 5381 & 0xffffffff
-    for index in none..length { value = value * 33 + byte(name + index) & 0xffffffff }
-    (value ^ value >> 15) % mostNodes
-}
-
-// The node with a name in a folder, or 0.
-fn child(parent usize, name usize, length usize) usize {
-    // SAFETY: bounds: a place is below the most, and each number in a chain is that of a node.
-    unsafe {
-        var at = usize.From(tree.Places[placeOf(parent, name, length)])
-        while at != 0 {
-            const node = addressOf(tree.Nodes[at])
-            if (*node).Parent == parent && (*node).Length == length &&
-                sameBytes((*node).Name, name, length) return at
-            at = (*node).Same
-        }
-    }
-    0
-}
-
-fn fileAt(node usize) *File {
+fn fileAt(node usize) *session.Record {
     // SAFETY: bounds: the caller names a node in use.
-    unsafe { return addressOf(tree.Files[tree.Nodes[node].File]) }
+    unsafe { return addressOf((*tree()).Files[(*tree()).Nodes[node].File]) }
 }
 
 fn headAt(file usize) *session.File {
@@ -126,10 +69,10 @@ fn headAt(file usize) *session.File {
     unsafe { return pointerFromAddress<*session.File>(headsFrom + file * page) }
 }
 
-fn indexOfFile(file *File) usize {
+fn indexOfFile(file *session.Record) usize {
     // SAFETY: the file lies in the table.
     unsafe {
-        return (pointerAddress(file) - pointerAddress(addressOf(tree.Files[0]))) / sizeOf<File>()
+        return (pointerAddress(file) - pointerAddress(addressOf((*tree()).Files[0]))) / sizeOf<session.Record>()
     }
 }
 
@@ -142,7 +85,7 @@ fn isFolder(node usize) bool {
     kindOf(node) == session.KindDirectory
 }
 
-fn modeOf(file *File) usize {
+fn modeOf(file *session.Record) usize {
     // SAFETY: the file is in use, and its first page is shown while it has memory. The kind of a file is
     // never taken from there.
     unsafe {
@@ -152,34 +95,27 @@ fn modeOf(file *File) usize {
 }
 
 fn identityOf(file usize) usize {
-    // SAFETY: bounds: the caller names a file in use.
-    unsafe { return tree.Files[file].Age << 32 | file }
+    session.IdentityOf(file)
 }
 
 // The file with an identity, or null when it is gone.
-fn fileWith(identity usize) *File {
-    const index = identity & 0xffffffff
-    // SAFETY: bounds: the index is below the count.
-    unsafe {
-        if index == 0 || index >= tree.FileCount || tree.Files[index].Links == 0 ||
-            tree.Files[index].Age != identity >> 32 return null<*File>()
-        return addressOf(tree.Files[index])
-    }
+fn fileWith(identity usize) *session.Record {
+    session.RecordWith(identity)
 }
 
 // A place for a new file, or 0.
 fn newFile(mode usize, data usize, size usize, time usize) usize {
     // SAFETY: bounds: the count stays below the most.
     unsafe {
-        var index = tree.FreeFile
-        if index != 0 { tree.FreeFile = tree.Files[index].Node } else {
-            index = tree.FileCount
+        var index = (*tree()).FreeFile
+        if index != 0 { (*tree()).FreeFile = (*tree()).Files[index].Node } else {
+            index = (*tree()).FileCount
             if index == mostFiles return 0
-            tree.FileCount += 1
+            (*tree()).FileCount += 1
         }
-        tree.Files[index] = File {
+        (*tree()).Files[index] = session.Record {
             Mode = mode Size = size Owners = 0 Changed = time Altered = time Links = 0 Data = data Memory = 0
-            Node = 0 Age = tree.Files[index].Age + 1
+            Node = 0 Age = (*tree()).Files[index].Age + 1
         }
         return index
     }
@@ -190,21 +126,21 @@ fn addName(parent usize, name usize, length usize, file usize) usize {
     const kept = keepText(name, length)
     // SAFETY: bounds: the count stays below the most, and all numbers are those of nodes.
     unsafe {
-        var index = tree.FreeNode
-        if kept == 0 || (index == 0 && tree.NodeCount == mostNodes) {
+        var index = (*tree()).FreeNode
+        if kept == 0 || (index == 0 && (*tree()).NodeCount == mostNodes) {
             dropText(kept, length)
             return 0
         }
-        if index != 0 { tree.FreeNode = tree.Nodes[index].Next } else {
-            index = tree.NodeCount
-            tree.NodeCount += 1
+        if index != 0 { (*tree()).FreeNode = (*tree()).Nodes[index].Next } else {
+            index = (*tree()).NodeCount
+            (*tree()).NodeCount += 1
         }
-        tree.Nodes[index] = Node {
+        (*tree()).Nodes[index] = session.Node {
             Name = kept Length = length Parent = 0 First = 0 Last = 0 Next = 0 Before = 0 Same = 0 Age = 0
             File = file
         }
-        tree.Files[file].Links += 1
-        if (tree.Files[file].Mode & session.KindMask) == session.KindDirectory { tree.Files[file].Node = index }
+        (*tree()).Files[file].Links += 1
+        if ((*tree()).Files[file].Mode & session.KindMask) == session.KindDirectory { (*tree()).Files[file].Node = index }
         join(index, parent)
         return index
     }
@@ -214,18 +150,18 @@ fn addName(parent usize, name usize, length usize, file usize) usize {
 fn join(index usize, parent usize) void {
     // SAFETY: bounds: both are nodes, and a place is below the most.
     unsafe {
-        const node = addressOf(tree.Nodes[index])
-        const folder = addressOf(tree.Nodes[parent])
-        tree.Age += 1
-        (*node).Age = tree.Age
+        const node = addressOf((*tree()).Nodes[index])
+        const folder = addressOf((*tree()).Nodes[parent])
+        (*tree()).Age += 1
+        (*node).Age = (*tree()).Age
         (*node).Parent = parent
         (*node).Next = 0
         (*node).Before = (*folder).Last
-        if (*folder).Last == 0 { (*folder).First = index } else { tree.Nodes[(*folder).Last].Next = index }
+        if (*folder).Last == 0 { (*folder).First = index } else { (*tree()).Nodes[(*folder).Last].Next = index }
         (*folder).Last = index
-        const place = placeOf(parent, (*node).Name, (*node).Length)
-        (*node).Same = usize.From(tree.Places[place])
-        tree.Places[place] = low(index)
+        const place = session.PlaceOf(parent, (*node).Name, (*node).Length)
+        (*node).Same = usize.From((*tree()).Places[place])
+        (*tree()).Places[place] = low(index)
     }
 }
 
@@ -233,19 +169,19 @@ fn join(index usize, parent usize) void {
 fn part(index usize) void {
     // SAFETY: bounds: the index is that of a node, which lies in the chain of its place.
     unsafe {
-        const node = addressOf(tree.Nodes[index])
-        const folder = addressOf(tree.Nodes[(*node).Parent])
+        const node = addressOf((*tree()).Nodes[index])
+        const folder = addressOf((*tree()).Nodes[(*node).Parent])
         if (*node).Before == 0 { (*folder).First = (*node).Next } else {
-            tree.Nodes[(*node).Before].Next = (*node).Next
+            (*tree()).Nodes[(*node).Before].Next = (*node).Next
         }
         if (*node).Next == 0 { (*folder).Last = (*node).Before } else {
-            tree.Nodes[(*node).Next].Before = (*node).Before
+            (*tree()).Nodes[(*node).Next].Before = (*node).Before
         }
-        const place = placeOf((*node).Parent, (*node).Name, (*node).Length)
-        var at = usize.From(tree.Places[place])
-        if at == index { tree.Places[place] = low((*node).Same) } else {
-            while tree.Nodes[at].Same != index { at = tree.Nodes[at].Same }
-            tree.Nodes[at].Same = (*node).Same
+        const place = session.PlaceOf((*node).Parent, (*node).Name, (*node).Length)
+        var at = usize.From((*tree()).Places[place])
+        if at == index { (*tree()).Places[place] = low((*node).Same) } else {
+            while (*tree()).Nodes[at].Same != index { at = (*tree()).Nodes[at].Same }
+            (*tree()).Nodes[at].Same = (*node).Same
         }
         (*node).Age = 0
     }
@@ -255,22 +191,22 @@ fn part(index usize) void {
 fn endName(index usize, time usize) void {
     // SAFETY: bounds: the index is that of a node.
     unsafe {
-        const file = tree.Nodes[index].File
-        changeFolder(tree.Nodes[index].Parent, time)
+        const file = (*tree()).Nodes[index].File
+        changeFolder((*tree()).Nodes[index].Parent, time)
         part(index)
-        dropText(tree.Nodes[index].Name, tree.Nodes[index].Length)
-        tree.Nodes[index].Next = tree.FreeNode
-        tree.FreeNode = index
-        tree.Files[file].Links -= 1
+        dropText((*tree()).Nodes[index].Name, (*tree()).Nodes[index].Length)
+        (*tree()).Nodes[index].Next = (*tree()).FreeNode
+        (*tree()).FreeNode = index
+        (*tree()).Files[file].Links -= 1
         tellHead(file, time)
-        if tree.Files[file].Links != 0 return
-        if tree.Files[file].Memory != 0 {
+        if (*tree()).Files[file].Links != 0 return
+        if (*tree()).Files[file].Memory != 0 {
             discard call.TakeAway(call.None, headsFrom + file * page, headsFrom + file * page + page)
-            discard call.Drop(tree.Files[file].Memory - 1)
+            discard call.Drop((*tree()).Files[file].Memory - 1)
         }
-        if tree.Files[file].Data != 0 { dropText(tree.Files[file].Data, tree.Files[file].Size) }
-        tree.Files[file].Node = tree.FreeFile
-        tree.FreeFile = file
+        if (*tree()).Files[file].Data != 0 { dropText((*tree()).Files[file].Data, (*tree()).Files[file].Size) }
+        (*tree()).Files[file].Node = (*tree()).FreeFile
+        (*tree()).FreeFile = file
     }
 }
 
@@ -278,9 +214,9 @@ fn endName(index usize, time usize) void {
 fn tellHead(file usize, time usize) void {
     // SAFETY: bounds: the file is in use, and its first page is shown while it has memory.
     unsafe {
-        tree.Files[file].Altered = time
-        if tree.Files[file].Memory == 0 return
-        (*headAt(file)).Links = tree.Files[file].Links
+        (*tree()).Files[file].Altered = time
+        if (*tree()).Files[file].Memory == 0 return
+        (*headAt(file)).Links = (*tree()).Files[file].Links
         (*headAt(file)).Altered.Store(time, .Relaxed)
     }
 }
@@ -295,7 +231,7 @@ fn changeFolder(node usize, time usize) void {
 
 // A folder with a name in another one, which is made when it is missing.
 fn folderIn(parent usize, name usize, length usize) usize {
-    const there = child(parent, name, length)
+    const there = session.Child(parent, name, length)
     if there != 0 return there
     const file = newFile(session.KindDirectory | 0x1ed, 0, 0, 0)
     const made usize = if file == 0 { 0 } else { addName(parent, name, length, file) }
@@ -305,15 +241,16 @@ fn folderIn(parent usize, name usize, length usize) usize {
 
 // Reads the archive. Number 1 is the root, and 0 is no file.
 fn beginTree(all archive.Bytes) void {
+    beginNames()
     beginTexts()
     // SAFETY: bounds: the archive ends where it says, and each header is read by its size.
     unsafe {
-        tree.NodeCount = 2
-        tree.FileCount = 1
+        (*tree()).NodeCount = 2
+        (*tree()).FileCount = 1
         const root = newFile(session.KindDirectory | 0x1ed, 0, 0, 0)
-        tree.Files[root].Links = 1
-        tree.Files[root].Node = 1
-        tree.Nodes[1] = Node {
+        (*tree()).Files[root].Links = 1
+        (*tree()).Files[root].Node = 1
+        (*tree()).Nodes[1] = session.Node {
             Name = 0 Length = 0 Parent = 1 First = 0 Last = 0 Next = 0 Before = 0 Same = 0 Age = 1 File = root
         }
         var at usize = 0
@@ -336,6 +273,11 @@ fn beginTree(all archive.Bytes) void {
             if (entry.Mode & session.KindMask) != session.KindDirectory {
                 (*file).Size = entry.Size
                 (*file).Data = entry.Data
+                // Everybody reads the texts of links.
+                if (entry.Mode & session.KindMask) == session.KindLink {
+                    (*file).Data = keepText(entry.Data, entry.Size)
+                    if (*file).Data == 0 { panic("the archive has a link without a text") }
+                }
             }
         }
     }
@@ -374,97 +316,30 @@ fn beginDevices() void {
 
 fn addDevice(folder usize, name String, number usize) void {
     const length = len(name)
-    if child(folder, laid(name), length) != 0 return
+    if session.Child(folder, laid(name), length) != 0 return
     const file = newFile(session.KindDevice | 0x1b6, 0, number, 0)
     if file == 0 || addName(folder, laid(name), length, file) == 0 { panic("the archive has too many files") }
 }
 
-/// A file that was found, or why not. When only the last part of a name is missing, the folder for it and
-/// that part are known.
-struct Found {
-    Node usize
-    Why usize
-    Folder usize
-    Name usize
-    Length usize
-}
-
-fn notFound(why usize) Found {
-    Found { Node = 0 Why = why Folder = 0 Name = 0 Length = 0 }
-}
-
-// Walks a name from a folder on. It lies in `Rest`, where a link puts its text before what is left.
-fn walk(folder usize, length usize, follow bool) Found {
-    var node = folder
-    var links usize = 0
-    var from usize = 0
-    var end = length
-    // SAFETY: bounds: both rooms have 8192 letters, and what is left stays below that.
-    unsafe {
-        const rest = pointerAddress(addressOf(tree.Rest[0]))
-        while true {
-            while from < end && byte(rest + from) == 47 { from += 1 }
-            if from == end return Found { Node = node Why = 0 Folder = 0 Name = 0 Length = 0 }
-            if !isFolder(node) return notFound(session.NoDirectory)
-            var stop = from
-            while stop < end && byte(rest + stop) != 47 { stop += 1 }
-            const size = stop - from
-            if size > mostPart return notFound(session.TooLong)
-            if size == 1 && byte(rest + from) == 46 {
-                from = stop
-                continue
-            }
-            if size == 2 && byte(rest + from) == 46 && byte(rest + from + 1) == 46 {
-                node = tree.Nodes[node].Parent
-                from = stop
-                continue
-            }
-            const next = child(node, rest + from, size)
-            if next == 0 {
-                var after = stop
-                while after < end && byte(rest + after) == 47 { after += 1 }
-                if after != end return notFound(session.NoFile)
-                return Found { Node = 0 Why = session.NoFile Folder = node Name = rest + from Length = size }
-            }
-            if kindOf(next) != session.KindLink || (stop == end && !follow) {
-                node = next
-                from = stop
-                continue
-            }
-            links += 1
-            const text = (*fileAt(next)).Size
-            if links > mostLinks return notFound(session.TooDeep)
-            if text == 0 || text + end - stop > mostName return notFound(session.TooLong)
-            const walked = pointerAddress(addressOf(tree.Walk[0]))
-            copy(walked, (*fileAt(next)).Data, text)
-            copy(walked + text, rest + stop, end - stop)
-            end = text + end - stop
-            copy(rest, walked, end)
-            setByte(rest + end, 0)
-            from = 0
-            if byte(rest) == 47 { node = 1 }
-        }
-    }
-    notFound(session.NoFile)
+fn roomAt() usize {
+    // SAFETY: the room stays.
+    unsafe { return pointerAddress(addressOf(room.Letters[0])) }
 }
 
 // Finds a file by the name on a desk, which its process can change at any time: so it is copied first. A
 // name that does not begin at the root begins in the folder with an identity.
-fn find(folder usize, name usize, length usize, follow bool) Found {
-    if length == 0 return notFound(session.NoFile)
-    if length >= mostName return notFound(session.TooLong)
-    // SAFETY: bounds: the room has 8192 letters.
-    unsafe {
-        copy(pointerAddress(addressOf(tree.Rest[0])), name, length)
-        setByte(pointerAddress(addressOf(tree.Rest[0])) + length, 0)
-    }
-    if byte(name) == 47 || folder == 0 return walk(1, length, follow)
+fn find(folder usize, name usize, length usize, follow bool) session.Found {
+    if length == 0 return session.NotFound(session.NoFile)
+    if length >= mostName return session.NotFound(session.TooLong)
+    copy(roomAt(), name, length)
+    setByte(roomAt() + length, 0)
+    if byte(name) == 47 || folder == 0 return session.Walk(1, roomAt(), length, follow, roomAt())
     const known = fileWith(folder)
     // SAFETY: the file is in use.
     unsafe {
-        if isNull(known) return notFound(session.NoFile)
-        if (*known).Node == 0 return notFound(session.NoDirectory)
-        return walk((*known).Node, length, follow)
+        if isNull(known) return session.NotFound(session.NoFile)
+        if (*known).Node == 0 return session.NotFound(session.NoDirectory)
+        return session.Walk((*known).Node, roomAt(), length, follow, roomAt())
     }
 }
 
@@ -472,7 +347,7 @@ fn find(folder usize, name usize, length usize, follow bool) Found {
 fn memoryOf(file usize) usize {
     // SAFETY: bounds: the file is in use, and its data lies in the archive.
     unsafe {
-        const known = addressOf(tree.Files[file])
+        const known = addressOf((*tree()).Files[file])
         if (*known).Memory != 0 return (*known).Memory - 1
         const memory = valueOr(call.NewMemory(session.FilePages), call.None)
         if memory == call.None return call.None
@@ -506,8 +381,10 @@ fn memoryOf(file usize) usize {
         (*head).Owners = (*known).Owners
         (*head).Links = (*known).Links
         (*head).Identity = identityOf(file)
+        beginChange()
         (*known).Data = 0
         (*known).Memory = memory + 1
+        endChange()
         return memory
     }
 }
@@ -516,7 +393,7 @@ fn memoryOf(file usize) usize {
 fn tell(file usize, &message call.Message) void {
     // SAFETY: bounds: the file is in use, and its first page is shown while it has memory.
     unsafe {
-        const known = addressOf(tree.Files[file])
+        const known = addressOf((*tree()).Files[file])
         message.Words[1] = (*known).Size
         message.Words[2] = modeOf(known)
         message.Words[3] = identityOf(file)
@@ -543,20 +420,19 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
         if found.Why != 0 {
             if (wishes & session.WishNew) == 0 || found.Folder == 0 return found.Why
             if byte(found.Name + found.Length) == 47 return session.IsDirectory
+            beginChange()
             file = newFile(session.KindFile | mode & 0xfff, 0, 0, time)
-            if file == 0 return session.NoSpace
-            if addName(found.Folder, found.Name, found.Length, file) == 0 {
-                endFile(file)
-                return session.NoSpace
-            }
-            changeFolder(found.Folder, time)
+            const named = file != 0 && addName(found.Folder, found.Name, found.Length, file) != 0
+            if named { changeFolder(found.Folder, time) } else { if file != 0 { endFile(file) } }
+            endChange()
+            if !named return session.NoSpace
         } else {
             if only return session.Exists
-            file = tree.Nodes[found.Node].File
+            file = (*tree()).Nodes[found.Node].File
         }
         tell(file, &message)
         if (wishes & session.WishMemory) == 0 ||
-            (tree.Files[file].Mode & session.KindMask) != session.KindFile return 0
+            ((*tree()).Files[file].Mode & session.KindMask) != session.KindFile return 0
         const memory = memoryOf(file)
         if memory == call.None return session.NoSpace
         const rights = call.Read | call.Run | call.Give
@@ -570,8 +446,8 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
 fn endFile(file usize) void {
     // SAFETY: bounds: the file is in use.
     unsafe {
-        tree.Files[file].Node = tree.FreeFile
-        tree.FreeFile = file
+        (*tree()).Files[file].Node = (*tree()).FreeFile
+        (*tree()).FreeFile = file
     }
 }
 
@@ -621,7 +497,7 @@ fn remove(folder usize, data usize, length usize, isDirectory bool, time usize) 
     }
     if isDirectory && endsInPoint(data, length) return session.Invalid
     // SAFETY: bounds: the node is in use.
-    unsafe { if isDirectory && tree.Nodes[found.Node].First != 0 return session.NotEmpty }
+    unsafe { if isDirectory && (*tree()).Nodes[found.Node].First != 0 return session.NotEmpty }
     endName(found.Node, time)
     0
 }
@@ -633,7 +509,7 @@ fn liesIn(node usize, folder usize) bool {
     unsafe {
         while at != folder {
             if at == 1 return false
-            at = tree.Nodes[at].Parent
+            at = (*tree()).Nodes[at].Parent
         }
     }
     true
@@ -650,7 +526,7 @@ fn giveName(folder usize, next usize, data usize, first usize, second usize, kin
     if to.Why == 0 && (kind & 4) != 0 return session.Exists
     // SAFETY: bounds: all numbers are those of nodes and files.
     unsafe {
-        const file = tree.Nodes[from.Node].File
+        const file = (*tree()).Nodes[from.Node].File
         match kind & 3 {
             1: {
                 if to.Why == 0 return session.Exists
@@ -669,25 +545,25 @@ fn giveName(folder usize, next usize, data usize, first usize, second usize, kin
             _: {}
         }
         if to.Why == 0 {
-            if tree.Nodes[to.Node].File == file return 0
+            if (*tree()).Nodes[to.Node].File == file return 0
             if isFolder(from.Node) != isFolder(to.Node) {
                 return if isFolder(from.Node) { session.NoDirectory } else { session.IsDirectory }
             }
-            if tree.Nodes[to.Node].First != 0 return session.NotEmpty
+            if (*tree()).Nodes[to.Node].First != 0 return session.NotEmpty
         }
-        const target = if to.Why == 0 { tree.Nodes[to.Node].Parent } else { to.Folder }
+        const target = if to.Why == 0 { (*tree()).Nodes[to.Node].Parent } else { to.Folder }
         if isFolder(from.Node) && liesIn(target, from.Node) return session.Invalid
         // The name lies on in the room when its own node goes.
-        const name = if to.Why == 0 { tree.Nodes[to.Node].Name } else { to.Name }
-        const length = if to.Why == 0 { tree.Nodes[to.Node].Length } else { to.Length }
+        const name = if to.Why == 0 { (*tree()).Nodes[to.Node].Name } else { to.Name }
+        const length = if to.Why == 0 { (*tree()).Nodes[to.Node].Length } else { to.Length }
         const kept = keepText(name, length)
         if kept == 0 return session.NoSpace
         if to.Why == 0 { endName(to.Node, time) }
-        changeFolder(tree.Nodes[from.Node].Parent, time)
+        changeFolder((*tree()).Nodes[from.Node].Parent, time)
         part(from.Node)
-        dropText(tree.Nodes[from.Node].Name, tree.Nodes[from.Node].Length)
-        tree.Nodes[from.Node].Name = kept
-        tree.Nodes[from.Node].Length = length
+        dropText((*tree()).Nodes[from.Node].Name, (*tree()).Nodes[from.Node].Length)
+        (*tree()).Nodes[from.Node].Name = kept
+        (*tree()).Nodes[from.Node].Length = length
         join(from.Node, target)
         changeFolder(target, time)
         tellHead(file, time)
@@ -699,14 +575,14 @@ fn giveName(folder usize, next usize, data usize, first usize, second usize, kin
 fn swap(first usize, second usize, time usize) void {
     // SAFETY: bounds: both are nodes in use.
     unsafe {
-        const left = tree.Nodes[first]
-        const right = tree.Nodes[second]
+        const left = (*tree()).Nodes[first]
+        const right = (*tree()).Nodes[second]
         part(first)
         part(second)
-        tree.Nodes[first].Name = right.Name
-        tree.Nodes[first].Length = right.Length
-        tree.Nodes[second].Name = left.Name
-        tree.Nodes[second].Length = left.Length
+        (*tree()).Nodes[first].Name = right.Name
+        (*tree()).Nodes[first].Length = right.Length
+        (*tree()).Nodes[second].Name = left.Name
+        (*tree()).Nodes[second].Length = left.Length
         join(first, right.Parent)
         join(second, left.Parent)
         changeFolder(left.Parent, time)
@@ -745,8 +621,8 @@ fn writeName(node usize, at usize) usize {
         var length usize = 0
         var up = node
         while up != 1 {
-            length += tree.Nodes[up].Length + 1
-            up = tree.Nodes[up].Parent
+            length += (*tree()).Nodes[up].Length + 1
+            up = (*tree()).Nodes[up].Parent
         }
         if length >= mostName return 0
         if length == 0 {
@@ -756,11 +632,11 @@ fn writeName(node usize, at usize) usize {
         var end = length
         up = node
         while up != 1 {
-            end -= tree.Nodes[up].Length
-            copy(at + end, tree.Nodes[up].Name, tree.Nodes[up].Length)
+            end -= (*tree()).Nodes[up].Length
+            copy(at + end, (*tree()).Nodes[up].Name, (*tree()).Nodes[up].Length)
             end -= 1
             setByte(at + end, 47)
-            up = tree.Nodes[up].Parent
+            up = (*tree()).Nodes[up].Parent
         }
         return length
     }
@@ -777,17 +653,17 @@ struct Listed {
 fn nextName(folder usize, position usize) usize {
     if position <= 2 {
         // SAFETY: bounds: the folder is in use.
-        unsafe { return tree.Nodes[folder].First }
+        unsafe { return (*tree()).Nodes[folder].First }
     }
     const age = position >> nodeBits
     const index = position % (1 << nodeBits)
     // SAFETY: bounds: the index is looked at first, and all others are those of nodes.
     unsafe {
-        if index < tree.NodeCount && tree.Nodes[index].Age == age && tree.Nodes[index].Parent == folder {
-            return tree.Nodes[index].Next
+        if index < (*tree()).NodeCount && (*tree()).Nodes[index].Age == age && (*tree()).Nodes[index].Parent == folder {
+            return (*tree()).Nodes[index].Next
         }
-        var at = tree.Nodes[folder].First
-        while at != 0 && tree.Nodes[at].Age <= age { at = tree.Nodes[at].Next }
+        var at = (*tree()).Nodes[folder].First
+        while at != 0 && (*tree()).Nodes[at].Age <= age { at = (*tree()).Nodes[at].Next }
         return at
     }
 }
@@ -807,7 +683,7 @@ fn list(folder usize, position usize, at usize, room usize) Listed {
         }
         if listed.Position == 1 {
             if room < listed.Size + 24 return listed
-            putEntry(at + listed.Size, tree.Nodes[folder].Parent, 2, 24)
+            putEntry(at + listed.Size, (*tree()).Nodes[folder].Parent, 2, 24)
             setByte(at + listed.Size + 19, 46)
             setByte(at + listed.Size + 20, 46)
             listed.Size += 24
@@ -815,15 +691,15 @@ fn list(folder usize, position usize, at usize, room usize) Listed {
         }
         var node = nextName(folder, listed.Position)
         while node != 0 {
-            const length = tree.Nodes[node].Length
+            const length = (*tree()).Nodes[node].Length
             const size usize = (19 + length + 1 + 7) / 8 * 8
             if listed.Size + size > room return listed
-            const after = tree.Nodes[node].Age << nodeBits | node
+            const after = (*tree()).Nodes[node].Age << nodeBits | node
             putEntry(at + listed.Size, node, after, size)
-            copy(at + listed.Size + 19, tree.Nodes[node].Name, length)
+            copy(at + listed.Size + 19, (*tree()).Nodes[node].Name, length)
             listed.Size += size
             listed.Position = after
-            node = tree.Nodes[node].Next
+            node = (*tree()).Nodes[node].Next
         }
     }
     listed
@@ -832,7 +708,7 @@ fn list(folder usize, position usize, at usize, room usize) Listed {
 fn putEntry(at usize, node usize, position usize, size usize) void {
     clear(at, size)
     // SAFETY: bounds: the node is in use.
-    unsafe { setWord(at, identityOf(tree.Nodes[node].File)) }
+    unsafe { setWord(at, identityOf((*tree()).Nodes[node].File)) }
     setWord(at + 8, position)
     setByte(at + 16, size & 255)
     setByte(at + 17, size >> 8)

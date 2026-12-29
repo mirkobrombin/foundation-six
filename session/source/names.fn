@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.session
+
+import std.atomic
+
+// The names of all files, which the service for Linux programs keeps in memory that every process can
+// read. So a process finds a file by itself and asks nobody. The service adds one to a number before it
+// changes something and once more afterwards. Whoever reads looks at that number before and after, and
+// trusts nothing in between: every number that leads somewhere is held to its limit first.
+
+/// Where the names, the texts, and the first pages of files lie in the service and in each process.
+const NamesFrom usize = 0x61 << 40
+const NamesEnd usize = NamesFrom + (1 << 26)
+const TextsFrom usize = NamesEnd
+const TextsEnd usize = TextsFrom + (1 << 26)
+const HeadsFrom usize = NamesFrom + (1 << 36)
+const HeadsEnd usize = HeadsFrom + (1 << 30)
+
+const MostNodes usize = 262144
+const MostFiles usize = 262144
+const MostName usize = 4096
+const MostPart usize = 255
+const MostLinks usize = 40
+/// The room that a search needs for the texts of links.
+const LinkRoom usize = 16384
+
+/// A name in a folder, which names a file.
+@layout(c)
+struct Node {
+    Name usize
+    Length usize
+    Parent usize
+    // The names in a folder, in the order in which they came, and the number of the newest.
+    First usize
+    Last usize
+    Next usize
+    Before usize
+    // The next name in the same place of the table.
+    Same usize
+    Age usize
+    File usize
+}
+
+@layout(c)
+struct Record {
+    // What is known as long as the file has no memory.
+    Mode usize
+    Size usize
+    Owners usize
+    Changed usize
+    Altered usize
+    Links usize
+    // The bytes in the archive, or the text of a link.
+    Data usize
+    // One more than the handle of its memory, once somebody asked for it.
+    Memory usize
+    // The node of a folder.
+    Node usize
+    // How often this place was used, so that an old identity names nothing.
+    Age usize
+}
+
+@layout(c)
+struct Names {
+    Change atomic.Atomic<usize>
+    NodeCount usize
+    FreeNode usize
+    FileCount usize
+    FreeFile usize
+    Age usize
+    Nodes [262144]Node
+    Files [262144]Record
+    Places [262144]u32
+}
+
+fn AllNames() *Names {
+    // SAFETY: only the address is made here.
+    unsafe { return pointerFromAddress<*Names>(NamesFrom) }
+}
+
+fn letter(at usize) usize {
+    // SAFETY: the callers hold every address to its limits.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u8>(at))) }
+}
+
+fn number(at *const usize) usize {
+    // SAFETY: the callers name fields of the table.
+    unsafe { return volatileRead(at) }
+}
+
+/// The place in the table for a name in a folder.
+fn PlaceOf(parent usize, name usize, length usize) usize {
+    var value usize = parent * 2654435761 + 5381 & 0xffffffff
+    for index in 0..length { value = value * 33 + letter(name + index) & 0xffffffff }
+    (value ^ value >> 15) % MostNodes
+}
+
+fn isName(node *const Node, parent usize, name usize, length usize) bool {
+    // SAFETY: bounds: the text is held to the memory of all texts.
+    unsafe {
+        if number(addressOf((*node).Parent)) != parent || number(addressOf((*node).Length)) != length return false
+        const text = number(addressOf((*node).Name))
+        if text < TextsFrom || text > TextsEnd - length return false
+        for index in 0..length { if letter(text + index) != letter(name + index) return false }
+    }
+    true
+}
+
+/// The node with a name in a folder, or 0.
+fn Child(parent usize, name usize, length usize) usize {
+    const names = AllNames()
+    // SAFETY: bounds: a place is below the most, and each number is held to the most. A chain that a change
+    // turned into a ring ends with the count.
+    unsafe {
+        var at = usize.From(volatileRead(addressOf((*names).Places[PlaceOf(parent, name, length)])))
+        for step in 0..MostNodes {
+            if at == 0 || at >= MostNodes return 0
+            const node = addressOf((*names).Nodes[at])
+            if isName(node, parent, name, length) return at
+            at = number(addressOf((*node).Same))
+        }
+    }
+    0
+}
+
+/// The record behind a node.
+fn RecordOf(node usize) *Record {
+    const names = AllNames()
+    // SAFETY: bounds: both numbers are held to their most.
+    unsafe {
+        const file = number(addressOf((*names).Nodes[node % MostNodes].File))
+        return addressOf((*names).Files[file % MostFiles])
+    }
+}
+
+/// What a record is: its number, and how often its place was used.
+fn IdentityOf(file usize) usize {
+    // SAFETY: bounds: the number is held to the most.
+    unsafe { return number(addressOf((*AllNames()).Files[file % MostFiles].Age)) << 32 | file }
+}
+
+/// The record with an identity, or null when it is gone.
+fn RecordWith(identity usize) *Record {
+    const names = AllNames()
+    const index = identity & 0xffffffff
+    // SAFETY: bounds: the index is below the most.
+    unsafe {
+        if index == 0 || index >= MostFiles return null<*Record>()
+        const file = addressOf((*names).Files[index])
+        if number(addressOf((*file).Links)) == 0 || number(addressOf((*file).Age)) != identity >> 32 {
+            return null<*Record>()
+        }
+        return file
+    }
+}
+
+/// A file that was found, or why not. When only the last part of a name is missing, the folder for it and
+/// that part are known.
+struct Found {
+    Node usize
+    Why usize
+    Folder usize
+    Name usize
+    Length usize
+}
+
+fn NotFound(why usize) Found {
+    Found { Node = 0 Why = why Folder = 0 Name = 0 Length = 0 }
+}
+
+fn kindOf(node usize) usize {
+    // SAFETY: the record lies in the table.
+    unsafe { return number(addressOf((*RecordOf(node)).Mode)) & KindMask }
+}
+
+/// Walks a name from a folder on. When it meets a link, it puts the text of that before what is left, into
+/// one half of the room and then the other. The name may already lie in the first half.
+fn Walk(folder usize, name usize, length usize, follow bool, room usize) Found {
+    var node = folder
+    var links usize = 0
+    var text = name
+    var from usize = 0
+    var end = length
+    while true {
+        while from < end && letter(text + from) == 47 { from += 1 }
+        if from == end return Found { Node = node Why = 0 Folder = 0 Name = 0 Length = 0 }
+        if kindOf(node) != KindDirectory return NotFound(NoDirectory)
+        var stop = from
+        while stop < end && letter(text + stop) != 47 { stop += 1 }
+        const size = stop - from
+        if size > MostPart return NotFound(TooLong)
+        if letter(text + from) == 46 {
+            if size == 1 {
+                from = stop
+                continue
+            }
+            if size == 2 && letter(text + from + 1) == 46 {
+                // SAFETY: bounds: the number is held to the most.
+                unsafe { node = number(addressOf((*AllNames()).Nodes[node % MostNodes].Parent)) }
+                from = stop
+                continue
+            }
+        }
+        const next = Child(node, text + from, size)
+        if next == 0 {
+            var after = stop
+            while after < end && letter(text + after) == 47 { after += 1 }
+            if after != end return NotFound(NoFile)
+            return Found { Node = 0 Why = NoFile Folder = node Name = text + from Length = size }
+        }
+        if kindOf(next) != KindLink || (stop == end && !follow) {
+            node = next
+            from = stop
+            continue
+        }
+        links += 1
+        if links > MostLinks return NotFound(TooDeep)
+        const file = RecordOf(next)
+        // SAFETY: bounds: what a link says and what is left are held to half of the room, and the text of a
+        // link to the memory of all texts.
+        unsafe {
+            const more = number(addressOf((*file).Size))
+            const data = number(addressOf((*file).Data))
+            if more == 0 || more > MostName || more + end - stop >= LinkRoom / 2 return NotFound(TooLong)
+            if data < TextsFrom || data > TextsEnd - more return NotFound(NoFile)
+            const other = if text == room { room + LinkRoom / 2 } else { room }
+            copyMemory(pointerFromAddress<*u8>(other), pointerFromAddress<*const u8>(data), more)
+            copyMemory(pointerFromAddress<*u8>(other + more), pointerFromAddress<*const u8>(text + stop), end - stop)
+            end = more + end - stop
+            text = other
+            from = 0
+        }
+        if letter(text) == 47 { node = 1 }
+    }
+    NotFound(NoFile)
+}

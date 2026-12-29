@@ -498,14 +498,43 @@ fn answer(slot usize, &message call.Message) usize {
     unsafe {
         match message.Words[0] {
             session.AskOpen: { return open(data, first, second, &message) }
-            session.AskMake: { return make(message.Words[5], data, first, second, third, message.Words[4]) }
-            session.AskRemove: { return remove(message.Words[5], data, first, second == 1, third) }
-            session.AskName: { return giveName(message.Words[5], message.Words[6], data, first, second, third, message.Words[4]) }
-            session.AskChange: { return change(first, second, third, message.Words[4], message.Words[5]) }
+            session.AskMake: {
+                beginChange()
+                const said = make(message.Words[5], data, first, second, third, message.Words[4])
+                endChange()
+                return said
+            }
+            session.AskRemove: {
+                beginChange()
+                const said = remove(message.Words[5], data, first, second == 1, third)
+                endChange()
+                return said
+            }
+            session.AskName: {
+                beginChange()
+                const said = giveName(message.Words[5], message.Words[6], data, first, second, third, message.Words[4])
+                endChange()
+                return said
+            }
+            session.AskChange: {
+                beginChange()
+                const said = change(first, second, third, message.Words[4], message.Words[5])
+                endChange()
+                return said
+            }
             session.AskStat: {
                 const known = fileWith(first)
                 if isNull(known) return session.NoFile
                 tell(indexOfFile(known), &message)
+                return 0
+            }
+            session.AskHead: {
+                const known = fileWith(first)
+                // SAFETY: the file is in use.
+                unsafe {
+                    if isNull(known) || (*known).Memory == 0 return session.NoFile
+                    call.Attach(&message, (*known).Memory - 1, call.Read)
+                }
                 return 0
             }
             session.AskList: {
@@ -632,7 +661,8 @@ extern c fn start(size usize) never as _start {
     }
     // SAFETY: bounds: the first process has the first slot.
     unsafe {
-        if newProcess(loaded.Program, 0) != 0 || !giveDesk(loaded.Program, state.Processes[0].Desk) {
+        if newProcess(loaded.Program, 0) != 0 || !giveDesk(loaded.Program, state.Processes[0].Desk) ||
+            !giveNames(loaded.Program) {
             panic("the first process could not be made")
         }
         state.Processes[0].State = isRunning
