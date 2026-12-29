@@ -205,8 +205,8 @@ extern c fn hungry(number usize) never as six_rules_hungry {
 
 fn checkPurses() void {
     const before = must(call.Look(purse), "to look at a purse")
-    const small = must(call.NewPurse(purse, 4 << 20), "a purse")
-    const smaller = must(call.NewPurse(small, 64 << 20), "a purse in a purse")
+    const small = must(call.NewPurse(purse, 4 << 20, 0), "a purse")
+    const smaller = must(call.NewPurse(small, 64 << 20, 0), "a purse in a purse")
     const door = must(call.NewDoor(), "a door")
     const gate = must(call.NewGate(door, 1), "a gate")
     discard must(show(call.None, place, 20000, call.Read | call.Write, false), "many addresses")
@@ -221,7 +221,7 @@ fn checkPurses() void {
     discard must(call.Drop(program), "to forget a program")
     discard must(call.Drop(smaller), "to drop a purse")
     expect(must(call.Look(small), "to look at a purse") == 0, "a purse did not get all back")
-    expect(why(call.NewPurse(door, 1)) == 2, "a door was used as a purse")
+    expect(why(call.NewPurse(door, 1, 0)) == 2, "a door was used as a purse")
     hide(place, 20000)
     hide(stack - 0x8000, 8)
     discard must(call.Drop(small), "to drop a purse")
@@ -329,6 +329,51 @@ fn checkMessages() void {
     call.Say("rules: messages carry handles, and a lost gate is told\n")
 }
 
+// Counts how long it really runs: a pause shows as a jump of the counter.
+extern c fn busy(number usize) never as six_rules_busy {
+    var before = call.Ticks()
+    const short = call.TicksPerMillisecond() / 20
+    while true {
+        const now = call.Ticks()
+        if now - before < short { write(place + number * 64, read(place + number * 64) + now - before) }
+        before = now
+    }
+    call.LeaveThread()
+}
+
+// Two threads want all of two processors and get 20 milliseconds of 100 together.
+fn checkTime() void {
+    const from = must(call.NewPurse(purse, 4 << 20, 20000), "a purse with a limit of time")
+    const inner = must(call.NewPurse(from, 4 << 20, 90000), "a purse in it")
+    const memory = must(call.NewMemory(1), "memory")
+    discard must(show(memory, place, 1, call.Read | call.Write, false), "to show memory")
+    const first = newStack(1)
+    const second = newStack(2)
+    const program = newCopy(inner)
+    const begin = call.Ticks()
+    discard must(call.StartIn(program, address(busy), first, 0), "a thread")
+    discard must(call.StartIn(program, address(busy), second, 1), "a thread")
+    call.Sleep(begin + call.TicksPerMillisecond() * 1000)
+    discard must(call.End(program), "to end a program")
+    const took = call.Ticks() - begin
+    const ran = read(place) + read(place + 64)
+    const counted = must(call.LookTime(from), "to look at the time")
+    // At most 12 periods have a part in the time that passed.
+    const most = (took / (call.TicksPerMillisecond() * 100) + 2) * call.TicksPerMillisecond() * 21
+    expect(ran <= most, "a program ran longer than its purse allows")
+    // The purse also counts when something below this machine stopped the processor.
+    expect(counted >= ran / 10 * 9, "the purse counted less than the program ran")
+    expect(ran > most / 8, "a program got much less than its purse allows")
+    discard must(call.Drop(program), "to forget a program")
+    discard must(call.Drop(inner), "to drop a purse")
+    discard must(call.Drop(from), "to drop a purse")
+    hide(place, 1)
+    hide(first - 0x8000, 8)
+    hide(second - 0x8000, 8)
+    discard must(call.Drop(memory), "to drop memory")
+    call.Say("rules: two busy threads got the time of their purse\n")
+}
+
 fn checkPriorities() void {
     expect(why(call.SetPriority(32)) == 2, "a priority above the ceiling was accepted")
     const program = must(call.NewProgram(purse, "low"), "a program")
@@ -345,6 +390,7 @@ extern c fn start() never as _start {
     checkPurses()
     checkFaults()
     checkMessages()
+    checkTime()
     checkPriorities()
     call.Leave()
 }

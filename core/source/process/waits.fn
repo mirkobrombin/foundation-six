@@ -141,7 +141,7 @@ fn giveUp(thread *Thread, turn usize) void {
         if waits {
             dequeue(addressOf((*place).Waiting), thread)
             (*thread).Place = null<*Place>()
-            (*thread).Frame.Rax = if (*thread).Key == 0 { 0 } else { refused(Late) }
+            if (*thread).Key % 2 == 0 { (*thread).Frame.Rax = refused(Late) }
         }
         memory.Drop(addressOf((*place).Lock))
         if waits { wake(thread) }
@@ -192,14 +192,28 @@ fn waitFor(thread *Thread) *Thread {
 
 // Waits until a date.
 fn sleep(thread *Thread) *Thread {
-    // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
+    // SAFETY: the registers of the running thread are saved.
     unsafe {
         const until = (*thread).Frame.Rdi
         if until <= machine.Ticks() return result(thread, 0)
-        const place = placeOf(pointerAddress(thread))
+        discard result(thread, 0)
         park(thread)
+        waitUntil(thread, asleep, until)
+    }
+    Next()
+}
+
+// What a thread waits for when it waits for no number in memory. No address of one is odd.
+const asleep usize = 1
+const paused usize = 3
+
+// Puts a thread that no processor runs into a place until a date.
+fn waitUntil(thread *Thread, why usize, until usize) void {
+    // SAFETY: only this processor reaches the thread, and the lock guards the queue.
+    unsafe {
+        const place = placeOf(pointerAddress(thread))
         memory.Take(addressOf((*place).Lock))
-        (*thread).Key = 0
+        (*thread).Key = why
         (*thread).Place = place
         (*thread).State = Waiting
         (*thread).Turn += 1
@@ -209,7 +223,6 @@ fn sleep(thread *Thread) *Thread {
         memory.Drop(addressOf((*place).Lock))
         lastLook(thread)
     }
-    Next()
 }
 
 // Wakes up to a count of those who wait for the number at an address.

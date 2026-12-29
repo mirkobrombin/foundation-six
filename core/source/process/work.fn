@@ -52,6 +52,12 @@ struct Work {
     LastEnded *Trash
     Name usize
     Index usize
+    // The purse whose time the running thread uses, since when, until when (0 without a limit), and
+    // in which period.
+    TimePurse *Purse
+    TimeFrom usize
+    TimeEnd usize
+    TimePeriod usize
 }
 
 @layout(c)
@@ -100,7 +106,9 @@ fn park(thread *Thread) void {
     unsafe {
         (*thread).OwnPlace = machine.OwnPlace()
         (*thread).OtherPlace = machine.OtherPlace()
-        (*work()).Current = noThread()
+        const here = work()
+        if (*here).TimeEnd != 0 { stopTime(here) }
+        (*here).Current = noThread()
     }
 }
 
@@ -225,7 +233,8 @@ fn run(thread *Thread) *Thread {
     if begin(thread) { thread } else { Next() }
 }
 
-// Puts a thread on this processor. Gives false when its program ends and the thread is gone.
+// Puts a thread on this processor. Gives false when its program ends and the thread is gone, or
+// when the program has used up its time and the thread waits for more.
 fn begin(thread *Thread) bool {
     // SAFETY: the places belong to this processor.
     unsafe {
@@ -239,9 +248,14 @@ fn begin(thread *Thread) bool {
             retire(thread)
             return false
         }
+        if (*(*thread).Program).Timed != 0 && !startTime(here, (*thread).Program) {
+            pause(thread)
+            return false
+        }
         machine.LoadVectors(pointerAddress(thread) + vectorsAt)
         machine.SetPlaces((*thread).OwnPlace, (*thread).OtherPlace)
         (*here).Current = thread
+        if (*here).TimeEnd != 0 { setTimer(here) }
     }
     true
 }
@@ -386,6 +400,14 @@ fn settle(thread *Thread) *Thread {
         const here = work()
         if (*here).Again == 0 return thread
         (*here).Again = 0
+        if (*here).TimeEnd != 0 && machine.Ticks() >= (*here).TimeEnd {
+            stopTime(here)
+            if !startTime(here, (*thread).Program) {
+                park(thread)
+                pause(thread)
+                return Next()
+            }
+        }
         const over = machine.Ticks() >= (*here).TurnEnd
         const lowest = if over { (*thread).Priority } else { (*thread).Priority + 1 }
         if (*here).Bits >> lowest == 0 {
@@ -408,6 +430,8 @@ fn setTimer(here *Work) void {
         var date usize = 0
         const waiting = (*here).Bits != 0 || !isNull((*here).FirstEnded)
         if !isNull((*here).Current) && waiting { date = (*here).TurnEnd }
+        const end = (*here).TimeEnd
+        if end != 0 && (date == 0 || end < date) { date = end }
         memory.Take(addressOf((*here).SleepLock))
         const first = (*here).Sleepers
         if !isNull(first) && (date == 0 || (*first).Until < date) { date = (*first).Until }

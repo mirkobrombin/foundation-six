@@ -158,7 +158,7 @@ fn manage(thread *Thread, asked usize) usize {
             askNewDoor: named(program, pointerCast<*void>(NewDoor((*program).Object.Purse)),
                 RightServe | RightGive)
             askNewGate: newGate(program, at, first)
-            askNewPurse: newPurse(program, at, first)
+            askNewPurse: newPurse(program, at, first, second)
             askNewProgram: newProgram(program, at, first, second)
             askGive: give(program, at, first, second)
             askEnd: endOther(program, at)
@@ -166,7 +166,7 @@ fn manage(thread *Thread, asked usize) usize {
             askClone: clone(thread, at, first)
             askCeiling: setCeiling(program, at, first)
             askPriority: setPriority(thread, first)
-            askLook: look(program, at)
+            askLook: look(program, at, first)
             _: refused(Wrong)
         }
     }
@@ -303,13 +303,15 @@ fn newGate(program *Program, at usize, mark usize) usize {
     }
 }
 
-fn newPurse(program *Program, at usize, limit usize) usize {
+fn newPurse(program *Program, at usize, limit usize, time usize) usize {
     const word = entryFor(program, at, kindPurse, RightControl)
-    if word == 0 return refused(Wrong)
+    // More time than all processors have in a period would only be a number that is too large.
+    if word == 0 || time > most * period * 1000 return refused(Wrong)
     // SAFETY: the entry names a purse, and the epoch keeps it.
     unsafe {
         const above = pointerCast<*Purse>(pointerCast<*void>(objectOf(word)))
-        return named(program, pointerCast<*void>(NewPurse(above, limit)), RightControl | RightGive)
+        return named(program, pointerCast<*void>(NewPurse(above, limit, time)),
+            RightControl | RightGive)
     }
 }
 
@@ -416,14 +418,25 @@ fn setPriority(thread *Thread, priority usize) usize {
 
 // One number about an object: the bytes that a purse gave out, the pages of a memory, or whether
 // a program still lives.
-fn look(program *Program, at usize) usize {
+fn lookPurse(purse *Purse, what usize) usize {
+    // SAFETY: the caller keeps the purse.
+    unsafe {
+        return if what == 0 {
+            (*purse).Used.Load(.Relaxed)
+        } else {
+            (*purse).TimeTotal.Load(.Relaxed)
+        }
+    }
+}
+
+fn look(program *Program, at usize, what usize) usize {
     const word = entryOf(program, at)
     if word == 0 return refused(Wrong)
     // SAFETY: the epoch keeps the object.
     unsafe {
         const block = pointerCast<*void>(objectOf(word))
         return match (*objectOf(word)).Kind {
-            kindPurse: (*pointerCast<*Purse>(block)).Used.Load(.Relaxed)
+            kindPurse: lookPurse(pointerCast<*Purse>(block), what)
             kindMemory: (*pointerCast<*Memory>(block)).Size
             kindProgram: if (*pointerCast<*Program>(block)).Root == 0 { 0 } else { 1 }
             _: refused(Wrong)

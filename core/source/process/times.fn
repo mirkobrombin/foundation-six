@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// How much of the processors a purse may use. A purse with a limit has so much time in each period
+// of 100 milliseconds. A processor takes a small part before it runs a thread and gives back what
+// is left, so many processors together never use more than the limit. All periods begin at the same
+// moment, and a program without any limit above it pays nothing for this.
+
+const period usize = 100
+
+// The part that a processor takes at once, in milliseconds.
+const part usize = 2
+
+// The number of the period lies above the ticks that were used in it, so both change together.
+const usedBits usize = 44
+
+fn periodAt(ticks usize) usize {
+    ticks / (machine.TicksPerMillisecond() * period) % (1 << (64 - usedBits))
+}
+
+/// When the next period begins.
+fn nextPeriod(ticks usize) usize {
+    const length = machine.TicksPerMillisecond() * period
+    (ticks / length + 1) * length
+}
+
+// What a word says about the time that was used in a period.
+fn usedIn(word usize, number usize) usize {
+    if word >> usedBits == number { word & ((1 << usedBits) - 1) } else { 0 }
+}
+
+// Takes at most the wanted time from one purse. Says how much it got.
+fn takeFrom(purse *Purse, number usize, wanted usize) usize {
+    // SAFETY: the caller keeps the purse.
+    unsafe {
+        const limit = (*purse).TimeLimit
+        if limit == 0 return wanted
+        var word = (*purse).Time.Load(.Relaxed)
+        while true {
+            const used = usedIn(word, number)
+            if used >= limit return 0
+            const got = if wanted < limit - used { wanted } else { limit - used }
+            const next = number << usedBits | used + got
+            const found = (*purse).Time.CompareExchange(word, next, .Relaxed)
+            if found == word return got
+            word = found
+        }
+    }
+    0
+}
+
+// Corrects what one purse gave, unless its period is over: some time was not used after all, or a
+// late interrupt made it more.
+fn correct(purse *Purse, number usize, less usize, more usize) void {
+    // SAFETY: the caller keeps the purse.
+    unsafe {
+        if (*purse).TimeLimit == 0 return
+        var word = (*purse).Time.Load(.Relaxed)
+        while word >> usedBits == number {
+            const found = (*purse).Time.CompareExchange(word, word - less + more, .Relaxed)
+            if found == word return
+            word = found
+        }
+    }
+}
+
+// Takes time from a purse and all above it. What one of them lacks goes back to those before.
+fn takeTime(purse *Purse, number usize, wanted usize) usize {
+    var most = wanted
+    // SAFETY: a purse keeps the one above it.
+    unsafe {
+        var at = purse
+        while !isNull(at) {
+            const got = takeFrom(at, number, most)
+            if got < most {
+                var before = purse
+                while before != at {
+                    correct(before, number, most - got, 0)
+                    before = (*before).Object.Purse
+                }
+                most = got
+            }
+            at = (*at).Object.Purse
+        }
+    }
+    most
+}
+
+// Lets a program run on this processor for a while. Gives false when its time is used up.
+fn startTime(here *Work, program *Program) bool {
+    // SAFETY: the places belong to this processor, and a running program keeps its purse.
+    unsafe {
+        const now = machine.Ticks()
+        const number = periodAt(now)
+        const purse = (*program).Object.Purse
+        const got = takeTime(purse, number, machine.TicksPerMillisecond() * part)
+        if got == 0 return false
+        (*here).TimePurse = purse
+        (*here).TimeFrom = now
+        (*here).TimeEnd = now + got
+        (*here).TimePeriod = number
+        return true
+    }
+}
+
+// Gives back what the running program did not use, and counts what it did.
+fn stopTime(here *Work) void {
+    // SAFETY: the places belong to this processor, and the program that ran keeps the purse.
+    unsafe {
+        const now = machine.Ticks()
+        const from = (*here).TimeFrom
+        const end = (*here).TimeEnd
+        (*here).TimeEnd = 0
+        const less = if now < end { end - now } else { 0 }
+        const more = if now > end { now - end } else { 0 }
+        var at = (*here).TimePurse
+        while !isNull(at) {
+            correct(at, (*here).TimePeriod, less, more)
+            discard (*at).TimeTotal.Add(now - from, .Relaxed)
+            at = (*at).Object.Purse
+        }
+    }
+}
+
+// Lets a thread wait until its program has time again.
+fn pause(thread *Thread) void {
+    // SAFETY: the registers of the thread are saved, and only this processor reaches it.
+    unsafe { waitUntil(thread, paused, nextPeriod(machine.Ticks())) }
+}
