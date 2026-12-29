@@ -393,9 +393,9 @@ fn notFound(why usize) Found {
     Found { Node = 0 Why = why Folder = 0 Name = 0 Length = 0 }
 }
 
-// Walks a whole name. It lies in `Rest`, where a link puts its text before what is left.
-fn walk(length usize, follow bool) Found {
-    var node usize = 1
+// Walks a name from a folder on. It lies in `Rest`, where a link puts its text before what is left.
+fn walk(folder usize, length usize, follow bool) Found {
+    var node = folder
     var links usize = 0
     var from usize = 0
     var end = length
@@ -448,8 +448,9 @@ fn walk(length usize, follow bool) Found {
     notFound(session.NoFile)
 }
 
-// Finds a file by the name on a desk, which its process can change at any time: so it is copied first.
-fn find(name usize, length usize, follow bool) Found {
+// Finds a file by the name on a desk, which its process can change at any time: so it is copied first. A
+// name that does not begin at the root begins in the folder with an identity.
+fn find(folder usize, name usize, length usize, follow bool) Found {
     if length == 0 return notFound(session.NoFile)
     if length >= mostName return notFound(session.TooLong)
     // SAFETY: bounds: the room has 8192 letters.
@@ -457,7 +458,14 @@ fn find(name usize, length usize, follow bool) Found {
         copy(pointerAddress(addressOf(tree.Rest[0])), name, length)
         setByte(pointerAddress(addressOf(tree.Rest[0])) + length, 0)
     }
-    walk(length, follow)
+    if byte(name) == 47 || folder == 0 return walk(1, length, follow)
+    const known = fileWith(folder)
+    // SAFETY: the file is in use.
+    unsafe {
+        if isNull(known) return notFound(session.NoFile)
+        if (*known).Node == 0 return notFound(session.NoDirectory)
+        return walk((*known).Node, length, follow)
+    }
 }
 
 // The memory of a file, which is made when somebody asks for it first.
@@ -528,7 +536,7 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
     const mode = message.Words[3]
     const time = message.Words[4]
     const only = (wishes & session.WishOnlyNew) != 0
-    var found = find(data, length, (wishes & session.WishFollow) != 0 && !only)
+    var found = find(message.Words[5], data, length, (wishes & session.WishFollow) != 0 && !only)
     // SAFETY: bounds: all numbers are those of nodes and files.
     unsafe {
         var file usize = 0
@@ -567,8 +575,8 @@ fn endFile(file usize) void {
     }
 }
 
-fn make(data usize, length usize, mode usize, more usize, time usize) usize {
-    const found = find(data, length, false)
+fn make(folder usize, data usize, length usize, mode usize, more usize, time usize) usize {
+    const found = find(folder, data, length, false)
     if found.Why == 0 return session.Exists
     if found.Folder == 0 return found.Why
     const kind = mode & session.KindMask
@@ -604,16 +612,16 @@ fn endsInPoint(at usize, length usize) bool {
         end - from == 2 && byte(at + from) == 46 && byte(at + from + 1) == 46
 }
 
-fn remove(data usize, length usize, folder bool, time usize) usize {
-    const found = find(data, length, false)
+fn remove(folder usize, data usize, length usize, isDirectory bool, time usize) usize {
+    const found = find(folder, data, length, false)
     if found.Why != 0 return found.Why
     if found.Node == 1 return session.Busy
-    if isFolder(found.Node) != folder {
-        return if folder { session.NoDirectory } else { session.IsDirectory }
+    if isFolder(found.Node) != isDirectory {
+        return if isDirectory { session.NoDirectory } else { session.IsDirectory }
     }
-    if folder && endsInPoint(data, length) return session.Invalid
+    if isDirectory && endsInPoint(data, length) return session.Invalid
     // SAFETY: bounds: the node is in use.
-    unsafe { if folder && tree.Nodes[found.Node].First != 0 return session.NotEmpty }
+    unsafe { if isDirectory && tree.Nodes[found.Node].First != 0 return session.NotEmpty }
     endName(found.Node, time)
     0
 }
@@ -631,13 +639,13 @@ fn liesIn(node usize, folder usize) bool {
     true
 }
 
-fn giveName(data usize, first usize, second usize, kind usize, time usize) usize {
+fn giveName(folder usize, next usize, data usize, first usize, second usize, kind usize, time usize) usize {
     const other = data + session.DeskRoom / 2
-    const from = find(data, first, false)
+    const from = find(folder, data, first, false)
     if from.Why != 0 return from.Why
     if from.Node == 1 || endsInPoint(data, first) || endsInPoint(other, second) return session.Busy
     // This uses the room for the first name again.
-    const to = find(other, second, false)
+    const to = find(next, other, second, false)
     if to.Why != 0 && to.Folder == 0 return to.Why
     if to.Why == 0 && (kind & 4) != 0 return session.Exists
     // SAFETY: bounds: all numbers are those of nodes and files.
@@ -667,8 +675,8 @@ fn giveName(data usize, first usize, second usize, kind usize, time usize) usize
             }
             if tree.Nodes[to.Node].First != 0 return session.NotEmpty
         }
-        const folder = if to.Why == 0 { tree.Nodes[to.Node].Parent } else { to.Folder }
-        if isFolder(from.Node) && liesIn(folder, from.Node) return session.Invalid
+        const target = if to.Why == 0 { tree.Nodes[to.Node].Parent } else { to.Folder }
+        if isFolder(from.Node) && liesIn(target, from.Node) return session.Invalid
         // The name lies on in the room when its own node goes.
         const name = if to.Why == 0 { tree.Nodes[to.Node].Name } else { to.Name }
         const length = if to.Why == 0 { tree.Nodes[to.Node].Length } else { to.Length }
@@ -680,8 +688,8 @@ fn giveName(data usize, first usize, second usize, kind usize, time usize) usize
         dropText(tree.Nodes[from.Node].Name, tree.Nodes[from.Node].Length)
         tree.Nodes[from.Node].Name = kept
         tree.Nodes[from.Node].Length = length
-        join(from.Node, folder)
-        changeFolder(folder, time)
+        join(from.Node, target)
+        changeFolder(target, time)
         tellHead(file, time)
     }
     0

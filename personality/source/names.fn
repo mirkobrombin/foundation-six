@@ -31,13 +31,14 @@ fn make(folder usize, name usize, mode usize, device usize) usize {
     const kind = if (mode & session.KindMask) == 0 { session.KindFile } else { mode & session.KindMask }
     if kind != session.KindFile && kind != session.KindDirectory return fail(session.NotAllowed)
     take(deskLock())
-    const length = layName(folder, name)
-    if failed(length) {
+    const laid = layName(folder, name)
+    if failed(laid.Length) {
         drop(deskLock())
-        return length
+        return laid.Length
     }
+    message.Words[5] = laid.Folder
     message.Words[0] = session.AskMake
-    message.Words[1] = length
+    message.Words[1] = laid.Length
     message.Words[2] = kind | masked(mode)
     message.Words[3] = device
     message.Words[4] = now(0)
@@ -49,14 +50,15 @@ fn makeLink(text usize, folder usize, name usize) usize {
     const size = textLength(text)
     if size >= 4096 return fail(session.TooLong)
     take(deskLock())
-    const length = layName(folder, name)
-    if failed(length) {
+    const laid = layName(folder, name)
+    if failed(laid.Length) {
         drop(deskLock())
-        return length
+        return laid.Length
     }
+    message.Words[5] = laid.Folder
     copy(secondName(), text, size)
     message.Words[0] = session.AskMake
-    message.Words[1] = length
+    message.Words[1] = laid.Length
     message.Words[2] = session.KindLink | 0x1ff
     message.Words[3] = size
     message.Words[4] = now(0)
@@ -70,13 +72,14 @@ fn secondName() usize {
 fn remove(folder usize, name usize, isFolder bool) usize {
     var message = call.Empty()
     take(deskLock())
-    const length = layName(folder, name)
-    if failed(length) {
+    const laid = layName(folder, name)
+    if failed(laid.Length) {
         drop(deskLock())
-        return length
+        return laid.Length
     }
+    message.Words[5] = laid.Folder
     message.Words[0] = session.AskRemove
-    message.Words[1] = length
+    message.Words[1] = laid.Length
     message.Words[2] = if isFolder { 1 } else { 0 }
     message.Words[3] = now(0)
     answered(&message)
@@ -87,16 +90,17 @@ fn remove(folder usize, name usize, isFolder bool) usize {
 fn giveName(folder usize, name usize, other usize, second usize, kind usize) usize {
     var message = call.Empty()
     take(deskLock())
-    // The second name goes first, because finding its folder uses the first place.
+    const laid = layName(folder, name)
     const after = layNameAt(other, second, secondName())
-    const length = if failed(after) { after } else { layName(folder, name) }
-    if failed(length) {
+    if failed(laid.Length) || failed(after.Length) {
         drop(deskLock())
-        return length
+        return if failed(laid.Length) { laid.Length } else { after.Length }
     }
+    message.Words[5] = laid.Folder
+    message.Words[6] = after.Folder
     message.Words[0] = session.AskName
-    message.Words[1] = length
-    message.Words[2] = after
+    message.Words[1] = laid.Length
+    message.Words[2] = after.Length
     message.Words[3] = kind
     message.Words[4] = now(0)
     answered(&message)
@@ -162,6 +166,7 @@ fn sendFile(to usize, from usize, offset usize, size usize) usize {
         const whole = sizeOfOpen(open)
         if start >= whole return 0
         const part = if size < whole - start { size } else { whole - start }
+        if isNull(headOf(open)) return fail(session.NoMemory)
         const said = write(to, (*open).At + page + start, part)
         if failed(said) return said
         if offset != 0 { setWord(offset, start + said) } else { (*position).Store(start + said, .Relaxed) }
