@@ -33,6 +33,9 @@ const workAt usize = 6 << 40
 const memoAt usize = 7 << 40
 const memoCount usize = 16384
 const clientsAt usize = 8 << 40
+const wholeAt usize = 9 << 40
+const mostKept usize = 64
+const chunk usize = 1 << 20
 const clientStep usize = 1 << 32
 
 @layout(c)
@@ -42,8 +45,21 @@ struct Client {
     Memory usize
 }
 
+// A file that lies in memory as a whole, so that programs can show it at addresses of theirs.
+@layout(c)
+struct Kept {
+    Number usize
+    Pages usize
+    Memory usize
+    Asked usize
+}
+
 struct Server {
     clients [16]Client
+    kept [64]Kept
+    keptPages usize
+    mostPages usize
+    now usize
     volume tree.Volume
     path usize
     room usize
@@ -194,6 +210,97 @@ methods Server {
         paths.Done
     }
 
+    // Forgets the file that nobody asked for since the longest time. Its memory stays with those who use it.
+    fn forgetOldest(&self) bool {
+        var oldest = mostKept
+        for at in none..mostKept {
+            if self.kept[at].Pages == 0 { continue }
+            if oldest == mostKept || self.kept[at].Asked < self.kept[oldest].Asked { oldest = at }
+        }
+        if oldest == mostKept return false
+        discard call.Drop(self.kept[oldest].Memory)
+        self.keptPages -= self.kept[oldest].Pages
+        self.kept[oldest].Pages = 0
+        true
+    }
+
+    // Reads a whole file into new memory. Gives how it went.
+    fn fill(&self, &disk store.Store, node files.Node, memory usize, pages usize) usize {
+        const end = wholeAt + pages * page
+        match call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = wholeAt End = end Rights = call.Read | call.Write
+            Private = false
+        }) {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                return paths.Full
+            }
+        }
+        var answer usize = paths.Done
+        var at usize = 0
+        while at < node.Size {
+            const left = node.Size - at
+            const room = if left < chunk { left } else { chunk }
+            const read = tree.Read(&disk, &self.volume, node, at, wholeAt + at, room) else error {
+                answer = why(error)
+                break
+            }
+            if read == 0 {
+                answer = paths.Broken
+                break
+            }
+            at += read
+        }
+        discard call.TakeAway(call.None, wholeAt, end)
+        answer
+    }
+
+    fn whole(&self, &disk store.Store, &message call.Message) usize {
+        const node = self.look(&disk, message.Words[1]) else error {
+            return why(error)
+        }
+        if files.KindOf(node.Mode) != .File return paths.Wrong
+        self.now += 1
+        message.Words[1] = node.Size
+        if node.Size == 0 return paths.Done
+        if node.Size > self.mostPages * page return paths.Full
+        const pages = (node.Size + page - 1) / page
+        const rights = call.Read | call.Run | call.Give
+        var place = mostKept
+        for at in none..mostKept {
+            if self.kept[at].Pages != 0 && self.kept[at].Number == node.Number {
+                self.kept[at].Asked = self.now
+                call.Attach(&message, self.kept[at].Memory, rights)
+                return paths.Done
+            }
+        }
+        while self.keptPages + pages > self.mostPages { if !self.forgetOldest() { break } }
+        for at in none..mostKept { if self.kept[at].Pages == 0 { place = at } }
+        if place == mostKept {
+            discard self.forgetOldest()
+            for at in none..mostKept { if self.kept[at].Pages == 0 { place = at } }
+        }
+        const memory = call.NewMemory(pages) else error {
+            discard error
+            return paths.Full
+        }
+        const answer = self.fill(&disk, node, memory, pages)
+        if answer != paths.Done {
+            discard call.Drop(memory)
+            return answer
+        }
+        self.kept[place] = Kept {
+            Number = node.Number
+            Pages = pages
+            Memory = memory
+            Asked = self.now
+        }
+        self.keptPages += pages
+        call.Attach(&message, memory, rights)
+        paths.Done
+    }
+
     fn list(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const into = message.Words[3]
         const room = message.Words[4]
@@ -291,6 +398,7 @@ methods Server {
             2: self.get(&disk, client, from, &message)
             3: self.read(&disk, client, from, &message)
             4: self.list(&disk, client, from, &message)
+            6: self.whole(&disk, &message)
             5: self.attributes(&disk, client, from, &message)
             _: paths.Wrong
         }
@@ -373,6 +481,10 @@ fn start(given usize) void {
     tree.Remember(&volume, memoAt, memoCount)
     var server = Server {
         clients = [Client { Mark = 0 Size = 0 Memory = 0 }; 16]
+        kept = [Kept { Number = 0 Pages = 0 Memory = 0 Asked = 0 }; 64]
+        keptPages = 0
+        mostPages = cache / 4 / page
+        now = 0
         volume = volume
         path = workAt + tree.WorkSize
         room = workAt + tree.WorkSize + page
