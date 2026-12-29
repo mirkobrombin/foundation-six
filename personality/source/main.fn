@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// The part of ours in a process for Linux. It answers requests with what the process has already, and
+// asks the service only for what others have to know. It guards nothing: whatever it may do, the
+// program itself may do as well.
+
+const none usize = 0
+const page usize = 4096
+
+/// The registers of a request, in the order of entry.S.
+@layout(c)
+struct Frame {
+    Rax usize
+    Rdi usize
+    Rsi usize
+    Rdx usize
+    R10 usize
+    R8 usize
+    R9 usize
+    Rbx usize
+    Rbp usize
+    R12 usize
+    R13 usize
+    R14 usize
+    R15 usize
+    Rcx usize
+    R11 usize
+    Rsp usize
+}
+
+/// What our part keeps for a thread, at the end of its stack.
+@layout(c)
+struct Area {
+    Self usize
+    UserStack usize
+    PartStack usize
+    Tls usize
+    Tid usize
+    // The address of a number that becomes 0 when the thread ends.
+    ClearTid usize
+    Slot usize
+    // The thread begins a new process rather than being one more of this.
+    Forked usize
+    // Numbers for new threads that the service gave.
+    Signals usize
+}
+
+const areaRoom usize = 128
+const frameSize usize = 128
+
+extern c fn entry() never as six_linux_entry
+extern c fn continueAt(area usize) never as six_linux_continue
+extern c fn enterProgram(start usize, stack usize) never as six_linux_enter
+extern c fn switchStack(stack usize, next extern c fn(usize) never, number usize) never as six_linux_switch
+extern c var textEnd u8 as six_part_text_end
+
+// The address of a function of entry.S.
+fn address(work extern c fn() never) usize {
+    // SAFETY: only the number is wanted.
+    unsafe { return pointerAddress(work) }
+}
+
+fn addressNumbered(work extern c fn(usize) never) usize {
+    // SAFETY: only the number is wanted.
+    unsafe { return pointerAddress(work) }
+}
+
+// An answer that says why a request failed: the numbers just below 0.
+fn fail(why usize) usize {
+    ~none - why + 1
+}
+
+fn failed(value usize) bool {
+    value > ~none - 4096
+}
+
+fn word(at usize) usize {
+    // SAFETY: the caller names memory of this process.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn setWord(at usize, value usize) void {
+    // SAFETY: the caller names memory of this process.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn half(at usize) usize {
+    // SAFETY: the caller names memory of this process.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u32>(at))) }
+}
+
+fn low(value usize) u32 {
+    match u32.From(value & 0xffffffff) {
+        Ok(small): small
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn setHalf(at usize, value usize) void {
+    // SAFETY: the caller names memory of this process.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(at), low(value)) }
+}
+
+fn byte(at usize) usize {
+    // SAFETY: the caller names memory of this process.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u8>(at))) }
+}
+
+fn setByte(at usize, value usize) void {
+    // SAFETY: the caller names memory of this process.
+    unsafe {
+        match u8.From(value & 255) {
+            Ok(small): { volatileWrite(pointerFromAddress<*u8>(at), small) }
+            Err(error): { discard error }
+        }
+    }
+}
+
+fn copy(to usize, from usize, size usize) void {
+    // SAFETY: the caller names memory of this process that does not overlap.
+    unsafe { copyMemory(pointerFromAddress<*u8>(to), pointerFromAddress<*const u8>(from), size) }
+}
+
+fn clear(at usize, size usize) void {
+    // SAFETY: the caller names memory of this process.
+    unsafe { setMemory(pointerFromAddress<*u8>(at), 0, size) }
+}
+
+fn textLength(at usize) usize {
+    var length usize = 0
+    while byte(at + length) != 0 { length += 1 }
+    length
+}
+
+fn pagesUp(size usize) usize {
+    (size + page - 1) / page * page
+}
+
+fn counter(at usize) *const atomic.Atomic<u32> {
+    // SAFETY: the caller names a number of 32 bits that stays.
+    unsafe { return pointerFromAddress<*const atomic.Atomic<u32>>(at) }
+}
+
+fn area() *Area {
+    // SAFETY: the second place of a thread of ours is its area.
+    unsafe { return pointerFromAddress<*Area>(asm<usize>("mov %%gs:0, %0", "=r")) }
+}
+
+fn fine(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn valueOr(outcome Result<usize, call.Refusal>, other usize) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            other
+        }
+    }
+}
+
+// Asks the service. The first number of the answer is 0 or an error.
+fn ask(&message call.Message) usize {
+    match call.Call(session.Gate, &message) {
+        Ok(value): {
+            discard value
+            message.Words[0]
+        }
+        Err(error): {
+            discard error
+            session.NoRequest
+        }
+    }
+}
+
+fn say(text String) void {
+    call.Say(text)
+}
+
+// The area for a thread, whose stack lies below it with a page that nobody has.
+fn areaAt(slot usize) usize {
+    session.AreasFrom + (slot + 1) * session.AreaStep - areaRoom
+}
+
+fn makeArea(slot usize) bool {
+    const from = session.AreasFrom + slot * session.AreaStep
+    const made = fine(call.Map(call.None, call.Stretch {
+        Memory = call.None Offset = 0 From = from + page End = from + session.AreaStep
+        Rights = call.Read | call.Write Private = false
+    }))
+    if !made return false
+    // SAFETY: bounds: the area lies at the end of its new memory.
+    unsafe {
+        const made = pointerFromAddress<*Area>(areaAt(slot))
+        (*made).Self = areaAt(slot)
+        (*made).PartStack = areaAt(slot)
+        (*made).Slot = slot
+    }
+    true
+}
+
+// Lets the core hand the requests of a program for Linux to our part in it.
+fn takeRequests(program usize) bool {
+    // SAFETY: only the address of the end is wanted.
+    unsafe {
+        const end = pointerAddress(addressOf(textEnd))
+        return fine(call.Translate(program, session.PartFrom, end, address(entry)))
+    }
+}
+
+extern c fn start(number usize) never as _start {
+    discard number
+    if !makeArea(0) { panic("no memory for the first thread") }
+    // SAFETY: the area is new, and its stack belongs to nobody.
+    unsafe {
+        asm("wrgsbase %0", "r", areaAt(0))
+        if !takeRequests(call.None) {
+            panic("the core does not hand requests over")
+        }
+        threads.Used[0].Store(1, .Relaxed)
+        threads.Made[0] = 1
+        threads.Count.Store(1, .Relaxed)
+        (*area()).Tid = word(session.DeskFrom + session.DeskPid)
+        switchStack(areaAt(0), first, 0)
+    }
+}
+
+// Runs the first program, whose name and texts the service laid on the desk.
+extern c fn first(number usize) never as six_linux_first {
+    discard number
+    beginFiles()
+    beginMemory()
+    var message = call.Empty()
+    message.Words[0] = session.AskBegin
+    const why = ask(&message)
+    if why == 0 {
+        // The texts lie at the place where a request to run another program puts them.
+        discard run(message.Words[1], message.Words[2], message.Words[3])
+    }
+    say("linux: the first program could not start\n")
+    endProcess(127 << 8)
+}

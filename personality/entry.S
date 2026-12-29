@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+
+// Where a request for Linux arrives, on the stack of the program and with all of its registers. The
+// place of the thread, which %gs names, has a stack for our part.
+
+#define USER_STACK 8
+#define PART_STACK 16
+#define TLS 24
+#define FRAME 128
+
+.section .text.entry, "ax"
+.global six_linux_entry, six_linux_return, six_linux_continue, six_linux_enter, six_linux_switch
+.balign 64
+six_linux_entry:
+    mov %rsp, %gs:USER_STACK
+    mov %gs:PART_STACK, %rsp
+    push %gs:USER_STACK
+    push %r11
+    push %rcx
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %rbp
+    push %rbx
+    push %r9
+    push %r8
+    push %r10
+    push %rdx
+    push %rsi
+    push %rdi
+    push %rax
+    mov %rsp, %rdi
+    xor %ebp, %ebp
+    cld
+    call six_linux_request
+six_linux_return:
+    pop %rax
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %r10
+    pop %r8
+    pop %r9
+    pop %rbx
+    pop %rbp
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    pop %rcx
+    pop %r11
+    pop %rsp
+    jmp *%rcx
+
+// A new thread, or the thread of a new process. %rdi has its place, and its registers lie below that.
+six_linux_continue:
+    lea -FRAME(%rdi), %rsp
+    wrgsbase %rdi
+    mov TLS(%rdi), %rax
+    wrfsbase %rax
+    xor %ebp, %ebp
+    call six_linux_begun
+    jmp six_linux_return
+
+// Goes on with a function on another stack: %rdi has the stack, %rsi the function, %rdx its number.
+six_linux_switch:
+    mov %rdi, %rsp
+    mov %rdx, %rdi
+    xor %ebp, %ebp
+    call *%rsi
+    ud2
+
+// The first instruction of a program: %rdi has its address, %rsi the stack.
+six_linux_enter:
+    mov %rsi, %rsp
+    mov %rdi, %rcx
+    xor %eax, %eax
+    xor %ebx, %ebx
+    xor %edx, %edx
+    xor %esi, %esi
+    xor %edi, %edi
+    xor %ebp, %ebp
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+    xor %r14d, %r14d
+    xor %r15d, %r15d
+    jmp *%rcx
+
+// The end of a thread. %rdi has the number that says that its stack is in use: from the moment when
+// it is 0, another thread may have the stack, so nothing touches it any more.
+.global six_linux_leave
+six_linux_leave:
+    movl $0, (%rdi)
+    mov $11, %eax
+    xor %edi, %edi
+    syscall
+    ud2

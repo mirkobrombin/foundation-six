@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import std.atomic
+import six.archive
+import six.call
+import six.load
+import six.session
+
+// Stands behind programs for Linux. Each of their processes is a program of its own with one gate to
+// here. This knows the processes, the files, and the pipes between them.
+
+const purse usize = 0
+const bundle usize = 1
+const none usize = 0
+const page usize = 4096
+const archiveFrom usize = 1 << 40
+const desksFrom usize = 2 << 40
+const pipesFrom usize = 3 << 40
+const windowFrom usize = 4 << 40
+const mostProcesses usize = 1024
+const mostPipes usize = 4096
+const pipeMark usize = 1 << 20
+const pipeStep usize = session.PipeRoom * 2
+
+const isFree usize = 0
+const isNew usize = 1
+const isRunning usize = 2
+const isEnded usize = 3
+
+@layout(c)
+struct Process {
+    State usize
+    Number usize
+    Parent usize
+    Program usize
+    Desk usize
+    Status usize
+}
+
+@layout(c)
+struct Pipe {
+    // One more than the handle of the memory, or 0.
+    Memory usize
+    // Which ends were given out, and which are gone: 1 for reading, 2 for writing.
+    Given usize
+    Gone usize
+}
+
+@layout(c)
+struct State {
+    Door usize
+    Processes [1024]Process
+    Pipes [4096]Pipe
+    NextNumber usize
+    // One more than a gate that the last answer gave away.
+    Leaving usize
+    // Where the texts for the first program lie in its process.
+    Name usize
+    List usize
+    Variables usize
+}
+
+export c var state State as six_linux_state = State {}
+
+extern c fn writeBytes(bytes *const u8, length usize) void as foundation_image_write
+
+fn fine(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn valueOr(outcome Result<usize, call.Refusal>, other usize) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            other
+        }
+    }
+}
+
+fn setWord(at usize, value usize) void {
+    // SAFETY: the caller names memory of this program.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn word(at usize) usize {
+    // SAFETY: the caller names memory of this program.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn setByte(at usize, value usize) void {
+    // SAFETY: the caller names memory of this program.
+    unsafe {
+        match u8.From(value & 255) {
+            Ok(small): { volatileWrite(pointerFromAddress<*u8>(at), small) }
+            Err(error): { discard error }
+        }
+    }
+}
+
+fn clear(at usize, size usize) void {
+    // SAFETY: the caller names memory of this program.
+    unsafe { setMemory(pointerFromAddress<*u8>(at), 0, size) }
+}
+
+// Changes a number that a process waits for.
+fn rouse(at usize) void {
+    // SAFETY: the number lies in memory that this program shares.
+    unsafe {
+        const number = pointerFromAddress<*atomic.Atomic<u32>>(at)
+        discard (*number).Add(1, .SequentiallyConsistent)
+        discard call.Wake(*number, 1 << 30)
+    }
+}
+
+fn setFlag(at usize) void {
+    // SAFETY: the number lies in memory that this program shares.
+    unsafe { (*pointerFromAddress<*atomic.Atomic<u32>>(at)).Store(1, .Release) }
+}
+
+fn deskOf(slot usize) usize {
+    desksFrom + slot * session.DeskSize * 2
+}
+
+fn pipeOf(index usize) usize {
+    pipesFrom + index * pipeStep
+}
+
+fn show(memory usize, from usize, size usize) bool {
+    fine(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + size Rights = call.Read | call.Write
+        Private = false
+    }))
+}
+
+fn giveDesk(program usize, desk usize) bool {
+    fine(call.Map(program, call.Stretch {
+        Memory = desk Offset = 0 From = session.DeskFrom End = session.DeskFrom + session.DeskSize
+        Rights = call.Read | call.Write Private = false
+    }))
+}
+
+// Makes what a process needs besides its memory. Gives its slot, or the most.
+fn newProcess(program usize, parent usize) usize {
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        var slot usize = 0
+        while slot < mostProcesses && state.Processes[slot].State != isFree { slot += 1 }
+        if slot == mostProcesses return mostProcesses
+        const desk = valueOr(call.NewMemory(session.DeskSize / page), call.None)
+        if desk == call.None return mostProcesses
+        const gate = valueOr(call.NewGate(state.Door, slot + 1), call.None)
+        // The gate is the first thing that the new program has.
+        const given = gate != call.None && valueOr(call.GiveTo(program, gate, call.All), 1) == session.Gate
+        if gate != call.None { discard call.Drop(gate) }
+        if !given || !show(desk, deskOf(slot), session.DeskSize) {
+            discard call.Drop(desk)
+            return mostProcesses
+        }
+        const number = state.NextNumber
+        state.NextNumber += 1
+        setWord(deskOf(slot) + session.DeskPid, number)
+        setWord(deskOf(slot) + session.DeskParent, parent)
+        setWord(deskOf(slot) + session.DeskStatus, session.NoStatus)
+        state.Processes[slot] = Process {
+            State = isNew Number = number Parent = parent Program = program Desk = desk Status = 0
+        }
+        return slot
+    }
+}
+
+fn slotOf(number usize) usize {
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        for slot in none..mostProcesses {
+            if state.Processes[slot].State != isFree && state.Processes[slot].Number == number return slot
+        }
+    }
+    mostProcesses
+}
+
+// The program of a process is gone. What it says about its end stays until its parent asks.
+fn ended(slot usize) void {
+    // SAFETY: bounds: the slot comes from the mark of a gate that this program made.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        if (*process).State != isRunning && (*process).State != isNew return
+        const said = word(deskOf(slot) + session.DeskStatus)
+        // Whoever said nothing was ended by the core, for what Linux calls a bad address.
+        (*process).Status = if said == session.NoStatus { 11 } else { said & 0xffff }
+        discard call.Drop((*process).Program)
+        discard call.TakeAway(call.None, deskOf(slot), deskOf(slot) + session.DeskSize)
+        discard call.Drop((*process).Desk)
+        const wasNew = (*process).State == isNew
+        (*process).State = isEnded
+        for other in none..mostProcesses {
+            const child = addressOf(state.Processes[other])
+            if (*child).State == isFree || (*child).Parent != (*process).Number continue
+            (*child).Parent = 1
+            if (*child).State == isRunning { setWord(deskOf(other) + session.DeskParent, 1) }
+            if (*child).State == isEnded { rouseParent(1) }
+        }
+        if (*process).Number == 1 {
+            call.Say("linux: the first process ended with ")
+            call.SayNumber((*process).Status)
+            call.Say("\n")
+            call.Leave()
+        }
+        if wasNew { (*process).State = isFree } else { rouseParent((*process).Parent) }
+    }
+}
+
+fn rouseParent(number usize) void {
+    const slot = slotOf(number)
+    // SAFETY: bounds: the slot is below the most.
+    unsafe {
+        if slot != mostProcesses && state.Processes[slot].State == isRunning {
+            rouse(deskOf(slot) + session.DeskEvents)
+        } else {
+            // Nobody will ask, so nothing has to stay.
+            for other in none..mostProcesses {
+                const child = addressOf(state.Processes[other])
+                if (*child).State == isEnded && (*child).Parent == number { (*child).State = isFree }
+            }
+        }
+    }
+}
+
+fn lost(mark usize) void {
+    if mark < pipeMark {
+        if mark != 0 && mark <= mostProcesses { ended(mark - 1) }
+        return
+    }
+    const index = (mark - pipeMark) / 2
+    const end = mark % 2
+    // SAFETY: bounds: the mark is one that this program gave.
+    unsafe {
+        const pipe = addressOf(state.Pipes[index])
+        (*pipe).Gone = (*pipe).Gone | 1 << end
+        const at = pipeOf(index)
+        setFlag(at + if end == 0 { session.PipeNoReaders } else { session.PipeNoWriters })
+        rouse(at + if end == 0 { session.PipeForWriters } else { session.PipeForReaders })
+        if (*pipe).Gone == 3 {
+            discard call.TakeAway(call.None, at, at + session.PipeRoom + page)
+            discard call.Drop((*pipe).Memory - 1)
+            (*pipe).Memory = 0
+        }
+    }
+}
+
+fn newPipe(&message call.Message) usize {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        var index usize = 0
+        while index < mostPipes && state.Pipes[index].Memory != 0 { index += 1 }
+        if index == mostPipes return session.TooMany
+        const size = session.PipeRoom + page
+        const memory = valueOr(call.NewMemory(size / page), call.None)
+        if memory == call.None return session.NoMemory
+        if !show(memory, pipeOf(index), size) {
+            discard call.Drop(memory)
+            return session.NoMemory
+        }
+        state.Pipes[index] = Pipe { Memory = memory + 1 Given = 0 Gone = 0 }
+        message.Words[1] = index
+        call.Attach(&message, memory, call.Read | call.Write)
+    }
+    0
+}
+
+fn endOf(index usize, end usize, &message call.Message) usize {
+    // SAFETY: bounds: the index is below the most.
+    unsafe {
+        if index >= mostPipes || end > 1 || state.Pipes[index].Memory == 0 return session.Invalid
+        const pipe = addressOf(state.Pipes[index])
+        // Each end is given out once, so nobody takes one of a pipe of others.
+        if ((*pipe).Given >> end & 1) != 0 return session.NotAllowed
+        const gate = valueOr(call.NewGate(state.Door, pipeMark + index * 2 + end), call.None)
+        if gate == call.None return session.NoMemory
+        (*pipe).Given = (*pipe).Given | 1 << end
+        call.Attach(&message, gate, call.All)
+        state.Leaving = gate + 1
+    }
+    0
+}
+
+fn fork(slot usize, &message call.Message) usize {
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe {
+        const program = valueOr(call.NewProgram(purse, "linux"), call.None)
+        if program == call.None return session.Again
+        const made = newProcess(program, state.Processes[slot].Number)
+        if made == mostProcesses {
+            discard call.Drop(program)
+            return session.Again
+        }
+        message.Words[1] = state.Processes[made].Number
+        call.Attach(&message, program, call.All)
+    }
+    0
+}
+
+fn go(slot usize, number usize, entry usize, stack usize, first usize) usize {
+    const made = slotOf(number)
+    // SAFETY: bounds: the slots are below the most.
+    unsafe {
+        if made == mostProcesses return session.NoProcess
+        const process = addressOf(state.Processes[made])
+        if (*process).State != isNew || (*process).Parent != state.Processes[slot].Number {
+            return session.NoProcess
+        }
+        var good = entry != 0
+        if good {
+            // The copy has the desk of its parent. It gets one of its own.
+            discard call.TakeAway((*process).Program, session.DeskFrom, session.DeskFrom + session.DeskSize)
+            setWord(deskOf(made) + session.DeskClock, word(deskOf(slot) + session.DeskClock))
+            good = giveDesk((*process).Program, (*process).Desk)
+            (*process).State = isRunning
+            good = good && fine(call.StartIn((*process).Program, entry, stack, first))
+        }
+        if !good {
+            (*process).State = isNew
+            discard call.End((*process).Program)
+            return session.NoMemory
+        }
+    }
+    0
+}
+
+fn wait(slot usize, wanted usize, &message call.Message) usize {
+    var some = false
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        const number = state.Processes[slot].Number
+        for other in none..mostProcesses {
+            const child = addressOf(state.Processes[other])
+            if (*child).State == isFree || (*child).Parent != number continue
+            if wanted != 0 && (*child).Number != wanted continue
+            some = true
+            if (*child).State != isEnded continue
+            message.Words[1] = (*child).Number
+            message.Words[2] = (*child).Status
+            (*child).State = isFree
+            return 0
+        }
+    }
+    message.Words[1] = 0
+    if some { 0 } else { session.NoChild }
+}
+
+fn answer(slot usize, &message call.Message) usize {
+    const first = message.Words[1]
+    const second = message.Words[2]
+    const third = message.Words[3]
+    const data = deskOf(slot) + session.DeskData
+    // SAFETY: a node is null or lies in the table.
+    unsafe {
+        match message.Words[0] {
+            session.AskOpen: {
+                const found = find(data, first, (second & 1) != 0)
+                if found.Why != 0 return found.Why
+                const node = nodeAt(found.Node)
+                message.Words[1] = (*node).Size
+                message.Words[2] = (*node).Mode
+                message.Words[3] = found.Node
+                if (second & 2) != 0 && ((*node).Mode & session.KindMask) == session.KindFile {
+                    return attach(node, &message)
+                }
+                return 0
+            }
+            session.AskMemory: {
+                const node = nodeAt(first)
+                if isNull(node) || ((*node).Mode & session.KindMask) != session.KindFile return session.Invalid
+                return attach(node, &message)
+            }
+            session.AskList: {
+                const node = nodeAt(first)
+                if isNull(node) || ((*node).Mode & session.KindMask) != session.KindDirectory {
+                    return session.NoDirectory
+                }
+                const room = if third < session.DeskRoom { third } else { session.DeskRoom }
+                const listed = list(first, second, data, room)
+                message.Words[1] = listed.Size
+                message.Words[2] = listed.Position
+                return 0
+            }
+            session.AskLink: {
+                const node = nodeAt(first)
+                if isNull(node) return session.NoFile
+                const kind = (*node).Mode & session.KindMask
+                if kind == session.KindDirectory {
+                    message.Words[1] = writeName(first, data)
+                    return if message.Words[1] == 0 { session.TooLong } else { 0 }
+                }
+                if kind != session.KindLink || (*node).Size > mostName return session.Invalid
+                copy(data, (*node).Data, (*node).Size)
+                message.Words[1] = (*node).Size
+                return 0
+            }
+            session.AskWrite: {
+                if first > session.DeskRoom return session.Invalid
+                writeBytes(pointerFromAddress<*const u8>(data), first)
+                return 0
+            }
+            session.AskFork: { return fork(slot, &message) }
+            session.AskGo: { return go(slot, first, second, third, message.Words[4]) }
+            session.AskWait: { return wait(slot, first, &message) }
+            session.AskPipe: { return newPipe(&message) }
+            session.AskEnd: { return endOf(first, second, &message) }
+            session.AskNumbers: {
+                message.Words[1] = state.NextNumber
+                state.NextNumber += 16
+                return 0
+            }
+            session.AskBegin: {
+                message.Words[1] = state.Name
+                message.Words[2] = state.List
+                message.Words[3] = state.Variables
+                return 0
+            }
+            _: { return session.NoRequest }
+        }
+    }
+}
+
+fn attach(node *Node, &message call.Message) usize {
+    // SAFETY: the node lies in the table.
+    unsafe {
+        if (*node).Size == 0 return 0
+        const memory = memoryOf(node)
+        if memory == call.None return session.NoMemory
+        call.Attach(&message, memory, call.Read | call.Run)
+    }
+    0
+}
+
+// Writes what the first process runs to its desk: each line of the file is one text. They lie after the
+// room for names, which the process needs to open the program.
+fn layStart(words archive.Bytes) void {
+    const seen = session.DeskFrom + session.DeskData + 0x8000
+    const here = deskOf(0) + session.DeskData + 0x8000
+    var text usize = 0x1000
+    var count usize = 0
+    var from usize = 0
+    while from < words.Size && count < 60 {
+        var end = from
+        while end < words.Size && byte(words.From + end) != 10 { end += 1 }
+        copy(here + text, words.From + from, end - from)
+        setByte(here + text + end - from, 0)
+        setWord(here + count * 8, seen + text)
+        text += end - from + 1
+        count += 1
+        from = end + 1
+    }
+    setWord(here + count * 8, 0)
+    const variables = here + 0x800
+    const path = "PATH=/bin:/usr/bin:/sbin"
+    discard call.PutText(here + text, path)
+    setByte(here + text + len(path), 0)
+    setWord(variables, seen + text)
+    text += len(path) + 1
+    const home = "HOME=/"
+    discard call.PutText(here + text, home)
+    setByte(here + text + len(home), 0)
+    setWord(variables + 8, seen + text)
+    setWord(variables + 16, 0)
+    // SAFETY: only one thread exists.
+    unsafe {
+        state.Name = word(here)
+        state.List = seen
+        state.Variables = seen + 0x800
+    }
+}
+
+extern c fn start(size usize) never as _start {
+    const end = archiveFrom + (size + page - 1) / page * page
+    if !fine(call.Map(call.None, call.Stretch {
+        Memory = bundle Offset = 0 From = archiveFrom End = end Rights = call.Read Private = false
+    })) { panic("the archive cannot be seen") }
+    const all = archive.Bytes { From = archiveFrom Size = size }
+    beginTree(archive.Find(all, "root.cpio"))
+    // SAFETY: only one thread exists.
+    unsafe {
+        state.Door = valueOr(call.NewDoor(), call.None)
+        state.NextNumber = 1
+    }
+    const loaded = load.LoadCopied(archive.Find(all, "personality"), "linux", purse) else error {
+        discard error
+        panic("the part for Linux could not be loaded")
+    }
+    // SAFETY: bounds: the first process has the first slot.
+    unsafe {
+        if newProcess(loaded.Program, 0) != 0 || !giveDesk(loaded.Program, state.Processes[0].Desk) {
+            panic("the first process could not be made")
+        }
+        state.Processes[0].State = isRunning
+    }
+    layStart(archive.Find(all, "start"))
+    if !load.Run(loaded, 0) { panic("the first process could not run") }
+    serve()
+}
+
+fn serve() never {
+    var message = call.Empty()
+    var owes = false
+    // SAFETY: the marks are those that this program gave.
+    unsafe {
+        while true {
+            const heard = if owes { call.Answer(state.Door, &message) } else {
+                call.Listen(state.Door, &message)
+            }
+            if state.Leaving != 0 {
+                discard call.Drop(state.Leaving - 1)
+                state.Leaving = 0
+            }
+            owes = false
+            match heard {
+                Ok(mark): {
+                    if mark == 0 || mark > mostProcesses {
+                        message.Words[0] = session.NoRequest
+                    } else {
+                        if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
+                        message.Words[0] = answer(mark - 1, &message)
+                    }
+                    owes = true
+                }
+                Err(error): {
+                    match error {
+                        Lost: { lost(message.Words[0]) }
+                        _: { }
+                    }
+                }
+            }
+        }
+    }
+    call.Leave()
+}

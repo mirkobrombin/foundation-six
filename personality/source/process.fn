@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Threads and processes.
+
+const mostThreads usize = session.AreaCount
+
+@layout(c)
+struct Threads {
+    Count atomic.Atomic<u32>
+    Lock atomic.Atomic<u32>
+    // Numbers for new threads that the service gave.
+    Next usize
+    Left usize
+    Used [1024]atomic.Atomic<u32>
+    // Whether the area of a thread has its memory already.
+    Made [1024]u8
+}
+
+export c var threads Threads as six_linux_threads = Threads {}
+
+const cloneMemory usize = 0x100
+const cloneThread usize = 0x10000
+const cloneWait usize = 0x4000
+const cloneTls usize = 0x80000
+const cloneParentNumber usize = 0x100000
+const cloneClearNumber usize = 0x200000
+const cloneSetNumber usize = 0x1000000
+
+fn threadsLock() *const atomic.Atomic<u32> {
+    // SAFETY: the data of this part stays.
+    unsafe { return addressOf(threads.Lock) }
+}
+
+fn pid() usize {
+    word(session.DeskFrom + session.DeskPid)
+}
+
+// Ends all threads. The service finds how on the desk.
+fn endProcess(status usize) never {
+    setWord(session.DeskFrom + session.DeskStatus, status)
+    call.Leave()
+}
+
+extern c fn leaveThread(used usize) never as six_linux_leave
+
+fn endThread(status usize) never {
+    // SAFETY: the area is that of this thread, and its number is below the most.
+    unsafe {
+        const mine = area()
+        if (*mine).ClearTid != 0 {
+            setHalf((*mine).ClearTid, 0)
+            discard call.Wake(*counter((*mine).ClearTid), 1)
+        }
+        if threads.Count.Subtract(1, .AcquireRelease) == 1 { endProcess((status & 255) << 8) }
+        leaveThread(pointerAddress(addressOf(threads.Used[(*mine).Slot])))
+    }
+}
+
+fn newNumber() usize {
+    take(threadsLock())
+    // SAFETY: the lock guards the numbers.
+    unsafe {
+        if threads.Left == 0 {
+            var message = call.Empty()
+            message.Words[0] = session.AskNumbers
+            if ask(&message) != 0 {
+                drop(threadsLock())
+                return 0
+            }
+            threads.Next = message.Words[1]
+            threads.Left = 16
+        }
+        const number = threads.Next
+        threads.Next += 1
+        threads.Left -= 1
+        drop(threadsLock())
+        return number
+    }
+}
+
+// A free area, or the most.
+fn newArea() usize {
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        for slot in none..mostThreads {
+            if threads.Used[slot].Load(.Relaxed) != 0 continue
+            if threads.Used[slot].CompareExchange(0, 1, .Acquire) != 0 continue
+            if threads.Made[slot] == 0 {
+                if !makeArea(slot) {
+                    threads.Used[slot].Store(0, .Release)
+                    return mostThreads
+                }
+                threads.Made[slot] = 1
+            }
+            return slot
+        }
+    }
+    mostThreads
+}
+
+fn newThread(frame *Frame, flags usize, stack usize, parent usize, child usize, tls usize) usize {
+    const number = newNumber()
+    const slot = newArea()
+    if number == 0 || slot == mostThreads return fail(session.Again)
+    const at = areaAt(slot)
+    // SAFETY: the area is that of the new thread, which does not run yet.
+    unsafe {
+        const made = pointerFromAddress<*Area>(at)
+        (*made).Tls = if (flags & cloneTls) != 0 { tls } else { (*area()).Tls }
+        (*made).Tid = number
+        (*made).ClearTid = if (flags & cloneClearNumber) != 0 { child } else { 0 }
+        (*made).Forked = 0
+        const registers = pointerFromAddress<*Frame>(at - frameSize)
+        *registers = *frame
+        (*registers).Rax = 0
+        if stack != 0 { (*registers).Rsp = stack }
+        if (flags & cloneParentNumber) != 0 { setHalf(parent, number) }
+        if (flags & cloneSetNumber) != 0 { setHalf(child, number) }
+        discard threads.Count.Add(1, .Relaxed)
+        // The stack of the entry begins below the registers, and the first jump finds its place there.
+        const begun = call.StartIn(call.None, addressNumbered(continueAt), at - frameSize, at)
+        if !fine(begun) {
+            discard threads.Count.Subtract(1, .Relaxed)
+            threads.Used[slot].Store(0, .Release)
+            return fail(session.Again)
+        }
+    }
+    number
+}
+
+// A copy of this process that goes on where this request returns.
+fn fork(frame *Frame, flags usize, stack usize, parent usize, child usize, tls usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskFork
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const program = call.Attached(&message)
+    const number = message.Words[1]
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const mine = area()
+        const before = *frame
+        const oldTls = (*mine).Tls
+        const oldClear = (*mine).ClearTid
+        // Whoever holds one of the locks finishes first, so the copy finds everything in order.
+        take(filesLock())
+        take(spaceLock())
+        take(threadsLock())
+        take(deskLock())
+        var good = shareFiles(program)
+        (*frame).Rax = 0
+        if stack != 0 { (*frame).Rsp = stack }
+        if (flags & cloneTls) != 0 { (*mine).Tls = tls }
+        (*mine).ClearTid = if (flags & cloneClearNumber) != 0 { child } else { 0 }
+        (*mine).Forked = if (flags & cloneSetNumber) != 0 { child } else { 1 }
+        good = good && takeRequests(program) && fine(call.Clone(program))
+        *frame = before
+        (*mine).Tls = oldTls
+        (*mine).ClearTid = oldClear
+        (*mine).Forked = 0
+        discard call.Drop(program)
+        drop(deskLock())
+        drop(threadsLock())
+        drop(spaceLock())
+        drop(filesLock())
+        if good && (flags & cloneParentNumber) != 0 { setHalf(parent, number) }
+        message = call.Empty()
+        message.Words[0] = session.AskGo
+        message.Words[1] = number
+        message.Words[2] = if good { addressNumbered(continueAt) } else { 0 }
+        message.Words[3] = pointerAddress(frame)
+        message.Words[4] = pointerAddress(mine)
+        const last = ask(&message)
+        if !good || last != 0 return fail(session.NoMemory)
+    }
+    number
+}
+
+// The first thing that a new thread does.
+extern c fn begun() void as six_linux_begun {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const mine = area()
+        const forked = (*mine).Forked
+        if forked == 0 return
+        (*mine).Forked = 0
+        (*mine).Tid = pid()
+        (*filesLock()).Store(0, .Relaxed)
+        (*spaceLock()).Store(0, .Relaxed)
+        (*threadsLock()).Store(0, .Relaxed)
+        (*deskLock()).Store(0, .Relaxed)
+        for slot in none..mostThreads { threads.Used[slot].Store(0, .Relaxed) }
+        threads.Used[(*mine).Slot].Store(1, .Relaxed)
+        threads.Count.Store(1, .Relaxed)
+        threads.Left = 0
+        takeEnds()
+        if forked != 1 { setHalf(forked, (*mine).Tid) }
+    }
+}
+
+fn clone(frame *Frame, flags usize, stack usize, parent usize, child usize, tls usize) usize {
+    if (flags & cloneThread) != 0 {
+        if (flags & cloneMemory) == 0 return fail(session.Invalid)
+        return newThread(frame, flags, stack, parent, child, tls)
+    }
+    fork(frame, flags, stack, parent, child, tls)
+}
+
+fn waitFor(which usize, status usize, options usize, usage usize) usize {
+    if options / 16 != 0 || (options & 4) != 0 return fail(session.Invalid)
+    // A number below 0 names a group. All processes are in one group so far.
+    const wanted usize = if which > highest { 0 } else { which }
+    if usage != 0 { clear(usage, 144) }
+    while true {
+        const events = counter(session.DeskFrom + session.DeskEvents)
+        // SAFETY: the desk stays as long as the process.
+        unsafe {
+            const seen = (*events).Load(.SequentiallyConsistent)
+            var message = call.Empty()
+            message.Words[0] = session.AskWait
+            message.Words[1] = wanted
+            const why = ask(&message)
+            if why != 0 return fail(why)
+            if message.Words[1] != 0 {
+                if status != 0 { setHalf(status, message.Words[2]) }
+                return message.Words[1]
+            }
+            if (options & 1) != 0 return 0
+            discard call.Wait(*events, seen, 0)
+        }
+    }
+    0
+}
+
+const futexPrivate usize = 128
+const futexRealTime usize = 256
+
+fn futex(at usize, asked usize, value usize, fourth usize, second usize, third usize) usize {
+    const what = asked & ~(futexPrivate | futexRealTime)
+    if at % 4 != 0 || at < lowest || at > highest return fail(session.Invalid)
+    // SAFETY: the program names a number of its own.
+    unsafe {
+        match what {
+            0: { return waitNumber(at, value, fourth, false, false) }
+            9: { return waitNumber(at, value, fourth, true, (asked & futexRealTime) != 0) }
+            1: { return valueOr(call.Wake(*counter(at), value), 0) }
+            // Whoever waits with other bits wakes for nothing and waits again.
+            10: { return valueOr(call.Wake(*counter(at), 1 << 30), 0) }
+            // Threads may always wake too early, so those that should move wake up instead.
+            3: { return valueOr(call.Wake(*counter(at), 1 << 30), 0) }
+            4: {
+                if half(at) != third return fail(session.Again)
+                return valueOr(call.Wake(*counter(at), 1 << 30), 0)
+            }
+            5: { return changeAndWake(at, value, fourth, second, third) }
+            _: { return fail(session.NoRequest) }
+        }
+    }
+}
+
+fn waitNumber(at usize, value usize, time usize, fixed bool, realTime bool) usize {
+    var until usize = 0
+    if time != 0 {
+        if word(time + 8) >= 1000000000 return fail(session.Invalid)
+        until = if fixed { dateFrom(time, realTime) } else { dateAfter(time) }
+    }
+    // SAFETY: the program names a number of its own.
+    unsafe {
+        match call.Wait(*counter(at), low(value), until) {
+            Ok(done): {
+                discard done
+                return 0
+            }
+            Err(error): {
+                return match error {
+                    Late: fail(session.LateDate)
+                    Changed: fail(session.Again)
+                    _: fail(session.BadAddress)
+                }
+            }
+        }
+    }
+}
+
+fn changeAndWake(at usize, value usize, most usize, second usize, change usize) usize {
+    if second % 4 != 0 || second < lowest || second > highest return fail(session.Invalid)
+    const operand = change >> 12 & 0xfff
+    const right usize = if (change >> 31 & 1) != 0 { 1 << (operand & 31) } else { operand }
+    // SAFETY: the program names a number of its own.
+    unsafe {
+        const number = counter(second)
+        var old = (*number).Load(.SequentiallyConsistent)
+        while true {
+            const left = usize.From(old)
+            const next = match change >> 28 & 7 {
+                0: right
+                1: left + right
+                2: left | right
+                3: left & ~right
+                _: left ^ right
+            }
+            const seen = (*number).CompareExchange(old, low(next), .SequentiallyConsistent)
+            if seen == old break
+            old = seen
+        }
+        var count = valueOr(call.Wake(*counter(at), value), 0)
+        const left = usize.From(old)
+        const than = change & 0xfff
+        const wakes = match change >> 24 & 15 {
+            0: left == than
+            1: left != than
+            2: left < than
+            3: left <= than
+            4: left > than
+            _: left >= than
+        }
+        if wakes { count += valueOr(call.Wake(*number, most), 0) }
+        return count
+    }
+}

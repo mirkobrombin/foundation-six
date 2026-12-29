@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.call
+import six.session
+
+// Every request of a program for Linux on this processor, by its number.
+
+// The number that stands for the folder of the process.
+fn here() usize {
+    ~none - 99
+}
+
+@layout(c)
+struct Signals {
+    // What to do for each signal, as the program gave it: 32 bytes for one.
+    Actions [260]usize
+    Mask usize
+}
+
+export c var signals Signals as six_linux_signals = Signals {}
+
+// The next program begins without the functions of the last one. What was ignored stays so.
+fn forgetSignals() void {
+    // SAFETY: only one thread exists.
+    unsafe { for index in none..65 { if signals.Actions[index * 4] > 1 { signals.Actions[index * 4] = 0 } } }
+}
+
+fn setAction(number usize, wish usize, old usize) usize {
+    if number == 0 || number > 64 || ((number == 9 || number == 19) && wish != 0) {
+        return fail(session.Invalid)
+    }
+    // SAFETY: bounds: the number is at most 64.
+    unsafe {
+        for index in none..4 {
+            const before = signals.Actions[number * 4 + index]
+            if wish != 0 { signals.Actions[number * 4 + index] = word(wish + index * 8) }
+            if old != 0 { setWord(old + index * 8, before) }
+        }
+    }
+    0
+}
+
+fn setMask(how usize, wish usize, old usize) usize {
+    // SAFETY: a program with several threads has one mask for all so far.
+    unsafe {
+        const before = signals.Mask
+        if wish != 0 {
+            const wanted = word(wish)
+            signals.Mask = match how {
+                0: before | wanted
+                1: before & ~wanted
+                _: wanted
+            }
+        }
+        if old != 0 { setWord(old, before) }
+    }
+    0
+}
+
+fn nameSystem(at usize) usize {
+    clear(at, 390)
+    discard call.PutText(at, "Linux")
+    discard call.PutText(at + 65, "six")
+    discard call.PutText(at + 130, "6.12.0-six")
+    discard call.PutText(at + 195, "#1 SIX")
+    discard call.PutText(at + 260, "x86_64")
+    discard call.PutText(at + 325, "(none)")
+    0
+}
+
+fn limit(what usize, at usize) usize {
+    if what > 15 return fail(session.Invalid)
+    const value usize = match what {
+        3: stackRoom
+        7: mostNumbers
+        4: 0
+        _: ~none
+    }
+    setWord(at, value)
+    setWord(at + 8, value)
+    0
+}
+
+extern c fn request(frame *Frame) void as six_linux_request {
+    // SAFETY: the registers lie on the stack of this thread.
+    unsafe { (*frame).Rax = answer(frame, (*frame).Rax) }
+}
+
+fn answer(frame *Frame, asked usize) usize {
+    // SAFETY: the registers lie on the stack of this thread.
+    unsafe {
+        const first = (*frame).Rdi
+        const second = (*frame).Rsi
+        const third = (*frame).Rdx
+        const fourth = (*frame).R10
+        return match asked {
+            0: read(first, second, third)
+            1: write(first, second, third)
+            2: openFile(here(), first, second)
+            3: closeNumber(first)
+            4: stat(here(), first, second, true)
+            5: statOpen(first, second)
+            6: stat(here(), first, second, false)
+            8: seek(first, second, third)
+            9: map(first, second, third, fourth, (*frame).R8, (*frame).R9)
+            10: protect(first, second, third)
+            11: unmap(first, second)
+            12: setBreak(first)
+            13: setAction(first, second, third)
+            14: setMask(first, second, third)
+            16: fail(session.NotTerminal)
+            17: readFrom(first, second, third, fourth)
+            19: pieces(first, second, third, false)
+            20: pieces(first, second, third, true)
+            21: access(here(), first)
+            22: makePipe(first, 0)
+            24: pause()
+            28: 0
+            32: copyNumber(first, ~none, 0, false)
+            33: copyNumber(first, second, 0, false)
+            35: sleep(first, false, false)
+            39: pid()
+            56: clone(frame, first, second, third, fourth, (*frame).R8)
+            57: clone(frame, 17, 0, 0, 0, 0)
+            58: clone(frame, 17 | cloneWait, 0, 0, 0, 0)
+            59: run(first, second, third)
+            60: endThread(first)
+            61: waitFor(first, second, third, fourth)
+            62: if first == pid() || first == 0 { raise(second, 0) } else { unknown(asked) }
+            63: nameSystem(first)
+            72: control(first, second, third)
+            79: folderName(first, second)
+            80: changeFolder(first)
+            89: readLink(here(), first, second, third)
+            95: 18
+            96: {
+                const time = now(0)
+                if first != 0 {
+                    setWord(first, time / 1000000000)
+                    setWord(first + 8, time % 1000000000 / 1000)
+                }
+                0
+            }
+            97: limit(first, second)
+            102: 0
+            104: 0
+            107: 0
+            108: 0
+            110: word(session.DeskFrom + session.DeskParent)
+            111: pid()
+            158: threadPlace(first, second)
+            186: (*area()).Tid
+            200: raise(second, 0)
+            201: {
+                const time = now(0) / 1000000000
+                if first != 0 { setWord(first, time) }
+                time
+            }
+            202: futex(first, second, third, fourth, (*frame).R8, (*frame).R9)
+            217: list(first, second, third)
+            218: {
+                (*area()).ClearTid = first
+                (*area()).Tid
+            }
+            228: {
+                putTime(second, now(first))
+                0
+            }
+            229: {
+                if second != 0 { putTime(second, 1) }
+                0
+            }
+            230: sleep(third, (second & 1) != 0, first == 0)
+            231: endProcess((first & 255) << 8)
+            234: raise(third, 0)
+            257: openFile(first, second, third)
+            262: statAt(first, second, third, fourth)
+            267: readLink(first, second, third, fourth)
+            269: access(first, second)
+            273: 0
+            292: if first == second { fail(session.Invalid) } else {
+                copyNumber(first, second, 0, (third & flagClose) != 0)
+            }
+            293: makePipe(first, second)
+            302: {
+                if second != 0 && third == 0 { 0 } else { limit(second, fourth) }
+            }
+            318: {
+                fillRandom(first, second)
+                second
+            }
+            334: fail(session.NoRequest)
+            439: access(first, second)
+            _: unknown(asked)
+        }
+    }
+}
+
+// A signal that this process sends to itself. Without a function for it, it ends the process, unless
+// the program ignores it or Linux does by itself.
+fn raise(number usize, why usize) usize {
+    if number == 0 return 0
+    if number > 64 return fail(session.Invalid)
+    // SAFETY: bounds: the number is at most 64.
+    unsafe {
+        const wanted = signals.Actions[number * 4]
+        const quiet = number == 17 || number == 18 || number == 23 || number == 28
+        if wanted == 0 && !quiet { endProcess(number) }
+    }
+    if why == 0 { 0 } else { fail(why) }
+}
+
+export c var unknownSeen [16]usize as six_linux_unknown = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn unknown(asked usize) usize {
+    if asked >= 1024 return fail(session.NoRequest)
+    // SAFETY: bounds: the number is below 1024. Two threads may say the same.
+    unsafe {
+        const one usize = 1
+        const bit = one << (asked & 63)
+        if (unknownSeen[asked / 64] & bit) != 0 return fail(session.NoRequest)
+        unknownSeen[asked / 64] = unknownSeen[asked / 64] | bit
+    }
+    call.Say("linux: a program asked for ")
+    call.SayNumber(asked)
+    call.Say("\n")
+    fail(session.NoRequest)
+}
+
+fn pause() usize {
+    call.Pause()
+    0
+}
+
+fn access(folder usize, name usize) usize {
+    const found = look(folder, name, true, false)
+    found.Why
+}
+
+fn statAt(folder usize, name usize, at usize, flags usize) usize {
+    if (flags & 0x1000) != 0 && byte(name) == 0 {
+        if folder == here() return stat(here(), name, at, true)
+        return statOpen(folder & 0xffffffff, at)
+    }
+    stat(folder, name, at, (flags & 0x100) == 0)
+}
+
+fn readFrom(number usize, at usize, size usize, from usize) usize {
+    const open = openAt(number)
+    // SAFETY: the program keeps its number open while it reads.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind != isFile return fail(session.BadSeek)
+        return readAt(open, at, size, from)
+    }
+}
+
+fn threadPlace(what usize, value usize) usize {
+    // SAFETY: the place is that of the program; our part has another one.
+    unsafe {
+        match what {
+            0x1002: {
+                if value > highest return fail(session.NotAllowed)
+                (*area()).Tls = value
+                asm("wrfsbase %0", "r", value)
+                return 0
+            }
+            0x1003: {
+                setWord(value, asm<usize>("rdfsbase %0", "=r"))
+                return 0
+            }
+            _: { return fail(session.Invalid) }
+        }
+    }
+}

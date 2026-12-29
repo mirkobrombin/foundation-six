@@ -53,6 +53,8 @@ const Serve usize = 16
 const Control usize = 32
 /// Taking back what was lent, or what a purse pays for.
 const Back usize = 128
+/// All that whoever gives a handle may do with it.
+const All usize = 255
 
 /// The number of no handle. Requests that take a program read it as the program itself.
 const None usize = 0xffffffff
@@ -232,6 +234,13 @@ fn NewTimer(gate usize, bits usize) Result<usize, Refusal> {
 /// period has at least a tenth of a millisecond.
 fn SetTimer(timer usize, date usize, every usize) Result<usize, Refusal> {
     outcome(request(timer << 32 | 42, date, every, 0))
+}
+
+/// Lets a program answer the requests that its code makes for another system. Only code between the two
+/// addresses still asks the core. A request from elsewhere goes on at the entry between them, with all
+/// registers as they were: rcx has the address to return to, and r11 the flags.
+fn Translate(program usize, from usize, end usize, entry usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 43, from, end, entry))
 }
 
 /// Lets a program use a stretch of addresses where it has nothing yet.
@@ -514,6 +523,39 @@ extern c fn write(bytes *const u8, length usize) void as foundation_image_write 
 }
 
 /// Writes a text without ending the line.
+/// A letter of a text as a number.
+fn Letter(value String, at usize) usize {
+    match text.ByteAt(value, u64.From(at)) {
+        Ok(found): match usize.From(found) {
+            Ok(small): small
+            Err(error): {
+                discard error
+                0
+            }
+        }
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+/// Writes the letters of a text to an address of this program. Gives how many.
+fn PutText(at usize, value String) usize {
+    for index in none..len(value) { putLetter(at + index, value, index) }
+    len(value)
+}
+
+fn putLetter(at usize, value String, index usize) void {
+    match u8.From(Letter(value, index)) {
+        Ok(small): {
+            // SAFETY: the caller names memory of this program.
+            unsafe { volatileWrite(pointerFromAddress<*u8>(at), small) }
+        }
+        Err(error): { discard error }
+    }
+}
+
 fn Say(value String) void {
     bare.Write(value)
 }

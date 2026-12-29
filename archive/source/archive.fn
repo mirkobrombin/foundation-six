@@ -61,28 +61,28 @@ fn magic(archive Bytes, at usize) bool {
     Number(archive, at, 4) == 0x37303730 && Number(archive, at + 4, 2) == 0x3130
 }
 
-/// Whether bytes begin with a text.
-fn Begins(bytes Bytes, value String) bool {
-    var place usize = 0
-    while place < len(value) {
-        if Number(bytes, place, 1) != letter(value, place) return false
-        place += 1
-    }
-    true
+/// One entry of an archive: where its name and its data lie, and where the next one begins.
+struct Item {
+    Name usize
+    NameLength usize
+    Mode usize
+    Size usize
+    Data usize
+    Next usize
 }
 
-fn isName(bytes Bytes, at usize, name Bytes) bool {
-    var place usize = 0
-    while place < name.Size {
-        if Number(bytes, at + place, 1) != Number(name, place, 1) return false
-        place += 1
-    }
-    name.Size != 0 && Number(bytes, at + place, 1) == 0
-}
-
-/// Finds a program whose name is only known now. A missing one has no bytes.
-fn FindNamed(archive Bytes, name Bytes) Bytes {
-    find(archive, "", name)
+/// The entry at a place, or nothing at the end and where an entry makes no sense.
+fn ItemAt(archive Bytes, at usize) Option<Item> {
+    if at > archive.Size || archive.Size - at < 110 || !magic(archive, at) return .None
+    const size = digits(archive, at + 54)
+    const nameSize = digits(archive, at + 94)
+    const data = (at + 110 + nameSize + 3) / 4 * 4
+    if nameSize == 0 || size > archive.Size || data > archive.Size - size return .None
+    if sameName(archive, at + 110, "TRAILER!!!") return .None
+    .Some(Item {
+        Name = archive.From + at + 110 NameLength = nameSize - 1 Mode = digits(archive, at + 14)
+        Size = size Data = archive.From + data Next = (data + size + 3) / 4 * 4
+    })
 }
 
 /// Finds a program in the archive. A missing one has no bytes.
@@ -92,18 +92,10 @@ fn Find(archive Bytes, name String) Bytes {
 
 fn find(archive Bytes, name String, named Bytes) Bytes {
     var at usize = 0
-    while at + 110 <= archive.Size && magic(archive, at) {
-        const size = digits(archive, at + 54)
-        const nameSize = digits(archive, at + 94)
-        const data = (at + 110 + nameSize + 3) / 4 * 4
-        if size > archive.Size || data > archive.Size - size return Bytes { From = 0 Size = 0 }
-        const isThis = if named.Size == 0 { sameName(archive, at + 110, name) } else {
-            isName(archive, at + 110, named)
-        }
-        if isThis {
-            return Bytes { From = archive.From + data Size = size }
-        }
-        at = (data + size + 3) / 4 * 4
+    while true {
+        const item = ItemAt(archive, at) else { return Bytes { From = 0 Size = 0 } }
+        if sameName(archive, at + 110, name) return Bytes { From = item.Data Size = item.Size }
+        at = item.Next
     }
     Bytes { From = 0 Size = 0 }
 }

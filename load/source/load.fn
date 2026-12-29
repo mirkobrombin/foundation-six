@@ -33,7 +33,18 @@ fn Load(all archive.Bytes, name String, purse usize) Result<Loaded, Problem> {
 
 /// Makes a program from the bytes of its file. The purse pays for it.
 fn LoadFile(file archive.Bytes, name String, purse usize) Result<Loaded, Problem> {
-    if archive.Parts(file) == 0 return .Err(.Broken)
+    loadParts(file, name, purse, false)
+}
+
+/// Makes a program whose memory is a copy of its own, page by page as it writes. Only such a program
+/// can be cloned into one that shares nothing with it.
+fn LoadCopied(file archive.Bytes, name String, purse usize) Result<Loaded, Problem> {
+    loadParts(file, name, purse, true)
+}
+
+fn loadParts(file archive.Bytes, name String, purse usize, copied bool) Result<Loaded, Problem> {
+    const count = archive.Parts(file)
+    if count == 0 return .Err(.Broken)
     const program = call.NewProgram(purse, name) else error {
         discard error
         return .Err(.Refused)
@@ -53,7 +64,7 @@ fn Fill(program usize, file archive.Bytes) Result<Loaded, Problem> {
             discard call.Drop(program)
             return .Err(.Broken)
         }
-        if part.Size != 0 && !fill(program, file, part) {
+        if part.Size != 0 && !fill(program, file, part, copied) {
             discard call.Drop(program)
             return .Err(.Refused)
         }
@@ -87,7 +98,7 @@ fn Run(loaded Loaded, number usize) bool {
     }
 }
 
-fn fill(program usize, file archive.Bytes, part archive.Part) bool {
+fn fill(program usize, file archive.Bytes, part archive.Part, copied bool) bool {
     const pages = (part.Size + archive.PageSize - 1) / archive.PageSize
     const memory = call.NewMemory(pages) else error {
         discard error
@@ -98,7 +109,7 @@ fn fill(program usize, file archive.Bytes, part archive.Part) bool {
     if good {
         good = done(call.Map(program, call.Stretch {
             Memory = memory Offset = 0 From = part.Address End = part.Address + size
-            Rights = part.Rights Private = false
+            Rights = part.Rights Private = copied
         }))
     }
     done(call.Drop(memory)) && good

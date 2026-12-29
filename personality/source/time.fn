@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.call
+import six.session
+
+// Times. The core counts ticks since the start; the desk has the time of day at tick 0.
+
+const second usize = 1000000000
+
+export c var ticksPerMillisecond usize as six_linux_ticks = 0
+
+fn rate() usize {
+    // SAFETY: every thread would write the same number.
+    unsafe {
+        if ticksPerMillisecond == 0 { ticksPerMillisecond = call.TicksPerMillisecond() }
+        return ticksPerMillisecond
+    }
+}
+
+fn fromTicks(ticks usize) usize {
+    const each = rate()
+    ticks / each * 1000000 + ticks % each * 1000000 / each
+}
+
+fn toTicks(nanoseconds usize) usize {
+    const each = rate()
+    nanoseconds / 1000000 * each + nanoseconds % 1000000 * each / 1000000
+}
+
+fn now(clock usize) usize {
+    const since = fromTicks(call.Ticks())
+    // The clocks of a process and of a thread count what they used, which nobody asks the core yet.
+    if clock == 0 || clock == 5 { since + word(session.DeskFrom + session.DeskClock) } else { since }
+}
+
+fn putTime(at usize, nanoseconds usize) void {
+    setWord(at, nanoseconds / second)
+    setWord(at + 8, nanoseconds % second)
+}
+
+fn lengthAt(time usize) usize {
+    const seconds = word(time)
+    if seconds > 1 << 32 return 1 << 62
+    seconds * second + word(time + 8)
+}
+
+// The tick at which something that begins now is over. It is never 0, which would mean never.
+fn dateAfter(time usize) usize {
+    call.Ticks() + toTicks(lengthAt(time)) + 1
+}
+
+fn dateFrom(time usize, realTime bool) usize {
+    const base usize = if realTime { word(session.DeskFrom + session.DeskClock) } else { 0 }
+    const wanted = lengthAt(time)
+    if wanted <= base { 1 } else { toTicks(wanted - base) + 1 }
+}
+
+fn sleep(time usize, fixed bool, realTime bool) usize {
+    if word(time + 8) >= second return fail(session.Invalid)
+    call.Sleep(if fixed { dateFrom(time, realTime) } else { dateAfter(time) })
+    0
+}

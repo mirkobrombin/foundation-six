@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// The addresses of the program for Linux. The core knows what lies there; this part only has to find
+// room for new stretches, so it keeps which addresses are taken.
+
+const lowest usize = 0x10000
+const roomEnd usize = 0x7ff << 36
+const highest usize = (1 << 47) - 4096
+/// Where files are shown that this process has open.
+const filesFrom usize = 1 << 45
+const filesEnd usize = 0x61 << 40
+const mostStretches usize = 8192
+
+@layout(c)
+struct Taken {
+    From usize
+    End usize
+}
+
+@layout(c)
+struct Memory {
+    Lock atomic.Atomic<u32>
+    Count usize
+    // In the order of their addresses, and never next to each other.
+    All [8192]Taken
+    BreakFrom usize
+    Break usize
+}
+
+export c var space Memory as six_linux_space = Memory {}
+
+fn take(lock *const atomic.Atomic<u32>) void {
+    // SAFETY: the lock stays where it is.
+    unsafe {
+        if (*lock).CompareExchange(0, 1, .Acquire) == 0 return
+        while (*lock).Swap(2, .Acquire) != 0 { discard call.Wait(*lock, 2, 0) }
+    }
+}
+
+fn drop(lock *const atomic.Atomic<u32>) void {
+    // SAFETY: the lock stays where it is.
+    unsafe { if (*lock).Swap(0, .Release) == 2 { discard call.Wake(*lock, 1) } }
+}
+
+fn spaceLock() *const atomic.Atomic<u32> {
+    // SAFETY: the data of this part stays.
+    unsafe { return addressOf(space.Lock) }
+}
+
+fn beginMemory() void {
+    // SAFETY: only one thread exists.
+    unsafe {
+        space.Count = 0
+        space.BreakFrom = 0
+        space.Break = 0
+    }
+    // What belongs to our part looks taken.
+    mark(session.PartFrom, session.PartEnd)
+    mark(filesFrom, filesEnd)
+}
+
+// The first stretch that ends after an address.
+fn stretchAfter(at usize) usize {
+    // SAFETY: bounds: the search stays below the count.
+    unsafe {
+        var from usize = 0
+        var end = space.Count
+        while from < end {
+            const middle = (from + end) / 2
+            if space.All[middle].End > at { end = middle } else { from = middle + 1 }
+        }
+        return from
+    }
+}
+
+fn putStretch(index usize, stretch Taken) void {
+    // SAFETY: bounds: the caller made sure that there is a place more.
+    unsafe {
+        var at = space.Count
+        while at > index {
+            space.All[at] = space.All[at - 1]
+            at -= 1
+        }
+        space.All[index] = stretch
+        space.Count += 1
+    }
+}
+
+fn cutStretch(index usize) void {
+    // SAFETY: bounds: the index is below the count.
+    unsafe {
+        for at in index + 1..space.Count { space.All[at - 1] = space.All[at] }
+        space.Count -= 1
+    }
+}
+
+// Notes that addresses are taken. The caller holds the lock.
+fn mark(from usize, end usize) void {
+    // SAFETY: bounds: each index is below the count.
+    unsafe {
+        var index = stretchAfter(from)
+        if index > 0 && space.All[index - 1].End == from { index -= 1 }
+        if index < space.Count && space.All[index].From <= end && space.All[index].End >= from {
+            if from < space.All[index].From { space.All[index].From = from }
+            if end > space.All[index].End { space.All[index].End = end }
+            while index + 1 < space.Count && space.All[index + 1].From <= space.All[index].End {
+                if space.All[index + 1].End > space.All[index].End {
+                    space.All[index].End = space.All[index + 1].End
+                }
+                cutStretch(index + 1)
+            }
+            return
+        }
+        if space.Count == mostStretches { panic("a process has too many stretches of memory") }
+        putStretch(index, Taken { From = from End = end })
+    }
+}
+
+fn unmark(from usize, end usize) void {
+    // SAFETY: bounds: each index is below the count.
+    unsafe {
+        var index = stretchAfter(from)
+        while index < space.Count && space.All[index].From < end {
+            const old = space.All[index]
+            if old.From < from && old.End > end {
+                if space.Count == mostStretches { panic("a process has too many stretches of memory") }
+                space.All[index].End = from
+                putStretch(index + 1, Taken { From = end End = old.End })
+                return
+            }
+            if old.From < from {
+                space.All[index].End = from
+                index += 1
+                continue
+            }
+            if old.End > end {
+                space.All[index].From = end
+                return
+            }
+            cutStretch(index)
+        }
+    }
+}
+
+fn isFree(from usize, end usize) bool {
+    const index = stretchAfter(from)
+    // SAFETY: bounds: the index is below the count.
+    unsafe { return index == space.Count || space.All[index].From >= end }
+}
+
+// The highest free addresses of a size, or 0.
+fn findRoom(size usize) usize {
+    var end = roomEnd
+    // SAFETY: bounds: each index is below the count.
+    unsafe {
+        var index = space.Count
+        while index > 0 {
+            const before = space.All[index - 1]
+            if before.End <= end && end - before.End >= size return end - size
+            if before.From < end { end = before.From }
+            index -= 1
+        }
+        return if end >= lowest + size { end - size } else { 0 }
+    }
+}
+
+// Whether our part lies there, which a program for Linux may not touch.
+fn isOurs(from usize, end usize) bool {
+    (from < session.PartEnd && end > session.PartFrom) || (from < filesEnd && end > filesFrom)
+}
+
+fn rightsFrom(protection usize) usize {
+    // Linux counts reading 1, writing 2, and running 4, as the core does.
+    protection & 7
+}
+
+const mapShared usize = 1
+const mapFixed usize = 16
+const mapAnonymous usize = 32
+const mapFixedFree usize = 0x100000
+
+fn map(at usize, length usize, protection usize, flags usize, number usize, offset usize) usize {
+    if length == 0 || length > highest || offset % page != 0 return fail(session.Invalid)
+    const size = pagesUp(length)
+    const fixed = (flags & (mapFixed | mapFixedFree)) != 0
+    if fixed && (at % page != 0 || at < lowest || at > highest - size) return fail(session.Invalid)
+    if fixed && isOurs(at, at + size) return fail(session.NoMemory)
+    var memory = call.None
+    var held usize = 0
+    if (flags & mapAnonymous) == 0 {
+        const file = memoryOf(number)
+        if failed(file.Memory) return file.Memory
+        memory = file.Memory
+        const whole = pagesUp(file.Size)
+        if offset < whole { held = if size < whole - offset { size } else { whole - offset } }
+    } else {
+        // Anonymous memory that processes share after a fork is an object of its own.
+        if (flags & mapShared) != 0 {
+            memory = valueOr(call.NewMemory(size / page), call.None)
+            if memory == call.None return fail(session.NoMemory)
+            held = size
+        }
+    }
+    take(spaceLock())
+    var from = at
+    if !fixed {
+        const wish = at / page * page
+        from = if wish >= lowest && wish < roomEnd - size && isFree(wish, wish + size) { wish } else {
+            findRoom(size)
+        }
+    }
+    var why usize = 0
+    if from == 0 { why = session.NoMemory }
+    if (flags & mapFixedFree) != 0 && !isFree(from, from + size) { why = session.Exists }
+    if why == 0 && fixed && !isFree(from, from + size) {
+        if !fine(call.TakeAway(call.None, from, from + size)) { why = session.NoMemory }
+    }
+    if why == 0 {
+        const rights = rightsFrom(protection)
+        const alone = (flags & mapShared) == 0
+        var good = held == 0 || fine(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = offset / page From = from End = from + held
+            Rights = rights Private = alone
+        }))
+        if good && held < size {
+            good = fine(call.Map(call.None, call.Stretch {
+                Memory = call.None Offset = 0 From = from + held End = from + size
+                Rights = rights Private = false
+            }))
+        }
+        if good { mark(from, from + size) } else { why = session.NoMemory }
+    }
+    drop(spaceLock())
+    if memory != call.None { discard call.Drop(memory) }
+    if why != 0 { fail(why) } else { from }
+}
+
+fn unmap(at usize, length usize) usize {
+    if at % page != 0 || length == 0 || length > highest || at > highest - length {
+        return fail(session.Invalid)
+    }
+    const end = at + pagesUp(length)
+    if isOurs(at, end) return fail(session.Invalid)
+    take(spaceLock())
+    const good = isFree(at, end) || fine(call.TakeAway(call.None, at, end))
+    if good { unmark(at, end) }
+    drop(spaceLock())
+    if good { 0 } else { fail(session.NoMemory) }
+}
+
+fn protect(at usize, length usize, protection usize) usize {
+    if at % page != 0 || length > highest || at > highest - length return fail(session.Invalid)
+    if length == 0 return 0
+    if isOurs(at, at + pagesUp(length)) return fail(session.NoMemory)
+    if fine(call.Protect(call.None, at, at + pagesUp(length), rightsFrom(protection))) return 0
+    fail(session.NoMemory)
+}
+
+fn setBreak(at usize) usize {
+    // SAFETY: the lock guards the numbers.
+    unsafe {
+        take(spaceLock())
+        const before = pagesUp(space.Break)
+        if at >= space.BreakFrom && at < session.PartFrom + highest / 2 {
+            const end = pagesUp(at)
+            var good = true
+            if end > before {
+                good = isFree(before, end) && fine(call.Map(call.None, call.Stretch {
+                    Memory = call.None Offset = 0 From = before End = end
+                    Rights = call.Read | call.Write Private = false
+                }))
+                if good { mark(before, end) }
+            }
+            if end < before {
+                good = fine(call.TakeAway(call.None, end, before))
+                if good { unmark(end, before) }
+            }
+            if good { space.Break = at }
+        }
+        const now = space.Break
+        drop(spaceLock())
+        return now
+    }
+}
+
+// Takes away all that belonged to the program for Linux.
+fn forgetProgram() void {
+    discard call.TakeAway(call.None, lowest, session.PartFrom)
+    discard call.TakeAway(call.None, session.PartEnd, filesFrom)
+    discard call.TakeAway(call.None, filesEnd, highest)
+    beginMemory()
+}

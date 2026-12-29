@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Pipes, and the memory that processes share after a fork. Both lie at the same addresses in all
+// processes that have them, because a fork copies the addresses.
+
+const sharedFrom usize = 3 << 45
+const sharedEnd usize = filesEnd
+const pipeRoom usize = session.PipeRoom
+
+// The first four places are those that the service knows.
+@layout(c)
+struct Pipe {
+    NoReaders atomic.Atomic<u32>
+    NoWriters atomic.Atomic<u32>
+    ForReaders atomic.Atomic<u32>
+    ForWriters atomic.Atomic<u32>
+    ReadLock atomic.Atomic<u32>
+    WriteLock atomic.Atomic<u32>
+    // How many bytes were ever written and read. Both only go up.
+    Written atomic.Atomic<usize>
+    Read atomic.Atomic<usize>
+    // How many wait. Each says so before it looks for the last time, so the other side either sees
+    // that or has done its part before.
+    ReadersWait atomic.Atomic<u32>
+    WritersWait atomic.Atomic<u32>
+}
+
+// Shows memory at an address that a fork keeps. The caller holds the lock of the files.
+fn showShared(memory usize, size usize) usize {
+    // SAFETY: the lock guards the next address.
+    unsafe {
+        const from = files.NextShared
+        if from + size > sharedEnd return 0
+        const good = fine(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = from End = from + size
+            Rights = call.Read | call.Write Private = false
+        }))
+        if !good return 0
+        files.NextShared = from + size + page
+        return from
+    }
+}
+
+fn pipeAt(open *Open) *Pipe {
+    // SAFETY: the opening is an end of a pipe.
+    unsafe { return pointerFromAddress<*Pipe>((*open).At) }
+}
+
+// An end of a new pipe.
+fn endOf(pipe usize, which usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskEnd
+    message.Words[1] = pipe
+    message.Words[2] = which
+    if ask(&message) == 0 { call.Attached(&message) } else { call.None }
+}
+
+fn makePipe(at usize, flags usize) usize {
+    if (flags & ~(flagClose | flagNoWait)) != 0 return fail(session.Invalid)
+    const closes = (flags & flagClose) != 0
+    var message = call.Empty()
+    message.Words[0] = session.AskPipe
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const memory = call.Attached(&message)
+    const readEnd = endOf(message.Words[1], 0)
+    const writeEnd = endOf(message.Words[1], 1)
+    take(filesLock())
+    const from = showShared(memory, pipeRoom + page)
+    discard call.Drop(memory)
+    if from == 0 || readEnd == call.None || writeEnd == call.None {
+        drop(filesLock())
+        if readEnd != call.None { discard call.Drop(readEnd) }
+        if writeEnd != call.None { discard call.Drop(writeEnd) }
+        return fail(session.NoMemory)
+    }
+    const mode = session.KindPipe | 0x180
+    const reader = number(Open {
+        Kind = isReader Users = 1 Size = 0 Mode = mode Identity = from Flags = flags & flagNoWait
+        Position = 0 Shared = 0 At = from End = readEnd ChildEnd = 0
+    }, closes)
+    const writer = if failed(reader) { reader } else {
+        number(Open {
+            Kind = isWriter Users = 1 Size = 0 Mode = mode Identity = from
+            Flags = flagWrite | flags & flagNoWait Position = 0 Shared = 0 At = from
+            End = writeEnd ChildEnd = 0
+        }, closes)
+    }
+    drop(filesLock())
+    if failed(writer) {
+        discard call.Drop(writeEnd)
+        if failed(reader) { discard call.Drop(readEnd) } else { discard closeNumber(reader) }
+        return writer
+    }
+    setHalf(at, reader)
+    setHalf(at + 4, writer)
+    0
+}
+
+// The core tells the service when the last process with this end is done with it.
+fn leavePipe(open *Open) void {
+    // SAFETY: the caller holds the lock of the files.
+    unsafe {
+        discard call.Drop((*open).End)
+        for index in none..mostOpen {
+            const other = addressOf(files.All[index])
+            if other != open && (*other).Kind != isNone && (*other).At == (*open).At return
+        }
+        discard call.TakeAway(call.None, (*open).At, (*open).At + pipeRoom + page)
+    }
+}
+
+// Copies between the ring and the program, in one or two pieces.
+fn ring(at usize, position usize, other usize, size usize, writes bool) void {
+    const from = position % pipeRoom
+    const first = if size < pipeRoom - from { size } else { pipeRoom - from }
+    const data = at + page
+    if writes {
+        copy(data + from, other, first)
+        copy(data, other + first, size - first)
+    } else {
+        copy(other, data + from, first)
+        copy(other + first, data, size - first)
+    }
+}
+
+// Wakes who waits on a number, if anybody said so.
+fn rouse(waiting *const atomic.Atomic<u32>, number *const atomic.Atomic<u32>) void {
+    // SAFETY: the numbers stay while this process has an end of the pipe.
+    unsafe {
+        if (*waiting).Load(.SequentiallyConsistent) == 0 return
+        discard (*number).Add(1, .SequentiallyConsistent)
+        discard call.Wake(*number, 1 << 20)
+    }
+}
+
+// How many bytes lie in a pipe. Another process could have written any number there.
+fn heldIn(pipe *Pipe) usize {
+    // SAFETY: the pipe stays while this process has an end of it.
+    unsafe {
+        const read = (*pipe).Read.Load(.SequentiallyConsistent)
+        const written = (*pipe).Written.Load(.SequentiallyConsistent)
+        if written < read return 0
+        return if written - read < pipeRoom { written - read } else { pipeRoom }
+    }
+}
+
+// Takes bytes out, as many as are there and fit.
+fn takeBytes(pipe *Pipe, at usize, size usize) usize {
+    // SAFETY: the pipe stays while this process has an end of it.
+    unsafe {
+        take(addressOf((*pipe).ReadLock))
+        const held = heldIn(pipe)
+        const part = if size < held { size } else { held }
+        if part != 0 {
+            const position = (*pipe).Read.Load(.Relaxed)
+            ring(pointerAddress(pipe), position, at, part, false)
+            (*pipe).Read.Store(position + part, .SequentiallyConsistent)
+        }
+        drop(addressOf((*pipe).ReadLock))
+        // A writer goes on when a page is free.
+        if part != 0 && heldIn(pipe) <= pipeRoom - page {
+            rouse(addressOf((*pipe).WritersWait), addressOf((*pipe).ForWriters))
+        }
+        return part
+    }
+}
+
+// Puts bytes in, as many as fit. Up to a page goes in one piece, which others cannot mix with theirs.
+fn putBytes(pipe *Pipe, at usize, size usize) usize {
+    // SAFETY: the pipe stays while this process has an end of it.
+    unsafe {
+        take(addressOf((*pipe).WriteLock))
+        const room = pipeRoom - heldIn(pipe)
+        const part usize = if size <= room { size } else { if size <= page { 0 } else { room } }
+        if part != 0 {
+            const position = (*pipe).Written.Load(.Relaxed)
+            ring(pointerAddress(pipe), position, at, part, true)
+            (*pipe).Written.Store(position + part, .SequentiallyConsistent)
+        }
+        drop(addressOf((*pipe).WriteLock))
+        if part != 0 { rouse(addressOf((*pipe).ReadersWait), addressOf((*pipe).ForReaders)) }
+        return part
+    }
+}
+
+fn readPipe(open *Open, at usize, size usize) usize {
+    if size == 0 return 0
+    const pipe = pipeAt(open)
+    var part = takeBytes(pipe, at, size)
+    if part != 0 return part
+    // SAFETY: the pipe stays while the program keeps its number open.
+    unsafe {
+        discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const seen = (*pipe).ForReaders.Load(.SequentiallyConsistent)
+            const last = (*pipe).NoWriters.Load(.SequentiallyConsistent) != 0
+            part = takeBytes(pipe, at, size)
+            if part != 0 || last break
+            if ((*open).Flags & flagNoWait) != 0 {
+                part = fail(session.Again)
+                break
+            }
+            discard call.Wait((*pipe).ForReaders, seen, 0)
+        }
+        discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
+    }
+    part
+}
+
+fn writePipe(open *Open, at usize, size usize) usize {
+    if size == 0 return 0
+    const pipe = pipeAt(open)
+    var done usize = 0
+    var waits = false
+    var why usize = 0
+    // SAFETY: the pipe stays while the program keeps its number open.
+    unsafe {
+        while done < size && why == 0 {
+            const seen = (*pipe).ForWriters.Load(.SequentiallyConsistent)
+            if (*pipe).NoReaders.Load(.SequentiallyConsistent) != 0 {
+                why = session.BrokenPipe
+                break
+            }
+            const part = putBytes(pipe, at + done, size - done)
+            done += part
+            if part != 0 continue
+            if ((*open).Flags & flagNoWait) != 0 {
+                why = session.Again
+                break
+            }
+            if !waits {
+                // Look once more after saying so.
+                waits = true
+                discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
+                continue
+            }
+            discard call.Wait((*pipe).ForWriters, seen, 0)
+        }
+        if waits { discard (*pipe).WritersWait.Subtract(1, .Relaxed) }
+    }
+    if why == session.BrokenPipe { return raise(13, why) }
+    if done != 0 || why == 0 { done } else { fail(why) }
+}
+
+// Before a fork: the positions of open files go to memory that both processes will have, and the new
+// program gets each end of a pipe. The caller holds the lock of the files.
+fn shareFiles(program usize) bool {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        var wanted usize = 0
+        for index in none..mostOpen {
+            const open = addressOf(files.All[index])
+            if hasPosition(open) && (*open).Shared == 0 { wanted += 1 }
+            if (*open).Kind == isReader || (*open).Kind == isWriter {
+                (*open).ChildEnd = valueOr(call.GiveTo(program, (*open).End, call.All), call.None)
+                if (*open).ChildEnd == call.None return false
+            }
+        }
+        if wanted == 0 return true
+        const size = pagesUp(wanted * 8)
+        const memory = valueOr(call.NewMemory(size / page), call.None)
+        if memory == call.None return false
+        const from = showShared(memory, size)
+        discard call.Drop(memory)
+        if from == 0 return false
+        var at = from
+        for index in none..mostOpen {
+            const open = addressOf(files.All[index])
+            if hasPosition(open) && (*open).Shared == 0 {
+                setWord(at, (*open).Position)
+                (*open).Shared = at
+                at += 8
+            }
+        }
+    }
+    true
+}
+
+fn hasPosition(open *Open) bool {
+    // SAFETY: the caller holds the lock of the files.
+    unsafe { return (*open).Kind == isFile || (*open).Kind == isDirectory }
+}
+
+// In the new process the ends of pipes have the numbers that they got there.
+fn takeEnds() void {
+    // SAFETY: bounds: an index is below the most, and only one thread exists.
+    unsafe {
+        for index in none..mostOpen {
+            const open = addressOf(files.All[index])
+            if (*open).Kind == isReader || (*open).Kind == isWriter { (*open).End = (*open).ChildEnd }
+        }
+    }
+}

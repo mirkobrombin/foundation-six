@@ -50,6 +50,7 @@ const askLend usize = 39
 const askTakeBack usize = 40
 const askNewTimer usize = 41
 const askSetTimer usize = 42
+const askTranslate usize = 43
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -132,6 +133,10 @@ fn serve(thread *Thread) *Thread {
         const vector = (*thread).Frame.Vector
         if vector < 32 return fault(thread, vector)
         if vector != request return thread
+        const program = (*thread).Program
+        if (*program).Entry != 0 && isForeign(program, (*thread).Frame.Rip) {
+            return handOver(thread, (*program).Entry)
+        }
         const asked = (*thread).Frame.Rax
         return match asked & 0xffffffff {
             askAnswer: answer(thread, asked)
@@ -193,6 +198,7 @@ fn manage(thread *Thread, asked usize) usize {
             askTakeBack: takeBack(program, at)
             askNewTimer: newTimer(program, at, first)
             askSetTimer: setTimerOf(program, at, first, second)
+            askTranslate: translate(program, at, first, second, third)
             _: refused(Wrong)
         }
     }
@@ -419,6 +425,43 @@ fn clone(thread *Thread, at usize, from usize) usize {
     }
 }
 
+fn isForeign(program *Program, from usize) bool {
+    // SAFETY: the program of a running thread is alive.
+    unsafe { return from < (*program).OwnFrom || from - (*program).OwnFrom >= (*program).OwnSize }
+}
+
+// Lets the program itself answer a request that was made for another system. Its own part finds all
+// registers as they were, apart from the two that every request loses: they have the address where
+// the request returns to, and the flags.
+fn handOver(thread *Thread, entry usize) *Thread {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        (*thread).Frame.Rcx = (*thread).Frame.Rip
+        (*thread).Frame.Rip = entry
+        // The short way back would lose the first of the two again.
+        (*thread).Frame.Vector = 0
+    }
+    thread
+}
+
+// Sets which addresses of a program may ask the core. What asks from elsewhere goes on at an entry
+// among them. This guards nothing: a program can always jump to its own part.
+fn translate(asker *Program, at usize, from usize, end usize, entry usize) usize {
+    const program = programFor(asker, at)
+    // SAFETY: a null pointer says that the caller may not do this, and the lock is that of the numbers.
+    unsafe {
+        if isNull(program) || !isStretch(from, end) || entry < from || entry >= end {
+            return refused(Wrong)
+        }
+        memory.Take(addressOf((*program).Lock))
+        (*program).OwnFrom = from
+        (*program).OwnSize = end - from
+        (*program).Entry = entry
+        memory.Drop(addressOf((*program).Lock))
+    }
+    0
+}
+
 fn setCeiling(asker *Program, at usize, priority usize) usize {
     const program = programFor(asker, at)
     // SAFETY: the epoch keeps the program.
@@ -540,6 +583,8 @@ fn fault(thread *Thread, vector usize) *Thread {
             machine.Say("fault ")
             machine.SayNumber(vector)
         }
+        machine.Say(", by the code at ")
+        machine.SayAddress((*thread).Frame.Rip)
         machine.Say("\n")
     }
     End(thread)

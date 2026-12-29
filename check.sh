@@ -31,7 +31,8 @@ within core-lines "$(cat $(find core -name '*.fn') | wc -l)"
 within core-assembly-lines "$(wc -l < core/start.S)"
 echo "      blocks of unsafe in the core: $(cat $(find core -name '*.fn') | grep -c 'unsafe {')"
 
-sorted() { grep -v '^speed: ' "$1" | sort -s -t: -k1,1; }
+# The addresses of code change with each build.
+sorted() { sed '/^speed: /d; s/, by the code at .*//' "$1" | sort -s -t: -k1,1; }
 
 # What a machine says whose devices have another fence, or none. The model of the unit of AMD in QEMU
 # leaves the address out when it tells what it refused.

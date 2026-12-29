@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import six.archive
+import six.call
+import six.session
+
+// The files that programs for Linux see. They come from an archive that nobody changes.
+
+const mostNodes usize = 16384
+const mostHashes usize = 32768
+const mostName usize = 4096
+const mostLinks usize = 40
+
+@layout(c)
+struct Node {
+    // The last part of the name, in the archive.
+    Name usize
+    Length usize
+    Mode usize
+    Size usize
+    Data usize
+    Parent usize
+    Child usize
+    Next usize
+    // One more than the handle of its memory, once somebody asked for it.
+    Memory usize
+}
+
+@layout(c)
+struct Tree {
+    Count usize
+    Nodes [16384]Node
+    Places [32768]u32
+    Walk [8192]u8
+    Rest [8192]u8
+}
+
+export c var tree Tree as six_linux_tree = Tree {}
+
+fn byte(at usize) usize {
+    // SAFETY: the caller names memory of this program.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u8>(at))) }
+}
+
+fn copy(to usize, from usize, size usize) void {
+    // SAFETY: the caller names memory of this program that does not overlap.
+    unsafe { copyMemory(pointerFromAddress<*u8>(to), pointerFromAddress<*const u8>(from), size) }
+}
+
+fn sum(parent usize, name usize, length usize) usize {
+    var value usize = parent * 2654435761 + 5381 & 0xffffffff
+    for index in none..length { value = value * 33 + byte(name + index) & 0xffffffff }
+    (value ^ value >> 15) % mostHashes
+}
+
+fn sameBytes(left usize, right usize, length usize) bool {
+    for index in none..length { if byte(left + index) != byte(right + index) return false }
+    true
+}
+
+// The place of a name in the table: that of the node, or the first empty one.
+fn placeOf(parent usize, name usize, length usize) usize {
+    var at = sum(parent, name, length)
+    // SAFETY: bounds: a place is below the most, and the table is never full.
+    unsafe {
+        while tree.Places[at] != 0 {
+            const node = addressOf(tree.Nodes[usize.From(tree.Places[at])])
+            if (*node).Parent == parent && (*node).Length == length &&
+                sameBytes((*node).Name, name, length) return at
+            at = (at + 1) % mostHashes
+        }
+    }
+    at
+}
+
+// The node with a name in a folder, or 0.
+fn child(parent usize, name usize, length usize) usize {
+    // SAFETY: bounds: a place is below the most.
+    unsafe { return usize.From(tree.Places[placeOf(parent, name, length)]) }
+}
+
+fn newNode(parent usize, name usize, length usize) usize {
+    // SAFETY: bounds: the count stays below the most.
+    unsafe {
+        const at = placeOf(parent, name, length)
+        if tree.Places[at] != 0 return usize.From(tree.Places[at])
+        const index = tree.Count
+        if index == mostNodes { panic("the archive has too many files") }
+        tree.Count += 1
+        tree.Nodes[index] = Node {
+            Name = name Length = length Mode = session.KindDirectory | 0x1ed Size = 0 Data = 0
+            Parent = parent Child = 0 Next = tree.Nodes[parent].Child Memory = 0
+        }
+        tree.Nodes[parent].Child = index
+        match u32.From(index) {
+            Ok(small): { tree.Places[at] = small }
+            Err(error): { discard error }
+        }
+        return index
+    }
+}
+
+// Reads the archive. Number 1 is the root, and 0 is no file.
+fn beginTree(all archive.Bytes) void {
+    // SAFETY: bounds: the archive ends where it says, and each header is read by its size.
+    unsafe {
+        tree.Count = 2
+        tree.Nodes[1] = Node {
+            Name = 0 Length = 0 Mode = session.KindDirectory | 0x1ed Size = 0 Data = 0 Parent = 1
+            Child = 0 Next = 0 Memory = 0
+        }
+        var at usize = 0
+        while true {
+            const entry = archive.ItemAt(all, at) else { return }
+            at = entry.Next
+            var node usize = 1
+            var from usize = 0
+            while from < entry.NameLength {
+                var end = from
+                while end < entry.NameLength && byte(entry.Name + end) != 47 { end += 1 }
+                const length = end - from
+                if length != 0 && !(length == 1 && byte(entry.Name + from) == 46) {
+                    node = newNode(node, entry.Name + from, length)
+                }
+                from = end + 1
+            }
+            tree.Nodes[node].Mode = entry.Mode
+            tree.Nodes[node].Size = entry.Size
+            tree.Nodes[node].Data = entry.Data
+        }
+    }
+}
+
+/// A file that was found, or why not.
+struct Found {
+    Node usize
+    Why usize
+}
+
+// Walks a whole name. It lies in `Rest`, where a link puts its text before what is left.
+fn walk(length usize, follow bool) Found {
+    var node usize = 1
+    var links usize = 0
+    var from usize = 0
+    var end = length
+    // SAFETY: bounds: both rooms have 8192 letters, and what is left stays below that.
+    unsafe {
+        const rest = pointerAddress(addressOf(tree.Rest[0]))
+        while true {
+            while from < end && byte(rest + from) == 47 { from += 1 }
+            if from == end return Found { Node = node Why = 0 }
+            if (tree.Nodes[node].Mode & session.KindMask) != session.KindDirectory {
+                return Found { Node = 0 Why = session.NoDirectory }
+            }
+            var stop = from
+            while stop < end && byte(rest + stop) != 47 { stop += 1 }
+            const size = stop - from
+            if size == 1 && byte(rest + from) == 46 {
+                from = stop
+                continue
+            }
+            if size == 2 && byte(rest + from) == 46 && byte(rest + from + 1) == 46 {
+                node = tree.Nodes[node].Parent
+                from = stop
+                continue
+            }
+            const next = child(node, rest + from, size)
+            if next == 0 return Found { Node = 0 Why = session.NoFile }
+            const link = (tree.Nodes[next].Mode & session.KindMask) == session.KindLink
+            if !link || (stop == end && !follow) {
+                node = next
+                from = stop
+                continue
+            }
+            links += 1
+            const text = tree.Nodes[next].Size
+            if links > mostLinks return Found { Node = 0 Why = session.TooDeep }
+            if text == 0 || text + end - stop > mostName return Found { Node = 0 Why = session.TooLong }
+            const walked = pointerAddress(addressOf(tree.Walk[0]))
+            copy(walked, tree.Nodes[next].Data, text)
+            copy(walked + text, rest + stop, end - stop)
+            end = text + end - stop
+            copy(rest, walked, end)
+            from = 0
+            if byte(rest) == 47 { node = 1 }
+        }
+    }
+    Found { Node = 0 Why = session.NoFile }
+}
+
+// Finds a file by the name on a desk, which its process can change at any time: so it is copied first.
+fn find(name usize, length usize, follow bool) Found {
+    if length == 0 || length >= mostName return Found { Node = 0 Why = session.TooLong }
+    // SAFETY: bounds: the room has 8192 letters.
+    unsafe { copy(pointerAddress(addressOf(tree.Rest[0])), name, length) }
+    walk(length, follow)
+}
+
+// The node with an identity, or null.
+fn nodeAt(identity usize) *Node {
+    // SAFETY: bounds: the identity is below the count.
+    unsafe {
+        if identity == 0 || identity >= tree.Count return null<*Node>()
+        return addressOf(tree.Nodes[identity])
+    }
+}
+
+// The memory of a file, which is made when somebody asks for it first.
+fn memoryOf(node *Node) usize {
+    // SAFETY: the node lies in the table, and its data in the archive.
+    unsafe {
+        if (*node).Memory != 0 return (*node).Memory - 1
+        const pages = ((*node).Size + call.PageSize - 1) / call.PageSize
+        if pages == 0 return call.None
+        const memory = valueOr(call.NewMemory(pages), call.None)
+        if memory == call.None return call.None
+        const end = windowFrom + pages * call.PageSize
+        if !fine(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = windowFrom End = end Rights = call.Read | call.Write
+            Private = false
+        })) {
+            discard call.Drop(memory)
+            return call.None
+        }
+        copy(windowFrom, (*node).Data, (*node).Size)
+        discard call.TakeAway(call.None, windowFrom, end)
+        (*node).Memory = memory + 1
+        return memory
+    }
+}
+
+// Writes the whole name of a folder. Gives its length.
+fn writeName(node usize, at usize) usize {
+    // SAFETY: bounds: each node is below the count.
+    unsafe {
+        var length usize = 0
+        var up = node
+        while up != 1 {
+            length += tree.Nodes[up].Length + 1
+            up = tree.Nodes[up].Parent
+        }
+        if length >= mostName return 0
+        if length == 0 {
+            setByte(at, 47)
+            return 1
+        }
+        var end = length
+        up = node
+        while up != 1 {
+            end -= tree.Nodes[up].Length
+            copy(at + end, tree.Nodes[up].Name, tree.Nodes[up].Length)
+            end -= 1
+            setByte(at + end, 47)
+            up = tree.Nodes[up].Parent
+        }
+        return length
+    }
+}
+
+/// Part of a list of a folder.
+struct Listed {
+    Size usize
+    Position usize
+}
+
+// Writes entries of a folder as getdents64 gives them. A position is 0 at the beginning, 1 after the
+// folder itself, and two more than the next entry after that.
+fn list(folder usize, position usize, at usize, room usize) Listed {
+    var listed = Listed { Size = 0 Position = position }
+    // SAFETY: bounds: each node is below the count, and an entry that does not fit is left out.
+    unsafe {
+        if position == 0 {
+            if room < 24 return listed
+            putEntry(at, folder, 1, 24, folder, 1)
+            setByte(at + 19, 46)
+            listed.Size = 24
+            listed.Position = 1
+        }
+        if listed.Position == 1 {
+            if room < listed.Size + 24 return listed
+            putEntry(at + listed.Size, tree.Nodes[folder].Parent, 2, 24, folder, 2)
+            setByte(at + listed.Size + 19, 46)
+            setByte(at + listed.Size + 20, 46)
+            listed.Size += 24
+            listed.Position = tree.Nodes[folder].Child + 2
+        }
+        while listed.Position > 2 && listed.Position < tree.Count + 2 {
+            const node = listed.Position - 2
+            const length = tree.Nodes[node].Length
+            const size usize = (19 + length + 1 + 7) / 8 * 8
+            if listed.Size + size > room return listed
+            const next = tree.Nodes[node].Next + 2
+            putEntry(at + listed.Size, node, next, size, node, length)
+            copy(at + listed.Size + 19, tree.Nodes[node].Name, length)
+            listed.Size += size
+            listed.Position = next
+        }
+    }
+    listed
+}
+
+fn putEntry(at usize, identity usize, position usize, size usize, node usize, length usize) void {
+    // SAFETY: bounds: the node is below the count.
+    unsafe {
+        clear(at, size)
+        setWord(at, identity)
+        setWord(at + 8, position)
+        setByte(at + 16, size & 255)
+        setByte(at + 17, size >> 8)
+        setByte(at + 18, tree.Nodes[node].Mode >> 12)
+        discard length
+    }
+}
