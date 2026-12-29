@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.ask
 
+import std.atomic
 import six.call
 
 // Sends messages, measures them, and outlives the program that answers.
@@ -84,6 +85,48 @@ fn measurePages() void {
     report("first use of a 4 KB page", &rounds, pages)
 }
 
+// Threads that meet, one for each processor. None of them waits, so all run at the same moment only when
+// every processor still takes work after so many programs ended.
+const mostThreads usize = 16
+const stackSize usize = 8192
+
+export c var stacks [131072]u8 as six_ask_stacks = [0; 131072]
+export c const met atomic.Atomic<usize> as six_ask_met = atomic.New<usize>(0)
+
+fn meet(count usize) void {
+    // SAFETY: the number lives as long as the program.
+    unsafe {
+        discard met.Add(1, .SequentiallyConsistent)
+        while met.Load(.SequentiallyConsistent) < count {}
+    }
+}
+
+extern c fn other(count usize) never as six_ask_other {
+    meet(count)
+    call.LeaveThread()
+}
+
+fn meetEverywhere() void {
+    const known = call.Processors()
+    const count = if known < mostThreads { known } else { mostThreads }
+    for index in first..count {
+        match call.Start(other, stackTop(index), count) {
+            Ok(thread): { discard thread }
+            Err(error): {
+                discard error
+                panic("no more threads")
+            }
+        }
+    }
+    meet(count)
+    call.Say("ask: a thread on every processor met the others\n")
+}
+
+fn stackTop(index usize) usize {
+    // SAFETY: bounds: the index is below the number of stacks.
+    unsafe { return pointerAddress(addressOf(stacks[0])) + stackSize * index }
+}
+
 extern c fn start() never as _start {
     const stretch = call.Stretch {
         Memory = call.None Offset = 0 From = memory End = memory + 0x4000000
@@ -110,5 +153,6 @@ extern c fn start() never as _start {
             _: panic("the last message was refused")
         }
     }
+    meetEverywhere()
     call.Leave()
 }
