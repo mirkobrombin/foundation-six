@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.boot
+
+import std.bare
+
+// What the loader asks of the firmware, after the UEFI Specification 2.10. Its tables hold addresses of
+// functions at fixed places.
+
+const page usize = 4096
+const none usize = 0
+
+// Pages for data cannot be run on every firmware, and the last instructions lie in pages of their own.
+const loaderCode usize = 1
+const anyPlace usize = 0
+const belowPlace usize = 1
+const thisPlace usize = 2
+
+@layout(c)
+struct Firmware {
+    Image usize
+    Table usize
+    Services usize
+}
+
+export c var firmware Firmware as six_boot_firmware = Firmware {}
+
+extern c fn ask(function usize, numbers usize) usize as six_boot_ask
+
+extern c fn leaveNow(status usize) never as six_boot_leave
+
+fn take(at usize, size usize) usize {
+    // SAFETY: the callers name a number that is there, at any address.
+    unsafe {
+        var value usize = 0
+        for byte in none..size {
+            const part = usize.From(*pointerFromAddress<*const u8>(at + byte))
+            value = value | part << byte * 8
+        }
+        return value
+    }
+}
+
+fn putLong(at usize, value usize) void {
+    // SAFETY: the callers name a place of their own that a number can lie at.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn putWord(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place of their own that a number can lie at.
+    unsafe { *pointerFromAddress<*u32>(at) = number }
+}
+
+fn askWith(function usize, numbers [8]usize) usize {
+    var list = numbers
+    // SAFETY: the list lives as long as the request, which takes at most eight numbers.
+    unsafe { return ask(function, pointerAddress(addressOf(list[0]))) }
+}
+
+// One of the boot services, by its place in their table.
+fn request(place usize, numbers [8]usize) usize {
+    var function usize = 0
+    // SAFETY: the table was there when the loader began, and stays until the firmware is left.
+    unsafe { function = take(firmware.Services + place, 8) }
+    askWith(function, numbers)
+}
+
+fn isError(status usize) bool {
+    status >> 63 != 0
+}
+
+// Shows a text on what the firmware has as a console. It wants 16 bits for each letter.
+fn show(from usize, size usize) void {
+    // SAFETY: bounds: the letters go out in groups that fit into the list, with a zero behind.
+    unsafe {
+        if firmware.Table == 0 return
+        const console = take(firmware.Table + 64, 8)
+        if console == 0 return
+        var letters [32]u16 = [0; 32]
+        var count usize = 0
+        for at in none..size {
+            const letter = take(from + at, 1)
+            if letter == 10 {
+                letters[count] = 13
+                count += 1
+            }
+            letters[count] = if letter < 128 { u16.From(*pointerFromAddress<*const u8>(from + at)) } else { 63 }
+            count += 1
+            if count >= 29 || at + 1 == size {
+                letters[count] = 0
+                const text = pointerAddress(addressOf(letters[0]))
+                discard askWith(take(console + 8, 8), [console, text, 0, 0, 0, 0, 0, 0])
+                count = 0
+            }
+        }
+    }
+}
+
+extern c fn write(bytes *const u8, length usize) void as foundation_image_write {
+    show(pointerAddress(bytes), length)
+}
+
+extern c fn failed(failure *const bare.Failure) never as foundation_image_failed {
+    bare.Write("six: the loader failed: ")
+    // SAFETY: the failure lives as long as this function.
+    unsafe { show(pointerAddress((*failure).Message), (*failure).Length) }
+    bare.Write("\n")
+    leaveNow(1 << 63 | 1)
+}
+
+// The firmware may give nothing back, and then nothing can go on.
+fn must(status usize, what String) void {
+    if isError(status) { panic(what) }
+}
+
+// Pages that stay with the loader. Gives 0 when there are none of that kind.
+fn pages(how usize, address usize, count usize) usize {
+    var place = address
+    // SAFETY: the place lives as long as the request.
+    unsafe {
+        const status = request(40, [how, loaderCode, count, pointerAddress(addressOf(place)), 0, 0, 0, 0])
+        if isError(status) return 0
+        return volatileRead(addressOf(place))
+    }
+}
+
+fn isSame(at usize, first usize, second usize) bool {
+    take(at, 8) == first && take(at + 8, 8) == second
+}
+
+// The address of the first table of ACPI, the newer kind if there is one.
+fn findTables() usize {
+    var older usize = 0
+    var newer usize = 0
+    // SAFETY: the table of the firmware is there.
+    unsafe {
+        const count = take(firmware.Table + 104, 8)
+        const list = take(firmware.Table + 112, 8)
+        for index in none..count {
+            const at = list + index * 24
+            // 8868e871-e4f1-11d3-bc22-0080c73c8881 and eb9d2d30-2d88-11d3-9a16-0090273fc14d.
+            if isSame(at, 0x11d3e4f1 << 32 | 0x8868e871, 0x81883cc7 << 32 | 0x800022bc) {
+                newer = take(at + 16, 8)
+            }
+            if isSame(at, 0x11d32d88 << 32 | 0xeb9d2d30, 0x4dc13f27 << 32 | 0x9000169a) {
+                older = take(at + 16, 8)
+            }
+        }
+    }
+    if newer != 0 { newer } else { older }
+}
+
+// Whether the firmware checked the signature of this loader before it started it.
+fn isGuarded() bool {
+    var name = [83, 101, 99, 117, 114, 101, 66, 111, 111, 116, 0]
+    var letters [11]u16 = [0; 11]
+    for at in none..11 {
+        const letter = u16.From(name[at]) else error {
+            discard error
+            0
+        }
+        letters[at] = letter
+    }
+    // 8be4df61-93ca-11d2-aa0d-00e098032b8c.
+    var vendor [2]usize = [0x11d293ca << 32 | 0x8be4df61, 0x8c2b0398 << 32 | 0xe0000daa]
+    var value usize = 0
+    var size usize = 1
+    // SAFETY: all places live as long as the request.
+    unsafe {
+        const runtime = take(firmware.Table + 88, 8)
+        const status = askWith(take(runtime + 72, 8), [pointerAddress(addressOf(letters[0])),
+            pointerAddress(addressOf(vendor[0])), 0, pointerAddress(addressOf(size)),
+            pointerAddress(addressOf(value)), 0, 0, 0])
+        return !isError(status) && (volatileRead(addressOf(value)) & 255) == 1
+    }
+}
+
+// Nothing here owns a block, but every text knows how to give one back.
+extern c fn release(block *void) void as foundation_image_release {
+    discard block
+}

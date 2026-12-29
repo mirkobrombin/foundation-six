@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.store
+import six.system
+
+// Makes the file that the firmware of a PC starts, a PE program after the Microsoft PE format: the
+// loader, the core, and the first programs, each as a section. The loader was linked twice, for two
+// places. Where the two differ stands an address, and the firmware gets a list of those, because it puts
+// the file anywhere.
+
+const firstPlace usize = 0x10000000
+const placeStep usize = 0x10000000
+const headRoom usize = 1024
+const fileStep usize = 512
+const longAddress usize = 10
+
+struct Output {
+    from usize
+    size usize
+    // Where the next section goes in memory, and how many there are.
+    place usize
+    count usize
+}
+
+fn readWhole(name store.Piece) store.Piece {
+    const file = system.OpenFile(name.From)
+    if system.Failed(file) { panic("a file cannot be opened") }
+    const size = system.SizeOfFile(file)
+    const into = system.Memory(size + store.PageSize)
+    var done usize = 0
+    while done < size {
+        const read = system.ReadFile(file, into + done, size - done, done)
+        if system.Failed(read) || read == 0 { panic("a file cannot be read") }
+        done += read
+    }
+    system.CloseFile(file)
+    store.Piece {
+        From = into
+        Size = size
+    }
+}
+
+fn raise(value usize, step usize) usize {
+    (value + step - 1) / step * step
+}
+
+fn putField(at usize, value usize, size usize) void {
+    for byte in none..size { setByte(at + byte, value >> byte * 8 & 255) }
+}
+
+methods Output {
+    // Adds a section with a name of up to 8 letters as a number.
+    fn add(&self, name usize, bytes store.Piece, room usize, kind usize) void {
+        const head = self.from + 64 + 24 + 240 + self.count * 40
+        const size = raise(bytes.Size, fileStep)
+        putField(head, name, 8)
+        putField(head + 8, room, 4)
+        putField(head + 12, self.place, 4)
+        putField(head + 16, size, 4)
+        putField(head + 20, self.size, 4)
+        putField(head + 36, kind, 4)
+        // SAFETY: bounds: the output has room for all files together.
+        bytes.CopyTo(self.from + self.size)
+        self.size += size
+        self.place = raise(self.place + room, store.PageSize)
+        self.count += 1
+    }
+}
+
+// The list of addresses for one section: for each page a head, and 2 bytes for each address.
+fn listAddresses(first store.Piece, second store.Piece, place usize, into usize) usize {
+    var size usize = 0
+    var head usize = 0
+    var current usize = 1
+    var at usize = 0
+    while at < first.Size {
+        if first.Byte(at) == second.Byte(at) {
+            at += 1
+            continue
+        }
+        // Both places differ in the fourth byte of an address alone.
+        const start = at - 3
+        const isAddress = at >= 3 && first.Long(start) >= firstPlace &&
+            first.Long(start) < firstPlace + placeStep &&
+            second.Long(start) == first.Long(start) + placeStep
+        if !isAddress { panic("the loader has an address that cannot be moved") }
+        const page = (place + start) / store.PageSize * store.PageSize
+        if page != current {
+            // Each part of the list ends at a place that 4 divides.
+            if size % 4 != 0 {
+                putField(into + size, 0, 2)
+                size += 2
+                putField(into + head + 4, size - head, 4)
+            }
+            current = page
+            head = size
+            putField(into + size, page, 4)
+            size += 8
+        }
+        putField(into + size, longAddress << 12 | place + start - page, 2)
+        size += 2
+        putField(into + head + 4, size - head, 4)
+        at = start + 8
+    }
+    if size % 4 != 0 {
+        putField(into + size, 0, 2)
+        size += 2
+        putField(into + head + 4, size - head, 4)
+    }
+    size
+}
+
+fn packLoader(name store.Piece, inputs [4]store.Piece) void {
+    const first = readWhole(inputs[0])
+    const second = readWhole(inputs[1])
+    const core = readWhole(inputs[2])
+    const bundle = readWhole(inputs[3])
+    const isRight = first.Word(0) == 0x464c457f && first.Size == second.Size &&
+        first.Long(24) + placeStep == second.Long(24)
+    if !isRight { panic("the two loaders do not belong together") }
+    const room = headRoom + first.Size * 2 + core.Size + bundle.Size + (1 << 20)
+    const from = system.Memory(room)
+    const list = system.Memory(first.Size * 2 + store.PageSize)
+    var out = Output { from = from size = headRoom place = store.PageSize count = 0 }
+    var listed usize = 0
+    var code usize = 0
+    for index in none..first.Half(56) {
+        const head = first.Long(32) + index * 56
+        if first.Word(head) != 1 { continue }
+        const flags = first.Word(head + 4)
+        const place = first.Long(head + 16) - firstPlace
+        const bytes = first.Part(first.Long(head + 8), first.Long(head + 32))
+        const others = second.Part(second.Long(head + 8), second.Long(head + 32))
+        if place < out.place || bytes.Size != others.Size { panic("the loader has parts out of order") }
+        out.place = place
+        const isCode = (flags & 1) != 0
+        const isData = (flags & 2) != 0
+        // The names `.text`, `.data`, and `.rdata`, and what may happen to the bytes.
+        const title usize = if isCode { 0x74 << 32 | 0x7865742e } else if isData {
+            0x61 << 32 | 0x7461642e
+        } else {
+            0x6174 << 32 | 0x6164722e
+        }
+        const kind usize = if isCode { 0x60000020 } else if isData { 0xc0000040 } else { 0x40000040 }
+        listed += listAddresses(bytes, others, place, list + listed)
+        if isCode { code += raise(bytes.Size, fileStep) }
+        out.add(title, bytes, first.Long(head + 40), kind)
+    }
+    const listPlace = out.place
+    // A file without addresses still needs a list, or the firmware does not move it.
+    if listed == 0 {
+        putField(list + 4, 12, 4)
+        listed = 12
+    }
+    const readable usize = 0x40000040
+    const all = store.Piece { From = list Size = listed }
+    out.add(0x636f << 32 | 0x6c65722e, all, listed, 0x42000040)
+    out.add(0x65 << 32 | 0x726f632e, core, core.Size, readable)
+    out.add(0x656c64 << 32 | 0x6e75622e, bundle, bundle.Size, readable)
+
+    putField(from, 0x5a4d, 2)
+    putField(from + 60, 64, 4)
+    const head = from + 64
+    putField(head, 0x4550, 4)
+    putField(head + 4, 0x8664, 2)
+    putField(head + 6, out.count, 2)
+    putField(head + 20, 240, 2)
+    putField(head + 22, 0x22, 2)
+    const rest = head + 24
+    putField(rest, 0x20b, 2)
+    putField(rest + 4, code, 4)
+    putField(rest + 8, out.size - headRoom - code, 4)
+    putField(rest + 16, first.Long(24) - firstPlace, 4)
+    putField(rest + 20, store.PageSize, 4)
+    putField(rest + 24, firstPlace, 8)
+    putField(rest + 32, store.PageSize, 4)
+    putField(rest + 36, fileStep, 4)
+    putField(rest + 56, out.place, 4)
+    putField(rest + 60, headRoom, 4)
+    // A program for UEFI that can lie anywhere in 64 bits.
+    putField(rest + 68, 10, 2)
+    putField(rest + 70, 0x60, 2)
+    putField(rest + 108, 16, 4)
+    putField(rest + 112 + 5 * 8, listPlace, 4)
+    putField(rest + 112 + 5 * 8 + 4, listed, 4)
+
+    const file = system.Ask(2, name.From, 0x241, 420, 0, 0)
+    if system.Failed(file) { panic("the file cannot be made") }
+    var done usize = 0
+    while done < out.size {
+        const wrote = system.Ask(1, file, from + done, out.size - done, 0, 0)
+        if system.Failed(wrote) || wrote == 0 { panic("the file cannot be written") }
+        done += wrote
+    }
+    system.CloseFile(file)
+    system.Say("loader with ")
+    system.SayNumber(out.count)
+    system.Say(" parts, ")
+    system.SayNumber(out.size / 1024)
+    system.Say(" KB\n")
+}

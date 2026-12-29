@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.boot
+
+import std.bare
+
+// The loader of a PC. It is one file with the core and the first programs inside, so one signature
+// covers everything that starts, and the firmware checks it. It puts the core where it belongs, tells it
+// what memory there is, in the form of the PVH start, and leaves the firmware.
+
+const mostEntries usize = 128
+const mostParts usize = 8
+const firstGigabyte usize = 1 << 30
+
+// What the core gets: the start, one module, the map of memory, and the last instructions of the loader.
+const moduleAt usize = 64
+const lowAt usize = 128
+const mapAt usize = 1024
+const handPages usize = 2
+
+// Kinds of memory in the map for the core.
+const usable usize = 1
+const reserved usize = 2
+const tablesOnce usize = 3
+const tablesKept usize = 4
+
+struct Part {
+    From usize
+    Size usize
+}
+
+// Stretches of memory with their kinds, in order.
+@layout(c)
+struct Memory {
+    Froms [128]usize
+    Ends [128]usize
+    Kinds [128]usize
+    Count usize
+}
+
+export c var memory Memory as six_boot_memory = Memory {}
+
+// Copies the last instructions of the loader to a place in the first 4 GB.
+extern c fn copyLow(to usize) void as six_boot_copy_low
+
+extern c fn go(low usize, entry usize, start usize) never as six_boot_go
+
+// A section of this file, as the firmware put it into memory.
+fn section(image usize, name usize) Part {
+    const head = image + take(image + 60, 4)
+    const count = take(head + 6, 2)
+    const first = head + 24 + take(head + 20, 2)
+    for index in none..count {
+        const at = first + index * 40
+        if take(at, 8) == name {
+            return Part {
+                From = image + take(at + 12, 4)
+                Size = take(at + 8, 4)
+            }
+        }
+    }
+    panic("a part of the system is missing in this file")
+}
+
+// The core as it lies in this file, and where it goes.
+struct Core {
+    file usize
+    low usize
+    high usize
+    entry usize
+    parts [8]usize
+    count usize
+}
+
+fn readCore(file Part) Core {
+    const isRight = file.Size > 64 && take(file.From, 8) == (0x00010102 << 32 | 0x464c457f) &&
+        take(file.From + 18, 2) == 62
+    if !isRight { panic("the core is no program for this machine") }
+    var core = Core {
+        file = file.From
+        low = 1 << 60
+        high = 0
+        entry = take(file.From + 24, 8)
+        parts = [0; 8]
+        count = 0
+    }
+    const heads = take(file.From + 32, 8)
+    const count = take(file.From + 56, 2)
+    if heads > file.Size || count * 56 > file.Size - heads { panic("the core is cut") }
+    for index in none..count {
+        const at = file.From + heads + index * 56
+        if take(at, 4) != 1 { continue }
+        const offset = take(at + 8, 8)
+        const from = take(at + 24, 8)
+        const size = take(at + 32, 8)
+        const room = take(at + 40, 8)
+        const isInside = offset <= file.Size && size <= file.Size - offset && size <= room &&
+            from >= 1 << 20 && from < firstGigabyte && room < firstGigabyte - from
+        if !isInside || core.count == mostParts { panic("the core is broken") }
+        core.parts[core.count] = at
+        core.count += 1
+        if from < core.low { core.low = from }
+        if from + room > core.high { core.high = from + room }
+    }
+    if core.entry < core.low || core.entry >= core.high { panic("the core has no beginning") }
+    core
+}
+
+fn copy(from usize, to usize, size usize) void {
+    if size == 0 return
+    // SAFETY: bounds: the callers know both stretches.
+    unsafe { copyMemory(pointerFromAddress<*u8>(to), pointerFromAddress<*const u8>(from), size) }
+}
+
+fn clear(from usize, size usize) void {
+    if size == 0 return
+    // SAFETY: bounds: the callers know the stretch.
+    unsafe { setMemory(pointerFromAddress<*u8>(from), 0, size) }
+}
+
+fn meet(from usize, end usize, low usize, high usize) bool {
+    from < high && low < end
+}
+
+fn add(from usize, end usize, kind usize) void {
+    if from >= end return
+    // SAFETY: bounds: one processor runs, and the count stays within the lists.
+    unsafe {
+        // Keep the order, because not every firmware does.
+        var place = memory.Count
+        if place == mostEntries return
+        while place != 0 && memory.Froms[place - 1] > from {
+            memory.Froms[place] = memory.Froms[place - 1]
+            memory.Ends[place] = memory.Ends[place - 1]
+            memory.Kinds[place] = memory.Kinds[place - 1]
+            place -= 1
+        }
+        memory.Froms[place] = from
+        memory.Ends[place] = end
+        memory.Kinds[place] = kind
+        memory.Count += 1
+    }
+}
+
+// Puts neighbours of the same kind together.
+fn join() void {
+    // SAFETY: bounds: one processor runs, and both places stay below the count.
+    unsafe {
+        var last usize = 0
+        for at in none..memory.Count {
+            const isNext = at != 0 && memory.Ends[last] == memory.Froms[at] &&
+                memory.Kinds[last] == memory.Kinds[at]
+            if isNext {
+                memory.Ends[last] = memory.Ends[at]
+                continue
+            }
+            if at != 0 { last += 1 }
+            memory.Froms[last] = memory.Froms[at]
+            memory.Ends[last] = memory.Ends[at]
+            memory.Kinds[last] = memory.Kinds[at]
+        }
+        if memory.Count != 0 { memory.Count = last + 1 }
+    }
+}
+
+// What a kind of memory of the firmware is for the core, once the firmware is gone.
+fn kindOf(kind usize, attributes usize) usize {
+    // The firmware still uses it when somebody asks it for the time or a setting.
+    if attributes >> 63 != 0 return reserved
+    match kind {
+        1: usable
+        2: usable
+        3: usable
+        4: usable
+        7: usable
+        9: tablesOnce
+        10: tablesKept
+        _: reserved
+    }
+}
+
+// Turns the map of the firmware into the one for the core, without the pages of the hand over.
+fn readMap(map usize, size usize, step usize, hand usize) void {
+    // SAFETY: one processor runs.
+    unsafe { memory.Count = 0 }
+    const handEnd = hand + handPages * page
+    var at usize = 0
+    while at + step <= size {
+        const from = take(map + at + 8, 8)
+        const end = from + take(map + at + 24, 8) * page
+        const kind = kindOf(take(map + at, 4), take(map + at + 32, 8))
+        if kind == usable && meet(from, end, hand, handEnd) {
+            add(from, hand, usable)
+            add(hand, handEnd, reserved)
+            add(handEnd, end, usable)
+        } else if kind != reserved {
+            add(from, end, kind)
+        }
+        at += step
+    }
+    join()
+}
+
+// Whether a stretch is free for the core. What the firmware uses until it is left counts as free.
+fn isUsable(from usize, end usize) bool {
+    // SAFETY: bounds: one processor runs, and the entries end before the count.
+    unsafe {
+        for at in none..memory.Count {
+            const isWhole = memory.Froms[at] <= from && memory.Ends[at] >= end
+            if isWhole && memory.Kinds[at] == usable return true
+        }
+    }
+    false
+}
+
+// Leaves the firmware. The map may change until the last moment, and then the firmware wants to be asked
+// once more. From here on nothing can be shown.
+fn leaveFirmware(core Core, hand usize) void {
+    var size usize = 0
+    var key usize = 0
+    var step usize = 0
+    var version usize = 0
+    // SAFETY: all places live as long as the requests.
+    unsafe {
+        const sizeAt = pointerAddress(addressOf(size))
+        const keyAt = pointerAddress(addressOf(key))
+        const stepAt = pointerAddress(addressOf(step))
+        const versionAt = pointerAddress(addressOf(version))
+        discard request(56, [sizeAt, 0, keyAt, stepAt, versionAt, 0, 0, 0])
+        const room = volatileRead(addressOf(size)) + 64 * 64
+        const map = away(core, 0, room / page + 1)
+        for turn in none..4 {
+            discard turn
+            volatileWrite(addressOf(size), room)
+            must(request(56, [sizeAt, map, keyAt, stepAt, versionAt, 0, 0, 0]), "there is no map of memory")
+            readMap(map, volatileRead(addressOf(size)), volatileRead(addressOf(step)), hand)
+            if !isUsable(core.low, core.high) { panic("the firmware keeps the place of the core") }
+            const status = request(232, [firmware.Image, volatileRead(addressOf(key)), 0, 0, 0, 0, 0, 0])
+            if !isError(status) {
+                firmware.Table = 0
+                return
+            }
+        }
+    }
+    panic("the firmware does not let go")
+}
+
+// Memory that lies away from the place of the core.
+fn away(core Core, below usize, count usize) usize {
+    for turn in none..16 {
+        discard turn
+        const place = if below == 0 { pages(anyPlace, 0, count) } else {
+            pages(belowPlace, below - 1, count)
+        }
+        if place == 0 { break }
+        if !meet(place, place + count * page, core.low, core.high) return place
+    }
+    panic("there is no memory for the start")
+}
+
+fn place(core Core) void {
+    for index in none..core.count {
+        const at = core.parts[index]
+        const to = take(at + 24, 8)
+        const size = take(at + 32, 8)
+        copy(core.file + take(at + 8, 8), to, size)
+        clear(to + size, take(at + 40, 8) - size)
+    }
+}
+
+// Writes the start and the map. The core reads 32 entries, so the smallest ones stay out when there are
+// more: memory that nobody uses harms nobody.
+fn writeStart(hand usize, bundle Part, tables usize) void {
+    // SAFETY: bounds: one processor runs, and the entries end before the count.
+    unsafe {
+        while memory.Count > 32 {
+            var least usize = 0
+            for at in none..memory.Count {
+                const size = memory.Ends[at] - memory.Froms[at]
+                if size < memory.Ends[least] - memory.Froms[least] { least = at }
+            }
+            memory.Count -= 1
+            for at in least..memory.Count {
+                memory.Froms[at] = memory.Froms[at + 1]
+                memory.Ends[at] = memory.Ends[at + 1]
+                memory.Kinds[at] = memory.Kinds[at + 1]
+            }
+        }
+        for at in none..memory.Count {
+            const entry = hand + mapAt + at * 24
+            putLong(entry, memory.Froms[at])
+            putLong(entry + 8, memory.Ends[at] - memory.Froms[at])
+            putLong(entry + 16, memory.Kinds[at])
+        }
+        putWord(hand, 0x336ec578)
+        putWord(hand + 4, 1)
+        putWord(hand + 8, 0)
+        putWord(hand + 12, 1)
+        putLong(hand + 16, hand + moduleAt)
+        putLong(hand + 24, 0)
+        putLong(hand + 32, tables)
+        putLong(hand + 40, hand + mapAt)
+        putLong(hand + 48, memory.Count)
+        putLong(hand + moduleAt, bundle.From)
+        putLong(hand + moduleAt + 8, bundle.Size)
+        putLong(hand + moduleAt + 16, 0)
+        putLong(hand + moduleAt + 24, 0)
+    }
+}
+
+extern c fn begin(image usize, table usize, base usize) usize as six_boot_begin {
+    // SAFETY: one processor runs.
+    unsafe {
+        firmware = Firmware {
+            Image = image
+            Table = table
+            Services = take(table + 96, 8)
+        }
+    }
+    // The firmware ends a program that takes longer than five minutes. This one never comes back.
+    discard request(256, [0, 0, 0, 0, 0, 0, 0, 0])
+    if isGuarded() { bare.Write("six: this file is signed\n") } else {
+        bare.Write("six: the firmware does not check signatures\n")
+    }
+    // The names `.core` and `.bundle`.
+    const core = readCore(section(base, 0x65 << 32 | 0x726f632e))
+    var bundle = section(base, 0x656c64 << 32 | 0x6e75622e)
+    const tables = findTables()
+    const size = (core.high - core.low + page - 1) / page
+    const isFree = pages(thisPlace, core.low, size) != 0
+    const end = take(base + take(base + 60, 4) + 80, 4) + base
+    if !isFree && meet(base, end, core.low, core.high) {
+        panic("the firmware put this file where the core has to go")
+    }
+    const hand = away(core, firstGigabyte, handPages)
+    clear(hand, handPages * page)
+    // SAFETY: bounds: they are shorter than the room before the map.
+    unsafe { copyLow(hand + lowAt) }
+    leaveFirmware(core, hand)
+    place(core)
+    writeStart(hand, bundle, tables)
+    go(hand + lowAt, core.entry, hand)
+}

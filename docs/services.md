@@ -1,0 +1,67 @@
+# The services
+
+The core knows no files, no disks and no networks. Programs around it do, and `sinit` starts them.
+
+## The start
+
+The loader gives the core one archive (cpio). In it are
+
+| File | What it is |
+| --- | --- |
+| `first` | the program `sinit` |
+| `system` | the signed part: an archive with all other programs and a text called `services` |
+| `release.json` | what was signed: the SHA-256 sum and the size of `system`, the name of the release, its sequence, the name of the system |
+| `release.sig` | the Ed25519 signature of `release.json` |
+| `release.key` | the key |
+| `release.system` | the name of the system that this machine takes |
+
+`sinit` starts nothing when the signature, the name, the sequence, the size or the sum is wrong. The key lies
+next to what it checks, so it is only worth as much as the check of the archive itself: the loader has to check
+the signature of the whole archive before it starts the core.
+
+## The text `services`
+
+One line for each service, in the order in which they start. A line that begins with `#` is a comment.
+
+    # NAME  PROGRAM  MEGABYTES  NUMBER  PATIENCE  THINGS
+    disk    disk     64         0       5         board door
+    files   files    192        32769   5         gate:disk door file:root.anchor
+    look    look     64         1       0         gate:files
+
+- `PROGRAM` is a file in `system`.
+- `MEGABYTES` limits the memory of the service and of everything that it starts.
+- `NUMBER` is the first number that the program gets. Each program says what it means.
+- `PATIENCE` is how often the service may fail in a row. It starts again at once after the first time, and
+  later and later after each further one, at most 5 seconds. A service that ran for 10 seconds counts as well
+  again. 0 marks a job that ends by itself. `sinit` ends when all jobs did.
+- `THINGS` are the handles that the program begins with, after its purse, in this order:
+  - `board`: the right to use devices.
+  - `door`: the door where the service listens. It stays when the service fails, so callers wait.
+  - `gate:NAME`: a way to the door of another service.
+  - `file:NAME`: a file of `system`, as memory that can be read.
+
+  A `+` behind a thing lets the program pass it on.
+
+## The programs
+
+| Program | What it does | Its number |
+| --- | --- | --- |
+| `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
+| `files` | EROFS and F2FS on a disk, read only, protocol in `paths` | bit 0: check every page against an anchor. From bit 8 on: megabytes of cache |
+| `net` | a virtio network card, protocol in `links` | which card, from 0 |
+
+`look`, `wire` and `frail` are tests: they read every file, send packets, and let another service die at work.
+
+A disk, the files and a network card may fail at any time. Their clients ask again, share their memory again
+with the new one, and go on. Packets on the way get lost.
+
+## Trying it
+
+    ./build.sh
+    system/make.sh build/look.cpio KEYS system/look.services
+    system/run.sh build/look.cpio IMAGE
+
+`make.sh` makes a key for tests in the folder `KEYS` when there is none.
+
+`linux/build.sh` builds the same packages into a program for Linux, `build/tool`. It reads the same images,
+measures, and tests the readers with damaged images and the queue with a device that breaks the rules.
