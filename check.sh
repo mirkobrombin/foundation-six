@@ -26,6 +26,9 @@ from=$(now); ./build.sh > /dev/null; to=$(now)
 within one-change-seconds "$(seconds "$from" "$to")"
 within build-folder-bytes "$(du -sb build | cut -f1)"
 within core-bytes "$(stat -c %s build/six)"
+within core-lines "$(cat $(find core -name '*.fn') | wc -l)"
+within core-assembly-lines "$(wc -l < core/start.S)"
+echo "      blocks of unsafe in the core: $(cat $(find core -name '*.fn') | grep -c 'unsafe {')"
 
 # start NAME SETTINGS: one start whose text goes to build/said.NAME
 start() {
