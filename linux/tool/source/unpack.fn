@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.store
+import six.system
+import six.unpack
+
+// Unpacks a file that another program packed, as it is or after bytes in it were changed.
+
+// Memory with a page behind it that nobody may touch. The bytes end exactly before that page.
+fn guardedMemory(size usize) usize {
+    const pages = (size + 4095) / 4096 * 4096
+    const place = system.Memory(pages + 4096)
+    need(system.Ask(10, place + pages, 4096, 0, 0, 0), "a guard")
+    place + pages - size
+}
+
+fn unpackAs(kind store.Piece, packed store.Piece, into usize, room usize, work usize) usize {
+    if is(kind, "deflate") return unpack.Deflate(packed, into, room, work)
+    if is(kind, "zstd") return unpack.Zstd(packed, into, room, work)
+    if is(kind, "lzma") return unpack.Lzma(packed, into, room, work)
+    unpack.Lz4(packed, into, room)
+}
+
+// tool unpack KIND FILE ROOM ROUNDS: without rounds it writes the bytes, with 1 it measures, and with
+// more it changes the packed bytes each time and says how often that was noticed.
+fn showUnpacked(kind store.Piece, name store.Piece, room usize, rounds usize) void {
+    const given = wholeFile(name)
+    const packed = store.Piece {
+        From = guardedMemory(given.Size)
+        Size = given.Size
+    }
+    // SAFETY: bounds: the place was made for as many bytes.
+    given.CopyTo(packed.From)
+    const into = guardedMemory(room)
+    const work = guardedMemory(unpack.WorkSize)
+    if rounds == 0 {
+        const count = unpackAs(kind, packed, into, room, work)
+        if count == unpack.Failed { panic("the bytes are wrong") }
+        system.SayBytes(into, count)
+        return
+    }
+    if rounds == 1 {
+        var best usize = 1 << 60
+        var bytes usize = 0
+        for turn in none..30 {
+            discard turn
+            const from = system.Clock()
+            bytes = unpackAs(kind, packed, into, room, work)
+            const time = system.Clock() - from
+            if time < best { best = time }
+        }
+        system.SayNumber(bytes * 1000 / best)
+        system.Say(" MB in a second\n")
+        return
+    }
+    var now = given.Size * 7919 + 0x7f4a7c15
+    var noticed usize = 0
+    for round in none..rounds {
+        discard round
+        // SAFETY: as above.
+        given.CopyTo(packed.From)
+        var size = packed.Size
+        for change in none..random(&now, 4) + 1 {
+            discard change
+            // Most of what steers the work stands near the start.
+            const reach usize = if random(&now, 2) == 0 && size > 64 { 64 } else { size }
+            setByte(packed.From + random(&now, reach), random(&now, 256))
+        }
+        if random(&now, 8) == 0 { size = random(&now, size) }
+        const part = store.Piece {
+            From = packed.From + packed.Size - size
+            Size = size
+        }
+        const count = unpackAs(kind, if random(&now, 2) == 0 { part } else { packed }, into, room, work)
+        if count == unpack.Failed { noticed += 1 } else if count > room { panic("too many bytes") }
+    }
+    system.SayNumber(noticed)
+    system.Say(" noticed\n")
+}

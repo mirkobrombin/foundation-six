@@ -3,6 +3,7 @@ package six.erofs
 
 import six.files
 import six.store
+import six.unpack
 
 // Reads EROFS, a file system that never changes, after its public description at
 // https://erofs.docs.kernel.org/en/latest/ondisk/. Every number on the disk can be wrong.
@@ -56,6 +57,9 @@ struct Volume {
     isPacked bool
     // Memory for the bytes of packed files.
     work usize
+    // What was unpacked last, and how many bytes of it.
+    lastAt usize
+    lastSize usize
 }
 
 /// A volume that nobody opened.
@@ -78,12 +82,15 @@ fn NoVolume() Volume {
         packed = 0
         isPacked = false
         work = 0
+        lastAt = 0
+        lastSize = 0
     }
 }
 
 /// How much memory a volume needs in order to unpack files: for the packed bytes and for the others.
 /// Only the part that a file needs is touched.
-const WorkSize usize = mostPacked + mostPlain
+const WorkSize usize = blockAt + 4096
+const blockAt usize = mostPacked + mostPlain + unpack.WorkSize
 
 /// Opens an image. The memory of `WorkSize` bytes is for packed files, and with 0 they cannot be read.
 ///
@@ -119,6 +126,8 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
         packed = packed
         isPacked = (needs & fragments) != 0 && packed != 0
         work = work
+        lastAt = 0
+        lastSize = 0
     }
     // SAFETY: both have sixteen bytes.
     unsafe {

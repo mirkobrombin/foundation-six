@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.unpack
+
+import six.store
+
+// What all formats need: bytes at addresses that were checked, and copies of what was just written.
+
+const none usize = 0
+
+/// No size: the packed bytes were wrong.
+const Failed usize = 1 << 63
+
+/// How much memory `Deflate`, `Zstd` and `Lzma` need for their tables.
+const WorkSize usize = zstdWork
+
+@layout(c)
+@packed
+struct eight {
+    Value usize
+}
+
+@layout(c)
+@packed
+struct four {
+    Value u32
+}
+
+@layout(c)
+@packed
+struct two {
+    Value u16
+}
+
+/// How bytes were packed.
+enum Method {
+    Lz4
+    Lzma
+    Deflate
+    Zstd
+}
+
+/// Unpacks at most as many bytes as there is room for, and gives how many there are, or `Failed`.
+/// The working memory has `WorkSize` bytes.
+///
+/// SAFETY: the caller owns the room and the working memory.
+fn Unpack(method Method, block store.Piece, into usize, room usize, work usize) usize {
+    match method {
+        Lz4: Lz4(block, into, room)
+        Lzma: Lzma(block, into, room, work)
+        Deflate: Deflate(block, into, room, work)
+        Zstd: Zstd(block, into, room, work)
+    }
+}
+
+fn eightAt(at usize) usize {
+    // SAFETY: the callers checked that eight bytes are there.
+    unsafe { return (*pointerFromAddress<*const eight>(at)).Value }
+}
+
+fn putEight(at usize, value usize) void {
+    // SAFETY: the callers checked that there is room for eight bytes.
+    unsafe { (*pointerFromAddress<*eight>(at)).Value = value }
+}
+
+fn fourAt(at usize) usize {
+    // SAFETY: the callers read their own tables.
+    unsafe { return usize.From((*pointerFromAddress<*const four>(at)).Value) }
+}
+
+fn putFour(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers write their own tables.
+    unsafe { (*pointerFromAddress<*four>(at)).Value = number }
+}
+
+fn twoAt(at usize) usize {
+    // SAFETY: the callers read their own tables.
+    unsafe { return usize.From((*pointerFromAddress<*const two>(at)).Value) }
+}
+
+fn putTwo(at usize, value usize) void {
+    const number = u16.From(value & 0xffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers write their own tables.
+    unsafe { (*pointerFromAddress<*two>(at)).Value = number }
+}
+
+fn byteAt(at usize) usize {
+    // SAFETY: the callers checked that the byte is there.
+    unsafe { return usize.From(*pointerFromAddress<*const u8>(at)) }
+}
+
+fn putByte(at usize, value usize) void {
+    const number = u8.From(value & 255) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers checked that there is room for the byte.
+    unsafe { *pointerFromAddress<*u8>(at) = number }
+}
+
+// Moves bits up and drops those that leave the number.
+fn raised(value usize, by usize) usize {
+    (value & ~none >> by) << by
+}
+
+// The number of the highest bit of a value that is not 0.
+fn highest(value usize) usize {
+    // SAFETY: the instruction only reads the value.
+    unsafe { return asm<usize>("bsr %1, %0", "=r,r,~cc", value) }
+}
+
+// Copies sixteen bytes from at least eight bytes before. Most copies are shorter, and they all take the
+// same steps, so that the processor can guess them.
+fn sixteen(into usize, from usize) void {
+    putEight(into, eightAt(from))
+    putEight(into + 8, eightAt(from + 8))
+}
+
+// Copies sixteen bytes at a time, and at least once. Up to sixteen bytes more than the size are read and
+// written, and the two stretches lie at least sixteen bytes apart when they overlap.
+fn spread(into usize, from usize, size usize) void {
+    var done usize = 0
+    while true {
+        const one = eightAt(from + done)
+        const two = eightAt(from + done + 8)
+        putEight(into + done, one)
+        putEight(into + done + 8, two)
+        done += 16
+        if done >= size return
+    }
+}
+
+// Copies bytes that may overlap with their copy: what was just written is read again. The bytes from
+// the distance on were written, and the size stays before the end.
+fn repeat(into usize, distance usize, size usize, end usize) void {
+    if end - into >= size + 16 {
+        if size <= 16 && distance >= 8 {
+            sixteen(into, into - distance)
+            return
+        }
+        if distance >= 16 {
+            spread(into, into - distance, size)
+            return
+        }
+    }
+    var done usize = 0
+    if end - into < size + 8 {
+        while done < size {
+            putByte(into + done, byteAt(into + done - distance))
+            done += 1
+        }
+        return
+    }
+    var step = distance
+    if step < 8 {
+        // A short pattern is the same as one of several times its length.
+        while step < 8 { step += distance }
+        while done < size && done < step {
+            putByte(into + done, byteAt(into + done - distance))
+            done += 1
+        }
+    }
+    while done < size {
+        putEight(into + done, eightAt(into + done - step))
+        done += 8
+    }
+}

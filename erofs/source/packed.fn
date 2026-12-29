@@ -2,8 +2,8 @@
 package six.erofs
 
 import six.files
-import six.lz4
 import six.store
+import six.unpack
 
 // Files whose bytes are packed. The file is cut in clusters of one size, and for each there is an
 // entry that says whether a packed part begins in it, and where. A packed part takes whole blocks on
@@ -387,7 +387,13 @@ fn copyStored(&disk store.Store, &volume Volume, packed packing, found part, at 
 fn unpackPart(&disk store.Store, &volume Volume, packed packing, found part, into usize,
     size usize) Result<void, files.Problem> {
     const method = if found.Kind == headOne { packed.Methods & 15 } else { packed.Methods >> 4 }
-    if method != 0 return .Err(.Unknown)
+    const how unpack.Method = match method {
+        0: .Lz4
+        1: .Lzma
+        2: .Deflate
+        3: .Zstd
+        _: { return .Err(.Unknown) }
+    }
     if volume.work == 0 return .Err(.Small)
     var bytes = disk.Page(found.At / store.PageSize).Part(found.At % store.PageSize, found.Size)
     if bytes.Size == 0 {
@@ -403,7 +409,8 @@ fn unpackPart(&disk store.Store, &volume Volume, packed packing, found part, int
         while skipped < bytes.Size && bytes.Byte(skipped) == 0 { skipped += 1 }
     }
     // SAFETY: the caller has room for the size.
-    const count = lz4.Unpack(bytes.Part(skipped, bytes.Size - skipped), into, size)
+    const packedBytes = bytes.Part(skipped, bytes.Size - skipped)
+    const count = unpack.Unpack(how, packedBytes, into, size, volume.work + mostPacked + mostPlain)
     if count != size return .Err(.Broken)
     .Ok
 }
@@ -447,60 +454,45 @@ fn unpack(&disk store.Store, &volume Volume, node files.Node, start usize, into 
 fn copyUnpacked(&disk store.Store, &volume Volume, packed packing, found part, at usize, into usize,
     size usize) Result<void, files.Problem> {
     const whole = found.To - found.From
+    const inside = at - found.From
+    const first = unpackedBit | found.At << 12
+    if disk.CopyKept(first, whole, inside, size, into) return .Ok
     if whole > kept && size == whole return unpackPart(&disk, &volume, packed, found, into, whole)
     const plain = volume.work + mostPacked
-    const inside = at - found.From
-    if whole > kept || !disk.Keeps() {
-        match unpackPart(&disk, &volume, packed, found, plain, inside + size) {
+    const stays = disk.Keeps(whole)
+    const isAgain = volume.lastAt == found.At
+    if !isAgain || volume.lastSize < inside + size {
+        // Whoever comes a second time comes again.
+        const wanted = if stays || isAgain { whole } else { inside + size }
+        volume.lastAt = 0
+        match unpackPart(&disk, &volume, packed, found, plain, wanted) {
             Ok: {}
             Err(error): { return .Err(error) }
         }
-        const wanted = store.Piece {
-            From = plain + inside
-            Size = size
+        volume.lastAt = found.At
+        volume.lastSize = wanted
+        if stays {
+            disk.Keep(first, store.Piece {
+                From = plain
+                Size = whole
+            })
         }
-        // SAFETY: bounds: so many bytes were unpacked.
-        wanted.CopyTo(into)
-        return .Ok
     }
-    const first = unpackedBit | found.At << 12
-    var done usize = 0
-    while done < size {
-        const place = inside + done
-        const number = place / store.PageSize
-        const rest = store.PageSize - place % store.PageSize
-        const count = if size - done < rest { size - done } else { rest }
-        var page = disk.Made(first + number)
-        if page.Size == 0 {
-            match unpackPart(&disk, &volume, packed, found, plain, whole) {
-                Ok: {}
-                Err(error): { return .Err(error) }
-            }
-            var each usize = 0
-            while each * store.PageSize < whole {
-                const from = each * store.PageSize
-                const part = if whole - from < store.PageSize { whole - from } else { store.PageSize }
-                // SAFETY: bounds: so many bytes were unpacked.
-                disk.Make(first + each, store.Piece {
-                    From = plain + from
-                    Size = part
-                })
-                each += 1
-            }
-            page = disk.Made(first + number)
-        }
-        // SAFETY: bounds: the parts add up to the size.
-        page.Part(place % store.PageSize, count).CopyTo(into + done)
-        done += count
+    const wanted = store.Piece {
+        From = plain + inside
+        Size = size
     }
+    // SAFETY: bounds: so many bytes were unpacked.
+    wanted.CopyTo(into)
     .Ok
 }
 
 // A block of a packed folder.
 fn unpackedBlock(&disk store.Store, &volume Volume, node files.Node, at usize,
     size usize) Result<store.Piece, files.Problem> {
-    const place = volume.work + mostPacked + mostPlain - (1 << volume.BlockBits)
     if volume.work == 0 return .Err(.Small)
+    // Behind the room for unpacked bytes, and behind the tables.
+    const place = volume.work + blockAt
     const read = unpack(&disk, &volume, node, at, place, size) else error {
         return .Err(error)
     }

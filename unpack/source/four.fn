@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.unpack
+
+import six.store
+
+// Unpacks a block of LZ4, after the public description of the format:
+// https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
+
+// How far the quick way came.
+struct reached {
+    From usize
+    To usize
+}
+
+fn wrong() reached {
+    reached {
+        From = 0
+        To = Failed
+    }
+}
+
+// Adds the bytes that a long number has behind it. They end before a place, or the number is `Failed`.
+struct long {
+    Size usize
+    At usize
+}
+
+fn longFrom(first usize, start usize, last usize) long {
+    var size = first
+    var at = start
+    while at < last {
+        const more = byteAt(at)
+        at += 1
+        size += more
+        if more != 255 return long {
+            Size = size
+            At = at
+        }
+    }
+    long {
+        Size = Failed
+        At = last
+    }
+}
+
+// Unpacks as long as both ends are far enough to copy sixteen bytes at once.
+fn far(block store.Piece, into usize, end usize) reached {
+    const last = block.From + block.Size
+    var at = block.From
+    var to = into
+    while last - at >= 32 && end - to >= 64 {
+        const begin = at
+        const token = byteAt(at)
+        at += 1
+        var plain = token >> 4
+        if plain == 15 {
+            const read = longFrom(plain, at, last)
+            if read.Size == Failed return wrong()
+            plain = read.Size
+            at = read.At
+            if last - at < plain + 16 || end - to < plain + 64 {
+                // The careful way does this one again.
+                return reached {
+                    From = begin - block.From
+                    To = to
+                }
+            }
+        }
+        if plain <= 16 { sixteen(to, at) } else { spread(to, at, plain) }
+        to += plain
+        at += plain
+        const distance = twoAt(at)
+        at += 2
+        if distance == 0 || distance > to - into return wrong()
+        var size = token & 15
+        if size == 15 {
+            const read = longFrom(size, at, last)
+            if read.Size == Failed return wrong()
+            size = read.Size
+            at = read.At
+        }
+        size += 4
+        if size <= 16 && distance >= 8 {
+            // At least thirty bytes are left.
+            sixteen(to, to - distance)
+        } else {
+            if size > end - to { size = end - to }
+            repeat(to, distance, size, end)
+        }
+        to += size
+    }
+    reached {
+        From = at - block.From
+        To = to
+    }
+}
+
+/// Unpacks at most as many bytes as there is room for, and gives how many there are. It gives
+/// `Failed` for a block that is wrong.
+///
+/// SAFETY: the caller owns the room.
+fn Lz4(block store.Piece, into usize, room usize) usize {
+    const end = into + room
+    var from usize = 0
+    var to = into
+    if room >= 64 && block.Size >= 32 {
+        const reached = far(block, into, end)
+        if reached.To == Failed return Failed
+        from = reached.From
+        to = reached.To
+    }
+    while from < block.Size && to < end {
+        const token = block.Byte(from)
+        from += 1
+        var plain = token >> 4
+        if plain == 15 {
+            var more usize = 255
+            while more == 255 {
+                if from >= block.Size return Failed
+                more = block.Byte(from)
+                from += 1
+                plain += more
+            }
+        }
+        if plain != 0 {
+            if plain > block.Size - from return Failed
+            const part = if plain > end - to { end - to } else { plain }
+            if part <= 16 && block.Size - from >= 16 && end - to >= 16 {
+                putEight(to, eightAt(block.From + from))
+                putEight(to + 8, eightAt(block.From + from + 8))
+            } else {
+                // SAFETY: bounds: the part lies within the block and the room.
+                block.Part(from, part).CopyTo(to)
+            }
+            to += part
+            from += plain
+        }
+        // The last part of a block has no copy.
+        if from == block.Size || to == end break
+        if block.Size - from < 2 return Failed
+        const distance = block.Half(from)
+        from += 2
+        if distance == 0 || distance > to - into return Failed
+        var size = token & 15
+        if size == 15 {
+            var more usize = 255
+            while more == 255 {
+                if from >= block.Size return Failed
+                more = block.Byte(from)
+                from += 1
+                size += more
+            }
+        }
+        size += 4
+        if size > end - to { size = end - to }
+        repeat(to, distance, size, end)
+        to += size
+    }
+    to - into
+}

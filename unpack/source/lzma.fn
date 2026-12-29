@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.unpack
+
+import six.store
+
+// Unpacks a stream of LZMA without a head, after the public description of the format:
+// https://www.7-zip.org/sdk.html (lzma-specification.txt). The first byte, which is always 0 in other
+// streams, has the three settings here, with all bits turned over.
+
+// The numbers of a range coder, and where its next byte is.
+struct coder {
+    At usize
+    End usize
+    Range usize
+    Code usize
+    IsOver bool
+}
+
+methods coder {
+    fn Refill(&self) void {
+        if self.Range >= 1 << 24 return
+        self.Range = self.Range << 8
+        self.Code = self.Code << 8
+        if self.At < self.End {
+            self.Code = self.Code | byteAt(self.At)
+            self.At += 1
+        } else {
+            self.IsOver = true
+        }
+    }
+
+    // Reads a bit whose chance to be 0 stands at a place, and learns from it.
+    fn Bit(&self, chance usize) usize {
+        self.Refill()
+        const now = twoAt(chance)
+        const bound = (self.Range >> 11) * now
+        if self.Code < bound {
+            self.Range = bound
+            putTwo(chance, now + (2048 - now >> 5))
+            return 0
+        }
+        self.Range -= bound
+        self.Code -= bound
+        putTwo(chance, now - (now >> 5))
+        1
+    }
+
+    // Reads bits that are as often 0 as 1.
+    fn Plain(&self, count usize) usize {
+        var value usize = 0
+        for index in none..count {
+            discard index
+            self.Refill()
+            self.Range = self.Range >> 1
+            const isOne = self.Code >= self.Range
+            if isOne { self.Code -= self.Range }
+            value = value << 1 | if isOne { 1 } else { none }
+        }
+        value
+    }
+
+    // Reads so many bits, the highest one first. Each has chances of its own after those before it.
+    fn Tree(&self, chances usize, count usize) usize {
+        self.Letter(chances, count, 0) - (1 << count)
+    }
+
+    // Reads bits as `Tree` does, with a 1 before them. When a byte is likely, its bits choose among
+    // three times as many chances, up to the first bit that differs.
+    fn Letter(&self, chances usize, count usize, likely usize) usize {
+        const end = self.End
+        var at = self.At
+        var range = self.Range & 0xffffffff
+        var code = self.Code & 0xffffffff
+        var value usize = 1
+        var same = likely
+        var part = likely & 256
+        for index in none..count {
+            discard index
+            if range < 1 << 24 {
+                range = range << 8
+                code = (code & 0xffffff) << 8
+                if at < end {
+                    code = code | byteAt(at)
+                    at += 1
+                } else {
+                    self.IsOver = true
+                }
+            }
+            same = (same & 0xffff) << 1
+            const wanted = same & part
+            const chance = chances + (part + wanted + value) * 2
+            const now = twoAt(chance) & 2047
+            const bound = (range >> 11) * now
+            if code < bound {
+                range = bound
+                putTwo(chance, now + (2048 - now >> 5))
+                value = value << 1
+                part -= wanted
+            } else {
+                range -= bound
+                code -= bound
+                putTwo(chance, now - (now >> 5))
+                value = value << 1 | 1
+                part = wanted
+            }
+        }
+        self.At = at
+        self.Range = range
+        self.Code = code
+        value
+    }
+
+    // The same with the lowest bit first.
+    fn Turned(&self, chances usize, count usize) usize {
+        var place usize = 1
+        var value usize = 0
+        for index in none..count {
+            const bit = self.Bit(chances + place * 2)
+            place = place << 1 | bit
+            value = value | bit << index
+        }
+        value
+    }
+
+    // Reads a length, less the smallest one.
+    fn Length(&self, chances usize, position usize) usize {
+        if self.Bit(chances) == 0 return self.Tree(chances + lowAt + position * 16, 3)
+        if self.Bit(chances + 2) == 0 return 8 + self.Tree(chances + midAt + position * 16, 3)
+        16 + self.Tree(chances + highAt, 8)
+    }
+}
+
+// The places of the chances, two bytes for each.
+const lowAt usize = 4
+const midAt usize = lowAt + 256
+const highAt usize = midAt + 256
+const lengthRoom usize = highAt + 512
+const matchAt usize = 0
+const againAt usize = matchAt + 384
+const againFirstAt usize = againAt + 24
+const againSecondAt usize = againFirstAt + 24
+const againThirdAt usize = againSecondAt + 24
+const againLongAt usize = againThirdAt + 24
+const slotsAt usize = againLongAt + 384
+const specialAt usize = slotsAt + 512
+const alignAt usize = specialAt + 256
+const newLengthAt usize = alignAt + 32
+const oldLengthAt usize = newLengthAt + lengthRoom
+const lettersAt usize = oldLengthAt + lengthRoom
+// The letters depend on at most 4 bits of what is around them.
+const lzmaWork usize = lettersAt + (1536 << 4)
+
+/// Unpacks at most as many bytes as there is room for, and gives how many there are, or `Failed`.
+/// The working memory has `WorkSize` bytes.
+///
+/// SAFETY: the caller owns the room and the working memory.
+fn Lzma(block store.Piece, into usize, room usize, work usize) usize {
+    const settings = block.Byte(0) ^ 255
+    if block.Size < 5 || settings >= 225 return Failed
+    const before = settings % 9
+    const letterBits = settings / 9 % 5
+    const placeBits = settings / 45
+    if before + letterBits > 4 return Failed
+    const count = (lettersAt >> 1) + (768 << before + letterBits)
+    for index in none..count { putTwo(work + index * 2, 1024) }
+    var bits = coder {
+        At = block.From + 5
+        End = block.From + block.Size
+        Range = 0xffffffff
+        Code = block.Byte(1) << 24 | block.Byte(2) << 16 | block.Byte(3) << 8 | block.Byte(4)
+        IsOver = false
+    }
+    if bits.Code == bits.Range return Failed
+    const end = into + room
+    const placeMask usize = (1 << placeBits) - 1
+    const letterMask usize = (1 << letterBits) - 1
+    var to = into
+    // What was read last, and the last four distances, less 1.
+    var state usize = 0
+    var first usize = 0
+    var second usize = 0
+    var third usize = 0
+    var fourth usize = 0
+    while to < end {
+        const place = to - into & placeMask
+        if bits.Bit(work + matchAt + (state << 4 | place) * 2) == 0 {
+            const last = if to == into { none } else { byteAt(to - 1) }
+            const group = (to - into & letterMask) << before | last >> 8 - before
+            const chances = work + lettersAt + group * 1536
+            // After a copy, the byte that would come next in it says something about the letter.
+            const likely = if state < 7 { none } else { byteAt(to - first - 1) | 256 }
+            const letter = bits.Letter(chances, 8, likely)
+            putByte(to, letter)
+            to += 1
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            if bits.IsOver return Failed
+            continue
+        }
+        var size usize = 0
+        if bits.Bit(work + againAt + state * 2) == 0 {
+            fourth = third
+            third = second
+            second = first
+            size = bits.Length(work + newLengthAt, place)
+            state = if state < 7 { 7 } else { 10 }
+            const group = if size < 4 { size } else { 3 }
+            const slot = bits.Tree(work + slotsAt + group * 128, 6)
+            first = slot
+            if slot >= 4 {
+                const more = (slot >> 1) - 1
+                first = 2 + (slot & 1) << more
+                if slot < 14 {
+                    first += bits.Turned(work + specialAt + (first - slot) * 2, more)
+                } else {
+                    first += bits.Plain(more - 4) << 4
+                    first += bits.Turned(work + alignAt, 4)
+                }
+            }
+            // This distance marks the end.
+            if first == 0xffffffff return if bits.IsOver { Failed } else { to - into }
+        } else {
+            if to == into return Failed
+            var isShort = false
+            if bits.Bit(work + againFirstAt + state * 2) == 0 {
+                isShort = bits.Bit(work + againLongAt + (state << 4 | place) * 2) == 0
+            } else {
+                var distance = second
+                if bits.Bit(work + againSecondAt + state * 2) == 1 {
+                    if bits.Bit(work + againThirdAt + state * 2) == 0 {
+                        distance = third
+                    } else {
+                        distance = fourth
+                        fourth = third
+                    }
+                    third = second
+                }
+                second = first
+                first = distance
+            }
+            if isShort {
+                state = if state < 7 { 9 } else { 11 }
+                if first >= to - into || bits.IsOver return Failed
+                putByte(to, byteAt(to - first - 1))
+                to += 1
+                continue
+            }
+            size = bits.Length(work + oldLengthAt, place)
+            state = if state < 7 { 8 } else { 11 }
+        }
+        if first >= to - into || bits.IsOver return Failed
+        size += 2
+        if size > end - to { size = end - to }
+        repeat(to, first + 1, size, end)
+        to += size
+    }
+    to - into
+}

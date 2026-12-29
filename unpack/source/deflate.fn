@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.unpack
+
+import six.store
+
+// Unpacks a stream of Deflate, after RFC 1951.
+
+// Bits of a stream that is read from its start, the lowest bit of a byte first.
+struct forward {
+    At usize
+    End usize
+    Bits usize
+    Count usize
+    // How many of the bits stand behind the end of the stream.
+    Missing usize
+}
+
+methods forward {
+    // Afterwards at least 56 bits can be taken.
+    fn Fill(&self) void {
+        if self.End - self.At >= 8 {
+            self.Bits = self.Bits | raised(eightAt(self.At), self.Count)
+            self.At += (63 - self.Count) >> 3
+            self.Count = self.Count | 56
+            return
+        }
+        while self.Count <= 56 {
+            if self.At < self.End {
+                self.Bits = self.Bits | byteAt(self.At) << self.Count
+                self.At += 1
+            } else {
+                self.Missing += 8
+            }
+            self.Count += 8
+        }
+    }
+
+    fn Take(&self, count usize) usize {
+        const value = self.Bits & (1 << count) - 1
+        self.Bits = self.Bits >> count
+        self.Count -= count
+        value
+    }
+
+    fn IsOver(self) bool {
+        self.Missing > self.Count
+    }
+}
+
+// The tables of one code: entries for all short codes, and for the long ones the number of codes of
+// each length and the symbols in the order of their codes.
+const fastBits usize = 10
+const fastSize usize = 4 << fastBits
+const countsSize usize = 32
+const codeSize usize = fastSize + countsSize + 2 * 320
+const lengthsAt usize = 3 * codeSize
+const nextAt usize = lengthsAt + 320
+
+// What a code stands for.
+const lettersCode usize = 0
+const distancesCode usize = 1
+const lengthsCode usize = 2
+
+// An entry has the length of the code, the kind from bit 4, how many more bits belong to it from bit 8,
+// and from bit 16 a letter or the smallest number.
+const isLetter usize = 0
+const isNumber usize = 16
+const isEnd usize = 32
+const isWrong usize = 48
+
+fn entryOf(code usize, symbol usize) usize {
+    if code == lengthsCode return symbol << 16
+    if code == distancesCode {
+        if symbol > 29 return isWrong
+        if symbol < 4 return symbol + 1 << 16 | isNumber
+        const more = (symbol >> 1) - 1
+        const least = ((symbol & 1) + 2 << more) + 1
+        return least << 16 | more << 8 | isNumber
+    }
+    if symbol < 256 return symbol << 16
+    if symbol == 256 return isEnd
+    if symbol < 265 return symbol - 254 << 16 | isNumber
+    if symbol < 285 {
+        const more = symbol - 261 >> 2
+        const least = ((symbol - 265 & 3) + 4 << more) + 3
+        return least << 16 | more << 8 | isNumber
+    }
+    if symbol == 285 { 258 << 16 | isNumber } else { isWrong }
+}
+
+// Makes the tables of a code from the length of each symbol.
+fn makeCode(table usize, code usize, lengths usize, symbols usize, next usize) bool {
+    const counts = table + fastSize
+    const sorted = counts + countsSize
+    store.Clear(table, fastSize + countsSize)
+    for symbol in none..symbols {
+        const place = counts + byteAt(lengths + symbol) * 2
+        putTwo(place, twoAt(place) + 1)
+    }
+    putTwo(counts, 0)
+    var left usize = 1
+    var longest usize = 0
+    var first usize = 0
+    var index usize = 0
+    var length usize = 1
+    while length < 16 {
+        const count = twoAt(counts + length * 2)
+        left = left * 2
+        if count > left return false
+        left -= count
+        if count != 0 { longest = length }
+        // The first code of the length, and the place of its symbol.
+        first = first * 2
+        putFour(next + length * 8, first)
+        putFour(next + length * 8 + 4, index)
+        first += count
+        index += count
+        length += 1
+    }
+    // A code may leave out something only if it has a single symbol, or none.
+    if left != 0 && (longest > 1 || code == lengthsCode) return false
+    for symbol in none..symbols {
+        const size = byteAt(lengths + symbol)
+        if size == 0 { continue }
+        const number = fourAt(next + size * 8)
+        putFour(next + size * 8, number + 1)
+        const place = fourAt(next + size * 8 + 4)
+        putFour(next + size * 8 + 4, place + 1)
+        putTwo(sorted + place * 2, symbol)
+        if size > fastBits { continue }
+        var turned usize = 0
+        for bit in none..size { turned = turned << 1 | number >> bit & 1 }
+        const entry = entryOf(code, symbol) | size
+        while turned < 1 << fastBits {
+            putFour(table + turned * 4, entry)
+            turned += 1 << size
+        }
+    }
+    true
+}
+
+// Takes the next symbol. It gives the entry, whose length is already taken.
+fn symbolFrom(&bits forward, table usize, code usize) usize {
+    const entry = entryAt(table, bits.Bits, code)
+    if (entry & isWrong) != isWrong { discard bits.Take(entry & 15) }
+    entry
+}
+
+fn entryAt(table usize, word usize, code usize) usize {
+    const entry = fourAt(table + (word & (1 << fastBits) - 1) * 4)
+    if entry != 0 return entry
+    longCode(table, word, code)
+}
+
+fn longCode(table usize, start usize, code usize) usize {
+    var word = start
+    // The bits of a code come with the highest one first.
+    const counts = table + fastSize
+    var value usize = 0
+    var first usize = 0
+    var index usize = 0
+    var length usize = 1
+    while length < 16 {
+        value = value | word & 1
+        word = word >> 1
+        const count = twoAt(counts + length * 2)
+        if value < first + count {
+            const symbol = twoAt(counts + countsSize + (index + (value - first)) * 2)
+            return entryOf(code, symbol) | length
+        }
+        index += count
+        first = first + count << 1
+        value = value << 1
+        length += 1
+    }
+    isWrong
+}
+
+// Reads the codes that stand at the start of a block.
+fn readCodes(&bits forward, work usize) bool {
+    const lengths = work + lengthsAt
+    const next = work + nextAt
+    bits.Fill()
+    const letters = bits.Take(5) + 257
+    const distances = bits.Take(5) + 1
+    const count = bits.Take(4) + 4
+    if letters > 286 || distances > 30 return false
+    store.Clear(lengths, 320)
+    const order = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    ]
+    for index in none..count {
+        const place = usize.From(order[index]) else error {
+            discard error
+            return false
+        }
+        bits.Fill()
+        putByte(lengths + place, bits.Take(3))
+    }
+    const first = work + 2 * codeSize
+    if !makeCode(first, lengthsCode, lengths, 19, next) return false
+    store.Clear(lengths, 320)
+    var at usize = 0
+    while at < letters + distances {
+        bits.Fill()
+        const entry = symbolFrom(&bits, first, lengthsCode)
+        if (entry & isWrong) == isWrong || bits.IsOver() return false
+        const symbol = entry >> 16
+        if symbol < 16 {
+            putByte(lengths + at, symbol)
+            at += 1
+            continue
+        }
+        if symbol == 16 && at == 0 return false
+        const value = if symbol == 16 { byteAt(lengths + at - 1) } else { none }
+        const times usize = if symbol == 16 {
+            3 + bits.Take(2)
+        } else if symbol == 17 {
+            3 + bits.Take(3)
+        } else {
+            11 + bits.Take(7)
+        }
+        if at + times > letters + distances return false
+        for index in none..times { putByte(lengths + at + index, value) }
+        at += times
+    }
+    if byteAt(lengths + 256) == 0 return false
+    if !makeCode(work + codeSize, distancesCode, lengths + letters, distances, next) return false
+    makeCode(work, lettersCode, lengths, letters, next)
+}
+
+fn usualCodes(work usize) bool {
+    const lengths = work + lengthsAt
+    for symbol in none..288 {
+        const length usize = if symbol < 144 { 8 } else if symbol < 256 { 9 } else if symbol < 280 { 7 } else { 8 }
+        putByte(lengths + symbol, length)
+    }
+    if !makeCode(work, lettersCode, lengths, 288, work + nextAt) return false
+    for symbol in none..32 { putByte(lengths + symbol, 5) }
+    makeCode(work + codeSize, distancesCode, lengths, 32, work + nextAt)
+}
+
+/// Unpacks at most as many bytes as there is room for, and gives how many there are, or `Failed`.
+/// The working memory has `WorkSize` bytes.
+///
+/// SAFETY: the caller owns the room and the working memory.
+fn Deflate(block store.Piece, into usize, room usize, work usize) usize {
+    var bits = forward {
+        At = block.From
+        End = block.From + block.Size
+        Bits = 0
+        Count = 0
+        Missing = 0
+    }
+    const end = into + room
+    var to = into
+    var isLast = false
+    while !isLast && to < end {
+        bits.Fill()
+        isLast = bits.Take(1) == 1
+        const kind = bits.Take(2)
+        if bits.IsOver() || kind == 3 return Failed
+        if kind == 0 {
+            discard bits.Take(bits.Count & 7)
+            bits.Fill()
+            const size = bits.Take(16)
+            if bits.Take(16) != 0xffff - size || bits.IsOver() return Failed
+            // Whole bytes that were taken too early are given back.
+            const from = bits.At + (bits.Missing >> 3) - (bits.Count >> 3)
+            if size > bits.End - from return Failed
+            const part = if size < end - to { size } else { end - to }
+            const plain = store.Piece {
+                From = from
+                Size = part
+            }
+            // SAFETY: bounds: the part lies within the block and the room.
+            plain.CopyTo(to)
+            to += part
+            bits = forward {
+                At = from + size
+                End = bits.End
+                Bits = 0
+                Count = 0
+                Missing = 0
+            }
+            continue
+        }
+        const isRead = if kind == 1 { usualCodes(work) } else { readCodes(&bits, work) }
+        if !isRead return Failed
+        to = symbols(&bits, work, into, to, end)
+        if to == Failed return Failed
+    }
+    to - into
+}
+
+// Unpacks the symbols of a block. It gives the place behind the last byte.
+fn symbols(&bits forward, work usize, begin usize, start usize, end usize) usize {
+    var to = start
+    var at = bits.At
+    var word = bits.Bits
+    var count = bits.Count & 63
+    // Far from both ends, all is there without a look. Eight bytes are read at once, twice in a turn.
+    while bits.End - at >= 16 && end - to >= 280 {
+        word = word | raised(eightAt(at), count)
+        at += 63 - count >> 3
+        count = count | 56
+        var entry = entryAt(work, word, lettersCode)
+        if (entry & isWrong) == isLetter {
+            // Up to three letters fit before more bits are needed.
+            word = word >> (entry & 15)
+            count -= entry & 15
+            putByte(to, entry >> 16)
+            to += 1
+            entry = entryAt(work, word, lettersCode)
+            if (entry & isWrong) == isLetter {
+                word = word >> (entry & 15)
+                count -= entry & 15
+                putByte(to, entry >> 16)
+                to += 1
+                continue
+            }
+            word = word | raised(eightAt(at), count)
+            at += 63 - count >> 3
+            count = count | 56
+        }
+        const kind = entry & isWrong
+        if kind == isWrong return Failed
+        word = word >> (entry & 15)
+        count -= entry & 15
+        if kind == isEnd {
+            bits.At = at
+            bits.Bits = word
+            bits.Count = count
+            return to
+        }
+        var more = entry >> 8 & 15
+        const size = (entry >> 16) + (word & (1 << more) - 1)
+        word = word >> more
+        count -= more
+        entry = entryAt(work + codeSize, word, distancesCode)
+        if (entry & isWrong) != isNumber return Failed
+        word = word >> (entry & 15)
+        more = entry >> 8 & 15
+        const distance = (entry >> 16) + (word & (1 << more) - 1)
+        word = word >> more
+        count -= (entry & 15) + more
+        if distance > to - begin return Failed
+        if size <= 16 && distance >= 8 {
+            sixteen(to, to - distance)
+        } else {
+            repeat(to, distance, size, end)
+        }
+        to += size
+    }
+    bits.At = at
+    bits.Bits = word
+    bits.Count = count
+    while to < end {
+        if bits.Count < 48 {
+            bits.Fill()
+            if bits.IsOver() return Failed
+        }
+        const entry = symbolFrom(&bits, work, lettersCode)
+        const kind = entry & isWrong
+        if kind == isLetter {
+            putByte(to, entry >> 16)
+            to += 1
+            continue
+        }
+        if kind == isEnd return if bits.IsOver() { Failed } else { to }
+        if kind == isWrong return Failed
+        var size = (entry >> 16) + bits.Take(entry >> 8 & 15)
+        const other = symbolFrom(&bits, work + codeSize, distancesCode)
+        if (other & isWrong) != isNumber return Failed
+        const distance = (other >> 16) + bits.Take(other >> 8 & 15)
+        if bits.IsOver() || distance > to - begin return Failed
+        if size > end - to { size = end - to }
+        repeat(to, distance, size, end)
+        to += size
+    }
+    if bits.IsOver() { Failed } else { to }
+}

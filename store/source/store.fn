@@ -14,6 +14,8 @@ const batch usize = 32
 const spares usize = 16
 // So many groups of pages are remembered as places where somebody reads.
 const groups usize = 64
+// Stands in the number of a page with the end of a stretch that somebody made.
+const endBit usize = 1 << 61
 const spareSize usize = 512
 const none usize = 0
 const most usize = 1 << 62
@@ -324,13 +326,46 @@ methods Store {
         }
     }
 
-    /// Whether pages that somebody made can stay here.
-    fn Keeps(self) bool {
-        self.slots != 0
+    /// Whether so many bytes that somebody made can stay here without pushing out most of the rest.
+    fn Keeps(self, size usize) bool {
+        size / PageSize < self.slots / 8
     }
 
-    /// A page that somebody made, or none. Its number is past every page of the disk.
-    fn Made(&self, number usize) Piece {
+    /// Keeps a stretch that somebody made. Its first number is past every page of the disk, and there
+    /// is room behind it for the numbers of all its pages.
+    fn Keep(&self, first usize, bytes Piece) void {
+        const pages = bytes.Size / PageSize
+        for index in none..pages { self.make(first + index, bytes.Part(index * PageSize, PageSize), 0) }
+        const rest = bytes.Size % PageSize
+        // The end of a stretch is marked with the size, since another stretch may begin with the same bytes
+        // and go on.
+        if rest != 0 && rest <= PageSize - 8 {
+            self.make(first + pages | endBit, bytes.Part(pages * PageSize, rest), bytes.Size)
+        }
+    }
+
+    /// Copies a part of a stretch of so many bytes, if all of it is still here.
+    ///
+    /// SAFETY: the caller has room for the part.
+    fn CopyKept(&self, first usize, whole usize, at usize, size usize, into usize) bool {
+        if at > whole || size > whole - at return false
+        var done usize = 0
+        while done < size {
+            const number = (at + done) / PageSize
+            const from = (at + done) % PageSize
+            const isEnd = number == whole / PageSize
+            const page = self.made(if isEnd { first + number | endBit } else { first + number })
+            if page.Size == 0 || isEnd && page.Long(PageSize - 8) != whole return false
+            const count = if size - done < PageSize - from { size - done } else { PageSize - from }
+            // SAFETY: bounds: the parts add up to the size.
+            page.Part(from, count).CopyTo(into + done)
+            done += count
+        }
+        true
+    }
+
+    // A page that somebody made, or none.
+    fn made(&self, number usize) Piece {
         if self.slots == 0 return NoPiece()
         const slot = self.slotOf(number)
         if slot == 0 return NoPiece()
@@ -341,8 +376,8 @@ methods Store {
         }
     }
 
-    /// Keeps a page that somebody made, with zeros behind bytes that do not fill it.
-    fn Make(&self, number usize, bytes Piece) void {
+    // Keeps a page that somebody made, with zeros behind bytes that do not fill it, and a mark if there is one.
+    fn make(&self, number usize, bytes Piece, mark usize) void {
         if self.slots == 0 || bytes.Size > PageSize || self.slotOf(number) != 0 return
         const slot = self.free()
         self.touch(slot)
@@ -350,6 +385,10 @@ methods Store {
         // SAFETY: bounds: the page of the slot has room, and nobody else uses it.
         bytes.CopyTo(place)
         Clear(place + bytes.Size, PageSize - bytes.Size)
+        if mark != 0 {
+            // SAFETY: bounds: the bytes leave the last eight of the page free.
+            unsafe { (*pointerFromAddress<*packed64>(place + PageSize - 8)).Value = mark }
+        }
         self.enter(slot, number)
     }
 

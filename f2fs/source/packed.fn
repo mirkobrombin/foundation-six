@@ -2,15 +2,16 @@
 package six.f2fs
 
 import six.files
-import six.lz4
 import six.store
+import six.unpack
 
 // Packed files. Blocks are packed in groups of equal size. The first address of a packed group is a
 // mark, and the ones after it name the blocks with the packed bytes, which begin with their count.
 
 const mostCluster usize = 1 << 20
 const packedHead usize = 24
-const methodLz4 usize = 1
+// The number of a page of unpacked bytes: this bit, the place of the group, and the page in it.
+const unpackedBit usize = 1 << 62
 
 fn unpack(&disk store.Store, &volume Volume, node files.Node, at usize, into usize,
     size usize) Result<usize, files.Problem> {
@@ -34,7 +35,13 @@ fn unpack(&disk store.Store, &volume Volume, node files.Node, at usize, into usi
         store.Clear(blocks.From, blocks.Size)
         // SAFETY: bounds: a group has at most 256 blocks, and the room is one block.
         listed.CopyTo(blocks.From)
-        if blocks.Word(0) == packedBlocks {
+        const first = unpackedBit | blocks.Word(4) * blockSize << 12
+        const isPackedGroup = blocks.Word(0) == packedBlocks
+        if isPackedGroup && disk.CopyKept(first, group, inside, part, into + done) {
+            done += part
+            continue
+        }
+        if isPackedGroup {
             const problem = unpackGroup(&disk, &volume, node, blocks, group)
             match problem {
                 Ok: {}
@@ -46,6 +53,12 @@ fn unpack(&disk store.Store, &volume Volume, node files.Node, at usize, into usi
             }
             // SAFETY: bounds: the parts add up to the size.
             plain.CopyTo(into + done)
+            if disk.Keeps(group) {
+                disk.Keep(first, store.Piece {
+                    From = volume.work + mapRoom + mostCluster
+                    Size = group
+                })
+            }
         } else {
             var copied usize = 0
             while copied < part {
@@ -71,7 +84,11 @@ fn unpack(&disk store.Store, &volume Volume, node files.Node, at usize, into usi
 
 // Unpacks a group into the second half of the working memory.
 fn unpackGroup(&disk store.Store, &volume Volume, node files.Node, listed store.Piece, group usize) Result<void, files.Problem> {
-    if node.Layout >> 24 != methodLz4 return .Err(.Unknown)
+    const how unpack.Method = match node.Layout >> 24 {
+        1: .Lz4
+        2: .Zstd
+        _: { return .Err(.Unknown) }
+    }
     const packed = volume.work + mapRoom
     var blocks usize = 0
     const most = group / blockSize - 1
@@ -91,7 +108,8 @@ fn unpackGroup(&disk store.Store, &volume Volume, node files.Node, listed store.
     const size = bytes.Word(0)
     if size == 0 || !bytes.Holds(packedHead, size) return .Err(.Broken)
     // SAFETY: bounds: a group is at most as large as the room.
-    const count = lz4.Unpack(bytes.Part(packedHead, size), packed + mostCluster, group)
+    const count = unpack.Unpack(how, bytes.Part(packedHead, size), packed + mostCluster, group,
+        volume.work + mapRoom + 2 * mostCluster + blockSize)
     if count != group return .Err(.Broken)
     .Ok
 }

@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.unpack
+
+import six.store
+
+// Unpacks frames of Zstandard, after RFC 8878. Dictionaries are not supported, and the sum at the end of
+// a frame is not compared: whoever needs to know that bytes are right has `six.verity`.
+
+const mostBlock usize = 1 << 17
+
+// The working memory: the letters of a block with room to copy eight at a time, the four tables, and
+// what is needed while a table is made.
+const lettersTable usize = mostBlock + 64
+const literalTable usize = lettersTable + 4096
+const matchTable usize = literalTable + 4096
+const offsetTable usize = matchTable + 4096
+const makingAt usize = offsetTable + 4096
+const zstdWork usize = makingAt + 2048
+
+// No table was read yet.
+const noTable usize = 99
+
+struct frame {
+    Work usize
+    // Where the first byte went, where the next one goes, and the end of the room.
+    Begin usize
+    To usize
+    End usize
+    // How many bits lead to a place in each table.
+    LetterBits usize
+    LiteralBits usize
+    MatchBits usize
+    OffsetBits usize
+    // The last three distances.
+    First usize
+    Second usize
+    Third usize
+}
+
+// The letters of a block.
+struct literals {
+    From usize
+    Size usize
+    // How many bytes can be read from there on.
+    Room usize
+    // Where the rest of the block begins, or 0 when something is wrong.
+    Next usize
+}
+
+fn noLiterals() literals {
+    literals {
+        From = 0
+        Size = 0
+        Room = 0
+        Next = 0
+    }
+}
+
+fn readLiterals(&state frame, block store.Piece) literals {
+    const kind = block.Byte(0) & 3
+    const form = block.Byte(0) >> 2 & 3
+    if kind < 2 {
+        const head usize = if form == 1 { 2 } else if form == 3 { 3 } else { 1 }
+        const all = endOf(block, 0)
+        const size = if form == 1 { all >> 4 & 0xfff } else if form == 3 { all >> 4 & 0xfffff } else { all >> 3 & 31 }
+        if size > mostBlock return noLiterals()
+        if kind == 0 {
+            if !block.Holds(head, size) return noLiterals()
+            return literals {
+                From = block.From + head
+                Size = size
+                Room = block.Size - head
+                Next = head + size
+            }
+        }
+        if !block.Holds(head, 1) return noLiterals()
+        const same = block.Byte(head) * 0x01010101
+        var at usize = 0
+        while at < size {
+            putFour(state.Work + at, same)
+            at += 4
+        }
+        return literals {
+            From = state.Work
+            Size = size
+            Room = lettersTable
+            Next = head + 1
+        }
+    }
+    const width usize = if form < 2 { 10 } else if form == 2 { 14 } else { 18 }
+    const head usize = if form < 2 { 3 } else if form == 2 { 4 } else { 5 }
+    const all = endOf(block, 0) >> 4
+    const size = all & (1 << width) - 1
+    const packed = all >> width & (1 << width) - 1
+    if size > mostBlock || !block.Holds(head, packed) return noLiterals()
+    var bytes = block.Part(head, packed)
+    const table = state.Work + lettersTable
+    if kind == 2 {
+        const read = readLetters(bytes, table, state.Work + makingAt)
+        if read.Bits == 0 return noLiterals()
+        state.LetterBits = read.Bits
+        bytes = bytes.Part(read.Size, bytes.Size - read.Size)
+    }
+    const bits = state.LetterBits
+    if bits == noTable return noLiterals()
+    const isRight = if form == 0 {
+        oneStream(bytes, table, bits, state.Work, size)
+    } else {
+        fourStreams(bytes, table, bits, state.Work, size)
+    }
+    if !isRight return noLiterals()
+    literals {
+        From = state.Work
+        Size = size
+        Room = lettersTable
+        Next = head + packed
+    }
+}
+
+fn usualShares(kind usize, into usize) usize {
+    if kind == offsets {
+        for symbol in none..29 {
+            const share usize = if symbol > 23 { rare } else if symbol > 5 && symbol < 9 { 2 } else { 1 }
+            putTwo(into + symbol * 2, share)
+        }
+        return 29
+    }
+    if kind == matchLengths {
+        for symbol in none..53 {
+            const share usize = if symbol > 45 { rare } else if symbol == 1 { 4 } else if symbol == 2 { 3 } else if symbol > 2 && symbol < 9 { 2 } else { 1 }
+            putTwo(into + symbol * 2, share)
+        }
+        return 53
+    }
+    for symbol in none..36 {
+        const share usize = if symbol > 31 { rare } else if symbol == 0 { 4 } else if symbol == 1 || symbol == 25 { 3 } else if symbol > 12 && symbol < 16 || symbol > 26 { 1 } else { 2 }
+        putTwo(into + symbol * 2, share)
+    }
+    36
+}
+
+// A table that was read: how many bits lead to a place, and where the next one begins.
+struct taken {
+    Bits usize
+    Next usize
+}
+
+// Reads one of the three tables. The next place is 0 when it is wrong.
+fn readStates(work usize, block store.Piece, at usize, how usize, kind usize, before usize) taken {
+    const table = work + if kind == literalLengths {
+        literalTable
+    } else if kind == matchLengths {
+        matchTable
+    } else {
+        offsetTable
+    }
+    const symbols usize = if kind == literalLengths { 36 } else if kind == matchLengths { 53 } else { 32 }
+    const most usize = if kind == offsets { 8 } else { 9 }
+    const given = work + makingAt
+    var bits = before
+    var next = at
+    if how == 0 {
+        bits = if kind == offsets { 5 } else { 6 }
+        makeStates(table, given, usualShares(kind, given), bits, kind)
+    } else if how == 1 {
+        const symbol = block.Byte(at)
+        if at >= block.Size || symbol >= symbols { next = 0 } else {
+            bits = 0
+            putEight(table, numberOf(kind, symbol))
+            next = at + 1
+        }
+    } else if how == 2 {
+        const read = readShares(block.Part(at, block.Size - at), given, symbols, most)
+        if read.Size == 0 { next = 0 } else {
+            bits = read.Bits
+            makeStates(table, given, read.Symbols, bits, kind)
+            next = at + read.Size
+        }
+    } else if before == noTable { next = 0 }
+    taken {
+        Bits = bits
+        Next = next
+    }
+}
+
+// Copies letters to the end of what is there. Gives false when the room is full.
+fn copyLetters(&state frame, from usize, size usize, room usize) bool {
+    const left = state.End - state.To
+    if size <= 16 && left >= 16 && room >= 16 {
+        putEight(state.To, eightAt(from))
+        putEight(state.To + 8, eightAt(from + 8))
+        state.To += size
+        return state.To < state.End
+    }
+    const plain = store.Piece {
+        From = from
+        Size = if size < left { size } else { left }
+    }
+    // SAFETY: bounds: the letters were counted, and there is room for so many.
+    plain.CopyTo(state.To)
+    state.To += plain.Size
+    state.To < state.End
+}
+
+// Unpacks one block. Gives false when it is wrong.
+fn blockOf(&state frame, block store.Piece) bool {
+    const read = readLiterals(&state, block)
+    if read.Next == 0 return false
+    var at = read.Next
+    var count = block.Byte(at)
+    if at >= block.Size return false
+    at += 1
+    if count >= 128 {
+        if count == 255 {
+            if !block.Holds(at, 2) return false
+            count = block.Half(at) + 0x7f00
+            at += 2
+        } else {
+            if !block.Holds(at, 1) return false
+            count = (count - 128 << 8) + block.Byte(at)
+            at += 1
+        }
+    }
+    if count == 0 {
+        if at != block.Size return false
+        discard copyLetters(&state, read.From, read.Size, read.Room)
+        return true
+    }
+    const how = block.Byte(at)
+    if at >= block.Size || (how & 3) != 0 return false
+    at += 1
+    const one = readStates(state.Work, block, at, how >> 6, literalLengths, state.LiteralBits)
+    if one.Next == 0 return false
+    state.LiteralBits = one.Bits
+    const two = readStates(state.Work, block, one.Next, how >> 4 & 3, offsets, state.OffsetBits)
+    if two.Next == 0 return false
+    state.OffsetBits = two.Bits
+    const three = readStates(state.Work, block, two.Next, how >> 2 & 3, matchLengths, state.MatchBits)
+    if three.Next == 0 return false
+    state.MatchBits = three.Bits
+    sequences(&state, block.Part(three.Next, block.Size - three.Next), count, read)
+}
+
+// Each sequence copies letters, and then bytes that were already unpacked.
+fn sequences(&state frame, bytes store.Piece, count usize, given literals) bool {
+    const literalStates = state.Work + literalTable
+    const matchStates = state.Work + matchTable
+    const offsetStates = state.Work + offsetTable
+    var bits = backwardFrom(bytes)
+    var literalState = bits.Take(state.LiteralBits)
+    var offsetState = bits.Take(state.OffsetBits)
+    var matchState = bits.Take(state.MatchBits)
+    if bits.IsOver() return false
+    var from = given.From
+    var left = given.Size
+    var room = given.Room
+    var first = state.First
+    var second = state.Second
+    var third = state.Third
+    var to = state.To
+    const begin = state.Begin
+    const end = state.End
+    var index usize = 0
+    while index < count {
+        index += 1
+        const literalEntry = eightAt(literalStates + literalState * 8)
+        const matchEntry = eightAt(matchStates + matchState * 8)
+        const offsetEntry = eightAt(offsetStates + offsetState * 8)
+        bits.Fill()
+        const offset = (offsetEntry >> 32) + bits.Take(offsetEntry & 255)
+        const more = (matchEntry & 255) + (literalEntry & 255)
+        // Without a second look at the bytes, 57 bits are there, and the states need up to 26.
+        if (offsetEntry & 255) + more > 31 { bits.Fill() }
+        var size = (matchEntry >> 32) + bits.Take(matchEntry & 255)
+        const plain = (literalEntry >> 32) + bits.Take(literalEntry & 255)
+        if more > 31 { bits.Fill() }
+        if index < count {
+            literalState = (literalEntry >> 16 & 0xffff) + bits.Take(literalEntry >> 8 & 255)
+            matchState = (matchEntry >> 16 & 0xffff) + bits.Take(matchEntry >> 8 & 255)
+            offsetState = (offsetEntry >> 16 & 0xffff) + bits.Take(offsetEntry >> 8 & 255)
+        }
+        if bits.IsOver() || plain > left return false
+        var distance = offset
+        if offset > 3 {
+            third = second
+            second = first
+            distance -= 3
+            first = distance
+        } else {
+            // One of the last three distances. Without letters before it, the first one makes no sense.
+            const which = if plain == 0 { offset + 1 } else { offset }
+            distance = if which == 1 {
+                first
+            } else if which == 2 {
+                second
+            } else if which == 3 {
+                third
+            } else {
+                first - 1
+            }
+            if which > 2 { third = second }
+            if which > 1 {
+                second = first
+                first = distance
+            }
+        }
+        if room >= plain + 16 && end - to >= plain + 16 {
+            if plain <= 16 { sixteen(to, from) } else { spread(to, from, plain) }
+            to += plain
+        } else {
+            state.To = to
+            if !copyLetters(&state, from, plain, room) return true
+            to = state.To
+        }
+        from += plain
+        left -= plain
+        room -= plain
+        if distance == 0 || distance > to - begin return false
+        const rest = end - to
+        if size > rest { size = rest }
+        if size <= 16 && distance >= 8 && rest >= 16 {
+            sixteen(to, to - distance)
+        } else {
+            repeat(to, distance, size, end)
+        }
+        to += size
+        if to == end {
+            state.To = to
+            return true
+        }
+    }
+    state.First = first
+    state.Second = second
+    state.Third = third
+    state.To = to
+    bits.Fill()
+    if !bits.IsEnd() return false
+    discard copyLetters(&state, from, left, room)
+    true
+}
+
+// Where the first block of a frame begins, or 0 when it is wrong or needs a dictionary.
+fn blocksOf(bytes store.Piece) usize {
+    const about = bytes.Byte(4)
+    if (about & 8) != 0 return 0
+    const isSingle = (about & 32) != 0
+    const window usize = if isSingle { 0 } else { 1 }
+    const dictionary usize = if (about & 3) == 3 { 4 } else { about & 3 }
+    const size usize = if about >> 6 == 0 { 1 - window } else { 1 << (about >> 6) }
+    if (endOf(bytes, 5 + window) & (1 << dictionary * 8) - 1) != 0 return 0
+    5 + window + dictionary + size
+}
+
+/// Unpacks at most as many bytes as there is room for, and gives how many there are, or `Failed`.
+/// The working memory has `WorkSize` bytes.
+///
+/// SAFETY: the caller owns the room and the working memory.
+fn Zstd(block store.Piece, into usize, room usize, work usize) usize {
+    const end = into + room
+    var to = into
+    var at usize = 0
+    while at < block.Size && to < end {
+        const bytes = block.Part(at, block.Size - at)
+        const mark = bytes.Word(0)
+        if mark >> 4 == 0x184d2a5 {
+            // A frame for others, which has its size.
+            if bytes.Size < 8 || bytes.Word(4) > bytes.Size - 8 return Failed
+            at += 8 + bytes.Word(4)
+            continue
+        }
+        if mark != 0xfd2fb528 return Failed
+        var next = blocksOf(bytes)
+        if next == 0 return Failed
+        var state = frame {
+            Work = work
+            Begin = to
+            To = to
+            End = end
+            LetterBits = noTable
+            LiteralBits = noTable
+            MatchBits = noTable
+            OffsetBits = noTable
+            First = 1
+            Second = 4
+            Third = 8
+        }
+        var isLast = false
+        while !isLast && state.To < end {
+            if !bytes.Holds(next, 3) return Failed
+            const head = bytes.Half(next) | bytes.Byte(next + 2) << 16
+            next += 3
+            isLast = (head & 1) == 1
+            const kind = head >> 1 & 3
+            const size = head >> 3
+            if size > mostBlock || kind == 3 return Failed
+            if kind == 1 {
+                if !bytes.Holds(next, 1) return Failed
+                const value = bytes.Byte(next)
+                next += 1
+                const count = if size < end - state.To { size } else { end - state.To }
+                if count == 0 { continue }
+                putByte(state.To, value)
+                repeat(state.To + 1, 1, count - 1, end)
+                state.To += count
+                continue
+            }
+            if !bytes.Holds(next, size) return Failed
+            const inside = bytes.Part(next, size)
+            next += size
+            if kind == 0 {
+                const plain = if size < end - state.To { size } else { end - state.To }
+                // SAFETY: bounds: the bytes are there, and so is the room.
+                inside.Part(0, plain).CopyTo(state.To)
+                state.To += plain
+            } else if !blockOf(&state, inside) {
+                return Failed
+            }
+        }
+        to = state.To
+        at += next + if (bytes.Byte(4) & 4) != 0 { 4 } else { none }
+    }
+    to - into
+}
