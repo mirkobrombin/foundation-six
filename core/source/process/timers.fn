@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.process
 
+import std.atomic
 import six.machine
 import six.memory
 
@@ -14,6 +15,8 @@ struct Timer {
     Bits usize
     // The ticks from one ring to the next, or 0 for a single one.
     Every usize
+    // How often it was set, so that no ring comes after a later wish.
+    Turn atomic.Atomic<usize>
     Sleeper Sleeper
 }
 
@@ -44,6 +47,8 @@ fn setTimerOf(program *Program, at usize, date usize, every usize) usize {
         const timer = pointerCast<*Timer>(pointerCast<*void>(objectOf(word)))
         memory.Take(addressOf((*timer).Lock))
         dropSleeper(addressOf((*timer).Sleeper))
+        // It is in no heap now, so whoever took it out before finds another turn.
+        discard (*timer).Turn.Add(1, .Release)
         (*timer).Every = every
         if date != 0 { addSleeper(addressOf((*timer).Sleeper), date) }
         memory.Drop(addressOf((*timer).Lock))
@@ -53,23 +58,24 @@ fn setTimerOf(program *Program, at usize, date usize, every usize) usize {
     0
 }
 
-// The date of a timer came. It is in no heap any more, unless somebody set it again meanwhile.
-fn ringTimer(timer *Timer, due usize) void {
+// The date of a timer came, and it left the heap in a turn. Somebody may have set it since.
+fn ringTimer(timer *Timer, turn usize, due usize) void {
     // SAFETY: the epoch keeps the timer until it has one user more, and the lock guards the date.
     unsafe {
         // One without users is about to leave the heap for good.
         if !tryKeep(addressOf((*timer).Object)) return
         letGoLater(addressOf((*timer).Object))
         memory.Take(addressOf((*timer).Lock))
-        const counts = (*timer).Sleeper.Until == 0
+        const counts = (*timer).Turn.Load(.Acquire) == turn
         const every = (*timer).Every
         if counts && every != 0 {
             // Rings that nobody could hear are left out, and the others keep their beat.
             const late = machine.Ticks() - due
             addSleeper(addressOf((*timer).Sleeper), due + (late / every + 1) * every)
         }
-        memory.Drop(addressOf((*timer).Lock))
+        // Under the lock, so that nothing rings any more when a request to stop is over.
         if counts { discard leaveNote((*(*timer).Gate).Door, (*timer).Bits) }
+        memory.Drop(addressOf((*timer).Lock))
     }
 }
 

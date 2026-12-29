@@ -7,13 +7,30 @@ cd "$(dirname "$0")"
 compiler=${FOUNDATIONC:-foundationc}
 mkdir -p build/bundle
 
-# The folder of a project and those of the packages that it needs.
-needs() {
-    echo "$1"
-    sed -n 's/^dependency .* path //p' "$1/foundation.package" | while read -r path; do
-        needs "$(realpath --relative-to=. "$1/$path")"
-    done
-}
+# For each project its own folder and those of the packages that it needs, read once from all of them.
+closures=$(find . -name foundation.package -path './[!.b]*' | xargs awk '
+    function clean(path,  parts, count, i, kept, n, result) {
+        count = split(path, parts, "/"); n = 0
+        for (i = 1; i <= count; i++) {
+            if (parts[i] == "..") n--
+            else if (parts[i] != "." && parts[i] != "") kept[++n] = parts[i]
+        }
+        result = kept[1]
+        for (i = 2; i <= n; i++) result = result "/" kept[i]
+        return result
+    }
+    function add(folder,  i, list, count) {
+        if (seen[project, folder]++) return
+        count = split(uses[folder], list, " ")
+        for (i = 1; i <= count; i++) add(list[i])
+        text = text " " folder
+    }
+    FNR == 1 { folder = clean(substr(FILENAME, 1, length(FILENAME) - 19)); all[folder] }
+    /^dependency / { uses[folder] = uses[folder] " " clean(folder "/" $NF) }
+    END { for (project in all) { text = ""; add(project); print project ":" text } }')
+
+# Those that a project needs, each after those that it needs itself.
+needs() { echo "$closures" | sed -n "s|^$1: ||p"; }
 
 # newer FILE FOLDERS: whether something in the folders changed after the file was made
 newer() {
@@ -22,9 +39,9 @@ newer() {
 
 # A project locks the text of the packages that it needs, and those lock their own first.
 lock() {
-    for folder in $(needs "$1" | tac | awk '!seen[$0]++'); do
+    for folder in $(needs "$1"); do
         if grep -q '^dependency ' "$folder/foundation.package" &&
-            newer "$folder/foundation.lock" "$(needs "$folder" | sort -u)"
+            newer "$folder/foundation.lock" "$(needs "$folder")"
         then
             "$compiler" package resolve "$folder" --target freestanding > /dev/null
             touch "$folder/foundation.lock"
@@ -36,7 +53,7 @@ lock() {
 image() {
     output=$1 project=$2 script=$3
     shift 3
-    newer "$output" "$(needs "$project" | sort -u) $script" || return 0
+    newer "$output" "$(needs "$project") $script" || return 0
     "$compiler" build-image "$project" -o "$output" --script "$script" \
         --triple x86_64-unknown-none-elf "$@"
     echo "built $output"

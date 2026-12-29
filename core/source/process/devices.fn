@@ -139,11 +139,13 @@ fn usePort(program *Program, at usize, port usize, value usize, how usize) usize
         const ports = pointerCast<*Ports>(pointerCast<*void>(objectOf(word)))
         if port >= (*ports).Count || size > (*ports).Count - port return refused(Wrong)
         const number = (*ports).From + port
-        if writes {
-            machine.WritePort(number, value, size)
-            return 0
-        }
-        return machine.ReadPort(number, size)
+        // The core uses the ports of the settings too, and leaves them as it found them.
+        const isSetting = number + size > machine.SettingPort && number < machine.SettingPort + 8
+        if isSetting { memory.Take(addressOf(hardware.Lock)) }
+        var said usize = 0
+        if writes { machine.WritePort(number, value, size) } else { said = machine.ReadPort(number, size) }
+        if isSetting { memory.Drop(addressOf(hardware.Lock)) }
+        return said
     }
 }
 
@@ -161,7 +163,7 @@ fn newSight(program *Program, at usize, through usize, bits usize) usize {
         }
         (*sight).Gate = gate
         (*sight).Bits = bits
-        if fence.Stands() && !startSight(sight) {
+        if !startSight(sight) {
             letGoLater(addressOf((*sight).Object))
             return refused(Full)
         }
@@ -219,11 +221,10 @@ fn attach(program *Program, at usize, through usize, device usize) usize {
     // SAFETY: the lock of the hardware guards which device lies behind which sight.
     unsafe {
         if isNull(sight) || device > 0xffff return refused(Wrong)
-        if !fence.Stands() return 0
         var said usize = 0
         memory.Take(addressOf(hardware.Lock))
         memory.Take(addressOf((*sight).Lock))
-        if fence.SightOf(device) >= fence.FirstSight {
+        if isBehind(device) {
             said = refused(Changed)
         } else {
             if (*sight).Count == mostDevices || !showReserved(sight, device) ||
@@ -238,6 +239,21 @@ fn attach(program *Program, at usize, through usize, device usize) usize {
         memory.Drop(addressOf(hardware.Lock))
         return said
     }
+}
+
+// Whether some sight has a device. The caller holds the lock of the hardware.
+fn isBehind(device usize) bool {
+    // SAFETY: a sight leaves the list under the same lock before its memory goes.
+    unsafe {
+        for number in fence.FirstSight..fence.SightLimit() {
+            const sight = hardware.Sights[number]
+            if isNull(sight) continue
+            for index in none..(*sight).Count {
+                if (*sight).Devices[index] == device return true
+            }
+        }
+    }
+    false
 }
 
 // What the firmware reserved for a device stays at its place in every sight.
@@ -260,29 +276,32 @@ fn showReserved(sight *Sight, device usize) bool {
 
 // Shows a stretch of memory to the devices of a sight, which then reach it at an address. Without a
 // fence devices know only the addresses of the machine, so the answer is the one of a single page.
+// The sight keeps that page too: a device may write to it for as long as the sight has devices.
 fn showDevices(thread *Thread, at usize) usize {
     // SAFETY: the registers of the running thread are saved in it, and the epoch keeps objects.
     unsafe {
         const program = (*thread).Program
         const sight = sightFor(program, at)
         const offset = (*thread).Frame.Rsi
-        const from = (*thread).Frame.Rdx
-        const end = (*thread).Frame.R8
+        const wanted = (*thread).Frame.Rdx
+        const until = (*thread).Frame.R8
         const rights = (*thread).Frame.R9
-        if isNull(sight) || !isStretch(from, end) || (rights & ~(RightRead | RightWrite)) != 0 ||
+        if isNull(sight) || !isStretch(wanted, until) || (rights & ~(RightRead | RightWrite)) != 0 ||
             rights == 0 return refused(Wrong)
         const word = useFor(program, (*thread).Frame.Rdi, kindMemory, rights)
         if word == 0 return refused(Wrong)
         const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
-        const pages = (end - from) / memory.FrameSize
+        const pages = (until - wanted) / memory.FrameSize
         if offset > (*shown).Size || pages > (*shown).Size - offset return refused(Wrong)
+        var from = wanted
         if !fence.Stands() {
             if pages != 1 return refused(Wrong)
             memory.Take(addressOf((*shown).Lock))
-            const frame = frameIn(shown, offset, true)
+            from = frameIn(shown, offset, true)
             memory.Drop(addressOf((*shown).Lock))
-            return if frame == 0 { refused(Full) } else { frame }
+            if from == 0 return refused(Full)
         }
+        const end = from + pages * memory.FrameSize
         if end > fence.End() || pages > mostPages return refused(Wrong)
         memory.Take(addressOf((*sight).Lock))
         var done usize = 0
@@ -311,17 +330,21 @@ fn showPage(sight *Sight, shown *Memory, index usize, address usize, rights usiz
         const place = fence.Leaf((*sight).Root, address, true, &added)
         const counted = (*shown).Fixed == 0
         var good = false
+        var isNew = false
+        // Without a fence a page has one address, so it can be there already.
+        if place != 0 && !fence.Stands() { good = fence.At(place) != 0 }
         if place != 0 && fence.At(place) == 0 {
             memory.Take(addressOf((*shown).Lock))
             const frame = frameIn(shown, index, true)
-            if frame != 0 {
+            if frame != 0 && (fence.Stands() || frame == address) {
                 if counted { memory.ShareFrame(frame) }
                 fence.Set(place, frame, (rights & RightRead) != 0, (rights & RightWrite) != 0, counted)
                 good = true
+                isNew = true
             }
             memory.Drop(addressOf((*shown).Lock))
         }
-        const used = added + if good && counted { 1 } else { 0 }
+        const used = added + if isNew && counted { 1 } else { 0 }
         if !isNull(purse) { refundPurse(purse, price - used * memory.FrameSize) }
         return good
     }
@@ -364,7 +387,6 @@ fn hideDevices(program *Program, at usize, from usize, end usize) usize {
         if isNull(sight) || !isStretch(from, end) || (end - from) / memory.FrameSize > mostPages {
             return refused(Wrong)
         }
-        if !fence.Stands() return 0
         if end > fence.End() return refused(Wrong)
         memory.Take(addressOf((*sight).Lock))
         var stopped = from
@@ -374,8 +396,9 @@ fn hideDevices(program *Program, at usize, from usize, end usize) usize {
     0
 }
 
-// The devices of a sight that nobody uses any more reach nothing from now on. Its memory goes back
-// in parts (reap).
+// The devices of a sight that nobody uses any more reach nothing from now on: each is told to leave
+// the memory of the machine alone, and the fence, if there is one, holds it to that. The memory of
+// the sight goes back in parts afterwards (reap).
 fn closeSight(sight *Sight) void {
     // SAFETY: the last user of the sight comes here.
     unsafe {
@@ -383,7 +406,10 @@ fn closeSight(sight *Sight) void {
         (*sight).Gate = null<*Gate>()
         if (*sight).Number != 0 {
             memory.Take(addressOf(hardware.Lock))
-            for index in none..(*sight).Count { discard fence.PutDevice((*sight).Devices[index], 0, 0) }
+            for index in none..(*sight).Count {
+                machine.QuietDevice((*sight).Devices[index])
+                discard fence.PutDevice((*sight).Devices[index], 0, 0)
+            }
             fence.Forget((*sight).Number, 0, mostPages)
             hardware.Sights[(*sight).Number] = null<*Sight>()
             memory.Drop(addressOf(hardware.Lock))

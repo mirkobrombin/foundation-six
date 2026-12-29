@@ -155,7 +155,7 @@ fn finishCopy(door usize, line usize) void {
     discard must(call.Arm(line), "to arm a line")
 }
 
-fn checkCopies(door usize, gate usize, line usize, device usize, fenced bool) void {
+fn checkCopies(ports usize, door usize, gate usize, line usize, device usize, fenced bool) void {
     const memory = must(call.NewMemory(2), "memory")
     discard must(call.Map(call.None, call.Stretch {
         Memory = memory Offset = 0 From = mine End = mine + 2 * page Rights = call.Read | call.Write
@@ -168,7 +168,7 @@ fn checkCopies(door usize, gate usize, line usize, device usize, fenced bool) vo
     const sight = must(call.NewSight(board, gate, strayed), "a sight")
     discard must(call.PutBehind(board, sight, device), "to attach the device")
     const other = must(call.NewSight(board, gate, strayed), "a sight")
-    expect(isRefused(call.PutBehind(board, other, device)) == fenced, "two sights have one device")
+    expect(isRefused(call.PutBehind(board, other, device)), "two sights have one device")
     discard must(call.Drop(other), "to drop a sight")
     const shown = must(call.ShowDevices(sight, call.Stretch {
         Memory = memory Offset = 0 From = seen End = seen + page Rights = call.Read | call.Write
@@ -198,9 +198,28 @@ fn checkCopies(door usize, gate usize, line usize, device usize, fenced bool) vo
     call.Say(if fenced { "device: could not leave the memory that it may use\n" } else {
         "device: nothing holds it back on this machine\n"
     })
-    discard must(call.Drop(sight), "to drop a sight")
+    // The sight keeps the page for the device when nobody else has it.
     discard must(call.TakeAway(call.None, mine, mine + 2 * page), "to take pages away")
     discard must(call.Drop(memory), "to drop memory")
+    if !fenced {
+        for round in none..4 {
+            const next = must(call.NewMemory(page), "memory")
+            const elsewhere = must(call.NewSight(board, gate, strayed), "a sight")
+            const place = must(call.ShowDevices(elsewhere, call.Stretch {
+                Memory = next Offset = 0 From = seen End = seen + page
+                Rights = call.Read | call.Write Private = false
+            }), "to show memory to the device")
+            expect(place != shown, "a page of the device went to somebody else")
+            discard must(call.Drop(elsewhere), "to drop a sight")
+            discard must(call.Drop(next), "to drop memory")
+        }
+        transfer(inside, shown + 2048, false)
+        finishCopy(door, line)
+    }
+    discard must(call.Drop(sight), "to drop a sight")
+    expect((setting(ports, device, 4) & 4) == 0, "a device without a sight still reaches memory")
+    setSetting(ports, device, 4, setting(ports, device, 4) | 4)
+    call.Say("device: lost its reach together with its sight\n")
 }
 
 // Both the end of the copy and the refusal are told, in any order. More refusals are not told until
@@ -312,7 +331,7 @@ fn start() void {
     if wide == 12 { setSetting(ports, device, messages + 8, 0) }
     setSetting(ports, device, messages + wide, must(call.LookLine(line, true), "to look at a line"))
     setSetting(ports, device, messages, control | 0x10000)
-    checkCopies(door, gate, line, device, (fences & 1) != 0)
+    checkCopies(ports, door, gate, line, device, (fences & 1) != 0)
     checkStorm(door, line)
     checkPins(ports, device, messages, door, gate)
     discard must(call.Drop(line), "to drop a line")

@@ -104,6 +104,37 @@ fn ReadPort(port usize, size usize) usize {
     }
 }
 
+/// The ports through which the settings of devices are reached: where, and what.
+const SettingPort usize = 0xcf8
+
+/// Reads 4 bytes of the settings of a device. The caller rules out that others use the ports.
+fn Setting(device usize, at usize) usize {
+    const chosen usize = 1 << 31
+    WritePort(SettingPort, chosen | device << 8 | at, 4)
+    ReadPort(SettingPort + 4, 4)
+}
+
+/// Writes 4 bytes of the settings of a device. The caller rules out that others use the ports.
+fn SetSetting(device usize, at usize, value usize) void {
+    const chosen usize = 1 << 31
+    WritePort(SettingPort, chosen | device << 8 | at, 4)
+    WritePort(SettingPort + 4, value, 4)
+}
+
+/// Tells a device to leave the memory of the machine alone, which also ends interrupts by messages.
+/// Whoever chose a setting before finds it chosen afterwards.
+fn QuietDevice(device usize) void {
+    const chosen = ReadPort(SettingPort, 4)
+    const command = Setting(device, 4)
+    // A device that is gone answers with ones. The upper half clears what is written back to it.
+    if command != 0xffffffff {
+        SetSetting(device, 4, command & 0xfffb)
+        // The answer comes after everything that the device had sent before.
+        discard Setting(device, 4)
+    }
+    WritePort(SettingPort, chosen, 4)
+}
+
 /// The counter that goes up with time.
 fn Ticks() usize {
     // SAFETY: reading the counter changes nothing.
