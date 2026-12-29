@@ -12,7 +12,7 @@ const mostCluster usize = 1 << 20
 const packedHead usize = 24
 const methodLz4 usize = 1
 
-fn unpack(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+fn unpack(&disk store.Store, &volume Volume, node files.Node, at usize, into usize,
     size usize) Result<usize, files.Problem> {
     const bits = node.Layout >> 16 & 15
     const group = blockSize << bits
@@ -22,7 +22,7 @@ fn unpack(&disk store.Store, volume Volume, node files.Node, at usize, into usiz
         const inside = place % group
         const rest = group - inside
         const part = if size - done < rest { size - done } else { rest }
-        const found = addressesOf(&disk, volume, node, place / group << bits) else error {
+        const found = addressesOf(&disk, &volume, node, place / group << bits) else error {
             return .Err(error)
         }
         // The blocks of the group take the node's place in memory, so its part of the list is copied.
@@ -35,7 +35,7 @@ fn unpack(&disk store.Store, volume Volume, node files.Node, at usize, into usiz
         // SAFETY: bounds: a group has at most 256 blocks, and the room is one block.
         listed.CopyTo(blocks.From)
         if blocks.Word(0) == packedBlocks {
-            const problem = unpackGroup(&disk, volume, node, blocks, group)
+            const problem = unpackGroup(&disk, &volume, node, blocks, group)
             match problem {
                 Ok: {}
                 Err(error): { return .Err(error) }
@@ -56,7 +56,7 @@ fn unpack(&disk store.Store, volume Volume, node files.Node, at usize, into usiz
                 if block == 0 || block == newBlock {
                     // SAFETY: bounds: the counts add up to the part.
                     store.Clear(into + done + copied, count)
-                } else if !isIn(volume, block) {
+                } else if !isIn(&volume, block) {
                     return .Err(.Broken)
                 } else if !disk.Copy(block * blockSize + from % blockSize, count, into + done + copied) {
                     return .Err(files.Why(disk.Failed))
@@ -70,7 +70,7 @@ fn unpack(&disk store.Store, volume Volume, node files.Node, at usize, into usiz
 }
 
 // Unpacks a group into the second half of the working memory.
-fn unpackGroup(&disk store.Store, volume Volume, node files.Node, listed store.Piece, group usize) Result<void, files.Problem> {
+fn unpackGroup(&disk store.Store, &volume Volume, node files.Node, listed store.Piece, group usize) Result<void, files.Problem> {
     if node.Layout >> 24 != methodLz4 return .Err(.Unknown)
     const packed = volume.work + mapRoom
     var blocks usize = 0
@@ -78,7 +78,7 @@ fn unpackGroup(&disk store.Store, volume Volume, node files.Node, listed store.P
     while blocks < most {
         const block = listed.Word((blocks + 1) * 4)
         if block == 0 || block == newBlock { break }
-        if !isIn(volume, block) return .Err(.Broken)
+        if !isIn(&volume, block) return .Err(.Broken)
         if !disk.Copy(block * blockSize, blockSize, packed + blocks * blockSize) {
             return .Err(files.Why(disk.Failed))
         }

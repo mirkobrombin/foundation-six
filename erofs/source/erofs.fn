@@ -149,7 +149,7 @@ fn checked(&disk store.Store, head store.Piece, bits usize) bool {
 }
 
 /// Everything about the file of a number.
-fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
+fn Look(&disk store.Store, &volume Volume, number usize) Result<files.Node, files.Problem> {
     if number > most / inodeUnit return .Err(.Broken)
     const at = volume.metaAt + number * inodeUnit
     var inode = disk.Take(at, 32)
@@ -196,7 +196,7 @@ struct run {
     IsHole bool
 }
 
-fn runAt(&disk store.Store, volume Volume, node files.Node, at usize) Result<run, files.Problem> {
+fn runAt(&disk store.Store, &volume Volume, node files.Node, at usize) Result<run, files.Problem> {
     const left = node.Size - at
     const block usize = 1 << volume.BlockBits
     const behind = node.At + node.Head + node.More
@@ -253,16 +253,16 @@ fn runAt(&disk store.Store, volume Volume, node files.Node, at usize) Result<run
 /// Reads a part of a file and gives how many bytes there were. Past the end there are none.
 ///
 /// SAFETY: the caller owns as many bytes at the place.
-fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+fn Read(&disk store.Store, &volume Volume, node files.Node, at usize, into usize,
     size usize) Result<usize, files.Problem> {
     if at >= node.Size return .Ok(0)
     const wanted = if size > node.Size - at { node.Size - at } else { size }
     if node.Layout == packedFull || node.Layout == packedShort {
-        return unpack(&disk, volume, node, at, into, wanted)
+        return unpack(&disk, &volume, node, at, into, wanted)
     }
     var done usize = 0
     while done < wanted {
-        const found = runAt(&disk, volume, node, at + done) else error {
+        const found = runAt(&disk, &volume, node, at + done) else error {
             return .Err(error)
         }
         const part = if found.Size < wanted - done { found.Size } else { wanted - done }
@@ -278,15 +278,15 @@ fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
 }
 
 // One block of a folder, or the end of one.
-fn blockOf(&disk store.Store, volume Volume, node files.Node, index usize) Result<store.Piece, files.Problem> {
+fn blockOf(&disk store.Store, &volume Volume, node files.Node, index usize) Result<store.Piece, files.Problem> {
     const block usize = 1 << volume.BlockBits
     const at = index * block
     const left = node.Size - at
     const size = if left < block { left } else { block }
     if node.Layout == packedFull || node.Layout == packedShort {
-        return unpackedBlock(&disk, volume, node, at, size)
+        return unpackedBlock(&disk, &volume, node, at, size)
     }
-    const found = runAt(&disk, volume, node, at) else error {
+    const found = runAt(&disk, &volume, node, at) else error {
         return .Err(error)
     }
     if found.IsHole || found.Size < size return .Err(.Broken)
@@ -321,7 +321,7 @@ fn nameAt(block store.Piece, count usize, index usize) store.Piece {
 }
 
 /// The number of the file with a name in a folder.
-fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+fn Find(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
     const block usize = 1 << volume.BlockBits
     var low usize = 0
@@ -329,7 +329,7 @@ fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) R
     // The names go up from block to block, so the first one of each says on which side to look.
     while low < high {
         const middle = low + (high - low) / 2
-        const data = blockOf(&disk, volume, folder, middle) else error {
+        const data = blockOf(&disk, &volume, folder, middle) else error {
             return .Err(error)
         }
         const count = countOf(data)
@@ -359,11 +359,11 @@ fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) R
 
 /// The next name of a folder. The place begins with 0 and goes on by itself. The names are in order,
 /// and the first ones are those of the folder itself and of the one above it.
-fn Next(&disk store.Store, volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
+fn Next(&disk store.Store, &volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
     if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
     const block usize = 1 << volume.BlockBits
     while place < folder.Size {
-        const data = blockOf(&disk, volume, folder, place / block) else error {
+        const data = blockOf(&disk, &volume, folder, place / block) else error {
             return .Err(error)
         }
         const count = countOf(data)

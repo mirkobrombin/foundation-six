@@ -115,14 +115,14 @@ fn put(at usize, value usize) void {
 }
 
 /// Everything about the file of a number.
-fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
-    if volume.memo == 0 return lookOnDisk(&disk, volume, number)
+fn Look(&disk store.Store, &volume Volume, number usize) Result<files.Node, files.Problem> {
+    if volume.memo == 0 return lookOnDisk(&disk, &volume, number)
     const place = volume.memo + (volume.memoMask + 1) * nameStep + (number & volume.memoMask) * nodeStep
     // SAFETY: bounds: the place is one of the files that are remembered, and a node is smaller.
     unsafe {
         const kept = pointerFromAddress<*files.Node>(place + 8)
         if *pointerFromAddress<*usize>(place) == number + 1 return .Ok(*kept)
-        const found = lookOnDisk(&disk, volume, number) else error {
+        const found = lookOnDisk(&disk, &volume, number) else error {
             return .Err(error)
         }
         *kept = found
@@ -131,16 +131,16 @@ fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files
     }
 }
 
-fn lookOnDisk(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
+fn lookOnDisk(&disk store.Store, &volume Volume, number usize) Result<files.Node, files.Problem> {
     match volume.System {
-        Erofs: erofs.Look(&disk, volume.erofs, number)
-        F2fs: f2fs.Look(&disk, volume.f2fs, number)
+        Erofs: erofs.Look(&disk, &volume.erofs, number)
+        F2fs: f2fs.Look(&disk, &volume.f2fs, number)
     }
 }
 
 /// The number of the file with a name in a folder.
-fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
-    if volume.memo == 0 || name.Size > longestName return findOnDisk(&disk, volume, folder, name)
+fn Find(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+    if volume.memo == 0 || name.Size > longestName return findOnDisk(&disk, &volume, folder, name)
     const place = volume.memo + (mark(folder.Number, name) & volume.memoMask) * nameStep
     const kept = store.Piece {
         From = place
@@ -149,7 +149,7 @@ fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) R
     if kept.Long(0) == folder.Number + 1 && kept.Part(24, kept.Long(16)).Same(name) {
         return .Ok(kept.Long(8))
     }
-    const found = findOnDisk(&disk, volume, folder, name) else error {
+    const found = findOnDisk(&disk, &volume, folder, name) else error {
         return .Err(error)
     }
     put(place, folder.Number + 1)
@@ -160,29 +160,29 @@ fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) R
     .Ok(found)
 }
 
-fn findOnDisk(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+fn findOnDisk(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     match volume.System {
-        Erofs: erofs.Find(&disk, volume.erofs, folder, name)
-        F2fs: f2fs.Find(&disk, volume.f2fs, folder, name)
+        Erofs: erofs.Find(&disk, &volume.erofs, folder, name)
+        F2fs: f2fs.Find(&disk, &volume.f2fs, folder, name)
     }
 }
 
 /// The next name of a folder. The place begins with 0 and goes on by itself.
-fn Next(&disk store.Store, volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
+fn Next(&disk store.Store, &volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
     match volume.System {
-        Erofs: erofs.Next(&disk, volume.erofs, folder, &place)
-        F2fs: f2fs.Next(&disk, volume.f2fs, folder, &place)
+        Erofs: erofs.Next(&disk, &volume.erofs, folder, &place)
+        F2fs: f2fs.Next(&disk, &volume.f2fs, folder, &place)
     }
 }
 
 /// Reads a part of a file and gives how many bytes there were. Past the end there are none.
 ///
 /// SAFETY: the caller owns as many bytes at the place.
-fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+fn Read(&disk store.Store, &volume Volume, node files.Node, at usize, into usize,
     size usize) Result<usize, files.Problem> {
     match volume.System {
-        Erofs: erofs.Read(&disk, volume.erofs, node, at, into, size)
-        F2fs: f2fs.Read(&disk, volume.f2fs, node, at, into, size)
+        Erofs: erofs.Read(&disk, &volume.erofs, node, at, into, size)
+        F2fs: f2fs.Read(&disk, &volume.f2fs, node, at, into, size)
     }
 }
 
@@ -190,22 +190,23 @@ fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
 /// `files.AttributeRoom` bytes, and the answer lies in it.
 ///
 /// SAFETY: the caller owns the room.
-fn NextAttribute(&disk store.Store, volume Volume, node files.Node, &place usize,
+fn NextAttribute(&disk store.Store, &volume Volume, node files.Node, &place usize,
     room usize) Result<files.Attribute, files.Problem> {
     match volume.System {
-        Erofs: erofs.NextAttribute(&disk, volume.erofs, node, &place, room)
-        F2fs: f2fs.NextAttribute(&disk, volume.f2fs, node, &place, room)
+        Erofs: erofs.NextAttribute(&disk, &volume.erofs, node, &place, room)
+        F2fs: f2fs.NextAttribute(&disk, &volume.f2fs, node, &place, room)
     }
 }
 
 /// Follows a path from a folder. A path that begins with a slash starts at the first folder. A link
 /// at the end is followed as well, unless `stays` asks for the link itself.
-fn Walk(&disk store.Store, volume Volume, from files.Node, path store.Piece,
+fn Walk(&disk store.Store, &volume Volume, from files.Node, path store.Piece,
     stays bool) Result<files.Node, files.Problem> {
     if path.Size == 0 return .Err(.Missing)
     if path.Size > most return .Err(.Small)
     var left = path
-    const top = Look(&disk, volume, volume.Root) else error {
+    const first = volume.Root
+    const top = Look(&disk, &volume, first) else error {
         return .Err(error)
     }
     var links usize = 0
@@ -225,10 +226,10 @@ fn Walk(&disk store.Store, volume Volume, from files.Node, path store.Piece,
         if files.KindOf(here.Mode) != .Folder return .Err(.Wrong)
         const folder = here
         if size == 1 && name.Byte(0) == dot { continue }
-        const number = Find(&disk, volume, folder, name) else error {
+        const number = Find(&disk, &volume, folder, name) else error {
             return .Err(error)
         }
-        const found = Look(&disk, volume, number) else error {
+        const found = Look(&disk, &volume, number) else error {
             return .Err(error)
         }
         here = found
@@ -237,7 +238,7 @@ fn Walk(&disk store.Store, volume Volume, from files.Node, path store.Piece,
         if links > mostLinks || here.Size == 0 || here.Size + left.Size > most return .Err(.Broken)
         const place = volume.path + side * most
         side = 1 - side
-        const read = Read(&disk, volume, here, 0, place, here.Size) else error {
+        const read = Read(&disk, &volume, here, 0, place, here.Size) else error {
             return .Err(error)
         }
         // SAFETY: bounds: both together fit in the place, and the rest lies in the other one.

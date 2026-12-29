@@ -79,15 +79,22 @@ fn tell(what String, &times [15]usize, count usize) void {
 }
 
 
+// The time to find all files and read them once, when nothing is in memory yet.
+fn tellFirst(time usize) void {
+    system.Say("first time ")
+    system.SayNumber(time / 1000)
+    system.Say(" us for all\n")
+}
+
 // Finds the small files of an image, in the order of its folders.
-fn collect(&disk store.Store, volume tree.Volume, number usize, path usize, size usize, &names Names) void {
-    const folder = tree.Look(&disk, volume, number) else error {
+fn collect(&disk store.Store, &volume tree.Volume, number usize, path usize, size usize, &names Names) void {
+    const folder = tree.Look(&disk, &volume, number) else error {
         discard error
         panic("a folder is broken")
     }
     var place usize = 0
     while true {
-        const entry = tree.Next(&disk, volume, folder, &place) else error {
+        const entry = tree.Next(&disk, &volume, folder, &place) else error {
             discard error
             return
         }
@@ -98,12 +105,12 @@ fn collect(&disk store.Store, volume tree.Volume, number usize, path usize, size
         // SAFETY: bounds: the images of the tests have no path near the size of the room.
         name.CopyTo(path + size + 1)
         const whole = size + 1 + name.Size
-        const node = tree.Look(&disk, volume, inner) else error {
+        const node = tree.Look(&disk, &volume, inner) else error {
             discard error
             panic("a file is broken")
         }
         const kind = files.KindOf(node.Mode)
-        if kind == .Folder { collect(&disk, volume, inner, path, whole, &names) }
+        if kind == .Folder { collect(&disk, &volume, inner, path, whole, &names) }
         if kind == .File && node.Size <= 16384 {
             keepName(&names, store.Piece {
                 From = path
@@ -113,19 +120,20 @@ fn collect(&disk store.Store, volume tree.Volume, number usize, path usize, size
     }
 }
 
-fn readAll(&disk store.Store, volume tree.Volume, names Names, buffer usize) usize {
-    const top = tree.Look(&disk, volume, volume.Root) else error {
+fn readAll(&disk store.Store, &volume tree.Volume, names Names, buffer usize) usize {
+    const first = volume.Root
+    const top = tree.Look(&disk, &volume, first) else error {
         discard error
         panic("the first folder is broken")
     }
     var bytes usize = 0
     var index usize = 0
     while index < names.Count {
-        const node = tree.Walk(&disk, volume, top, nameOf(names, index), false) else error {
+        const node = tree.Walk(&disk, &volume, top, nameOf(names, index), false) else error {
             say(error)
             panic("a file was not found")
         }
-        const read = tree.Read(&disk, volume, node, 0, buffer, 16384) else error {
+        const read = tree.Read(&disk, &volume, node, 0, buffer, 16384) else error {
             say(error)
             panic("a file was not read")
         }
@@ -137,18 +145,23 @@ fn readAll(&disk store.Store, volume tree.Volume, names Names, buffer usize) usi
 
 fn measureImage(image store.Piece, megabytes store.Piece) void {
     var disk = openImage(image, megabytes)
-    const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+    const opened = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
         discard error
         panic("the image cannot be opened")
     }
+    var volume = opened
+    tree.Remember(&volume, system.Memory(tree.MemoSize(16384)), 16384)
     var names = newNames()
-    collect(&disk, volume, volume.Root, system.Memory(pathRoom * 2), 0, &names)
+    const root = volume.Root
+    const begin = system.Clock()
+    collect(&disk, &volume, root, system.Memory(pathRoom * 2), 0, &names)
     const buffer = system.Memory(16384)
-    const bytes = readAll(&disk, volume, names, buffer)
+    const bytes = readAll(&disk, &volume, names, buffer)
+    tellFirst(system.Clock() - begin)
     var times [15]usize = [0; 15]
     for round in none..rounds {
         const from = system.Clock()
-        discard readAll(&disk, volume, names, buffer)
+        discard readAll(&disk, &volume, names, buffer)
         times[round] = system.Clock() - from
     }
     system.SayNumber(names.Count)
@@ -231,9 +244,11 @@ fn measureLinux(folder usize) void {
     while name.Byte(size) != 0 { size += 1 }
     name.Part(0, size).CopyTo(path)
     var names = newNames()
+    const begin = system.Clock()
     collectLinux(path, size, &names)
     const buffer = system.Memory(16384)
     const bytes = readAllLinux(names, buffer)
+    tellFirst(system.Clock() - begin)
     var times [15]usize = [0; 15]
     for round in none..rounds {
         const from = system.Clock()

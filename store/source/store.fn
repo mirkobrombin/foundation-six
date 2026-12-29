@@ -12,6 +12,8 @@ const held usize = 64
 // So many pages are read at once.
 const batch usize = 32
 const spares usize = 16
+// So many groups of pages are remembered as places where somebody reads.
+const groups usize = 64
 const spareSize usize = 512
 const none usize = 0
 const most usize = 1 << 62
@@ -46,6 +48,8 @@ struct Store {
     hand usize
     spare usize
     spareAt usize
+    // Groups of `batch` pages in which somebody missed a page, each plus one.
+    near [64]usize
 }
 
 extern c fn readNothing(owner usize, first usize, count usize,
@@ -91,6 +95,7 @@ fn Whole(from usize, size usize) Store {
             hand = 0
             spare = 0
             spareAt = 0
+            near = [0; 64]
         }
     }
 }
@@ -137,6 +142,7 @@ fn Cached(read extern c fn(usize, usize, usize, usize) usize, owner usize, size 
             hand = 0
             spare = lists
             spareAt = 0
+            near = [0; 64]
         }
     }
 }
@@ -209,18 +215,23 @@ methods Store {
     // Notes that somebody asked for a page, unless the last one did as well.
     fn touch(&self, slot usize) void {
         self.now += 1
+        self.mark(slot, self.now)
+    }
+
+    fn mark(self, slot usize, time usize) void {
         // SAFETY: bounds: the slot exists.
-        unsafe { *(self.asked + slot) = self.now << 1 | 1 }
+        unsafe { *(self.asked + slot) = time << 1 | 1 }
     }
 
     // Reads pages of a stretch that are missing, at most `batch` in one go.
     fn fetch(&self, first usize, count usize) bool {
         var places [32]usize = [0; 32]
         var at usize = 0
+        self.now += 1
         while at < count {
             places[at] = self.free()
             // Nobody else takes the slot meanwhile.
-            self.touch(places[at])
+            self.mark(places[at], self.now)
             at += 1
         }
         at = 0
@@ -241,9 +252,34 @@ methods Store {
         at = 0
         while at < count {
             self.enter(slots[at], first + at)
+            // Pages that nobody asked for yet do not take the place of those that are held.
+            self.mark(slots[at], self.now - held)
             at += 1
         }
         true
+    }
+
+    // Brings a page that is missing. The second miss in a group of pages brings the whole group, and
+    // makes the next one a place where somebody reads. So small files that lie side by side come
+    // together, and a page that is asked for alone comes alone.
+    fn miss(&self, number usize) bool {
+        const group = number / batch
+        const place = group % groups
+        if self.near[place] != group + 1 {
+            self.near[place] = group + 1
+            return self.fetch(number, 1)
+        }
+        self.near[(group + 1) % groups] = group + 2
+        const end = (self.Size + PageSize - 1) / PageSize
+        var first = number
+        while first > group * batch && self.slotOf(first - 1) == 0 { first -= 1 }
+        var last = number + 1
+        while last < end && last < (group + 1) * batch && self.slotOf(last) == 0 { last += 1 }
+        const failed = self.Failed
+        if self.fetch(first, last - first) return true
+        // Perhaps only a neighbour cannot be read.
+        self.Failed = failed
+        self.fetch(number, 1)
     }
 
     /// Brings a stretch of pages into memory, at most 32, if they are not there.
@@ -278,7 +314,7 @@ methods Store {
         }
         var slot = self.slotOf(number)
         if slot == 0 {
-            if !self.fetch(number, 1) return NoPiece()
+            if !self.miss(number) return NoPiece()
             slot = self.slotOf(number)
         }
         self.touch(slot - 1)

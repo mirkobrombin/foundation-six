@@ -157,28 +157,32 @@ fn showGuarded(name store.Piece, anchorName store.Piece) void {
 }
 
 fn showDisk(&disk store.Store) void {
-    const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+    const opened = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
         system.Say("cannot open: ")
         say(error)
         system.Say("\n")
         return
     }
+    var volume = opened
     var shown = newShown()
-    showNode(&disk, volume, volume.Root, &shown, 0, 0)
+    const root = volume.Root
+    showNode(&disk, &volume, root, &shown, 0, 0)
 }
 
 // Writes the bytes of a file that a path names.
 fn showFile(name store.Piece, path store.Piece) void {
     var disk = openImage(name, store.NoPiece())
-    const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+    const opened = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
         discard error
         panic("the image cannot be opened")
     }
-    const top = tree.Look(&disk, volume, volume.Root) else error {
+    var volume = opened
+    const first = volume.Root
+    const top = tree.Look(&disk, &volume, first) else error {
         discard error
         panic("the first folder is broken")
     }
-    const node = tree.Walk(&disk, volume, top, path, false) else error {
+    const node = tree.Walk(&disk, &volume, top, path, false) else error {
         say(error)
         system.Say("\n")
         system.Leave(1)
@@ -186,7 +190,7 @@ fn showFile(name store.Piece, path store.Piece) void {
     const buffer = system.Memory(chunk)
     var at usize = 0
     while at < node.Size {
-        const read = tree.Read(&disk, volume, node, at, buffer, chunk) else error {
+        const read = tree.Read(&disk, &volume, node, at, buffer, chunk) else error {
             say(error)
             system.Leave(1)
         }
@@ -213,13 +217,13 @@ fn attributeLine(path store.Piece, value store.Piece) void {
     system.Say(" ")
 }
 
-fn showAttributes(&disk store.Store, volume tree.Volume, node files.Node, path usize, size usize) void {
+fn showAttributes(&disk store.Store, &volume tree.Volume, node files.Node, path usize, size usize) void {
     var place usize = 0
     var count usize = 0
     const room = system.Memory(files.AttributeRoom)
     while count < 100000 {
         count += 1
-        const found = tree.NextAttribute(&disk, volume, node, &place, room) else error {
+        const found = tree.NextAttribute(&disk, &volume, node, &place, room) else error {
             if error != .Missing { complain(path, size, error) }
             break
         }
@@ -265,11 +269,11 @@ fn showAttributesLinux(path usize, root usize, size usize) void {
     discard system.Ask(11, names, files.AttributeRoom, 0, 0, 0)
 }
 
-fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, size usize,
+fn showNode(&disk store.Store, &volume tree.Volume, number usize, &shown Shown, size usize,
     depth usize) void {
     shown.Count += 1
     if shown.Count > mostFiles || depth > 64 return
-    const node = tree.Look(&disk, volume, number) else error {
+    const node = tree.Look(&disk, &volume, number) else error {
         complain(shown.Path, size, error)
         return
     }
@@ -278,7 +282,7 @@ fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, s
     if kind == .File || kind == .Link {
         var at usize = 0
         while at < node.Size {
-            const read = tree.Read(&disk, volume, node, at, shown.Buffer, chunk) else error {
+            const read = tree.Read(&disk, &volume, node, at, shown.Buffer, chunk) else error {
                 complain(shown.Path, size, error)
                 break
             }
@@ -294,11 +298,11 @@ fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, s
         From = shown.Path
         Size = size
     }, sum)
-    showAttributes(&disk, volume, node, shown.Path, size)
+    showAttributes(&disk, &volume, node, shown.Path, size)
     if kind != .Folder return
     var place usize = 0
     while true {
-        const entry = tree.Next(&disk, volume, node, &place) else error {
+        const entry = tree.Next(&disk, &volume, node, &place) else error {
             if error != .Missing { complain(shown.Path, size, error) }
             return
         }
@@ -309,7 +313,7 @@ fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, s
         slash().CopyTo(shown.Path + size)
         name.CopyTo(shown.Path + size + 1)
         const whole = size + 1 + name.Size
-        showNode(&disk, volume, entry.Number, &shown, whole, depth + 1)
+        showNode(&disk, &volume, entry.Number, &shown, whole, depth + 1)
     }
 }
 

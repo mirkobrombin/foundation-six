@@ -32,9 +32,9 @@ fn tableIn(bytes store.Piece) table {
     }
 }
 
-fn tableInside(&disk store.Store, volume Volume, folder files.Node) Result<table, files.Problem> {
+fn tableInside(&disk store.Store, &volume Volume, folder files.Node) Result<table, files.Problem> {
     const inside = insideOf(folder)
-    const node = nodeAt(&disk, volume, folder.Number, folder.Number) else error {
+    const node = nodeAt(&disk, &volume, folder.Number, folder.Number) else error {
         return .Err(error)
     }
     // As many slots as fit with one bit for each. What is left lies between the bits and the records.
@@ -49,8 +49,8 @@ fn tableInside(&disk store.Store, volume Volume, folder files.Node) Result<table
 }
 
 // The table in a block of a folder. A block that was never written has no slots.
-fn tableAt(&disk store.Store, volume Volume, folder files.Node, index usize) Result<table, files.Problem> {
-    const found = addressesOf(&disk, volume, folder, index) else error {
+fn tableAt(&disk store.Store, &volume Volume, folder files.Node, index usize) Result<table, files.Problem> {
+    const found = addressesOf(&disk, &volume, folder, index) else error {
         return .Err(error)
     }
     const block = found.Node.Word(found.From)
@@ -62,16 +62,16 @@ fn tableAt(&disk store.Store, volume Volume, folder files.Node, index usize) Res
             Names = 0
         })
     }
-    if !isIn(volume, block) return .Err(.Broken)
+    if !isIn(&volume, block) return .Err(.Broken)
     const page = blockAt(&disk, block) else error {
         return .Err(error)
     }
     .Ok(tableIn(page))
 }
 
-fn tableOf(&disk store.Store, volume Volume, folder files.Node, index usize) Result<table, files.Problem> {
-    if (folder.Layout & keptNames) != 0 return tableInside(&disk, volume, folder)
-    tableAt(&disk, volume, folder, index)
+fn tableOf(&disk store.Store, &volume Volume, folder files.Node, index usize) Result<table, files.Problem> {
+    if (folder.Layout & keptNames) != 0 return tableInside(&disk, &volume, folder)
+    tableAt(&disk, &volume, folder, index)
 }
 
 fn isTaken(names table, slot usize) bool {
@@ -104,12 +104,12 @@ fn searched(names table, name store.Piece, hash usize, isHashed bool) usize {
 }
 
 /// The number of the file with a name in a folder.
-fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+fn Find(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
     if name.Size == 0 || name.Size > 255 return .Err(.Missing)
     const hash = hashOf(name)
     if (folder.Layout & keptNames) != 0 {
-        const names = tableInside(&disk, volume, folder) else error {
+        const names = tableInside(&disk, &volume, folder) else error {
             return .Err(error)
         }
         const number = searched(names, name, hash, false)
@@ -128,7 +128,7 @@ fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) R
         for index in none..blocks {
             const block = start + bucket * blocks + index
             if block >= end { break }
-            const names = tableAt(&disk, volume, folder, block) else error {
+            const names = tableAt(&disk, &volume, folder, block) else error {
                 return .Err(error)
             }
             const number = searched(names, name, hash, true)
@@ -143,13 +143,13 @@ fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) R
 
 /// The next name of a folder. The place begins with 0 and goes on by itself. The names have no
 /// order, and those of the folder itself and of the one above it are among them.
-fn Next(&disk store.Store, volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
+fn Next(&disk store.Store, &volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
     if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
     const isInside = (folder.Layout & keptNames) != 0
     const end usize = if isInside { 1 } else { (folder.Size + blockSize - 1) / blockSize }
     while place / slotsInBlock < end {
         const block = place / slotsInBlock
-        const names = tableOf(&disk, volume, folder, block) else error {
+        const names = tableOf(&disk, &volume, folder, block) else error {
             return .Err(error)
         }
         var slot = place % slotsInBlock

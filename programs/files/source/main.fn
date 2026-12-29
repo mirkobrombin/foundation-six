@@ -133,6 +133,11 @@ methods Server {
         paths.Done
     }
 
+    fn look(&self, &disk store.Store, number usize) Result<files.Node, files.Problem> {
+        const root = self.volume.Root
+        tree.Look(&disk, &self.volume, if number == paths.Root { root } else { number })
+    }
+
     fn get(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const path = message.Words[2]
         const size = message.Words[3]
@@ -150,17 +155,16 @@ methods Server {
             From = self.path
             Size = size
         }
-        const first = if message.Words[1] == paths.Root { self.volume.Root } else { message.Words[1] }
-        const folder = tree.Look(&disk, self.volume, first) else error {
+        const folder = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
-        const node = tree.Walk(&disk, self.volume, folder, wanted, (message.Words[4] & paths.Stay) != 0) else error {
+        const node = tree.Walk(&disk, &self.volume, folder, wanted, (message.Words[4] & paths.Stay) != 0) else error {
             return why(error)
         }
         const kind = files.KindOf(node.Mode)
         var read usize = 0
         if room != 0 && (kind == .File || kind == .Link) {
-            const got = tree.Read(&disk, self.volume, node, 0, from + into, room) else error {
+            const got = tree.Read(&disk, &self.volume, node, 0, from + into, room) else error {
                 return why(error)
             }
             read = got
@@ -178,12 +182,12 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) return paths.Wrong
-        const node = tree.Look(&disk, self.volume, message.Words[1]) else error {
+        const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
         const kind = files.KindOf(node.Mode)
         if kind != .File && kind != .Link return paths.Wrong
-        const read = tree.Read(&disk, self.volume, node, message.Words[2], from + into, room) else error {
+        const read = tree.Read(&disk, &self.volume, node, message.Words[2], from + into, room) else error {
             return why(error)
         }
         message.Words[1] = read
@@ -194,7 +198,7 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) return paths.Wrong
-        const node = tree.Look(&disk, self.volume, message.Words[1]) else error {
+        const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
         if files.KindOf(node.Mode) != .Folder return paths.Wrong
@@ -202,7 +206,7 @@ methods Server {
         var done usize = 0
         while true {
             var next = place
-            const entry = tree.Next(&disk, self.volume, node, &next) else error {
+            const entry = tree.Next(&disk, &self.volume, node, &next) else error {
                 if error != .Missing return why(error)
                 break
             }
@@ -229,14 +233,15 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) return paths.Wrong
-        const node = tree.Look(&disk, self.volume, message.Words[1]) else error {
+        const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
         var place = message.Words[2]
         var done usize = 0
+        const kept = self.room
         while true {
             var next = place
-            const found = tree.NextAttribute(&disk, self.volume, node, &next, self.room) else error {
+            const found = tree.NextAttribute(&disk, &self.volume, node, &next, kept) else error {
                 if error != .Missing return why(error)
                 break
             }

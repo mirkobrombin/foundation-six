@@ -235,7 +235,7 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
 }
 
 // The block of a node.
-fn placeOf(&disk store.Store, volume Volume, number usize) Result<usize, files.Problem> {
+fn placeOf(&disk store.Store, &volume Volume, number usize) Result<usize, files.Problem> {
     const index = number / recordsInBlock
     if number == 0 || index >= volume.tableBlocks return .Err(.Broken)
     var place usize = 0
@@ -268,8 +268,8 @@ fn placeOf(&disk store.Store, volume Volume, number usize) Result<usize, files.P
 }
 
 // The block of a node, which names itself at its end and says to which file it belongs.
-fn nodeAt(&disk store.Store, volume Volume, number usize, owner usize) Result<store.Piece, files.Problem> {
-    const place = placeOf(&disk, volume, number) else error {
+fn nodeAt(&disk store.Store, &volume Volume, number usize, owner usize) Result<store.Piece, files.Problem> {
+    const place = placeOf(&disk, &volume, number) else error {
         return .Err(error)
     }
     const page = blockAt(&disk, place) else error {
@@ -296,8 +296,8 @@ const addressesInBlock usize = 1018
 const isPacked usize = 0x100
 
 /// Everything about the file of a number.
-fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
-    const node = nodeAt(&disk, volume, number, number) else error {
+fn Look(&disk store.Store, &volume Volume, number usize) Result<files.Node, files.Problem> {
+    const node = nodeAt(&disk, &volume, number, number) else error {
         return .Err(error)
     }
     const mode = node.Half(0)
@@ -356,8 +356,8 @@ struct list {
 
 // Goes from the node of a file to the addresses of its blocks from an index on. Without any node
 // for them, the size is 0 and the blocks are zeros.
-fn addressesOf(&disk store.Store, volume Volume, node files.Node, index usize) Result<list, files.Problem> {
-    const top = nodeAt(&disk, volume, node.Number, node.Number) else error {
+fn addressesOf(&disk store.Store, &volume Volume, node files.Node, index usize) Result<list, files.Problem> {
+    const top = nodeAt(&disk, &volume, node.Number, node.Number) else error {
         return .Err(error)
     }
     if index < node.More {
@@ -395,7 +395,7 @@ fn addressesOf(&disk store.Store, volume Volume, node files.Node, index usize) R
             Left = each - rest % each
         }
         if next == 0 return .Ok(hole)
-        const found = nodeAt(&disk, volume, next, node.Number) else error {
+        const found = nodeAt(&disk, &volume, next, node.Number) else error {
             return .Err(error)
         }
         if deep == 0 {
@@ -417,7 +417,7 @@ fn addressesOf(&disk store.Store, volume Volume, node files.Node, index usize) R
 const newBlock usize = 0xffffffff
 const packedBlocks usize = 0xfffffffe
 
-fn isIn(volume Volume, block usize) bool {
+fn isIn(&volume Volume, block usize) bool {
     block >= volume.mainAt && block < volume.Blocks
 }
 
@@ -432,13 +432,13 @@ fn insideOf(node files.Node) store.Piece {
 /// Reads a part of a file and gives how many bytes there were. Past the end there are none.
 ///
 /// SAFETY: the caller owns as many bytes at the place.
-fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
+fn Read(&disk store.Store, &volume Volume, node files.Node, at usize, into usize,
     size usize) Result<usize, files.Problem> {
     if at >= node.Size return .Ok(0)
     const wanted = if size > node.Size - at { node.Size - at } else { size }
     if (node.Layout & keptBytes) != 0 {
         const inside = insideOf(node)
-        const all = nodeAt(&disk, volume, node.Number, node.Number) else error {
+        const all = nodeAt(&disk, &volume, node.Number, node.Number) else error {
             return .Err(error)
         }
         if node.Size > inside.Size return .Err(.Broken)
@@ -446,11 +446,11 @@ fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
         all.Part(inside.From + at, wanted).CopyTo(into)
         return .Ok(wanted)
     }
-    if (node.Layout & isPacked) != 0 return unpack(&disk, volume, node, at, into, wanted)
+    if (node.Layout & isPacked) != 0 return unpack(&disk, &volume, node, at, into, wanted)
     var done usize = 0
     while done < wanted {
         const first = (at + done) / blockSize
-        const found = addressesOf(&disk, volume, node, first) else error {
+        const found = addressesOf(&disk, &volume, node, first) else error {
             return .Err(error)
         }
         // The node stays in memory while less than 32 other pages are asked for.
@@ -476,7 +476,7 @@ fn Read(&disk store.Store, volume Volume, node files.Node, at usize, into usize,
                 // SAFETY: bounds: the parts add up to what was wanted.
                 store.Clear(into + done, part)
             } else {
-                if !isIn(volume, block) || !isIn(volume, block + run - 1) return .Err(.Broken)
+                if !isIn(&volume, block) || !isIn(&volume, block + run - 1) return .Err(.Broken)
                 if !disk.Copy(block * blockSize + inside, part, into + done) {
                     return .Err(files.Why(disk.Failed))
                 }

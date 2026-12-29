@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.frail
+
+import six.archive
+import six.call
+import six.load
+
+// For tests: runs another program for a while, and then fails together with it. So a service dies in the
+// middle of its work, wherever it happens to be.
+//
+// It begins with a purse, the file of the other program, and everything that this one needs. The low
+// 16 bits of the number are the milliseconds, and the rest is the number of the other program.
+
+const purse usize = 0
+const program usize = 1
+const page usize = 4096
+const fileAt usize = 1 << 40
+const all usize = 127
+const others usize = 2
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            panic(what)
+        }
+    }
+}
+
+extern c fn begin(number usize) never as _start {
+    const size = must(call.Look(program), "look") * page
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = program Offset = 0 From = fileAt End = fileAt + size Rights = call.Read
+        Private = false
+    }), "map")
+    const mine = must(call.NewPurse(purse, 1 << 30, 0), "purse")
+    const inner = must(call.NewProgram(mine, "inner"), "program")
+    const loaded = load.Fill(inner, archive.Bytes { From = fileAt Size = size }) else error {
+        discard error
+        panic("frail could not load its program")
+    }
+    discard must(call.GiveTo(inner, mine, all), "give")
+    for thing in others..10 {
+        match call.GiveTo(inner, thing, all) {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                break
+            }
+        }
+    }
+    if !load.Run(loaded, number >> 16) { panic("frail could not start its program") }
+    const milliseconds = number & 65535
+    call.Sleep(call.Ticks() + milliseconds * call.TicksPerMillisecond())
+    call.Leave()
+}

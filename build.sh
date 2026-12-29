@@ -33,14 +33,20 @@ image() {
 
 lock load
 programs='first ask answer many rules stray device'
-services='disk files look sinit'
 jobs=
-for program in $programs $services; do
-    lock "programs/$program"
-    image "build/bundle/$program" "programs/$program" programs/program.ld &
-    jobs="$jobs $!"
-done
+# all PROGRAM...
+all() {
+    for program in "$@"; do
+        lock "programs/$program"
+        image "build/bundle/$program" "programs/$program" programs/program.ld &
+        jobs="$jobs $!"
+    done
+}
+all $programs
 lock core
 image build/six core core/core.ld --kernel --native core/start.S
+shared="$shared blocks erofs f2fs files lz4 paths pci queue release sign store sums tables tree
+    verity virtio"
+all disk files look sinit frail
 for job in $jobs; do wait "$job"; done
 (cd build/bundle && printf '%s\n' $programs | cpio -o -H newc --quiet --reproducible) > build/bundle.cpio

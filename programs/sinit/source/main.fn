@@ -107,7 +107,7 @@ fn nextWord(line store.Piece, &at usize) store.Piece {
 
 fn numberOf(word store.Piece) usize {
     var value usize = 0
-    if word.Size == 0 || word.Size > 12 { panic("a number is missing in the list of services") }
+    if word.Size == 0 || word.Size > 18 { panic("a number is missing in the list of services") }
     for at in none..word.Size {
         const digit = word.Byte(at)
         if digit < 48 || digit > 57 { panic("a number is wrong in the list of services") }
@@ -176,7 +176,7 @@ methods System {
             if one.ThingCount == mostThings { panic("a service needs too many things") }
             one.Things[one.ThingCount] = thing
             one.ThingCount += 1
-            if isText(thing, "door") { one.Door = must(call.NewDoor(), "a door") }
+            if startsWith(thing, "door") { one.Door = must(call.NewDoor(), "a door") }
         }
         if one.Patience == 0 { self.Jobs += 1 }
         one.Timer = must(call.NewTimer(self.Gate, 1 << mostServices + self.Count), "a timer")
@@ -184,10 +184,13 @@ methods System {
         self.Count += 1
     }
 
-    // Gives a program one of the things that its line names.
-    fn hand(&self, system archive.Bytes, program usize, thing store.Piece, door usize) bool {
-        if isText(thing, "board") return isDone(call.GiveTo(program, board, call.Control))
-        if isText(thing, "door") return isDone(call.GiveTo(program, door, call.Serve))
+    // Gives a program one of the things that its line names. It can pass on those with a `+` behind.
+    fn hand(&self, system archive.Bytes, program usize, given store.Piece, door usize) bool {
+        const isLoose = given.Byte(given.Size - 1) == 43
+        const thing = if isLoose { given.Part(0, given.Size - 1) } else { given }
+        const more usize = if isLoose { call.Give } else { 0 }
+        if isText(thing, "board") return isDone(call.GiveTo(program, board, call.Control | more))
+        if isText(thing, "door") return isDone(call.GiveTo(program, door, call.Serve | more))
         if startsWith(thing, "gate:") {
             const wanted = thing.Part(5, thing.Size - 5)
             for at in none..self.Count {
@@ -198,7 +201,7 @@ methods System {
                     discard error
                     return false
                 }
-                const good = isDone(call.GiveTo(program, gate, none))
+                const good = isDone(call.GiveTo(program, gate, more))
                 discard call.Drop(gate)
                 return good
             }
@@ -207,7 +210,7 @@ methods System {
         if startsWith(thing, "file:") {
             const file = archive.FindNamed(system, bytesOf(thing.Part(5, thing.Size - 5)))
             if file.Size == 0 { panic("a service needs a file that is not there") }
-            return handFile(program, file)
+            return handFile(program, file, call.Read | more)
         }
         panic("a service needs something unknown")
     }
@@ -273,8 +276,7 @@ methods System {
         call.Say(" ended and starts again\n")
         // At once after the first failure, and twice as late after each further one.
         var delay usize = 0
-        if failures > 1 { delay = 10 << failures - 2 }
-        if delay > longestDelay { delay = longestDelay }
+        if failures > 1 { delay = if failures > 10 { longestDelay } else { 10 << failures - 2 } }
         const date = call.Ticks() + delay * call.TicksPerMillisecond() + 1
         discard must(call.SetTimer(one.Timer, date, 0), "to set a timer")
     }
@@ -294,7 +296,7 @@ fn isDone(outcome Result<usize, call.Refusal>) bool {
 }
 
 // A copy of a file that a service can read.
-fn handFile(program usize, file archive.Bytes) bool {
+fn handFile(program usize, file archive.Bytes, rights usize) bool {
     const pages = (file.Size + page - 1) / page
     const memory = call.NewMemory(pages) else error {
         discard error
@@ -309,7 +311,7 @@ fn handFile(program usize, file archive.Bytes) bool {
         // SAFETY: bounds: the memory has room for the file.
         pieceOf(file).CopyTo(fileAt)
         discard call.TakeAway(call.None, fileAt, end)
-        isGood = isDone(call.GiveTo(program, memory, call.Read))
+        isGood = isDone(call.GiveTo(program, memory, rights))
     }
     discard call.Drop(memory)
     isGood

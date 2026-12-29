@@ -16,6 +16,9 @@ cp "$services" "$work/system/services"
 for program in $(awk '!/^#/ && NF { print $2 }' "$services" | sort -u); do
     cp "$bundle/$program" "$work/system/"
 done
+for program in $(grep -v '^#' "$services" | grep -o 'file:[^ +]*' | sort -u | cut -d : -f 2); do
+    [ -e "$bundle/$program" ] && cp "$bundle/$program" "$work/system/"
+done
 for file in "$@"; do cp "$file" "$work/system/"; done
 pack() { (cd "$1" && find . -type f -printf '%P\n' | sort | cpio -o -H newc --quiet --reproducible); }
 pack "$work/system" > "$work/payload"

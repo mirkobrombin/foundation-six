@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.queue
+import six.store
+import six.system
+
+// Tests a queue against a device that is written after the specification, in this program. The honest one
+// checks every chain that it gets, gives them back in any order, and sleeps when it is allowed to. The
+// other one writes nonsense wherever it can, and must never get more than an end of the work.
+
+const mostHeld usize = 256
+
+struct Held {
+    First usize
+    // The sum of what the driver offered, and how much the device can write.
+    Sum usize
+    Room usize
+}
+
+struct Bench {
+    queue queue.Queue
+    memory usize
+    size usize
+    hasEvents bool
+    random usize
+    // What the driver offered and did not get back: for each token its sum plus one, and its room.
+    given [256]Held
+    out usize
+    // What the device has in hand, and its counters.
+    held [256]Held
+    count usize
+    seen usize
+    used usize
+    parts usize
+}
+
+fn wrong(what String) never {
+    panic(what)
+}
+
+methods Bench {
+    fn next(&self, most usize) usize {
+        var now = self.random
+        const value = random(&now, most)
+        self.random = now
+        value
+    }
+
+    fn get(self, at usize, size usize) usize {
+        const all = store.Piece {
+            From = self.memory + at
+            Size = 8
+        }
+        if size == 2 { all.Half(0) } else if size == 4 { all.Word(0) } else { all.Long(0) }
+    }
+
+    fn put(&self, at usize, value usize, size usize) void {
+        for byte in none..size {
+            const number = u8.From(value >> byte * 8 & 255) else error {
+                discard error
+                0
+            }
+            // SAFETY: bounds: the places lie in the pages of the queue.
+            unsafe { *pointerFromAddress<*u8>(self.memory + at + byte) = number }
+        }
+    }
+
+    // The driver offers a chain of random parts, if there is room.
+    fn offer(&self) void {
+        const count = self.next(6) + 1
+        const readable = self.next(count + 1)
+        var sum usize = 0
+        var room usize = 0
+        for at in none..count {
+            const address = self.next(1 << 47)
+            const size = self.next(1 << 20) + 1
+            sum = (sum * 31 + address + size * 7 + if at < readable { 1 } else { 2 }) % (1 << 48)
+            if at >= readable { room += size }
+            // SAFETY: bounds: the list has room for six parts.
+            unsafe {
+                *pointerFromAddress<*usize>(self.parts + at * 16) = address
+                *pointerFromAddress<*usize>(self.parts + at * 16 + 8) = size
+            }
+        }
+        const free = self.queue.Free()
+        const token = self.queue.Add(self.parts, count, readable) else {
+            if count <= free && !self.queue.IsBroken { wrong("no room, though there was") }
+            return
+        }
+        if count > free { wrong("room, though there was none") }
+        if self.given[token].Sum != 0 { wrong("a token twice") }
+        self.given[token] = Held { First = token Sum = sum + 1 Room = room }
+        self.out += 1
+    }
+
+    // The driver takes back what is there.
+    fn collect(&self, isHonest bool) void {
+        while true {
+            const back = self.queue.Take() else { return }
+            if back.Token >= self.size { wrong("a token that is none") }
+            const mine = self.given[back.Token]
+            if mine.Sum == 0 { wrong("a token that nobody gave") }
+            if back.Size > mine.Room { wrong("more than there was room for") }
+            if isHonest && back.Size != mine.Sum % (mine.Room + 1) { wrong("another size") }
+            self.given[back.Token].Sum = 0
+            self.out -= 1
+        }
+    }
+
+    // The device looks at what is new. The steps are those of section 2.7.13 for the other side.
+    fn receive(&self) void {
+        const offered = self.get(4096 + 2, 2)
+        while (self.seen & 65535) != offered {
+            const first = self.get(4096 + 4 + self.seen % self.size * 2, 2)
+            var entry = first
+            var sum usize = 0
+            var room usize = 0
+            var steps usize = 0
+            while true {
+                if entry >= self.size || steps == self.size { wrong("a chain leads nowhere") }
+                const address = self.get(entry * 16, 8)
+                const size = self.get(entry * 16 + 8, 4)
+                const flags = self.get(entry * 16 + 12, 2)
+                const isWritable = (flags & 2) != 0
+                if !isWritable && room != 0 { wrong("a part to read behind one to write") }
+                if isWritable { room += size }
+                sum = (sum * 31 + address + size * 7 + if isWritable { 2 } else { 1 }) % (1 << 48)
+                steps += 1
+                if (flags & 1) == 0 { break }
+                entry = self.get(entry * 16 + 14, 2)
+            }
+            if self.given[first].Sum != sum + 1 || self.given[first].Room != room {
+                wrong("another chain than the offered one")
+            }
+            self.held[self.count] = Held { First = first Sum = sum + 1 Room = room }
+            self.count += 1
+            self.seen += 1
+        }
+    }
+
+    // The device gives back one chain of those it has.
+    fn finish(&self) void {
+        const which = self.next(self.count)
+        const one = self.held[which]
+        self.count -= 1
+        self.held[which] = self.held[self.count]
+        const place usize = 8192 + 4 + self.used % self.size * 8
+        self.put(place, one.First, 4)
+        self.put(place + 4, one.Sum % (one.Room + 1), 4)
+        self.used += 1
+        self.put(8192 + 2, self.used & 65535, 2)
+    }
+
+    fn honest(&self, turns usize) void {
+        var isAsleep = false
+        for turn in none..turns {
+            discard turn
+            const many = self.next(9)
+            for each in none..many {
+                discard each
+                self.offer()
+            }
+            if self.queue.MustTell() { isAsleep = false }
+            if isAsleep && self.get(4096 + 2, 2) != (self.seen & 65535) { wrong("the device sleeps for ever") }
+            if !isAsleep {
+                self.receive()
+                // It wants to be told of the next one, or, without events, of all.
+                if self.hasEvents { self.put(8192 + 4 + self.size * 8, self.seen & 65535, 2) }
+                isAsleep = self.next(2) == 0
+            }
+            // The driver wants to sleep until the next one comes, which the device must see.
+            self.collect(true)
+            const isThere = self.queue.AskForNext()
+            if isThere { wrong("something there that was taken") }
+            const before = self.used
+            const back usize = if self.count == 0 { 0 } else { self.next(self.count + 1) }
+            for each in none..back {
+                discard each
+                self.finish()
+            }
+            if self.used != before {
+                const wish = self.get(4096 + 4 + self.size * 2, 2)
+                const passed = (self.used - 1 + 65536 - wish) & 65535
+                const mustRing = if self.hasEvents { passed < self.used - before }
+                    else { (self.get(4096, 2) & 1) == 0 }
+                if !mustRing { wrong("the driver sleeps for ever") }
+                if !self.queue.AskForNext() { wrong("something there that the driver does not see") }
+            }
+            if self.next(4) == 0 { self.queue.AskForNothing() }
+        }
+        while self.out != 0 {
+            self.receive()
+            while self.count != 0 { self.finish() }
+            self.collect(true)
+        }
+        if self.queue.IsBroken || self.queue.Free() != self.size { wrong("entries got lost") }
+    }
+
+    fn hostile(&self, turns usize) void {
+        for turn in none..turns {
+            discard turn
+            self.offer()
+            self.offer()
+            discard self.queue.MustTell()
+            const kind = self.next(4)
+            const at = self.next(self.size)
+            const place usize = 8192 + 4 + at * 8
+            if kind == 0 { self.put(8192 + self.next(4 + self.size * 8), self.next(256), 1) }
+            if kind == 1 { self.put(place, self.next(self.size * 2), 4) }
+            if kind == 2 { self.put(place + 4, self.next(1 << 22), 4) }
+            if kind == 3 { self.put(8192 + 2, self.used + self.next(4) & 65535, 2) }
+            self.used = self.get(8192 + 2, 2)
+            discard self.queue.AskForNext()
+            self.collect(false)
+            if self.queue.IsBroken return
+        }
+    }
+}
+
+fn testQueue(rounds usize) void {
+    const memory = system.Memory(queue.Pages * store.PageSize)
+    const kept = system.Memory(queue.KeptRoom)
+    const parts = system.Memory(4096)
+    var broken usize = 0
+    for round in none..rounds {
+        const size usize = 1 << round % 9
+        const isHonest = round % 32 < 18
+        store.Clear(memory, queue.Pages * store.PageSize)
+        const hasEvents = round % 2 == 0
+        var bench = Bench {
+            queue = queue.New(size, memory, kept, hasEvents)
+            memory = memory
+            size = size
+            hasEvents = hasEvents
+            random = round * 1000003 + 88172645
+            given = [Held { First = 0 Sum = 0 Room = 0 }; 256]
+            out = 0
+            held = [Held { First = 0 Sum = 0 Room = 0 }; 256]
+            count = 0
+            seen = 0
+            used = 0
+            parts = parts
+        }
+        if isHonest {
+            // The first ones go on until the counters begin anew at 65536.
+            bench.honest(if round < 18 { 100000 } else { 500 })
+        } else {
+            bench.hostile(2000)
+            if bench.queue.IsBroken { broken += 1 }
+        }
+    }
+    system.SayNumber(rounds)
+    system.Say(" queues right, ")
+    system.SayNumber(broken)
+    system.Say(" of the hostile devices were caught\n")
+}
