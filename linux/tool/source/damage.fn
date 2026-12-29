@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.files
+import six.store
+import six.system
+import six.tree
+
+// Changes an image in memory again and again, mostly where a walk through its folders looks, and reads
+// what is left of it. Whatever happens, the reader has to answer, and in a short time.
+
+const mostVisited usize = 3000
+const mostChanges usize = 16
+const undoRoom usize = 65536
+
+@layout(c)
+struct Damage {
+    Image usize
+    Size usize
+    // One byte for each page that a walk needed.
+    Seen usize
+    // The numbers of these pages.
+    Hot usize
+    Count usize
+    Random usize
+    Visited usize
+    Read usize
+    Refused usize
+    Buffer usize
+    Room usize
+}
+
+export c var damage Damage as six_tool_damage = Damage {}
+
+extern c fn readSeen(owner usize, first usize, count usize,
+    places usize) usize as six_tool_read_seen {
+    const list = store.Piece {
+        From = places
+        Size = count * 8
+    }
+    // SAFETY: bounds: a store asks only for pages that the image has.
+    unsafe {
+        for at in none..count {
+            const page = first + at
+            *pointerFromAddress<*u8>(owner + damage.Size + page) = 1
+            const piece = store.Piece {
+                From = owner + page * store.PageSize
+                Size = store.PageSize
+            }
+            piece.CopyTo(list.Long(at * 8))
+        }
+    }
+    1
+}
+
+fn random(&now usize, below usize) usize {
+    now = now ^ (now & (1 << 51) - 1) << 13
+    now = now ^ now >> 7
+    now = now ^ (now & (1 << 47) - 1) << 17
+    (now >> 8) % below
+}
+
+fn setByte(at usize, value usize) void {
+    const number = u8.From(value & 255) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers stay within the image.
+    unsafe { *pointerFromAddress<*u8>(at) = number }
+}
+
+// Visits folders and files without showing them.
+fn visit(&disk store.Store, volume tree.Volume, number usize, &state Damage, depth usize,
+    isDeep bool) void {
+    state.Visited += 1
+    if state.Visited > mostVisited || depth > 40 return
+    const node = tree.Look(&disk, volume, number) else error {
+        discard error
+        state.Refused += 1
+        return
+    }
+    var place usize = 0
+    var turn usize = 0
+    while turn < 40 {
+        turn += 1
+        const found = tree.NextAttribute(&disk, volume, node, &place, state.Room) else error {
+            discard error
+            break
+        }
+        state.Read += found.Value.Size
+    }
+    const kind = files.KindOf(node.Mode)
+    if isDeep && kind != .Folder {
+        for part in none..3 {
+            const from = if part == 0 { part } else if part == 1 { node.Size / 2 } else {
+                node.Size - node.Size % 70000
+            }
+            const read = tree.Read(&disk, volume, node, from, state.Buffer, 300000) else error {
+                discard error
+                state.Refused += 1
+                0
+            }
+            state.Read += read
+        }
+    }
+    if kind != .Folder return
+    place = 0
+    turn = 0
+    while turn < mostVisited {
+        turn += 1
+        const entry = tree.Next(&disk, volume, node, &place) else error {
+            discard error
+            return
+        }
+        const name = entry.Name
+        const isSelf = name.Byte(0) == 46 && (name.Size == 1 || name.Size == 2 && name.Byte(1) == 46)
+        if isSelf { continue }
+        if turn % 7 == 0 {
+            const again = tree.Find(&disk, volume, node, name) else error {
+                discard error
+                state.Refused += 1
+                continue
+            }
+            state.Read += again % 2
+        }
+        visit(&disk, volume, entry.Number, &state, depth + 1, isDeep)
+    }
+}
+
+fn openAndVisit(&disk store.Store, &state Damage, work usize, isDeep bool) bool {
+    state.Visited = 0
+    const volume = tree.Open(&disk, work) else error {
+        discard error
+        return false
+    }
+    visit(&disk, volume, volume.Root, &state, 0, isDeep)
+    true
+}
+
+// Makes the sums of F2FS right again, so that a changed checkpoint is believed.
+fn sumAgain(image store.Piece) void {
+    if image.Word(1024) != 0xf2f52010 return
+    const first = image.Word(1024 + 76)
+    for pack in [first, first + 512] {
+        const count = image.Word(pack * 4096 + 136)
+        if count < 2 || count > 512 { continue }
+        for block in [pack, pack + count - 1] {
+            const page = image.Part(block * 4096, 4096)
+            const end = page.Word(164)
+            if page.Size == 0 || end > 4092 { continue }
+            const before = store.Sum(page.Part(0, end), 0xf2f52010, 0xedb88320)
+            const whole = store.Sum(page.Part(end + 4, 4092 - end), before, 0xedb88320)
+            for at in none..4 { setByte(page.From + end + at, whole >> at * 8) }
+        }
+    }
+}
+
+fn change(&now usize, state Damage, undo usize, &undone usize) void {
+    const isHot = random(&now, 8) != 0
+    var page usize = 0
+    if isHot {
+        const index = random(&now, state.Count)
+        const list = store.Piece {
+            From = state.Hot
+            Size = state.Count * 8
+        }
+        page = list.Long(index * 8)
+    } else {
+        page = random(&now, state.Size / 4096)
+    }
+    // Most structures stand at the start of a page or fill it from there.
+    const reach usize = if random(&now, 3) == 0 { 512 } else { 4096 }
+    const at = page * 4096 + random(&now, reach)
+    const kind = random(&now, 6)
+    const size usize = if kind == 0 { 1 } else if kind < 3 { 2 } else if kind < 5 { 4 } else { 32 }
+    if at + size > state.Size || undone + size * 16 + 16 > undoRoom return
+    var value = random(&now, 1 << 32)
+    const flavour = random(&now, 6)
+    if flavour == 0 { value = 0 }
+    if flavour == 1 { value = 0xffffffff }
+    if flavour == 2 { value = random(&now, 64) }
+    if flavour == 3 { value = 1 << random(&now, 32) }
+    for index in none..size {
+        const from = at + index
+        const old = store.Piece {
+            From = state.Image + from
+            Size = 1
+        }
+        const kept = undo + undone
+        // SAFETY: bounds: the list has room, as checked above.
+        unsafe {
+            *pointerFromAddress<*usize>(kept) = from
+            *pointerFromAddress<*usize>(kept + 8) = old.Byte(0)
+        }
+        undone += 16
+        setByte(state.Image + from, value >> index % 4 * 8)
+    }
+}
+
+// tool damage IMAGE FIRST COUNT
+fn damageImage() void {
+    const image = wholeFile(argument(2))
+    const first = number(argument(3))
+    const rounds = number(argument(4))
+    const pages = image.Size / 4096
+    const work = system.Memory(tree.WorkSize)
+    const cache = system.Memory(4 << 20)
+    // The pages that a walk needs. The image is copied, so that marks can stand behind it.
+    const whole = system.Memory(pages * 4096 + pages)
+    image.CopyTo(whole)
+    const hot = system.Memory(pages * 8 + 8)
+    var state = Damage {
+        Image = whole
+        Size = pages * 4096
+        Seen = whole + pages * 4096
+        Hot = hot
+        Count = 0
+        Random = 0
+        Visited = 0
+        Read = 0
+        Refused = 0
+        Buffer = system.Memory(1 << 20)
+        Room = system.Memory(files.AttributeRoom)
+    }
+    // SAFETY: nothing else runs, and the reader needs only the size.
+    unsafe { damage.Size = state.Size }
+    var seen = store.Cached(readSeen, whole, state.Size, cache, 4 << 20)
+    if !openAndVisit(&seen, &state, work, false) { panic("the image cannot be opened") }
+    for page in none..pages {
+        const mark = store.Piece {
+            From = state.Seen + page
+            Size = 1
+        }
+        if mark.Byte(0) != 0 {
+            // SAFETY: bounds: there is one place for each page.
+            unsafe { *pointerFromAddress<*usize>(hot + state.Count * 8) = page }
+            state.Count += 1
+        }
+    }
+    system.SayNumber(state.Count)
+    system.Say(" pages of folders\n")
+    const undo = system.Memory(undoRoom)
+    var opened usize = 0
+    var longest usize = 0
+    for round in first..first + rounds {
+        system.Say("round ")
+        system.SayNumber(round)
+        system.Say("\n")
+        system.Flush()
+        var now = round * 7919 + 0x7f4a7c15
+        var undone usize = 0
+        for index in none..random(&now, mostChanges) + 1 {
+            discard index
+            change(&now, state, undo, &undone)
+        }
+        sumAgain(store.Piece {
+            From = whole
+            Size = state.Size
+        })
+        const start = system.Clock()
+        // Every second round reads through a small cache.
+        if round % 2 == 0 {
+            var disk = store.Whole(whole, state.Size)
+            if openAndVisit(&disk, &state, work, true) { opened += 1 }
+        } else {
+            var disk = store.Cached(readSeen, whole, state.Size, cache, 1 << 20)
+            if openAndVisit(&disk, &state, work, true) { opened += 1 }
+        }
+        const spent = system.Clock() - start
+        if spent > longest { longest = spent }
+        while undone > 0 {
+            undone -= 16
+            const kept = store.Piece {
+                From = undo + undone
+                Size = 16
+            }
+            setByte(whole + kept.Long(0), kept.Long(8))
+        }
+        sumAgain(store.Piece {
+            From = whole
+            Size = state.Size
+        })
+    }
+    system.Say("opened ")
+    system.SayNumber(opened)
+    system.Say(", refused ")
+    system.SayNumber(state.Refused)
+    system.Say(", read ")
+    system.SayNumber(state.Read)
+    system.Say(", longest ")
+    system.SayNumber(longest / 1000000)
+    system.Say(" ms\nEND\n")
+}
