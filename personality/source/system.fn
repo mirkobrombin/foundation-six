@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// What programs ask about the machine, and requests that make other work shorter.
+
+// Which processors the program may use, 1 bit for each: all of them.
+fn processors(size usize, at usize) usize {
+    const count = call.Processors()
+    const length = (count + 63) / 64 * 8
+    if size < length || size % 8 != 0 return fail(session.Invalid)
+    clear(at, length)
+    for index in none..count {
+        const one usize = 1
+        const place = at + index / 64 * 8
+        setWord(place, word(place) | one << index % 64)
+    }
+    length
+}
+
+fn tellSystem(at usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskSystem
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    clear(at, 112)
+    setWord(at, now(1) / second)
+    setWord(at + 32, message.Words[1])
+    setWord(at + 40, if message.Words[2] < message.Words[1] { message.Words[1] - message.Words[2] } else { 0 })
+    setWord(at + 80, message.Words[3])
+    setHalf(at + 104, 1)
+    0
+}
+
+// Another size for a stretch, which moves when there is no room behind it.
+fn remap(at usize, old usize, wanted usize, flags usize, wish usize) usize {
+    const moves usize = 1
+    const fixed usize = 2
+    if at % page != 0 || old == 0 || wanted == 0 || flags > 3 || flags == fixed return fail(session.Invalid)
+    if old > highest || wanted > highest || at < lowest || at > highest - old return fail(session.Invalid)
+    const from = pagesUp(old)
+    const size = pagesUp(wanted)
+    if isOurs(at, at + from) return fail(session.BadAddress)
+    if (flags & fixed) != 0 {
+        if wish % page != 0 || wish < lowest || wish > highest - size || isOurs(wish, wish + size) {
+            return fail(session.Invalid)
+        }
+        if wish < at + from && at < wish + size return fail(session.Invalid)
+        const said = unmap(wish, size)
+        if said != 0 return said
+    }
+    if from > size {
+        const said = unmap(at + size, from - size)
+        if said != 0 return said
+    }
+    const kept = if from < size { from } else { size }
+    if kept == size && (flags & fixed) == 0 return at
+    var said = fail(session.NoMemory)
+    take(spaceLock())
+    if (flags & fixed) == 0 && isFree(at + kept, at + size) &&
+        fine(call.Move(at, at + kept, at, size - kept)) {
+        mark(at, at + size)
+        said = at
+    }
+    if failed(said) && (flags & moves) != 0 {
+        const to = if (flags & fixed) != 0 { wish } else { findRoom(size) }
+        if to != 0 {
+            if fine(call.Move(at, at + kept, to, size - kept)) {
+                unmark(at, at + kept)
+                mark(to, to + size)
+                said = to
+            }
+        }
+    }
+    drop(spaceLock())
+    said
+}
+
+// All that a program has is in memory.
+fn present(at usize, length usize, to usize) usize {
+    if at % page != 0 || length > highest || at > highest - length return fail(session.Invalid)
+    for index in none..pagesUp(length) / page {
+        if isFree(at + index * page, at + index * page + page) return fail(session.NoMemory)
+        setByte(to + index, 1)
+    }
+    0
+}
+
+// Room for a file before it is written. It only gets longer: memory comes with the first use.
+fn reserve(number usize, mode usize, from usize, size usize) usize {
+    const open = openAt(number)
+    if isNull(open) return fail(session.BadNumber)
+    if mode > 1 return fail(session.NotSupported)
+    if size == 0 || !canWrite(open) return fail(session.Invalid)
+    if from > session.MostFile || size > session.MostFile - from return fail(session.TooLarge)
+    const head = headOf(open)
+    if isNull(head) return fail(session.NoSpace)
+    if mode == 0 { growTo(head, from + size) }
+    0
+}
+
+// Copies from one file to another. Each place is that of the file, or a number of the program.
+fn copyRange(from usize, fromAt usize, to usize, toAt usize, size usize) usize {
+    const target = openAt(to)
+    // SAFETY: the program keeps its numbers open meanwhile.
+    unsafe {
+        if isNull(target) return fail(session.BadNumber)
+        if (*target).Kind != isFile return fail(session.Invalid)
+        if toAt == 0 return sendFile(to, from, fromAt, size)
+        const position = positionOf(target)
+        const before = (*position).Swap(word(toAt), .Relaxed)
+        const said = sendFile(to, from, fromAt, size)
+        setWord(toAt, (*position).Swap(before, .Relaxed))
+        return said
+    }
+}
+
+// What the process used of the processors: nobody counts it for one process yet.
+fn used(at usize) usize {
+    clear(at, 144)
+    0
+}
