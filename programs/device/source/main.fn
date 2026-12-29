@@ -203,7 +203,8 @@ fn checkCopies(door usize, gate usize, line usize, device usize, fenced bool) vo
     discard must(call.Drop(memory), "to drop memory")
 }
 
-// Both the end of the copy and the refusal are told, in any order.
+// Both the end of the copy and the refusal are told, in any order. More refusals are not told until
+// the program asks for them.
 fn checkStray(door usize, line usize, sight usize, address usize, device usize) void {
     var message = call.Empty()
     var left = rang | strayed
@@ -215,16 +216,25 @@ fn checkStray(door usize, line usize, sight usize, address usize, device usize) 
             }
             Err(error): match error {
                 Noted: { left = left & ~message.Words[0] }
-                _: panic("no note")
+                _: { panic("no note") }
             }
         }
     }
     writeRegister(done, 0x100)
     discard must(call.Arm(line), "to arm a line")
-    expect(must(call.LookRefused(sight, false), "to look at a sight") == address,
-        "another address was refused")
+    for round in none..20 {
+        discard round
+        transfer(inside, address, false)
+        finishCopy(door, line)
+    }
+    const told = must(call.LookRefused(sight, false), "to look at a sight")
+    expect(told == address || told == 0, "another address was refused")
     const reason = must(call.LookRefused(sight, true), "to look at a sight")
-    expect((reason & 0xffff) == device && (reason >> 16 & 1) == 1, "another device was refused")
+    expect((reason & 0xffff) == device && (reason >> 16 & 3) != 0, "another device was refused")
+    call.Say(if told == address { "device: refused one copy with its address, then 20 in silence\n" } else {
+        "device: refused one copy without its address, then 20 in silence\n"
+    })
+    discard must(call.Arm(sight), "to arm a sight")
 }
 
 // A device that rings without end is cut off, and comes back when somebody looks after it.

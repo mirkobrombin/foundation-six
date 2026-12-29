@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.fence
+
+import six.memory
+
+// Memory that the firmware reserved for single devices.
+
+/// A stretch of memory that the firmware reserved for a device.
+@layout(c)
+struct Reserved {
+    Device usize
+    From usize
+    End usize
+}
+
+@layout(c)
+struct Reservations {
+    Count usize
+    All [32]Reserved
+    // The tables of the sights until programs take over.
+    Roots [32]usize
+}
+
+export c var reserved Reservations as six_fence_reserved = Reservations {}
+
+fn keepFor(device usize, from usize, last usize) void {
+    // SAFETY: one processor runs.
+    unsafe {
+        if reserved.Count == 32 || last < from return
+        const index = reserved.Count
+        reserved.All[index] = Reserved { Device = device From = from End = last + 1 }
+        reserved.Count += 1
+        // All stretches of one device lie in one sight, whose number is that of the first.
+        var first = index
+        while first != 0 && reserved.All[first - 1].Device == device { first -= 1 }
+        if first == index {
+            const root = memory.NewFrame() else error {
+                discard error
+                return
+            }
+            writeOutFrame(root)
+            reserved.Roots[index] = root
+        }
+        const root = reserved.Roots[first]
+        reserved.Roots[index] = root
+        discard Same(root, reserved.All[index])
+        discard PutDevice(device, root, first + 1)
+    }
+}
+
+/// Shows a reserved stretch at its own address. Tells whether there was room for it.
+fn Same(root usize, stretch Reserved) bool {
+    var at = stretch.From / memory.FrameSize * memory.FrameSize
+    var added usize = 0
+    while at < stretch.End {
+        const place = Leaf(root, at, true, &added)
+        if place == 0 || (At(place) != 0 && memory.FrameOf(At(place)) != at) return false
+        Set(place, at, true, true, false)
+        at += memory.FrameSize
+    }
+    true
+}
+
+/// A stretch that the firmware reserved, by its number.
+fn ReservedAt(index usize) Option<Reserved> {
+    // SAFETY: the values change only at the start.
+    unsafe { return if index < reserved.Count { .Some(reserved.All[index]) } else { .None } }
+}

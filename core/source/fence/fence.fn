@@ -14,8 +14,8 @@ import six.memory
 
 const none usize = 0
 const mostUnits usize = 16
-/// How many lines for interrupts the table has.
-const LineCount usize = 4096
+// How many lines the one table of Intel has.
+const lineCount usize = 4096
 /// Sights have numbers from this one on. The ones below are for memory of the firmware.
 const FirstSight usize = 33
 /// No sight has this number or a higher one.
@@ -53,10 +53,15 @@ struct State {
     // The table of devices and that of lines.
     Devices usize
     Lines usize
+    LineLock memory.Lock
+    // One bit for each used line of the one table that Intel has.
+    UsedLines [64]usize
     // The first number that a unit does not know.
     Sights usize
     // How many frames the tables of devices took since the start.
     Kept usize
+    // How many refusals came from devices that were silent already.
+    Unasked usize
     // Whether names of processors have 32 bits in the table of lines.
     LongNames usize
 }
@@ -70,8 +75,13 @@ struct Fault {
     Address usize
     // The number that the maker of the unit gives to the reason.
     Why usize
-    Wrote usize
+    // 1 when the device wanted to write, 0 when it wanted to read, and 2 when the unit keeps that
+    // to itself.
+    Access usize
 }
+
+// So many refusals of silent devices are heard before the units themselves have to be silent.
+const mostUnasked usize = 1000
 
 /// Whether sights hold devices back.
 fn Stands() bool {
@@ -92,6 +102,13 @@ fn Start() String {
     if table.Size != 0 {
         const wrong = startIntel(table)
         if len(wrong) != 0 return wrong
+    }
+    if !Stands() {
+        const other = memory.FirmwareTable(0x53525649)
+        if other.Size != 0 {
+            const wrong = startAmd(other)
+            if len(wrong) != 0 return wrong
+        }
     }
     if Stands() return ""
     "this machine has no fence around devices: a driver can reach all memory"
@@ -252,6 +269,63 @@ fn PutDevice(device usize, root usize, number usize) bool {
     }
 }
 
+/// Makes the units silent about what they refuse to a device, or lets them speak again. It gives
+/// whether that changed something.
+fn Quiet(device usize, quiet bool) bool {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        return match all.Kind {
+            intel: quietIntel(device, quiet)
+            amd: quietAmd(device, quiet)
+            _: false
+        }
+    }
+}
+
+/// Counts a refusal of a silent device. A device can want lines that it does not have, which no unit
+/// can be silent about, so in the end the units may not interrupt any more. The caller holds a lock.
+fn CountUnasked() void {
+    // SAFETY: the caller holds a lock.
+    unsafe {
+        all.Unasked += 1
+        if all.Unasked == mostUnasked { letSpeak(false) }
+    }
+}
+
+/// Lets the units interrupt again, once the refusals that they kept meanwhile are out of the way.
+/// The caller holds the same lock.
+fn Hear() void {
+    // SAFETY: the caller holds a lock.
+    unsafe {
+        if all.Unasked >= mostUnasked {
+            for count in none..mostUnasked {
+                discard count
+                match TakeFault() {
+                    None: { break }
+                    Some(fault): { discard fault }
+                }
+            }
+            letSpeak(true)
+        }
+        all.Unasked = 0
+    }
+}
+
+fn letSpeak(speak bool) void {
+    // SAFETY: the registers belong to the units.
+    unsafe {
+        for at in none..all.Count {
+            const registers = all.Units[at].Registers
+            if all.Kind == amd {
+                const now = read8(registers + amdControl) & ~amdTellNow
+                write8(registers + amdControl, now | if speak { amdTellNow } else { 0 })
+            } else {
+                write4(registers + faultControl, if speak { 0 } else { 1 << 31 })
+            }
+        }
+    }
+}
+
 /// The number of the sight of a device, or 0.
 fn SightOf(device usize) usize {
     // SAFETY: the value changes only at the start.
@@ -282,38 +356,65 @@ fn RemembersMissing() bool {
     unsafe { return all.Remembers != 0 }
 }
 
-/// Lets a line lead to a processor. A source other than 0xffffffff is the only device that may use
+/// No device in particular may use a line.
+const AnySource usize = 0xffffffff
+
+/// A new line for the interrupts of a device, or of a pin when the source is none. Gives its
+/// number.
+fn NewLine(source usize, pin usize) Option<usize> {
+    if !HasLines() return .Some(0)
+    var found Option<usize> = .None
+    // SAFETY: the lock guards which lines are free.
+    unsafe {
+        memory.Take(addressOf(all.LineLock))
+        found = if all.Kind == amd {
+            const device = if source == AnySource { amdPinDevice(pinSocket(pin)) } else { source }
+            if device == AnySource { .None } else { newAmdLine(device) }
+        } else {
+            newIntelLine()
+        }
+        memory.Drop(addressOf(all.LineLock))
+    }
+    found
+}
+
+/// Lets a line lead to a processor. A source other than AnySource is the only device that may use
 /// it.
-fn PutLine(index usize, vector usize, name usize, source usize, level bool) void {
+fn PutLine(line usize, vector usize, name usize, source usize, level bool) void {
+    if !HasLines() return
     // SAFETY: the value changes only at the start.
     unsafe {
-        match all.Kind {
-            intel: lineIntel(index, vector, name, source, level)
-            _: {}
+        if all.Kind == amd { lineAmd(line, vector, name) } else {
+            lineIntel(line, vector, name, source, level)
         }
     }
 }
 
-/// Lets a line lead nowhere.
-fn TakeLine(index usize) void {
-    // SAFETY: the value changes only at the start.
+/// Lets a line lead nowhere. With `free` somebody else may get it.
+fn TakeLine(line usize, free bool) void {
+    if !HasLines() return
+    // SAFETY: the lock guards which lines are free.
     unsafe {
-        match all.Kind {
-            intel: noLineIntel(index)
-            _: {}
-        }
+        memory.Take(addressOf(all.LineLock))
+        if all.Kind == amd { noLineAmd(line, free) } else { noLineIntel(line, free) }
+        memory.Drop(addressOf(all.LineLock))
     }
 }
 
 /// The address that a device writes to in order to use a line.
-fn MessagePlace(index usize, name usize) usize {
-    if HasLines() return 0xfee00010 | (index & 0x7fff) << 5 | index >> 15 << 2
+fn MessagePlace(line usize, name usize) usize {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        if HasLines() && all.Kind == intel return 0xfee00010 | (line & 0x7fff) << 5 | line >> 15 << 2
+    }
     0xfee00000 | (name & 255) << 12
 }
 
 /// What the device writes there.
-fn MessageValue(vector usize) usize {
-    if HasLines() { 0 } else { vector }
+fn MessageValue(line usize, vector usize) usize {
+    if !HasLines() return vector
+    // SAFETY: the value changes only at the start.
+    unsafe { return if all.Kind == amd { line & 0xffff } else { 0 } }
 }
 
 /// The next device that was stopped.
@@ -322,6 +423,7 @@ fn TakeFault() Option<Fault> {
     unsafe {
         return match all.Kind {
             intel: faultIntel()
+            amd: faultAmd()
             _: .None
         }
     }

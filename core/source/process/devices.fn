@@ -41,8 +41,8 @@ struct Line {
     Object Object
     Gate *Gate
     Bits usize
-    // Where it lies in the table of lines, and which processor takes it under which vector.
-    Index usize
+    // Its number in the fence, and which processor takes it under which vector.
+    Number usize
     Home usize
     Vector usize
     // The device that may send it, or the pin that it comes from.
@@ -87,8 +87,6 @@ struct Devices {
     Lock memory.Lock
     Sights [1024]*Sight
     Lines [256]LineRoom
-    // One bit for each line of the table that is used.
-    Used [64]usize
     NextHome usize
 }
 
@@ -390,20 +388,8 @@ fn closeSight(sight *Sight) void {
             hardware.Sights[(*sight).Number] = null<*Sight>()
             memory.Drop(addressOf(hardware.Lock))
         }
-        if !isNull(gate) { letGoLater(addressOf((*gate).Object)) }
+        if !isNull(gate) { letGo(addressOf((*gate).Object)) }
     }
-}
-
-// Which line of the table, or the count of all when none is free. The caller holds the lock.
-fn freeLine() usize {
-    // SAFETY: bounds: there are 64 words for 4096 lines.
-    unsafe {
-        for word in none..fence.LineCount / 64 {
-            const left = ~hardware.Used[word]
-            if left != 0 return word * 64 + machine.LowestBit(left)
-        }
-    }
-    fence.LineCount
 }
 
 fn newLine(thread *Thread, at usize) usize {
@@ -441,26 +427,26 @@ fn placeLine(line *Line) bool {
     var good = false
     // SAFETY: the lock guards the places, and the line is new.
     unsafe {
+        const number = fence.NewLine((*line).Source, (*line).Pin) else { return false }
         memory.Take(addressOf(hardware.Lock))
-        const index = freeLine()
         const count = Processors()
         var tried usize = 0
-        while index != fence.LineCount && tried < count && !good {
+        while tried < count && !good {
             const home = hardware.NextHome % count
             hardware.NextHome = (home + 1) % count
             var vector usize = 0
             while vector < vectorCount && !isNull(hardware.Lines[home].All[vector]) { vector += 1 }
             if vector < vectorCount {
-                (*line).Index = index
+                (*line).Number = number
                 (*line).Home = home
                 (*line).Vector = firstVector + vector
-                hardware.Used[index / 64] = hardware.Used[index / 64] | bit(index)
                 hardware.Lines[home].All[vector] = line
                 good = true
             }
             tried += 1
         }
         memory.Drop(addressOf(hardware.Lock))
+        if !good { fence.TakeLine(number, true) }
     }
     good
 }
@@ -470,9 +456,9 @@ fn openLine(line *Line) void {
     unsafe {
         const name = works.All[(*line).Home].Name
         const level = (*line).Pin != noPin && ((*line).How & fence.PinLevel) != 0
-        fence.PutLine((*line).Index, (*line).Vector, name, (*line).Source, level)
+        fence.PutLine((*line).Number, (*line).Vector, name, (*line).Source, level)
         if (*line).Pin != noPin {
-            fence.PutPin((*line).Pin, (*line).Index, (*line).Vector, name, (*line).How, true)
+            fence.PutPin((*line).Pin, (*line).Number, (*line).Vector, name, (*line).How, true)
         }
     }
 }
@@ -481,7 +467,7 @@ fn shutPin(line *Line, open bool) void {
     // SAFETY: the epoch keeps the line.
     unsafe {
         const name = works.All[(*line).Home].Name
-        fence.PutPin((*line).Pin, (*line).Index, (*line).Vector, name, (*line).How, open)
+        fence.PutPin((*line).Pin, (*line).Number, (*line).Vector, name, (*line).How, open)
     }
 }
 
@@ -507,13 +493,15 @@ fn ring(here *Work, vector usize) void {
         // A device that rings on and on without anybody looking after it loses its line.
         if (*line).Strays.Add(1, .Relaxed) == mostStrays && (*line).Pin == noPin {
             (*line).Shut.Store(1, .Release)
-            fence.TakeLine((*line).Index)
+            fence.TakeLine((*line).Number, false)
         }
     }
 }
 
 // The program has looked after the device and wants to hear of the next ring.
 fn arm(program *Program, at usize) usize {
+    const sight = sightFor(program, at)
+    if !isNull(sight) return armSight(sight)
     const word = entryFor(program, at, kindLine, RightControl)
     if word == 0 return refused(Wrong)
     // SAFETY: the entry names a line, and the epoch keeps it.
@@ -542,42 +530,57 @@ fn closeLine(line *Line) void {
         const gate = (*line).Gate
         if (*line).Vector != 0 {
             if (*line).Pin != noPin { shutPin(line, false) }
-            fence.TakeLine((*line).Index)
+            fence.TakeLine((*line).Number, true)
             memory.Take(addressOf(hardware.Lock))
             hardware.Lines[(*line).Home].All[(*line).Vector - firstVector] = null<*Line>()
-            const word = (*line).Index / 64
-            hardware.Used[word] = hardware.Used[word] & ~bit((*line).Index)
             memory.Drop(addressOf(hardware.Lock))
         }
-        if !isNull(gate) { letGoLater(addressOf((*gate).Object)) }
+        if !isNull(gate) { letGo(addressOf((*gate).Object)) }
     }
 }
 
-// Tells whoever owns a sight that one of its devices wanted something else.
+// Tells whoever owns a sight that one of its devices wanted something else. That device is silent
+// afterwards until the owner has looked after it, so it cannot keep a processor busy.
 fn reportFaults() void {
-    var count usize = 0
-    // A device can go on for ever, so one interrupt looks at some faults only.
-    while count < 64 {
-        const fault = fence.TakeFault() else { return }
-        count += 1
-        const number = fence.SightOf(fault.Device)
-        // SAFETY: the lock keeps the sight in its place, and the epoch keeps its memory.
-        unsafe {
+    // SAFETY: the lock keeps the sight in its place, and the epoch keeps its memory.
+    unsafe {
+        while true {
+            const fault = fence.TakeFault() else { return }
             memory.Take(addressOf(hardware.Lock))
+            if !fence.Quiet(fault.Device, true) {
+                fence.CountUnasked()
+                memory.Drop(addressOf(hardware.Lock))
+                continue
+            }
+            const number = fence.SightOf(fault.Device)
             const sight = if number < fence.SightCount { hardware.Sights[number] } else { null<*Sight>() }
             var gate = null<*Gate>()
             if !isNull(sight) {
                 (*sight).FaultAt = fault.Address
-                (*sight).FaultWhy = fault.Why << 32 | fault.Wrote << 16 | fault.Device
+                (*sight).FaultWhy = fault.Why << 32 | fault.Access << 16 | fault.Device
                 gate = (*sight).Gate
                 if !isNull(gate) && !tryKeep(addressOf((*gate).Object)) { gate = null<*Gate>() }
             }
             memory.Drop(addressOf(hardware.Lock))
             if isNull(gate) continue
             discard leaveNote((*gate).Door, (*sight).Bits)
-            letGoLater(addressOf((*gate).Object))
+            letGo(addressOf((*gate).Object))
         }
     }
+}
+
+// The program has seen what was refused to its devices, and wants to hear of the next time.
+fn armSight(sight *Sight) usize {
+    // SAFETY: the lock of the hardware guards the entries of devices, and that of the sight its list.
+    unsafe {
+        memory.Take(addressOf(hardware.Lock))
+        fence.Hear()
+        memory.Take(addressOf((*sight).Lock))
+        for index in none..(*sight).Count { discard fence.Quiet((*sight).Devices[index], false) }
+        memory.Drop(addressOf((*sight).Lock))
+        memory.Drop(addressOf(hardware.Lock))
+    }
+    0
 }
 
 fn lookBoard(what usize) usize {
@@ -595,7 +598,7 @@ fn lookSight(sight *Sight, what usize) usize {
 fn lookLine(line *Line, what usize) usize {
     // SAFETY: the epoch keeps the line.
     unsafe {
-        if what != 0 return fence.MessageValue((*line).Vector)
-        return fence.MessagePlace((*line).Index, works.All[(*line).Home].Name)
+        if what != 0 return fence.MessageValue((*line).Number, (*line).Vector)
+        return fence.MessagePlace((*line).Number, works.All[(*line).Home].Name)
     }
 }

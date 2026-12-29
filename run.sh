@@ -10,7 +10,7 @@ accel=${ACCEL:-kvm}
 chip=on
 case ${FENCE:-intel} in
     intel) fence='-device intel-iommu,intremap=on'; chip=split ;;
-    amd) fence='-device amd-iommu,intremap=on,xtsup=on'; chip=split ;;
+    amd) fence='-device amd-iommu,intremap=on,xtsup=on,dma-remap=on'; chip=split ;;
     none) fence= ;;
 esac
 timeout "${LIMIT:-60}" qemu-system-x86_64 -machine "q35,kernel-irqchip=$chip" $fence \

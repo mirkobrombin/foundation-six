@@ -1,8 +1,439 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.fence
 
-fn amdLink(level usize) usize { level }
-fn amdLeaf(read bool, write bool) usize { if read && write { 1 } else { 0 } }
-fn putAmd(device usize, root usize, number usize) bool { device + root + number == 0 }
-fn sightAmd(device usize) usize { device * 0 }
-fn forgetAmd(number usize, from usize, pages usize) void { discard number + from + pages }
+import std.atomic
+import six.machine
+import six.memory
+
+// The units of AMD, from the public description "AMD I/O Virtualization Technology (IOMMU)
+// Specification", publication 48882. Every device has an entry of 32 bytes in one large table,
+// and a table of lines of its own.
+
+const amdDevices usize = 0x00
+const amdRequests usize = 0x08
+const amdEvents usize = 0x10
+const amdControl usize = 0x18
+const amdFeatures usize = 0x30
+const amdRequestHead usize = 0x2000
+const amdRequestTail usize = 0x2008
+const amdEventHead usize = 0x2010
+const amdEventTail usize = 0x2018
+const amdStatus usize = 0x2020
+
+// Bits of the control register: the unit itself, its list of events, the interrupt for that,
+// coherent reading of tables, its queue, lines of 16 bytes, and long names of processors.
+const amdRun usize = 1
+const amdKeepEvents usize = 4
+const amdTellNow usize = 8
+const amdCoherent usize = 0x400
+const amdQueue usize = 0x1000
+const amdWideLines usize = 0x20000
+
+// Bits of an entry of a device that make the unit silent: one in the second word for memory, and one
+// in the third for lines.
+const amdSilent usize = 1 << 34
+const amdSilentLines usize = 1 << 5
+
+const devicesFrames usize = 512
+const linesOfDevice usize = 256
+
+@layout(c)
+struct AmdState {
+    // The device that a unit itself is, and where its settings for interrupts begin.
+    Self [16]usize
+    // The devices that stand for the pins, by the name of their socket.
+    PinCount usize
+    PinNames [8]usize
+    PinDevices [8]usize
+}
+
+export c var amdState AmdState as six_fence_amd = AmdState {}
+
+fn allowed() usize {
+    // Reading and writing, as bits 61 and 62.
+    3 << 61
+}
+
+fn amdLink(level usize) usize {
+    1 | level << 9 | allowed()
+}
+
+fn amdLeaf(read bool, write bool) usize {
+    const coherent usize = 1 << 60
+    const first usize = if read { 1 << 61 } else { 0 }
+    const second usize = if write { 1 << 62 } else { 0 }
+    1 | coherent | first | second
+}
+
+fn startAmd(table memory.Table) String {
+    if !findAmdUnits(table) return ""
+    // SAFETY: one processor runs.
+    unsafe {
+        var lines = true
+        var long = true
+        for at in none..all.Count {
+            const features = read8(all.Units[at].Registers + amdFeatures)
+            if (features & 0x80) == 0 { lines = false }
+            if (features & 4) == 0 { long = false }
+        }
+        const devices = memory.NewRun(devicesFrames)
+        if devices == 0 return "too little memory for the fence around devices"
+        all.Devices = devices
+        all.Levels = 4
+        all.Sights = SightCount
+        all.Lines = if lines { 1 } else { 0 }
+        all.LongNames = if long { 1 } else { 0 }
+        all.Kind = amd
+        for device in none..0x10000 {
+            // Known, with tables, and neither reading nor writing allowed. Without this mark a
+            // device would reach everything.
+            const place = memory.Reach(devices) + device * 32
+            write8(place, 3)
+            write8(place + 16, if lines { 1 } else { 0 })
+        }
+        for at in none..all.Count { startAmdUnit(at) }
+        keepAmdMemory(table)
+    }
+    ""
+}
+
+fn findAmdUnits(table memory.Table) bool {
+    var at usize = 48
+    // SAFETY: one processor runs.
+    unsafe {
+        while at + 4 <= table.Size {
+            const kind = memory.Field(table, at, 1)
+            const size = memory.Field(table, at + 2, 2)
+            if size < 4 break
+            // One unit can be described up to three times, for older and newer readers.
+            if (kind == 0x10 || kind == 0x11 || kind == 0x40) && memory.Field(table, at + 16, 2) == 0 {
+                const place = memory.Field(table, at + 8, 8)
+                if !hasAmdUnit(place) && all.Count < mostUnits {
+                    const shown = memory.Show(place, 0x4000, memory.Write | memory.Device) else error {
+                        discard error
+                        return false
+                    }
+                    const queue = memory.NewRun(2)
+                    if queue == 0 return false
+                    const reply = memory.NewRun(1)
+                    if reply == 0 return false
+                    const here = addressOf(all.Units[all.Count])
+                    (*here).Registers = shown
+                    (*here).Place = place
+                    (*here).Size = 0x4000
+                    (*here).Queue = queue
+                    (*here).Reply = reply
+                    amdState.Self[all.Count] = memory.Field(table, at + 4, 2)
+                    all.Count += 1
+                }
+                findAmdPins(table, at, if kind == 0x10 { 24 } else { 40 }, size)
+            }
+            at += size
+        }
+        return all.Count != 0
+    }
+}
+
+fn hasAmdUnit(place usize) bool {
+    // SAFETY: one processor runs.
+    unsafe { for at in none..all.Count { if all.Units[at].Place == place return true } }
+    false
+}
+
+// The entries of a unit name single devices. Only those that stand for pins matter here.
+fn findAmdPins(table memory.Table, from usize, first usize, size usize) void {
+    var at = from + first
+    while at < from + size {
+        const kind = memory.Field(table, at, 1)
+        if kind == 0x48 && memory.Field(table, at + 7, 1) == 1 {
+            addAmdPins(memory.Field(table, at + 4, 1), memory.Field(table, at + 5, 2))
+        }
+        // The two highest bits say how long an entry is. One kind has a length of its own.
+        at += if kind == 0xf0 { 22 + memory.Field(table, at + 21, 1) } else { 4 << kind / 64 }
+    }
+}
+
+fn addAmdPins(name usize, device usize) void {
+    // SAFETY: one processor runs.
+    unsafe {
+        for at in none..amdState.PinCount { if amdState.PinNames[at] == name return }
+        if amdState.PinCount == 8 return
+        amdState.PinNames[amdState.PinCount] = name
+        amdState.PinDevices[amdState.PinCount] = device
+        amdState.PinCount += 1
+    }
+}
+
+// The device that stands for the pins of a socket, or none.
+fn amdPinDevice(name usize) usize {
+    // SAFETY: the values change only at the start.
+    unsafe {
+        for at in none..amdState.PinCount {
+            if amdState.PinNames[at] == name return amdState.PinDevices[at]
+        }
+    }
+    AnySource
+}
+
+fn startAmdUnit(index usize) void {
+    // SAFETY: one processor runs, and the registers are those of a unit.
+    unsafe {
+        const here = addressOf(all.Units[index])
+        const registers = (*here).Registers
+        write8(registers + amdControl, 0)
+        write8(registers + amdDevices, all.Devices | devicesFrames - 1)
+        const places usize = 8 << 56
+        write8(registers + amdRequests, (*here).Queue | places)
+        write8(registers + amdEvents, (*here).Queue + memory.FrameSize | places)
+        write8(registers + amdRequestHead, 0)
+        write8(registers + amdRequestTail, 0)
+        write8(registers + amdEventHead, 0)
+        write8(registers + amdEventTail, 0)
+        tellAmdEvents(amdState.Self[index])
+        const wide usize = if all.Lines != 0 { amdWideLines } else { 0 }
+        const long usize = if all.Lines != 0 && all.LongNames != 0 { 1 << 50 } else { 0 }
+        write8(registers + amdControl, amdRun | amdKeepEvents | amdTellNow | amdCoherent | amdQueue | wide | long)
+        memory.Take(addressOf((*here).Lock))
+        askAmd(here, 3 << 60, everyPage())
+        finishAmd(here)
+        memory.Drop(addressOf((*here).Lock))
+    }
+}
+
+// A unit sends its own interrupts like a device, with settings that any device has.
+fn tellAmdEvents(device usize) void {
+    var at = setting(device, 0x34) & 0xfc
+    while at != 0 {
+        const word = setting(device, at)
+        if (word & 255) == 5 {
+            const name = machine.OwnName()
+            setSetting(device, at + 4, 0xfee00000 | (name & 255) << 12)
+            const wide = (word >> 23 & 1) != 0
+            if wide { setSetting(device, at + 8, 0) }
+            setSetting(device, at + if wide { 12 } else { 8 }, FaultVector)
+            setSetting(device, at, word & 0xff8fffff | 0x10000)
+            return
+        }
+        at = word >> 8 & 0xfc
+    }
+}
+
+fn setting(device usize, at usize) usize {
+    const chosen usize = 0x80000000
+    machine.WritePort(0xcf8, chosen | device << 8 | at, 4)
+    machine.ReadPort(0xcfc, 4)
+}
+
+fn setSetting(device usize, at usize, value usize) void {
+    const chosen usize = 0x80000000
+    machine.WritePort(0xcf8, chosen | device << 8 | at, 4)
+    machine.WritePort(0xcfc, value, 4)
+}
+
+// An address that stands for all pages, with the bits for a stretch and for the tables above it.
+fn everyPage() usize {
+    ~none >> 13 << 12 | 3
+}
+
+fn askAmd(here *Unit, low usize, high usize) void {
+    // SAFETY: bounds: the queue is one frame with 256 places. The caller holds the lock.
+    unsafe {
+        const place = memory.Reach((*here).Queue) + (*here).Next * 16
+        write8(place + 8, high)
+        write8(place, low)
+        (*here).Next = ((*here).Next + 1) % queueSize
+    }
+}
+
+fn finishAmd(here *Unit) void {
+    // SAFETY: the caller holds the lock of the unit.
+    unsafe {
+        const reply = memory.Reach((*here).Reply)
+        write8(reply, 0)
+        askAmd(here, 1 << 60 | (*here).Reply | 1, 1)
+        atomic.Fence(.SequentiallyConsistent)
+        write8((*here).Registers + amdRequestTail, (*here).Next * 16)
+        await(reply, 1, 1)
+    }
+}
+
+// One request to every unit.
+fn everyAmd(low usize, high usize) void {
+    // SAFETY: the lock guards the queue of the unit.
+    unsafe {
+        for at in none..all.Count {
+            const here = addressOf(all.Units[at])
+            memory.Take(addressOf((*here).Lock))
+            askAmd(here, low, high)
+            finishAmd(here)
+            memory.Drop(addressOf((*here).Lock))
+        }
+    }
+}
+
+fn amdEntry(device usize) usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return memory.Reach(all.Devices) + (device & 0xffff) * 32 }
+}
+
+fn putAmd(device usize, root usize, number usize) bool {
+    const place = amdEntry(device)
+    const before = read8(place + 8) & 0xffff
+    // Nothing is allowed while the entry changes.
+    write8(place, 3)
+    everyAmd(2 << 60 | device, 0)
+    everyAmd(3 << 60 | before << 32, everyPage())
+    write8(place + 8, number)
+    if number != 0 {
+        write8(place, root | Levels() << 9 | allowed() | 3)
+        everyAmd(2 << 60 | device, 0)
+    }
+    true
+}
+
+fn quietAmd(device usize, quiet bool) bool {
+    const place = amdEntry(device)
+    const before = read8(place + 8)
+    const lines = read8(place + 16)
+    const now = if quiet { before | amdSilent } else { before & ~amdSilent }
+    if now == before return false
+    write8(place + 8, now)
+    write8(place + 16, if quiet { lines | amdSilentLines } else { lines & ~amdSilentLines })
+    everyAmd(2 << 60 | device, 0)
+    true
+}
+
+fn sightAmd(device usize) usize {
+    read8(amdEntry(device) + 8) & 0xffff
+}
+
+fn forgetAmd(number usize, from usize, pages usize) void {
+    if pages > 32 {
+        everyAmd(3 << 60 | number << 32, everyPage())
+        return
+    }
+    // SAFETY: the lock guards the queue of the unit.
+    unsafe {
+        for at in none..all.Count {
+            const here = addressOf(all.Units[at])
+            memory.Take(addressOf((*here).Lock))
+            for page in none..pages {
+                askAmd(here, 3 << 60 | number << 32, from + page * memory.FrameSize)
+            }
+            finishAmd(here)
+            memory.Drop(addressOf((*here).Lock))
+        }
+    }
+}
+
+// The table of lines that belongs to a device, or 0. The caller holds the lock of the lines.
+fn amdLines(device usize, make bool) usize {
+    const place = amdEntry(device) + 16
+    const now = read8(place)
+    const whole usize = 1 << 52
+    const root = now % whole / 64 * 64
+    if root != 0 return memory.Reach(root)
+    if !make return 0
+    const frame = memory.NewFrame() else error {
+        discard error
+        return 0
+    }
+    // SAFETY: the caller holds the lock.
+    unsafe { all.Kept += 1 }
+    // A valid table of two to the power of eight lines, which stands between the device and the
+    // processors.
+    write8(place, 2 << 60 | frame | 8 << 1 | 1)
+    everyAmd(2 << 60 | device, 0)
+    memory.Reach(frame)
+}
+
+// The number of a line is its device and its place in the table of that device.
+fn newAmdLine(source usize) Option<usize> {
+    const table = amdLines(source, true)
+    if table == 0 return .None
+    for slot in none..linesOfDevice {
+        // The second half of a free line is empty.
+        if read8(table + slot * 16 + 8) == 0 {
+            write8(table + slot * 16 + 8, 1)
+            return .Some(source << 16 | slot)
+        }
+    }
+    .None
+}
+
+fn lineAmd(line usize, vector usize, name usize) void {
+    const device = line >> 16
+    const place = amdLines(device, false) + (line & 0xffff) * 16
+    write8(place, 0)
+    write8(place + 8, name >> 24 << 56 | vector)
+    write8(place, (name & 0xffffff) << 8 | 1)
+    everyAmd(5 << 60 | device, 0)
+}
+
+fn noLineAmd(line usize, free bool) void {
+    const device = line >> 16
+    const place = amdLines(device, false) + (line & 0xffff) * 16
+    write8(place, 0)
+    everyAmd(5 << 60 | device, 0)
+    if free { write8(place + 8, 0) }
+}
+
+fn faultAmd() Option<Fault> {
+    // SAFETY: the registers belong to the units, and one processor takes their interrupts.
+    unsafe {
+        for at in none..all.Count {
+            const registers = all.Units[at].Registers
+            const events = memory.Reach(all.Units[at].Queue + memory.FrameSize)
+            // This comes first, so that an event after the last look interrupts again.
+            write8(registers + amdStatus, 2)
+            while true {
+                const head = read8(registers + amdEventHead)
+                if head == read8(registers + amdEventTail) break
+                const low = read8(events + head)
+                const address = read8(events + head + 8)
+                write8(registers + amdEventHead, (head + 16) % memory.FrameSize)
+                // Kind 2 is a page that is missing or not allowed. The others speak of the tables.
+                if low >> 60 != 2 continue
+                // The bit for writing counts only when the page was there.
+                const access usize = if (low >> 52 & 1) == 0 { 2 } else { low >> 53 & 1 }
+                return .Some(Fault {
+                    Device = low & 0xffff Address = address / memory.FrameSize * memory.FrameSize
+                    Why = low >> 48 & 0xfff Access = access
+                })
+            }
+            if (read8(registers + amdStatus) & 1) != 0 { restartAmdEvents(registers) }
+        }
+    }
+    .None
+}
+
+// A list that was full stands still until it is started again. All of it was read, so it goes on
+// where it stands.
+fn restartAmdEvents(registers usize) void {
+    const control = read8(registers + amdControl)
+    write8(registers + amdControl, control & ~amdKeepEvents)
+    write8(registers + amdStatus, 1)
+    write8(registers + amdControl, control)
+}
+
+// Memory that the firmware keeps for some devices, as for the units of Intel.
+fn keepAmdMemory(table memory.Table) void {
+    var at usize = 48
+    while at + 4 <= table.Size {
+        const kind = memory.Field(table, at, 1)
+        const size = memory.Field(table, at + 2, 2)
+        if size < 4 return
+        if kind == 0x21 || kind == 0x22 {
+            const first = memory.Field(table, at + 4, 2)
+            const last = if kind == 0x22 { memory.Field(table, at + 6, 2) } else { first }
+            const from = memory.Field(table, at + 8, 8)
+            const length = memory.Field(table, at + 16, 8)
+            var device = first
+            while device <= last && length != 0 {
+                keepFor(device, from, from + length - 1)
+                device += 1
+            }
+        }
+        at += size
+    }
+}

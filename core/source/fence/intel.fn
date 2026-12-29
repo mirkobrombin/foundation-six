@@ -15,6 +15,7 @@ const status usize = 0x1c
 const rootTable usize = 0x20
 const faultStatus usize = 0x34
 const faultControl usize = 0x38
+const two usize = 2
 const queueHead usize = 0x80
 const queueTail usize = 0x88
 const queuePlace usize = 0x90
@@ -28,8 +29,6 @@ const useLines usize = 1 << 25
 const setLines usize = 1 << 24
 
 const queueSize usize = 256
-const anySource usize = 0xffffffff
-
 // Reads the table of the firmware that names the units, and starts them all.
 fn startIntel(table memory.Table) String {
     if !findUnits(table) return ""
@@ -56,14 +55,15 @@ fn startIntel(table memory.Table) String {
         if all.Levels == 0 || all.Sights <= FirstSight return "the units of the fence around devices have no size in common"
         all.LongNames = if long { 1 } else { 0 }
         const devices = memory.NewRun(1)
-        const places = if lines { memory.NewRun(LineCount * 16 / memory.FrameSize) } else { 0 }
+        const places = if lines { memory.NewRun(lineCount * 16 / memory.FrameSize) } else { 0 }
         if devices == 0 || (lines && places == 0) return "too little memory for the fence around devices"
         writeOutFrame(devices)
         all.Devices = devices
         all.Lines = places
         all.Kind = intel
-        keepFirmwareMemory(table)
         for at in none..all.Count { startUnit(addressOf(all.Units[at])) }
+        keepFirmwareMemory(table)
+        for at in none..all.Count { tell(all.Units[at].Registers, translate, true) }
     }
     ""
 }
@@ -164,7 +164,6 @@ fn startUnit(here *Unit) void {
         write4(registers + faultControl + 8, 0xfee00000 | (name & 255) << 12)
         write4(registers + faultControl + 12, name >> 8 << 8)
         write4(registers + faultControl, 0)
-        tell(registers, translate, true)
     }
 }
 
@@ -233,6 +232,18 @@ fn putIntel(device usize, root usize, number usize) bool {
     true
 }
 
+// An entry can be silent whether it leads to tables or not.
+fn quietIntel(device usize, quiet bool) bool {
+    const place = contextOf(device, true)
+    if place == 0 return false
+    const before = read8(place)
+    const now = if quiet { before | 2 } else { before & ~two }
+    if now == before return false
+    setWord(place, now)
+    forgetDevices(read8(place + 8) >> 8 & 0xffff)
+    true
+}
+
 fn sightIntel(device usize) usize {
     const place = contextOf(device, false)
     if place == 0 || (read8(place) & 1) == 0 return 0
@@ -297,13 +308,33 @@ fn lineIntel(index usize, vector usize, name usize, source usize, level bool) vo
     unsafe {
         const target = if all.LongNames != 0 { name } else { (name & 255) << 8 }
         const kind usize = if level { 16 } else { 0 }
-        const check usize = if source == anySource { 0 } else { 1 << 18 | source & 0xffff }
+        const check usize = if source == AnySource { 0 } else { 1 << 18 | source & 0xffff }
         setLine(index, target << 32 | vector << 16 | kind | 1, check)
     }
 }
 
-fn noLineIntel(index usize) void {
+fn noLineIntel(index usize, free bool) void {
     setLine(index, 0, 0)
+    // SAFETY: the caller holds the lock of the lines.
+    unsafe {
+        const place = addressOf(all.UsedLines[index / 64])
+        const one usize = 1
+        if free { *place = *place & ~(one << index % 64) }
+    }
+}
+
+// The number of a line that nobody uses. The caller holds the lock of the lines.
+fn newIntelLine() Option<usize> {
+    // SAFETY: bounds: there are 64 words for 4096 lines.
+    unsafe {
+        for word in none..lineCount / 64 {
+            const left = ~all.UsedLines[word]
+            if left == 0 continue
+            all.UsedLines[word] = all.UsedLines[word] | (left & ~left + 1)
+            return .Some(word * 64 + machine.LowestBit(left))
+        }
+    }
+    .None
 }
 
 fn faultIntel() Option<Fault> {
@@ -321,7 +352,7 @@ fn faultIntel() Option<Fault> {
                 write4(place + 12, 1 << 31)
                 return .Some(Fault {
                     Device = high & 0xffff Address = address Why = high >> 32 & 255
-                    Wrote = if (high >> 62 & 1) == 0 { 1 } else { 0 }
+                    Access = if (high >> 62 & 1) == 0 { 1 } else { 0 }
                 })
             }
             // Records may have been missing, which matters no more once all are read.
@@ -376,69 +407,4 @@ fn busBehind(bridge usize) usize {
         return 0
     }
     read4(page + 0x18) >> 8 & 255
-}
-
-/// A stretch of memory that the firmware reserved for a device.
-@layout(c)
-struct Reserved {
-    Device usize
-    From usize
-    End usize
-}
-
-@layout(c)
-struct Reservations {
-    Count usize
-    All [32]Reserved
-    // The tables of the sights until programs take over.
-    Roots [32]usize
-}
-
-export c var reserved Reservations as six_fence_reserved = Reservations {}
-
-fn keepFor(device usize, from usize, last usize) void {
-    // SAFETY: one processor runs.
-    unsafe {
-        if reserved.Count == 32 || last < from return
-        const index = reserved.Count
-        reserved.All[index] = Reserved { Device = device From = from End = last + 1 }
-        reserved.Count += 1
-        // All stretches of one device lie in one sight, whose number is that of the first.
-        var first = index
-        while first != 0 && reserved.All[first - 1].Device == device { first -= 1 }
-        if first == index {
-            const root = memory.NewFrame() else error {
-                discard error
-                return
-            }
-            writeOutFrame(root)
-            reserved.Roots[index] = root
-        }
-        const root = reserved.Roots[first]
-        reserved.Roots[index] = root
-        discard Same(root, reserved.All[index])
-        const place = contextOf(device, true)
-        if place == 0 return
-        setWord(place + 8, first + 1 << 8 | Levels() - 2)
-        setWord(place, root | 1)
-    }
-}
-
-/// Shows a reserved stretch at its own address. Tells whether there was room for it.
-fn Same(root usize, stretch Reserved) bool {
-    var at = stretch.From / memory.FrameSize * memory.FrameSize
-    var added usize = 0
-    while at < stretch.End {
-        const place = Leaf(root, at, true, &added)
-        if place == 0 || (At(place) != 0 && memory.FrameOf(At(place)) != at) return false
-        Set(place, at, true, true, false)
-        at += memory.FrameSize
-    }
-    true
-}
-
-/// A stretch that the firmware reserved, by its number.
-fn ReservedAt(index usize) Option<Reserved> {
-    // SAFETY: the values change only at the start.
-    unsafe { return if index < reserved.Count { .Some(reserved.All[index]) } else { .None } }
 }

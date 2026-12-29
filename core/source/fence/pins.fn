@@ -13,6 +13,9 @@ struct Pins {
     Place usize
     First usize
     Count usize
+    // The name of the socket, and whether it can be told that an interrupt was looked after.
+    Name usize
+    Tells usize
     Lock memory.Lock
 }
 
@@ -33,13 +36,14 @@ fn startPins() void {
         const size = memory.Field(table, at + 1, 1)
         if size < 2 return
         if memory.Field(table, at, 1) == 1 {
-            addPins(memory.Field(table, at + 4, 4), memory.Field(table, at + 8, 4))
+            addPins(memory.Field(table, at + 4, 4), memory.Field(table, at + 8, 4),
+                memory.Field(table, at + 2, 1))
         }
         at += size
     }
 }
 
-fn addPins(place usize, first usize) void {
+fn addPins(place usize, first usize, name usize) void {
     const shown = memory.Show(place, memory.FrameSize, memory.Write | memory.Device) else error {
         discard error
         return
@@ -52,7 +56,10 @@ fn addPins(place usize, first usize) void {
         (*here).Place = place
         (*here).First = first
         write4(shown, 1)
-        (*here).Count = (read4(shown + 16) >> 16 & 255) + 1
+        const version = read4(shown + 16)
+        (*here).Count = (version >> 16 & 255) + 1
+        (*here).Name = name
+        (*here).Tells = if (version & 255) >= 0x20 { 1 } else { 0 }
         sockets.Count += 1
         for pin in none..(*here).Count { setPin(here, pin, closed, 0) }
     }
@@ -69,6 +76,9 @@ fn setPin(here *Pins, pin usize, low usize, high usize) void {
         write4(registers + 16, high)
         write4(registers, 0x10 + pin * 2)
         write4(registers + 16, low)
+        // The processor names the vector when it accepts an interrupt, and the pin may know it
+        // under another number.
+        if (*here).Tells != 0 { write4(registers + 0x40, low & 255) }
         memory.Drop(addressOf((*here).Lock))
     }
 }
@@ -96,16 +106,36 @@ fn HasPin(number usize) bool {
     false
 }
 
+fn pinSocket(number usize) usize {
+    // SAFETY: the values change only at the start.
+    unsafe {
+        for at in none..sockets.Count {
+            const here = addressOf(sockets.All[at])
+            if number >= (*here).First && number - (*here).First < (*here).Count return (*here).Name
+        }
+    }
+    AnySource
+}
+
 /// Opens or closes a pin. Its line leads to the vector of a processor.
-fn PutPin(number usize, index usize, vector usize, name usize, how usize, open bool) void {
+fn PutPin(number usize, line usize, vector usize, name usize, how usize, open bool) void {
     const level usize = if (how & PinLevel) != 0 { 0x8000 } else { 0 }
     const low usize = if (how & PinLow) != 0 { 0x2000 } else { 0 }
     const shut usize = if open { 0 } else { closed }
     var first = vector | level | low | shut
     var second = (name & 255) << 24
     if HasLines() {
-        first = first | index >> 15 << 11
-        second = (index & 0x7fff) << 17 | 0x10000
+        // SAFETY: the value changes only at the start.
+        unsafe {
+            if all.Kind == amd {
+                // The place in the table of the socket takes the lowest eleven bits.
+                first = first >> 8 << 8 | line & 0x7ff
+                second = 0
+            } else {
+                first = first | line >> 15 << 11
+                second = (line & 0x7fff) << 17 | 0x10000
+            }
+        }
     }
     // SAFETY: the values change only at the start.
     unsafe {
