@@ -112,6 +112,81 @@ fn runPair(all archive.Bytes, news usize, gate usize) void {
     finish(answer, answering)
 }
 
+const copyAt usize = 2 << 40
+
+// Loads a file that has a number changed, and expects a refusal that leaves nothing behind.
+fn refuses(file archive.Bytes, from usize, at usize, size usize, value usize, what String) void {
+    // SAFETY: bounds: the number lies in the head of the copy, which this program may write.
+    unsafe {
+        const head = pointerFromAddress<*u8>(file.From + at)
+        const before = pointerFromAddress<*u8>(copyAt - call.PageSize)
+        copyMemory(before, head, size)
+        var number = value
+        copyMemory(head, pointerCast<*const u8>(addressOf(number)), size)
+        match load.LoadFile(file, "broken", from) {
+            Ok(program): {
+                discard program
+                panic(what)
+            }
+            Err(error): { discard error }
+        }
+        copyMemory(head, before, size)
+    }
+}
+
+fn checkBroken(all archive.Bytes) void {
+    const from = must(call.NewPurse(purse, share, 0), "a purse")
+    const whole = archive.Find(all, "answer")
+    const end = copyAt + (whole.Size + call.PageSize - 1) / call.PageSize * call.PageSize
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = call.None Offset = 0 From = copyAt - call.PageSize End = end
+        Rights = call.Read | call.Write Private = false
+    }), "memory for a copy")
+    // SAFETY: bounds: the copy has as many pages as the file.
+    unsafe {
+        copyMemory(pointerFromAddress<*u8>(copyAt), pointerFromAddress<*const u8>(whole.From),
+            whole.Size)
+    }
+    const file = archive.Bytes { From = copyAt Size = whole.Size }
+    const far usize = (1 << 63) - 1 + (1 << 63) - 7
+    refuses(file, from, 0, 4, 0, "a file without a mark was loaded")
+    refuses(file, from, 4, 1, 1, "a file for 32 bits was loaded")
+    refuses(file, from, 5, 1, 2, "a file with another byte order was loaded")
+    refuses(file, from, 6, 1, 2, "a file of another version was loaded")
+    refuses(file, from, 16, 2, 3, "a file without fixed addresses was loaded")
+    refuses(file, from, 18, 2, 183, "a file for another processor was loaded")
+    refuses(file, from, 24, 8, 0, "a program without a beginning was loaded")
+    refuses(file, from, 24, 8, far, "a program that begins far away was loaded")
+    refuses(file, from, 32, 8, far, "a file with its parts far away was loaded")
+    refuses(file, from, 32, 8, whole.Size - 8, "a file with its parts cut off was loaded")
+    refuses(file, from, 54, 2, 57, "a file with large parts was loaded")
+    refuses(file, from, 56, 2, 0xffff, "a file with too many parts was loaded")
+    refuses(file, from, 56, 2, 0, "a file without parts was loaded")
+    // The first part is 56 bytes from the 64th on.
+    refuses(file, from, 64, 4, 3, "a program that needs another one was loaded")
+    refuses(file, from, 68, 4, 7, "a part that can be written and run was loaded")
+    refuses(file, from, 72, 8, far, "a part far behind the file was loaded")
+    refuses(file, from, 80, 8, call.PageSize + 1, "a part between two pages was loaded")
+    refuses(file, from, 80, 8, far - 4095 + 8 - 1, "a part in the memory of the core was loaded")
+    refuses(file, from, 96, 8, far, "a part with more bytes than the file was loaded")
+    refuses(file, from, 104, 8, 0, "a part smaller than its bytes was loaded")
+    refuses(file, from, 104, 8, far, "a part without an end was loaded")
+    match load.LoadFile(archive.Bytes { From = copyAt Size = 40 }, "broken", from) {
+        Ok(program): {
+            discard program
+            panic("a file that ends in its head was loaded")
+        }
+        Err(error): { discard error }
+    }
+    const good = load.LoadFile(file, "good", from) else error {
+        discard error
+        panic("the unchanged file was refused")
+    }
+    finish(good, from)
+    discard must(call.TakeAway(call.None, copyAt - call.PageSize, end), "to forget a copy")
+    call.Say("first: refused 22 broken programs\n")
+}
+
 extern c fn start(size usize) never as _start {
     const end = place + (size + call.PageSize - 1) / call.PageSize * call.PageSize
     discard must(call.Map(call.None, call.Stretch {
@@ -120,8 +195,10 @@ extern c fn start(size usize) never as _start {
     const all = archive.Bytes { From = place Size = size }
     const news = must(call.NewDoor(), "a door")
     const gate = must(call.NewGate(news, 1), "a gate")
+    checkBroken(all)
     runPair(all, news, gate)
     runAlone(all, "rules", news, gate)
+    runAlone(all, "stray", news, gate)
     runAlone(all, "many", news, gate)
     runDevice(all, news, gate)
     call.Say("first: every program gave its memory back\n")

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.memory
+
+// A loan stands between a handle and an object. It works like the object until whoever lent it takes
+// it back, and then every copy of the handle, wherever it went, names nothing any more. Only a
+// request through a loan pays for that, because an ordinary handle has nothing in between.
+
+@layout(c)
+struct Loan {
+    Object Object
+    // What it stands for, which can be another loan, and the most that it allows.
+    Target *Object
+    Rights usize
+    Depth usize
+    Ended atomic.Atomic<usize>
+}
+
+const deepest usize = 8
+
+fn loanOf(object *Object) *Loan {
+    // SAFETY: the caller saw the kind of the object.
+    unsafe { return pointerCast<*Loan>(pointerCast<*void>(object)) }
+}
+
+// The entry that a loan stands for, or 0 when somebody took it back.
+fn behindLoans(entry usize) usize {
+    var object = objectOf(entry)
+    var rights = rightsOf(entry)
+    // SAFETY: the epoch keeps each loan and what it stands for.
+    unsafe {
+        while (*object).Kind == kindLoan {
+            const loan = loanOf(object)
+            if (*loan).Ended.Load(.Acquire) != 0 return 0
+            rights = rights & (*loan).Rights
+            object = (*loan).Target
+        }
+    }
+    entryWord(object, rights)
+}
+
+fn lend(program *Program, at usize, rights usize) usize {
+    const word = entryOf(program, at)
+    if word == 0 || (rightsOf(word) & RightGive) == 0 || rights > mostRights return refused(Wrong)
+    // SAFETY: the epoch keeps the object, and the loan is new.
+    unsafe {
+        const target = objectOf(word)
+        const depth = if (*target).Kind == kindLoan { (*loanOf(target)).Depth + 1 } else { 1 }
+        if depth > deepest || !tryKeep(target) return refused(Wrong)
+        const loan = pointerCast<*Loan>(newObject((*program).Object.Purse, kindLoan))
+        if isNull(loan) {
+            letGoLater(target)
+            return refused(Full)
+        }
+        const allowed = rightsOf(word) & rights & ~RightBack
+        (*loan).Target = target
+        (*loan).Rights = allowed
+        (*loan).Depth = depth
+        countHandle(target, allowed)
+        return named(program, pointerCast<*void>(loan), allowed | RightGive | RightBack)
+    }
+}
+
+// Ends a loan, or everything that a purse pays for.
+fn takeBack(program *Program, at usize) usize {
+    const word = entryOf(program, at)
+    if word == 0 || (rightsOf(word) & RightBack) == 0 return refused(Wrong)
+    // SAFETY: the epoch keeps the object, but only a user may close a purse.
+    unsafe {
+        const object = objectOf(word)
+        if (*object).Kind == kindLoan {
+            returnLoan(loanOf(object))
+            return 0
+        }
+        if (*object).Kind != kindPurse || !tryKeep(object) return refused(Wrong)
+        closePurse(pointerCast<*Purse>(pointerCast<*void>(object)))
+        letGoLater(object)
+    }
+    0
+}
+
+// The loan names nothing from now on.
+fn returnLoan(loan *Loan) void {
+    // SAFETY: one caller alone sees that the loan still stood, and it was a user of the target.
+    unsafe {
+        if (*loan).Ended.Swap(1, .AcquireRelease) != 0 return
+        dropEntry(entryWord((*loan).Target, (*loan).Rights))
+    }
+}
+
+fn endLoan(loan *Loan) void {
+    returnLoan(loan)
+    // SAFETY: the last user of the loan comes here.
+    unsafe { bury(addressOf((*loan).Object)) }
+}

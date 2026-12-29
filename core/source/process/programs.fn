@@ -37,7 +37,7 @@ fn NewProgram(purse *Purse) *Program {
             match memory.NewSpace(memory.Core()) {
                 Ok(root): {
                     (*program).Root = root
-                    return program
+                    if listProgram(program) return program
                 }
                 Err(error): {
                     discard error
@@ -111,6 +111,7 @@ fn NewThread(program *Program, start usize, stack usize, first usize) *Thread {
         (*thread).Base = if (*program).Ceiling < usual { (*program).Ceiling } else { usual }
         (*thread).Priority = (*thread).Base
         (*thread).Home = (*machine.Here()).Index
+        (*thread).Sleeper.Thread = thread
         memory.Take(addressOf((*program).Lock))
         const open = (*program).Ending.Load(.Acquire) == 0
         if open {
@@ -144,6 +145,7 @@ fn endProgram(program *Program) void {
     // SAFETY: only the first one who comes here goes on.
     unsafe {
         if (*program).Ending.Swap(1, .SequentiallyConsistent) != 0 return
+        unlistProgram(program)
         rouseAll(program)
         if (*program).Alive.Subtract(1, .AcquireRelease) == 1 { takeApart(program) }
     }
@@ -189,7 +191,7 @@ fn rouse(thread *Thread) void {
             if waits {
                 dequeue(addressOf((*place).Waiting), thread)
                 (*thread).Place = null<*Place>()
-                dropSleeper(thread)
+                dropSleeper(addressOf((*thread).Sleeper))
             }
             memory.Drop(addressOf((*place).Lock))
             if waits { wake(thread) }
@@ -283,6 +285,13 @@ fn reap(here *Work) bool {
         if isNull(trash) return false
         const block = (*trash).Block
         const object = head(block)
+        if (*object).Kind == kindPurse {
+            if closePart(pointerCast<*Purse>(block)) {
+                takeFirstEnded(here)
+                letGoLater(object)
+            }
+            return !isNull((*here).FirstEnded)
+        }
         if (*object).Kind != kindProgram {
             const over = if (*object).Kind == kindMemory {
                 const shown = pointerCast<*Memory>(block)
@@ -306,6 +315,15 @@ fn reap(here *Work) bool {
             }
             (*program).Reaped = next
             refund(program, paid)
+            return true
+        }
+        // Threads of others that copied a handle for this program may still look at the table.
+        if (*program).Emptied < roomCount {
+            if dropRoom(program, (*program).Emptied) {
+                (*program).Emptied = roomCount
+            } else {
+                (*program).Emptied += 1
+            }
             return true
         }
         takeFirstEnded(here)
@@ -338,7 +356,6 @@ fn finish(program *Program) void {
         const regions = (*program).Regions
         (*program).Regions = noRegion()
         endRegions(program, regions)
-        dropHandles(program)
         const watcher = (*program).Watcher
         const keeper = (*program).Keeper
         (*program).Watcher = null<*Gate>()

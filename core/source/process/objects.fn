@@ -34,6 +34,8 @@ const kindBoard usize = 6
 const kindSight usize = 7
 const kindLine usize = 8
 const kindPorts usize = 9
+const kindTimer usize = 10
+const kindLoan usize = 11
 
 /// How much memory the programs that pay from it may use. It is part of the one above it.
 @layout(c)
@@ -47,6 +49,15 @@ struct Purse {
     TimeTotal atomic.Atomic<usize>
     // Whether this one or one above it has such a limit.
     Timed usize
+    // The programs and the purses that it pays for, for the day when somebody takes it back. The lock
+    // guards both lists and the places of their members in them.
+    Lock memory.Lock
+    Closed atomic.Atomic<usize>
+    Programs *Program
+    Inner *Purse
+    Listed usize
+    Next *Purse
+    Previous *Purse
 }
 
 /// Pages that several programs can show at addresses of their own.
@@ -123,8 +134,13 @@ struct Program {
     Keeper *Gate
     // Whether its purse has only a part of the processors.
     Timed usize
-    // How far the end of its memory got.
+    // How far the end of its memory got, and that of its table.
     Reaped usize
+    Emptied usize
+    // Its place among the programs of its purse.
+    Listed usize
+    Next *Program
+    Previous *Program
     Table Table
     Title [16]u8
 }
@@ -157,18 +173,30 @@ struct Thread {
     Priority usize
     // The processor where it ran last.
     Home usize
-    // What a waiting thread waits for: the address of a number, and when it gives up.
+    // What a waiting thread waits for: the address of a number.
     Key usize
-    Until usize
     // The places of the program for the thread itself, which it finds through two registers.
     OwnPlace usize
     OtherPlace usize
     // How often it has waited, so that nobody ends the wrong wait.
     Turn usize
-    // Its places in the heap of those who give up at some time.
-    Child *Thread
-    Brother *Thread
-    Before *Thread
+    // When it gives up.
+    Sleeper Sleeper
+}
+
+/// Something with a date, in the heap of the processor that it was put into: a thread that gives up
+/// waiting, or a timer.
+@layout(c)
+struct Sleeper {
+    // 0 when it is in no heap.
+    Until usize
+    Home usize
+    Child *Sleeper
+    Brother *Sleeper
+    Before *Sleeper
+    // One of these is null.
+    Thread *Thread
+    Timer *Timer
 }
 
 @layout(c)
@@ -237,6 +265,8 @@ fn priceOf(kind usize) usize {
         kindSight: sizeOf<Sight>()
         kindLine: sizeOf<Line>()
         kindPorts: sizeOf<Ports>()
+        kindTimer: sizeOf<Timer>()
+        kindLoan: sizeOf<Loan>()
         _: sizeOf<Program>()
     }
     memory.BlockSize(size)
@@ -300,6 +330,8 @@ fn letGo(object *Object) void {
                 closeLine(pointerCast<*Line>(block))
                 bury(object)
             }
+            kindTimer: endTimer(pointerCast<*Timer>(block))
+            kindLoan: endLoan(pointerCast<*Loan>(block))
             _: bury(object)
         }
     }
@@ -312,6 +344,11 @@ fn bury(object *Object) void {
     // SAFETY: the last user alone comes here, and the epoch keeps the memory for those who look.
     unsafe {
         while true {
+            if (*next).Kind == kindPurse { unlistPurse(pointerCast<*Purse>(pointerCast<*void>(next))) }
+            // Other programs may have paid for this one or given back after its own end.
+            if (*next).Kind == kindProgram {
+                settleCredit(pointerCast<*Program>(pointerCast<*void>(next)))
+            }
             const purse = (*next).Purse
             const price = (*next).Price
             throwAway(addressOf((*next).Trash), pointerCast<*void>(next))

@@ -16,8 +16,13 @@ struct Places {
 
 export c var places Places as six_places = Places {}
 
+fn noSleeper() *Sleeper {
+    // SAFETY: a null pointer ends a list.
+    unsafe { return null<*Sleeper>() }
+}
+
 // The heap of sleepers: each has the earlier date than those below it.
-fn meld(left *Thread, right *Thread) *Thread {
+fn meld(left *Sleeper, right *Sleeper) *Sleeper {
     // SAFETY: exclusivity: the caller holds the lock of the heap.
     unsafe {
         if isNull(left) return right
@@ -29,32 +34,32 @@ fn meld(left *Thread, right *Thread) *Thread {
         if !isNull(child) { (*child).Before = second }
         (*second).Before = first
         (*first).Child = second
-        (*first).Brother = noThread()
-        (*first).Before = noThread()
+        (*first).Brother = noSleeper()
+        (*first).Before = noSleeper()
         return first
     }
 }
 
-// One heap of the children of a thread that leaves.
-fn meldAll(first *Thread) *Thread {
+// One heap of the children of a sleeper that leaves.
+fn meldAll(first *Sleeper) *Sleeper {
     var left = first
-    var pairs = noThread()
+    var pairs = noSleeper()
     // SAFETY: exclusivity: the caller holds the lock of the heap.
     unsafe {
         while !isNull(left) {
             const one = left
             const two = (*one).Brother
             left = if isNull(two) { two } else { (*two).Brother }
-            (*one).Brother = noThread()
-            if !isNull(two) { (*two).Brother = noThread() }
+            (*one).Brother = noSleeper()
+            if !isNull(two) { (*two).Brother = noSleeper() }
             const pair = meld(one, two)
             (*pair).Brother = pairs
             pairs = pair
         }
-        var whole = noThread()
+        var whole = noSleeper()
         while !isNull(pairs) {
             const next = (*pairs).Brother
-            (*pairs).Brother = noThread()
+            (*pairs).Brother = noSleeper()
             whole = meld(whole, pairs)
             pairs = next
         }
@@ -62,43 +67,45 @@ fn meldAll(first *Thread) *Thread {
     }
 }
 
-// Lets a thread that is about to wait give up at a date.
-fn addSleeper(thread *Thread) void {
-    // SAFETY: exclusivity: the thread is in no heap, and the lock guards this one.
+// Puts a sleeper into the heap of this processor with a date. Whoever changes the date later holds
+// a lock of the thread or the timer.
+fn addSleeper(sleeper *Sleeper, until usize) void {
+    // SAFETY: exclusivity: the sleeper is in no heap, and the lock guards this one.
     unsafe {
         const here = work()
         memory.Take(addressOf((*here).SleepLock))
-        (*thread).Home = (*here).Index
-        (*thread).Child = noThread()
-        (*thread).Brother = noThread()
-        (*thread).Before = noThread()
-        (*here).Sleepers = meld((*here).Sleepers, thread)
+        (*sleeper).Until = until
+        (*sleeper).Home = (*here).Index
+        (*sleeper).Child = noSleeper()
+        (*sleeper).Brother = noSleeper()
+        (*sleeper).Before = noSleeper()
+        (*here).Sleepers = meld((*here).Sleepers, sleeper)
         memory.Drop(addressOf((*here).SleepLock))
     }
 }
 
-// Takes a thread out of the heap where it went to wait, if it is still there.
-fn dropSleeper(thread *Thread) void {
-    // SAFETY: exclusivity: the lock guards the heap. Home stays while the thread waits.
+// Takes a sleeper out of the heap where it is, if it is still there.
+fn dropSleeper(sleeper *Sleeper) void {
+    // SAFETY: exclusivity: the lock guards the heap. Home stays while the sleeper is in one.
     unsafe {
-        if (*thread).Until == 0 return
-        const home = addressOf(works.All[(*thread).Home])
+        if (*sleeper).Until == 0 return
+        const home = addressOf(works.All[(*sleeper).Home])
         memory.Take(addressOf((*home).SleepLock))
-        if (*thread).Until != 0 { unlink(home, thread) }
+        if (*sleeper).Until != 0 { unlink(home, sleeper) }
         memory.Drop(addressOf((*home).SleepLock))
     }
 }
 
-fn unlink(home *Work, thread *Thread) void {
-    // SAFETY: exclusivity: the caller holds the lock of the heap, and the thread is in it.
+fn unlink(home *Work, sleeper *Sleeper) void {
+    // SAFETY: exclusivity: the caller holds the lock of the heap, and the sleeper is in it.
     unsafe {
-        const rest = meldAll((*thread).Child)
-        if (*home).Sleepers == thread {
+        const rest = meldAll((*sleeper).Child)
+        if (*home).Sleepers == sleeper {
             (*home).Sleepers = rest
         } else {
-            const before = (*thread).Before
-            const brother = (*thread).Brother
-            if (*before).Child == thread {
+            const before = (*sleeper).Before
+            const brother = (*sleeper).Brother
+            if (*before).Child == sleeper {
                 (*before).Child = brother
             } else {
                 (*before).Brother = brother
@@ -106,11 +113,11 @@ fn unlink(home *Work, thread *Thread) void {
             if !isNull(brother) { (*brother).Before = before }
             (*home).Sleepers = meld((*home).Sleepers, rest)
         }
-        (*thread).Until = 0
+        (*sleeper).Until = 0
     }
 }
 
-// Wakes those whose date has come.
+// Wakes those whose date has come, and rings their timers.
 fn expire(here *Work) void {
     // SAFETY: exclusivity: the locks guard the heap and each place.
     unsafe {
@@ -121,11 +128,14 @@ fn expire(here *Work) void {
                 memory.Drop(addressOf((*here).SleepLock))
                 return
             }
+            const due = (*first).Until
             unlink(here, first)
+            const timer = (*first).Timer
+            const thread = (*first).Thread
             // The thread may wait for something else before the next line gets to it.
-            const turn = (*first).Turn
+            const turn usize = if isNull(thread) { 0 } else { (*thread).Turn }
             memory.Drop(addressOf((*here).SleepLock))
-            giveUp(first, turn)
+            if isNull(timer) { giveUp(thread, turn) } else { ringTimer(timer, due) }
         }
     }
 }
@@ -180,10 +190,9 @@ fn waitFor(thread *Thread) *Thread {
         (*thread).Place = place
         (*thread).State = Waiting
         (*thread).Turn += 1
-        (*thread).Until = until
         enqueue(addressOf((*place).Waiting), thread)
         discard (*place).Coming.Subtract(1, .Release)
-        if until != 0 { addSleeper(thread) }
+        if until != 0 { addSleeper(addressOf((*thread).Sleeper), until) }
         memory.Drop(addressOf((*place).Lock))
         lastLook(thread)
     }
@@ -217,9 +226,8 @@ fn waitUntil(thread *Thread, why usize, until usize) void {
         (*thread).Place = place
         (*thread).State = Waiting
         (*thread).Turn += 1
-        (*thread).Until = until
         enqueue(addressOf((*place).Waiting), thread)
-        addSleeper(thread)
+        addSleeper(addressOf((*thread).Sleeper), until)
         memory.Drop(addressOf((*place).Lock))
         lastLook(thread)
     }
@@ -250,7 +258,7 @@ fn wakeAt(thread *Thread) *Thread {
             if (*sleeper).Key == key {
                 dequeue(addressOf((*place).Waiting), sleeper)
                 (*sleeper).Place = null<*Place>()
-                dropSleeper(sleeper)
+                dropSleeper(addressOf((*sleeper).Sleeper))
                 wake(sleeper)
                 woken += 1
             }

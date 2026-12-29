@@ -315,6 +315,8 @@ fn takeAway(program *Program, from usize, end usize) Option<usize> {
     // SAFETY: the lock guards the regions and the tables.
     unsafe {
         memory.Take(addressOf((*program).Lock))
+        // The core takes the memory of a program that ends apart without the lock.
+        if (*program).Ending.Load(.Acquire) != 0 { at = end }
         while at < end && parts < 4 {
             at = memory.TakePages((*program).Root, at, end, &loose)
             if loose.Count + loose.TableCount != 0 {
@@ -323,7 +325,7 @@ fn takeAway(program *Program, from usize, end usize) Option<usize> {
             }
             parts += 1
         }
-        gone = carve(program, from, at, &spares)
+        if parts != 0 { gone = carve(program, from, at, &spares) }
         memory.Drop(addressOf((*program).Lock))
     }
     freeSpares(program, &spares)
@@ -341,6 +343,7 @@ fn protect(program *Program, from usize, end usize, rights usize) usize {
     unsafe {
         memory.Take(addressOf((*program).Lock))
         var at = from
+        good = (*program).Ending.Load(.Acquire) == 0
         while at < end && good {
             const region = regionAt(program, at)
             good = !isNull(region) && (rights & ~(*region).Most) == 0
@@ -392,22 +395,30 @@ fn limitEntries(root usize, from usize, end usize, rights usize) bool {
 // memory until one of them writes. Gives the address where it stopped, or a refusal.
 fn cloneFrom(program *Program, to *Program, from usize) usize {
     const region = newRegion(to)
-    // SAFETY: the target has no threads, so nobody waits for both locks the other way around.
+    // SAFETY: the target never ran before this request, so none of its threads can be here with the
+    // same two locks the other way around.
     unsafe {
         if isNull(region) return refused(Full)
         memory.Take(addressOf((*program).Lock))
         memory.Take(addressOf((*to).Lock))
         const source = regionFrom(program, from)
-        if isNull(source) {
+        const ends = (*to).Ending.Load(.Acquire) != 0
+        if isNull(source) || ends {
             memory.Drop(addressOf((*to).Lock))
             memory.Drop(addressOf((*program).Lock))
             freeRegion(to, region)
-            return 0
+            return if ends { refused(Gone) } else { 0 }
         }
         const start = if (*source).From > from { (*source).From } else { from }
         const whole = !isNull((*source).Memory) && (*source).Private == 0
         const most = start + memory.FrameSize * 4096
         const end = if whole || (*source).End < most { (*source).End } else { most }
+        if !isFree(to, start, end) {
+            memory.Drop(addressOf((*to).Lock))
+            memory.Drop(addressOf((*program).Lock))
+            freeRegion(to, region)
+            return refused(Wrong)
+        }
         *region = *source
         (*region).From = start
         (*region).End = end

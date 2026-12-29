@@ -38,7 +38,10 @@ fn digits(bytes Bytes, at usize) usize {
     var place usize = 0
     while place < 8 {
         const digit = Number(bytes, at + place, 1)
-        value = value << 4 | if digit > 57 { (digit | 32) - 87 } else { digit & 15 }
+        const letter = digit | 32
+        // Larger than any archive.
+        if digit > 57 && (letter < 97 || letter > 102) return 0xffffffff
+        value = value << 4 | if digit > 57 { letter - 87 } else { digit & 15 }
         place += 1
     }
     value
@@ -114,10 +117,25 @@ fn partAt(file Bytes, at usize) Option<Part> {
 
 /// How many parts a program has, or 0 when it is none that can run here.
 fn Parts(file Bytes) usize {
-    // The mark of ELF, 64 bits, this byte order; a program with fixed addresses, for x86-64.
-    const known = Number(file, 0, 4) == 0x464c457f && Number(file, 4, 2) == 0x0102 &&
-        Number(file, 16, 4) == 0x3e0002 && Number(file, 54, 2) == 56
-    if known { Number(file, 56, 2) } else { 0 }
+    // The mark of ELF, 64 bits, this byte order, version 1; a program with fixed addresses, for x86-64.
+    const known = Number(file, 0, 4) == 0x464c457f && Number(file, 4, 3) == 0x010102 &&
+        Number(file, 16, 4) == 0x3e0002 && Number(file, 20, 4) == 1 && Number(file, 54, 2) == 56
+    if !known return 0
+    const table = Number(file, 32, 8)
+    const count = Number(file, 56, 2)
+    if table > file.Size || count * 56 > file.Size - table return 0
+    const entry = Entry(file)
+    var starts = false
+    for index in none..count {
+        const kind = Number(file, table + index * 56, 4)
+        // One that another program has to finish first.
+        if kind == 2 || kind == 3 return 0
+        const part = PartOf(file, index) else { return 0 }
+        if (part.Rights & Run) != 0 && entry >= part.Address && entry - part.Address < part.Held {
+            starts = true
+        }
+    }
+    if starts { count } else { 0 }
 }
 
 /// Where a program begins.
@@ -125,7 +143,7 @@ fn Entry(file Bytes) usize {
     Number(file, 24, 8)
 }
 
-/// One of the parts. One without a size needs no memory, and nothing says that the file is broken.
+/// One of the parts, below the count. One without a size needs no memory, and nothing says that the file is broken.
 fn PartOf(file Bytes, index usize) Option<Part> {
     const place = Number(file, 32, 8) + index * 56
     if Number(file, place, 4) == 1 return partAt(file, place)

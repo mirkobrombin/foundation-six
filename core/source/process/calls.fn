@@ -46,6 +46,10 @@ const askShowDevices usize = 35
 const askHideDevices usize = 36
 const askNewLine usize = 37
 const askArm usize = 38
+const askLend usize = 39
+const askTakeBack usize = 40
+const askNewTimer usize = 41
+const askSetTimer usize = 42
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -185,6 +189,10 @@ fn manage(thread *Thread, asked usize) usize {
             askHideDevices: hideDevices(program, at, first, second)
             askNewLine: newLine(thread, at)
             askArm: arm(program, at)
+            askLend: lend(program, at, first)
+            askTakeBack: takeBack(program, at)
+            askNewTimer: newTimer(program, at, first)
+            askSetTimer: setTimerOf(program, at, first, second)
             _: refused(Wrong)
         }
     }
@@ -220,9 +228,9 @@ fn dropNumber(program *Program, at usize) usize {
 // The program that a number names, if the caller may decide about it, or null.
 fn programFor(program *Program, at usize) *Program {
     if at == self return program
-    const word = entryFor(program, at, kindProgram, RightControl)
+    const word = useFor(program, at, kindProgram, RightControl)
     if word == 0 return noProgram()
-    // SAFETY: the entry names a program, and the epoch keeps it.
+    // SAFETY: the entry names a program, and the request keeps it.
     unsafe { return pointerCast<*Program>(pointerCast<*void>(objectOf(word))) }
 }
 
@@ -310,7 +318,7 @@ fn newMemory(program *Program, pages usize) usize {
 }
 
 fn newGate(program *Program, at usize, mark usize) usize {
-    const word = entryFor(program, at, kindDoor, RightServe)
+    const word = useFor(program, at, kindDoor, RightServe)
     // The last numbers are refusals.
     if word == 0 || mark >= refused(255) return refused(Wrong)
     // SAFETY: the caller serves the door, and the program keeps its purse.
@@ -322,19 +330,19 @@ fn newGate(program *Program, at usize, mark usize) usize {
 }
 
 fn newPurse(program *Program, at usize, limit usize, time usize) usize {
-    const word = entryFor(program, at, kindPurse, RightControl)
+    const word = useFor(program, at, kindPurse, RightControl)
     // More time than all processors have in a period would only be a number that is too large.
     if word == 0 || time > most * period * 1000 return refused(Wrong)
     // SAFETY: the entry names a purse, and the epoch keeps it.
     unsafe {
         const above = pointerCast<*Purse>(pointerCast<*void>(objectOf(word)))
         return named(program, pointerCast<*void>(NewPurse(above, limit, time)),
-            RightControl | RightGive)
+            RightControl | RightGive | RightBack)
     }
 }
 
 fn newProgram(program *Program, at usize, name usize, length usize) usize {
-    const word = entryFor(program, at, kindPurse, RightControl)
+    const word = useFor(program, at, kindPurse, RightControl)
     if word == 0 || length > 15 return refused(Wrong)
     // SAFETY: the entry names a purse, and the name fits into its place with a 0 at the end.
     unsafe {
@@ -353,7 +361,7 @@ fn newProgram(program *Program, at usize, name usize, length usize) usize {
 fn give(asker *Program, at usize, what usize, rights usize) usize {
     const program = programFor(asker, at)
     // SAFETY: a null pointer says that the caller may not do this.
-    unsafe { if isNull(program) || rights > 0xffff return refused(Wrong) }
+    unsafe { if isNull(program) || rights > mostRights return refused(Wrong) }
     if entryOf(asker, what) == 0 return refused(Wrong)
     orFull(copyHandle(asker, what, rights, program))
 }
@@ -448,8 +456,10 @@ fn lookPurse(purse *Purse, what usize) usize {
 }
 
 fn look(program *Program, at usize, what usize) usize {
-    const word = entryOf(program, at)
-    if word == 0 return refused(Wrong)
+    const entry = entryOf(program, at)
+    if entry == 0 return refused(Wrong)
+    const word = behindLoans(entry)
+    if word == 0 return refused(Gone)
     // SAFETY: the epoch keeps the object.
     unsafe {
         const block = pointerCast<*void>(objectOf(word))

@@ -51,6 +51,8 @@ const Give usize = 8
 const Serve usize = 16
 /// Deciding about a program, or taking from a purse.
 const Control usize = 32
+/// Taking back what was lent, or what a purse pays for.
+const Back usize = 128
 
 /// The number of no handle. Requests that take a program read it as the program itself.
 const None usize = 0xffffffff
@@ -105,6 +107,13 @@ fn outcome(value usize) Result<usize, Refusal> {
         7: .Err(.Lost)
         _: .Ok(value)
     }
+}
+
+/// Makes a request by its number, with the numbers of a message in the registers. Gives what the core
+/// said, where the last numbers are refusals. This is for programs that test the core.
+fn Ask(asked usize, &message Message) usize {
+    // SAFETY: the message lives as long as the call.
+    unsafe { return exchange(asked, addressOf(message)) }
 }
 
 /// Sends a message through a door and waits for the answer, which takes its place.
@@ -199,6 +208,32 @@ struct Stretch {
     Private bool
 }
 
+/// A handle for the same object that can be taken back, with at most these rights. Give copies of it
+/// to others without the right to take back, and keep this one.
+fn Lend(handle usize, rights usize) Result<usize, Refusal> {
+    outcome(request(handle << 32 | 39, rights, 0, 0))
+}
+
+/// Takes back what was lent. Every copy of the handle names nothing any more, in every program. What
+/// a program already shows at its addresses stays there.
+///
+/// A purse goes back as well: every program that it pays for ends, also those of the purses in it,
+/// and it pays for no new ones. `Look` gives 0 when all of its memory is back.
+fn TakeBack(loan usize) Result<usize, Refusal> {
+    outcome(request(loan << 32 | 40, 0, 0, 0))
+}
+
+/// A timer that leaves bits at the door behind a gate.
+fn NewTimer(gate usize, bits usize) Result<usize, Refusal> {
+    outcome(request(gate << 32 | 41, bits, 0, 0))
+}
+
+/// Lets a timer ring at a value of `Ticks`, and with a period again and again. Date 0 stops it. A
+/// period has at least a tenth of a millisecond.
+fn SetTimer(timer usize, date usize, every usize) Result<usize, Refusal> {
+    outcome(request(timer << 32 | 42, date, every, 0))
+}
+
 /// Lets a program use a stretch of addresses where it has nothing yet.
 fn Map(program usize, stretch Stretch) Result<usize, Refusal> {
     const alone usize = if stretch.Private { 1 } else { 0 }
@@ -277,7 +312,8 @@ fn Keep(program usize, gate usize) Result<usize, Refusal> {
     outcome(request(program << 32 | 25, gate, 0, 1))
 }
 
-/// Gives a program that never ran the memory of this one. Both see the same until one changes it.
+/// Gives a program that never ran the memory of this one, where it has none yet. Both see the same
+/// until one changes it.
 fn Clone(program usize) Result<usize, Refusal> {
     // SAFETY: the copy takes several turns, which move the first number.
     unsafe {

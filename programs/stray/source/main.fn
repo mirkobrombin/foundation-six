@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.stray
+
+import std.atomic
+import six.call
+
+// Asks the core for anything: copies of this program make requests by chance from several threads at
+// once, with numbers that often name something. Then a copy ends in the middle of it, and all that
+// it used has to come back.
+
+// The numbers by chance of one thread.
+struct Chance {
+    State usize
+}
+
+const purse usize = 0
+const none usize = 0
+const page usize = 4096
+const place usize = 1 << 40
+const stacks usize = 3 << 40
+const field usize = 4 << 40
+const threads usize = 6
+const rounds usize = 10
+
+@layout(c)
+struct Known {
+    // Numbers that requests gave, which are handles for the most part.
+    Handles [64]atomic.Atomic<usize>
+}
+
+export c var known Known as six_stray_known = Known {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("stray: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn next(&chance Chance) usize {
+    var value = chance.State
+    value = value ^ (value & (1 << 51) - 1) << 13
+    value = value ^ value >> 7
+    value = value ^ (value & (1 << 47) - 1) << 17
+    chance.State = value
+    value
+}
+
+fn handle(&chance Chance) usize {
+    const drawn = next(&chance)
+    if drawn % 16 == 0 return call.None
+    if drawn % 16 == 1 return drawn >> 8 & 0xffffffff
+    // SAFETY: the numbers are atomic.
+    unsafe { return known.Handles[(drawn >> 8) % 64].Load(.Relaxed) }
+}
+
+fn stretch(&chance Chance) usize {
+    field + next(&chance) % 96 * page
+}
+
+fn soon(&chance Chance) usize {
+    call.Ticks() + next(&chance) % (call.TicksPerMillisecond() / 8)
+}
+
+// Any number: a small one, a handle, an address, a date, or one without a sense.
+fn anything(&chance Chance) usize {
+    match next(&chance) % 8 {
+        0: next(&chance)
+        1: handle(&chance)
+        2: stretch(&chance)
+        3: soon(&chance)
+        4: next(&chance) % 4096
+        _: next(&chance) % 256
+    }
+}
+
+extern c fn lost(number usize) never as six_stray_lost {
+    discard number
+    call.LeaveThread()
+}
+
+// A copy of a copy, while other threads change what is copied.
+fn another(&chance Chance) void {
+    const program = call.NewProgram(purse, "stray") else error {
+        discard error
+        return
+    }
+    const drawn = next(&chance)
+    if drawn % 8 != 0 {
+        discard call.Clone(program)
+        // No other thread uses this stack, and each copy has its own.
+        discard call.StartIn(program, address(lost), stackOf(threads), 0)
+    }
+    if drawn % 3 == 0 { discard call.End(program) }
+    discard call.Drop(program)
+}
+
+extern c fn ask(seed usize) never as six_stray_ask {
+    var chance = Chance { State = seed }
+    // Half of the threads never wait for others, so that the copy goes on until its end.
+    const patient = seed % 4 == 3
+    // SAFETY: the page of the number is shown to every copy.
+    unsafe {
+        const count = pointerFromAddress<*atomic.Atomic<usize>>(place)
+        while true {
+            const kind = next(&chance) % 43
+            // Leaving, saying something, new threads, and an end would only stop the copy itself.
+            if kind == 10 {
+                if next(&chance) % 8 == 0 { another(&chance) }
+                continue
+            }
+            if (kind == 2 || kind == 3 || kind == 4 || kind == 7) && !patient { continue }
+            var at = handle(&chance)
+            if kind == 0 || kind == 1 || kind == 11 || (kind == 24 && at == call.None) { continue }
+            var message = call.Empty()
+            for index in none..call.Words { message.Words[index] = anything(&chance) }
+            match kind {
+                2: { if next(&chance) % 2 == 0 { call.Attach(&message, handle(&chance) & 0xffff, 255) } }
+                7: { message.Words[2] = soon(&chance) }
+                9: { message.Words[0] = soon(&chance) }
+                17: { message.Words[0] = next(&chance) % 80 }
+                18: {
+                    message.Words[0] = handle(&chance)
+                    message.Words[1] = next(&chance) % 4
+                    message.Words[2] = stretch(&chance)
+                    message.Words[3] = message.Words[2] + next(&chance) % 8 * page
+                    message.Words[4] = next(&chance) % 2 << 32 | next(&chance) % 8
+                }
+                19: {
+                    message.Words[0] = stretch(&chance)
+                    message.Words[1] = message.Words[0] + next(&chance) % 32 * page
+                }
+                20: {
+                    message.Words[0] = stretch(&chance)
+                    message.Words[1] = message.Words[0] + next(&chance) % 8 * page
+                    message.Words[2] = next(&chance) % 8
+                }
+                21: { message.Words[0] = next(&chance) % (1 << 20) }
+                42: { message.Words[0] = soon(&chance) }
+                _: {}
+            }
+            // Only what lies in the field may change.
+            if (kind == 19 || kind == 20 || kind == 18) && at != call.None { at = call.None }
+            const said = call.Ask(at << 32 | kind, &message)
+            const makes = kind >= 13 && kind <= 41
+            if makes && said < 1 << 23 { known.Handles[next(&chance) % 64].Store(said, .Relaxed) }
+            discard (*count).Add(1, .Relaxed)
+        }
+    }
+    call.LeaveThread()
+}
+
+fn address(work extern c fn(usize) never) usize {
+    // SAFETY: only the address is used.
+    unsafe { return pointerAddress(work) }
+}
+
+fn stackOf(number usize) usize {
+    stacks + (number + 1) * 0x10000
+}
+
+fn counted() usize {
+    // SAFETY: the page is shown to this program.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(place)) }
+}
+
+extern c fn start() never as _start {
+    const both = call.Read | call.Write
+    const memory = must(call.NewMemory(1), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = place End = place + page Rights = both Private = false
+    }), "to show memory")
+    for number in none..threads + 1 {
+        const end = stackOf(number)
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = call.None Offset = 0 From = end - 0x8000 End = end Rights = both Private = false
+        }), "a stack")
+    }
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 0), "a gate")
+    const timer = must(call.NewTimer(gate, 1), "a timer")
+    discard must(call.SetPriority(20), "a high priority")
+    for round in none..rounds {
+        const from = must(call.NewPurse(purse, 8 << 20, 0), "a purse")
+        const program = must(call.NewProgram(from, "stray"), "a program")
+        discard must(call.SetCeiling(program, 8), "a ceiling")
+        discard must(call.Clone(program), "a copy of this program")
+        discard must(call.GiveTo(program, from, call.Control | call.Give), "to give a purse")
+        for number in none..threads {
+            const mixed = call.Ticks() ^ (round * threads + number + 1) << 40
+            const seed = mixed / 4 * 4 + number % 2 * 2 + 1
+            discard must(call.StartIn(program, address(ask), stackOf(number), seed),
+                "a thread")
+        }
+        discard must(call.SetTimer(timer, call.Ticks() + call.TicksPerMillisecond() * 50, 0),
+            "to set a timer")
+        var message = call.Empty()
+        match call.Listen(door, &message) {
+            Ok(mark): {
+                discard mark
+                panic("somebody called")
+            }
+            Err(error): { discard error }
+        }
+        // Programs that name each other stay until somebody takes the purse back.
+        discard must(call.TakeBack(from), "to end a copy and all its programs")
+        discard must(call.Drop(program), "to forget a copy")
+        const end = call.Ticks() + call.TicksPerMillisecond() * 2000
+        while must(call.Look(from), "to look at a purse") != 0 {
+            if call.Ticks() > end { panic("a copy did not give all its memory back") }
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+        }
+        discard must(call.Drop(from), "to forget a purse")
+    }
+    const asked = counted()
+    call.Say("speed: stray: requests by chance ")
+    call.SayNumber(asked)
+    call.Say("\n")
+    if asked < rounds * 1000 { panic("the copies hardly asked for anything") }
+    call.Say("stray: 10 copies asked for anything, and all their memory came back\n")
+    call.Leave()
+}

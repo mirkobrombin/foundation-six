@@ -1,8 +1,8 @@
 # Design of the core
 
-This page describes the core as it is meant to be. The parts that exist are marked with *done*.
+This page describes the core. Everything on it exists, unless a line says that it does not yet.
 
-## The way in and out (*done*)
+## The way in and out
 
 Each thread owns one frame of memory: its registers, its place in the queues, and its vector registers.
 The core has one stack for each processor and none for a thread. An entry saves the registers into the
@@ -30,15 +30,22 @@ Locks are taken in this order: program, door, waiting place, queue of a processo
 
 A door is the only object that threads wait at for other programs. It takes calls, which wait for an
 answer, and notes, which are bits that add up and never wait. Interrupts and timers send notes, so one
-listener can wait for everything. The mark on a handle tells the listener who calls (*calls are done*).
+listener can wait for everything. The mark on a gate tells the listener who calls.
 
-When a program ends, everybody who waits for it goes on with an error (*done*).
+A timer leaves bits through a gate at a date, once or again and again. Its sleepers and the threads that
+give up at some time share one heap for each processor.
+
+When a program ends, everybody who waits for it goes on with an error.
 
 ## Handles and rights
 
-A program names an object by a number in its own table. The entry has the object, a mark, and rights. A
-handle can be copied with fewer rights and moved to another program in a message. Nothing else gives
-access to an object.
+A program names an object by a number in its own table. The entry is one word with the object, its
+rights, and the age of the place. The age is part of the number, so an old number does not name what came
+after it, until the place was used 256 times. A handle can be copied with fewer rights and copied to
+another program in a message. Nothing else gives access to an object.
+
+A loan stands between a handle and an object. Whoever lent it can take it back, and then every copy names
+nothing. Ordinary handles have nothing in between, so they pay nothing for it. Loans of loans go up to 8.
 
 ## Memory
 
@@ -54,8 +61,12 @@ access to an object.
 A purse counts frames, threads, objects, and time, and has a parent. A program pays from its purse, in
 groups so that a page costs no walk up the tree. A purse that is empty refuses.
 
+Objects count their users. Two programs that name each other would stay for good, so whoever made a purse
+can take it back: every program that it paid for ends, also those of the purses in it. The core does this
+in small steps between other work, like every end that can take long.
+
 ## Devices
 
-A device belongs to one program. The core gives it the registers of the device as memory, its
+A device belongs to one program. The core gives that program the registers of the device as memory, its
 interrupts as notes, and an address space of its own behind the IOMMU. Without an IOMMU the core says so
 at the start, and marks the program as one that can reach all memory.

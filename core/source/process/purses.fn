@@ -21,7 +21,137 @@ fn NewPurse(above *Purse, limit usize, time usize) *Purse {
         (*purse).TimeLimit = time * machine.TicksPerMillisecond() / 1000
         const timed = time != 0 || (!isNull(above) && (*above).Timed != 0)
         (*purse).Timed = if timed { 1 } else { 0 }
+        if !isNull(above) && !listPurse(above, purse) {
+            letGoLater(addressOf((*purse).Object))
+            return null<*Purse>()
+        }
         return purse
+    }
+}
+
+fn listPurse(above *Purse, purse *Purse) bool {
+    // SAFETY: the lock guards the list, and the caller is a user of both.
+    unsafe {
+        memory.Take(addressOf((*above).Lock))
+        const open = (*above).Closed.Load(.Relaxed) == 0
+        if open {
+            (*purse).Listed = 1
+            (*purse).Next = (*above).Inner
+            if !isNull((*above).Inner) { (*(*above).Inner).Previous = purse }
+            (*above).Inner = purse
+        }
+        memory.Drop(addressOf((*above).Lock))
+        return open
+    }
+}
+
+fn unlistPurse(purse *Purse) void {
+    // SAFETY: a purse keeps the one above it, whose lock guards the list.
+    unsafe {
+        const above = (*purse).Object.Purse
+        if isNull(above) return
+        memory.Take(addressOf((*above).Lock))
+        if (*purse).Listed != 0 { cutPurse(above, purse) }
+        memory.Drop(addressOf((*above).Lock))
+    }
+}
+
+fn cutPurse(above *Purse, purse *Purse) void {
+    // SAFETY: exclusivity: the caller holds the lock of the one above, and the purse is in its list.
+    unsafe {
+        const next = (*purse).Next
+        const previous = (*purse).Previous
+        if isNull(previous) { (*above).Inner = next } else { (*previous).Next = next }
+        if !isNull(next) { (*next).Previous = previous }
+        (*purse).Previous = null<*Purse>()
+        (*purse).Listed = 0
+    }
+}
+
+// Puts a new program on the list of its purse, unless somebody took that back.
+fn listProgram(program *Program) bool {
+    // SAFETY: the lock guards the list, and a program keeps its purse.
+    unsafe {
+        const purse = (*program).Object.Purse
+        memory.Take(addressOf((*purse).Lock))
+        const open = (*purse).Closed.Load(.Relaxed) == 0
+        if open {
+            (*program).Listed = 1
+            (*program).Next = (*purse).Programs
+            if !isNull((*purse).Programs) { (*(*purse).Programs).Previous = program }
+            (*purse).Programs = program
+        }
+        memory.Drop(addressOf((*purse).Lock))
+        return open
+    }
+}
+
+fn unlistProgram(program *Program) void {
+    // SAFETY: a program keeps its purse, whose lock guards the list.
+    unsafe {
+        const purse = (*program).Object.Purse
+        memory.Take(addressOf((*purse).Lock))
+        if (*program).Listed != 0 { cutProgram(purse, program) }
+        memory.Drop(addressOf((*purse).Lock))
+    }
+}
+
+fn cutProgram(purse *Purse, program *Program) void {
+    // SAFETY: exclusivity: the caller holds the lock of the purse, and the program is in its list.
+    unsafe {
+        const next = (*program).Next
+        const previous = (*program).Previous
+        if isNull(previous) { (*purse).Programs = next } else { (*previous).Next = next }
+        if !isNull(next) { (*next).Previous = previous }
+        (*program).Previous = noProgram()
+        (*program).Listed = 0
+    }
+}
+
+// Takes a purse back: it pays for nothing new, and every program that it paid for ends, also those
+// of the purses in it. Without this, two programs that name each other could keep their memory for
+// good. The caller is a user of the purse.
+fn closePurse(purse *Purse) void {
+    // SAFETY: one caller alone puts the purse on the list of what ends.
+    unsafe {
+        if (*purse).Closed.Swap(1, .AcquireRelease) != 0 return
+        keep(addressOf((*purse).Object))
+        endLater(addressOf((*purse).Object))
+    }
+}
+
+// One step of that: ends one program or closes one purse. Says whether the list is empty.
+fn closePart(purse *Purse) bool {
+    // SAFETY: the lock guards the lists, and the epoch keeps what was in them.
+    unsafe {
+        // Whoever looked before it was closed is done when the lock is free.
+        memory.Take(addressOf((*purse).Lock))
+        const program = (*purse).Programs
+        const inner = (*purse).Inner
+        var kept = false
+        if !isNull(program) {
+            cutProgram(purse, program)
+            kept = tryKeep(addressOf((*program).Object))
+        } else {
+            if !isNull(inner) {
+                cutPurse(purse, inner)
+                kept = tryKeep(addressOf((*inner).Object))
+            }
+        }
+        memory.Drop(addressOf((*purse).Lock))
+        if !isNull(program) {
+            if kept {
+                endProgram(program)
+                letGoLater(addressOf((*program).Object))
+            }
+            return false
+        }
+        if isNull(inner) return true
+        if kept {
+            closePurse(inner)
+            letGoLater(addressOf((*inner).Object))
+        }
+        return false
     }
 }
 

@@ -94,16 +94,14 @@ fn checkHandles() void {
     discard must(call.Drop(strong), "to drop a copy")
     discard must(call.Drop(weak), "to drop a copy")
     expect(why(call.Copy(weak, call.Read)) == 2, "a dropped number still works")
-    // More handles than one table holds.
-    var count usize = 0
-    while count < 1500 {
-        discard must(call.Copy(memory, call.Read), "many copies")
-        count += 1
-    }
-    while count > 0 {
-        count -= 1
-        discard must(call.Drop(weak + count), "to drop many copies")
-    }
+    const later = must(call.Copy(memory, call.Read), "a copy")
+    expect(later != weak && why(call.Drop(weak)) == 2, "an old number names what came after it")
+    discard must(call.Drop(later), "to drop a copy")
+    // More handles than one table holds. Their numbers go into the memory.
+    discard must(show(memory, place, 4, call.Read | call.Write, false), "to show memory")
+    for at in none..1500 { write(place + at * 8, must(call.Copy(memory, call.Read), "many copies")) }
+    for at in none..1500 { discard must(call.Drop(read(place + at * 8)), "to drop many copies") }
+    hide(place, 4)
     discard must(call.Drop(memory), "to drop memory")
     call.Say("rules: handles have only their rights\n")
 }
@@ -402,6 +400,129 @@ fn checkPriorities() void {
     discard must(call.SetPriority(8), "the usual priority")
 }
 
+fn checkLoans() void {
+    const both = call.Read | call.Write
+    const memory = must(call.NewMemory(1), "memory")
+    const loan = must(call.Lend(memory, call.Read | call.Give), "a loan")
+    const copy = must(call.Copy(loan, call.Read | call.Give), "a copy of a loan")
+    const second = must(call.Lend(copy, both), "a loan of a loan")
+    expect(why(show(second, place, 1, both, false)) == 2, "a loan gave a right that it had not")
+    discard must(show(second, place, 1, call.Read, false), "to show what was lent")
+    hide(place, 1)
+    expect(must(call.Look(copy), "to look at a loan") == 1, "a loan looks like something else")
+    expect(why(call.TakeBack(copy)) == 2, "somebody took back what another one lent")
+    expect(why(call.TakeBack(memory)) == 2, "something was taken back that was not lent")
+    discard must(call.TakeBack(loan), "to take a loan back")
+    expect(why(show(copy, place, 1, call.Read, false)) == 2, "a copy of a loan still works")
+    expect(why(show(second, place, 1, call.Read, false)) == 2, "a loan of a loan still works")
+    expect(why(call.Look(copy)) == 1, "a loan does not say that it is over")
+    discard must(call.TakeBack(loan), "to take a loan back twice")
+    discard must(call.Drop(second), "to drop a loan")
+    discard must(call.Drop(copy), "to drop a loan")
+    discard must(call.Drop(loan), "to drop a loan")
+    // Loans of loans end somewhere.
+    var last = must(call.Copy(memory, call.Read | call.Give), "a copy")
+    var deep usize = 0
+    while deep < 20 {
+        const next = call.Lend(last, call.Read | call.Give) else error {
+            discard error
+            break
+        }
+        discard must(call.Drop(last), "to drop a loan")
+        last = next
+        deep += 1
+    }
+    expect(deep == 8, "loans of loans have no end")
+    discard must(call.Drop(last), "to drop the last loan")
+    discard must(call.Drop(memory), "to drop memory")
+    // The last one who can listen at a door loses the right to.
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 9), "a gate")
+    const ear = must(call.Lend(door, call.Serve), "a loan of a door")
+    discard must(call.Drop(door), "to drop a door")
+    discard must(call.Note(gate, 5), "a note through a gate")
+    var message = call.Empty()
+    expect(why(call.Listen(ear, &message)) == 6 && message.Words[0] == 5, "a lent door says nothing")
+    discard must(call.TakeBack(ear), "to take a door back")
+    expect(why(call.Call(gate, &message)) == 1, "a door that nobody serves took a call")
+    discard must(call.Drop(ear), "to drop a loan")
+    discard must(call.Drop(gate), "to drop a gate")
+    call.Say("rules: what was lent went back at once\n")
+}
+
+// Programs without threads that nobody else can name, in a row of purses.
+fn checkReturn() void {
+    const from = must(call.NewPurse(purse, 4 << 20, 0), "a purse")
+    var last = must(call.Copy(from, 255), "a copy of a purse")
+    for depth in none..20 {
+        discard depth
+        const inner = must(call.NewPurse(last, 4 << 20, 0), "a purse in a purse")
+        const one = must(call.NewProgram(inner, "one"), "a program")
+        const two = must(call.NewProgram(inner, "two"), "a program")
+        discard must(call.GiveTo(one, two, 255), "to give a program")
+        discard must(call.GiveTo(two, one, 255), "to give a program")
+        discard must(call.GiveTo(one, inner, 255), "to give a purse")
+        discard must(call.Drop(one), "to forget a program")
+        discard must(call.Drop(two), "to forget a program")
+        discard must(call.Drop(last), "to drop a purse")
+        last = inner
+    }
+    discard must(call.Drop(last), "to drop a purse")
+    const weak = must(call.Copy(from, call.Control), "a weak copy")
+    expect(why(call.TakeBack(weak)) == 2, "a purse went back without the right")
+    discard must(call.TakeBack(from), "to take a purse back")
+    expect(why(call.NewPurse(weak, 1 << 20, 0)) == 5, "a purse that went back pays for a purse")
+    expect(why(call.NewProgram(weak, "late")) == 5, "a purse that went back pays for a program")
+    const end = call.Ticks() + call.TicksPerMillisecond() * 1000
+    while must(call.Look(from), "to look at a purse") != 0 {
+        expect(call.Ticks() < end, "programs that name each other kept their memory")
+        call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+    }
+    discard must(call.Drop(weak), "to drop a purse")
+    discard must(call.Drop(from), "to drop a purse")
+    call.Say("rules: a purse went back with all its programs\n")
+}
+
+fn checkTimers() void {
+    const step = call.TicksPerMillisecond()
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 0), "a gate")
+    const timer = must(call.NewTimer(gate, 1), "a timer")
+    const other = must(call.NewTimer(gate, 2), "another timer")
+    var message = call.Empty()
+    var date = call.Ticks() + step
+    discard must(call.SetTimer(timer, date, 0), "to set a timer")
+    expect(why(call.Listen(door, &message)) == 6 && message.Words[0] == 1, "a timer said nothing")
+    expect(call.Ticks() >= date, "a timer rang too early")
+    date = call.Ticks()
+    discard must(call.SetTimer(timer, date + step, step), "to set a timer that repeats")
+    for ring in none..5 {
+        expect(why(call.Listen(door, &message)) == 6 && message.Words[0] == 1, "a ring is missing")
+        expect(call.Ticks() >= date + (ring + 1) * step, "a timer rang too often")
+    }
+    discard must(call.SetTimer(timer, 0, 0), "to stop a timer")
+    discard must(call.SetTimer(other, call.Ticks() + step * 3, 0), "to set another timer")
+    var bits usize = 0
+    // A ring may have come before the stop.
+    while (bits & 2) == 0 {
+        expect(why(call.Listen(door, &message)) == 6, "the other timer said nothing")
+        expect(bits == 0, "a timer that was stopped goes on")
+        bits = message.Words[0]
+    }
+    expect(why(call.SetTimer(timer, date, 1)) == 2, "a timer may ring all the time")
+    expect(why(call.SetTimer(gate, date, 0)) == 2, "a gate is a timer")
+    expect(why(call.NewTimer(door, 1)) == 2, "a timer rings without a gate")
+    // Timers end while they wait, and one of them holds the gate last.
+    discard must(call.SetTimer(timer, call.Ticks() + step, step), "to set a timer")
+    discard must(call.SetTimer(other, call.Ticks() + step * 1000, 0), "to set a timer")
+    discard must(call.Drop(gate), "to drop a gate")
+    discard must(call.Drop(door), "to drop a door")
+    call.Sleep(call.Ticks() + step * 3)
+    discard must(call.Drop(other), "to drop a timer")
+    discard must(call.Drop(timer), "to drop a timer")
+    call.Say("rules: timers rang when they should\n")
+}
+
 extern c fn start() never as _start {
     checkHandles()
     checkMemory()
@@ -410,6 +531,9 @@ extern c fn start() never as _start {
     checkFaults()
     checkMessages()
     checkEnds()
+    checkLoans()
+    checkReturn()
+    checkTimers()
     checkTime()
     checkPriorities()
     call.Leave()

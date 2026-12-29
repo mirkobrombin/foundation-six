@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.machine
+import six.memory
+
+// Timers of programs, which leave a note at a door when their date comes.
+
+@layout(c)
+struct Timer {
+    Object Object
+    Lock memory.Lock
+    Gate *Gate
+    Bits usize
+    // The ticks from one ring to the next, or 0 for a single one.
+    Every usize
+    Sleeper Sleeper
+}
+
+fn newTimer(program *Program, gateAt usize, bits usize) usize {
+    const word = entryFor(program, gateAt, kindGate, 0)
+    // SAFETY: the epoch keeps the gate, and the object is new.
+    unsafe {
+        if word == 0 || bits == 0 || !tryKeep(objectOf(word)) return refused(Wrong)
+        const timer = pointerCast<*Timer>(newObject((*program).Object.Purse, kindTimer))
+        if isNull(timer) {
+            letGoLater(objectOf(word))
+            return refused(Full)
+        }
+        (*timer).Gate = pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))
+        (*timer).Bits = bits
+        (*timer).Sleeper.Timer = timer
+        return named(program, pointerCast<*void>(timer), RightControl | RightGive)
+    }
+}
+
+// Lets a timer ring at a date, and then again and again if it has a period. Date 0 stops it.
+fn setTimerOf(program *Program, at usize, date usize, every usize) usize {
+    const word = useFor(program, at, kindTimer, RightControl)
+    // Interrupts cost the machine more than the program pays, so they may not come faster.
+    if word == 0 || (every != 0 && every < machine.TicksPerMillisecond() / 10) return refused(Wrong)
+    // SAFETY: the request keeps the timer, and its lock guards the date.
+    unsafe {
+        const timer = pointerCast<*Timer>(pointerCast<*void>(objectOf(word)))
+        memory.Take(addressOf((*timer).Lock))
+        dropSleeper(addressOf((*timer).Sleeper))
+        (*timer).Every = every
+        if date != 0 { addSleeper(addressOf((*timer).Sleeper), date) }
+        memory.Drop(addressOf((*timer).Lock))
+        // The timer of the processor may have to ring earlier now.
+        (*work()).Again = 1
+    }
+    0
+}
+
+// The date of a timer came. It is in no heap any more, unless somebody set it again meanwhile.
+fn ringTimer(timer *Timer, due usize) void {
+    // SAFETY: the epoch keeps the timer until it has one user more, and the lock guards the date.
+    unsafe {
+        // One without users is about to leave the heap for good.
+        if !tryKeep(addressOf((*timer).Object)) return
+        letGoLater(addressOf((*timer).Object))
+        memory.Take(addressOf((*timer).Lock))
+        const counts = (*timer).Sleeper.Until == 0
+        const every = (*timer).Every
+        if counts && every != 0 {
+            // Rings that nobody could hear are left out, and the others keep their beat.
+            const late = machine.Ticks() - due
+            addSleeper(addressOf((*timer).Sleeper), due + (late / every + 1) * every)
+        }
+        memory.Drop(addressOf((*timer).Lock))
+        if counts { discard leaveNote((*(*timer).Gate).Door, (*timer).Bits) }
+    }
+}
+
+fn endTimer(timer *Timer) void {
+    // SAFETY: the last user of the timer comes here.
+    unsafe {
+        memory.Take(addressOf((*timer).Lock))
+        dropSleeper(addressOf((*timer).Sleeper))
+        memory.Drop(addressOf((*timer).Lock))
+        letGo(addressOf((*(*timer).Gate).Object))
+        bury(addressOf((*timer).Object))
+    }
+}

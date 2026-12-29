@@ -34,7 +34,7 @@ fn endGate(gate *Gate) void {
     unsafe {
         const door = (*gate).Door
         memory.Take(addressOf((*door).Lock))
-        const listener = takeFirst(addressOf((*door).Listeners))
+        const listener = takeListener(door)
         const waits = (*door).Closed == 0 && isNull(listener)
         if waits {
             (*gate).NextLost = (*door).Lost
@@ -54,6 +54,17 @@ fn buryGate(gate *Gate) void {
         const door = (*gate).Door
         bury(addressOf((*gate).Object))
         letGo(addressOf((*door).Object))
+    }
+}
+
+// The first thread that listens at a door. It is on its way to a processor from now on, so whoever
+// ends its program must not take it out of the queue again. The caller holds the lock.
+fn takeListener(door *Door) *Thread {
+    // SAFETY: the lock guards the queue and the state of those in it.
+    unsafe {
+        const listener = takeFirst(addressOf((*door).Listeners))
+        if !isNull(listener) { (*listener).State = Ready }
+        return listener
     }
 }
 
@@ -164,7 +175,7 @@ fn callThrough(thread *Thread, door *Door, mark usize) *Thread {
             memory.Drop(addressOf((*door).Lock))
             return noThread()
         }
-        const listener = takeFirst(addressOf((*door).Listeners))
+        const listener = takeListener(door)
         park(thread)
         (*thread).Door = door
         if isNull(listener) {
@@ -199,7 +210,7 @@ fn leaveNote(door *Door, bits usize) bool {
     unsafe {
         memory.Take(addressOf((*door).Lock))
         const open = (*door).Closed == 0
-        const listener = takeFirst(addressOf((*door).Listeners))
+        const listener = takeListener(door)
         if isNull(listener) {
             (*door).Notes = (*door).Notes | bits
         } else {
@@ -225,7 +236,11 @@ fn finishAnswer(thread *Thread) *Thread {
     // SAFETY: the epoch keeps the caller, and the lock of the bond says whether it still waits.
     unsafe {
         const caller = (*thread).Serves
-        if isNull(caller) return caller
+        if isNull(caller) {
+            // One that ended while it waited left its priority here.
+            (*thread).Priority = (*thread).Base
+            return caller
+        }
         const lock = bondLock(caller)
         memory.Take(lock)
         const still = (*thread).Serves == caller
@@ -267,6 +282,11 @@ fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
         }
         const door = pointerCast<*Door>(pointerCast<*void>(objectOf(word)))
         memory.Take(addressOf((*door).Lock))
+        if (*door).Closed != 0 {
+            memory.Drop(addressOf((*door).Lock))
+            if !isNull(answered) { wake(answered) }
+            return result(thread, refused(Gone))
+        }
         const notes = (*door).Notes
         const lost = (*door).Lost
         const quiet = notes == 0 && isNull(lost)
@@ -329,7 +349,7 @@ fn closeDoor(door *Door) void {
             each = (*each).Next
         }
         while true {
-            const listener = takeFirst(addressOf((*door).Listeners))
+            const listener = takeListener(door)
             if isNull(listener) break
             (*listener).Frame.Rax = refused(Gone)
             wake(listener)
