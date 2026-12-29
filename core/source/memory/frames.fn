@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.memory
+
+import six.machine
+
+// The memory of the machine in frames of 4096 bytes. A frame that was never used comes from a
+// range; one that came back waits in a list that runs through the free frames themselves.
+
+const FrameSize usize = 4096
+const most usize = 64
+
+/// Why the core could not do something with memory.
+enum Refusal {
+    OutOfMemory
+    BadAddress
+}
+
+@layout(c)
+struct range {
+    Next usize
+    End usize
+}
+
+@layout(c)
+struct Pool {
+    Ranges [64]range
+    Count usize
+    First usize
+    Free usize
+}
+
+export c var pool Pool as six_pool = Pool {}
+
+/// The address at which the core reaches an address of the machine.
+fn Reach(physical usize) usize {
+    physical + Direct()
+}
+
+/// The first address of the view of all memory.
+fn Direct() usize {
+    const one usize = 1
+    ~((one << 47) - 1)
+}
+
+/// A number of 64 bits as a size, which has as many here.
+fn Word(value u64) usize {
+    match usize.From(value) {
+        Ok(size): size
+        Err(error): {
+            discard error
+            panic("a size has fewer bits than a word")
+        }
+    }
+}
+
+fn wordAt(address usize) *usize {
+    // SAFETY: making a pointer reads nothing.
+    unsafe { return pointerFromAddress<*usize>(address) }
+}
+
+/// Hands memory of the machine to the pool.
+fn Give(from usize, end usize) void {
+    const first = (from + FrameSize - 1) / FrameSize * FrameSize
+    const last = end / FrameSize * FrameSize
+    if first >= last return
+    // SAFETY: bounds: a machine with more ranges loses the later ones.
+    unsafe {
+        if pool.Count == most return
+        pool.Ranges[pool.Count] = range { Next = first End = last }
+        pool.Count += 1
+        pool.Free += (last - first) / FrameSize
+    }
+}
+
+/// The number of free frames.
+fn FreeFrames() usize {
+    // SAFETY: one processor runs in the core.
+    unsafe { return pool.Free }
+}
+
+// A frame with whatever was in it.
+fn takeFrame() Result<usize, Refusal> {
+    // SAFETY: one processor runs in the core, and a free frame belongs to nobody else.
+    unsafe {
+        if pool.First != 0 {
+            const taken = pool.First
+            pool.First = *wordAt(Reach(taken))
+            pool.Free -= 1
+            return .Ok(taken)
+        }
+        while pool.Count != 0 {
+            const last = pool.Count - 1
+            const next = pool.Ranges[last].Next
+            if next < pool.Ranges[last].End {
+                pool.Ranges[last].Next = next + FrameSize
+                pool.Free -= 1
+                return .Ok(next)
+            }
+            pool.Count = last
+        }
+    }
+    .Err(.OutOfMemory)
+}
+
+/// A frame of zeros.
+fn NewFrame() Result<usize, Refusal> {
+    const taken = takeFrame() else error { return .Err(error) }
+    // SAFETY: the frame belongs to nobody else.
+    unsafe {
+        asm("mov %0, %%rdi; mov $512, %%ecx; xor %%eax, %%eax; rep stosq",
+            "r,~rax,~rcx,~rdi,~memory", Reach(taken))
+    }
+    .Ok(taken)
+}
+
+/// Gives a frame back. The caller made sure that no table leads to it.
+fn FreeFrame(frame usize) void {
+    // SAFETY: the frame belongs to the caller, which gives it away here.
+    unsafe {
+        *wordAt(Reach(frame)) = pool.First
+        pool.First = frame
+        pool.Free += 1
+    }
+}

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.machine
+import six.memory
+
+// What a program can ask of the core. The low half of the first register names the request and the
+// high half a handle; eight more registers carry a message.
+
+const askLeave usize = 0
+const askSay usize = 1
+const askCall usize = 2
+const askListen usize = 3
+const askAnswer usize = 4
+const askClock usize = 5
+
+/// The other side ended.
+const Gone usize = 1
+/// The request makes no sense.
+const Wrong usize = 2
+
+// Refusals stand at the end of the numbers, where no mark lies.
+fn refused(why usize) usize {
+    const none usize = 0
+    ~none - why
+}
+
+fn result(thread *Thread, value usize) *Thread {
+    // SAFETY: the thread runs, so its registers are saved.
+    unsafe { (*thread).Frame.Rax = value }
+    thread
+}
+
+fn passMessage(from *Thread, to *Thread) void {
+    // SAFETY: both threads are alive and stand still.
+    unsafe {
+        (*to).Frame.Rdi = (*from).Frame.Rdi
+        (*to).Frame.Rsi = (*from).Frame.Rsi
+        (*to).Frame.Rdx = (*from).Frame.Rdx
+        (*to).Frame.R8 = (*from).Frame.R8
+        (*to).Frame.R9 = (*from).Frame.R9
+        (*to).Frame.R10 = (*from).Frame.R10
+        (*to).Frame.R12 = (*from).Frame.R12
+        (*to).Frame.R13 = (*from).Frame.R13
+    }
+}
+
+// Hands the message of a caller to a thread of the owner, which owes it an answer from now on.
+fn deliver(caller *Thread, server *Thread, mark usize) void {
+    passMessage(caller, server)
+    // SAFETY: both threads are alive.
+    unsafe {
+        (*server).Frame.Rax = mark
+        (*server).Serves = caller
+        (*caller).Server = server
+        (*caller).Waiting = Answered
+    }
+}
+
+fn handleOf(thread *Thread, asked usize) Handle {
+    // SAFETY: bounds: a program has eight handles.
+    unsafe {
+        const at = asked >> 32
+        if at >= 8 return Handle { Door = null<*Door>() Mark = 0 }
+        return (*(*thread).Program).Handles[at]
+    }
+}
+
+fn call(thread *Thread, asked usize) *Thread {
+    const handle = handleOf(thread, asked)
+    const door = handle.Door
+    // SAFETY: a handle keeps its door alive.
+    unsafe {
+        if isNull(door) return result(thread, refused(Wrong))
+        if isNull((*door).Owner) return result(thread, refused(Gone))
+        const listener = (*door).Listener
+        if isNull(listener) {
+            (*thread).Waiting = Calling
+            (*thread).Door = door
+            // The mark waits in the register that the answer will overwrite.
+            (*thread).Frame.Rax = handle.Mark
+            enqueue(addressOf((*door).Callers), thread)
+            return Next()
+        }
+        (*door).Listener = null<*Thread>()
+        deliver(thread, listener, handle.Mark)
+        return switchTo(listener)
+    }
+}
+
+// Takes the next caller, or waits for one. A thread that was just answered may run meanwhile.
+fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
+    const door = handleOf(thread, asked).Door
+    // SAFETY: a handle keeps its door alive.
+    unsafe {
+        if isNull(door) || (*door).Owner != (*thread).Program || !isNull((*door).Listener) {
+            if !isNull(answered) { makeReady(answered) }
+            return result(thread, refused(Wrong))
+        }
+        const caller = (*door).Callers.First
+        if isNull(caller) {
+            (*door).Listener = thread
+            (*thread).Door = door
+            (*thread).Waiting = Listening
+            if isNull(answered) return Next()
+            return switchTo(answered)
+        }
+        if !isNull(answered) { makeReady(answered) }
+        dequeue(addressOf((*door).Callers), caller)
+        deliver(caller, thread, (*caller).Frame.Rax)
+    }
+    thread
+}
+
+fn answer(thread *Thread, asked usize) *Thread {
+    // SAFETY: a thread that serves another keeps it waiting.
+    unsafe {
+        const caller = (*thread).Serves
+        if !isNull(caller) {
+            passMessage(thread, caller)
+            (*caller).Frame.Rax = 0
+            (*thread).Serves = null<*Thread>()
+        }
+        return listen(thread, asked, caller)
+    }
+}
+
+fn listenOnly(thread *Thread, asked usize) *Thread {
+    // SAFETY: a null pointer says that nobody was answered.
+    unsafe {
+        if !isNull((*thread).Serves) return result(thread, refused(Wrong))
+        return listen(thread, asked, null<*Thread>())
+    }
+}
+
+fn say(thread *Thread) *Thread {
+    // SAFETY: bounds: the program's bytes go into a place of their own first.
+    unsafe {
+        var bytes [128]u8 = [0; 128]
+        const length = (*thread).Frame.Rsi
+        const root = (*(*thread).Program).Root
+        if length > 128 return result(thread, refused(Wrong))
+        if !memory.Read(root, (*thread).Frame.Rdi, addressOf(bytes[0]), length) {
+            return result(thread, refused(Wrong))
+        }
+        machine.Send(addressOf(bytes[0]), length)
+    }
+    result(thread, 0)
+}
+
+fn sayName(thread *Thread) void {
+    // SAFETY: the name ends within its sixteen bytes.
+    unsafe {
+        const name = addressOf((*(*thread).Program).Name[0])
+        var length usize = 0
+        while *(name + length) != 0 { length += 1 }
+        machine.Send(name, length)
+    }
+}
+
+/// Where start.S goes with the registers of a thread, and which thread it continues.
+extern c fn enter(thread *Thread) *Thread as six_enter {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        const vector = (*thread).Frame.Vector
+        if vector != 256 return fault(thread, vector)
+        const asked = (*thread).Frame.Rax
+        return match asked & 0xffffffff {
+            askAnswer: answer(thread, asked)
+            askCall: call(thread, asked)
+            askListen: listenOnly(thread, asked)
+            askSay: say(thread)
+            askClock: result(thread, machine.TicksPerMillisecond())
+            askLeave: leave(thread)
+            _: result(thread, refused(Wrong))
+        }
+    }
+}
+
+fn leave(thread *Thread) *Thread {
+    sayName(thread)
+    machine.Say(" ended\n")
+    End(memory.Core())
+}
+
+// A page that a program may have gets its memory now. Everything else ends the program.
+fn fault(thread *Thread, vector usize) *Thread {
+    const address = machine.FaultAddress()
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        const code = (*thread).Frame.Error
+        if vector == 14 && (code & 1) == 0 && fill((*thread).Program, address) return thread
+        sayName(thread)
+        machine.Say(" stopped: ")
+        if vector == 14 {
+            machine.Say(if (code & 2) != 0 { "wrote" } else { "read" })
+            machine.Say(" at ")
+            machine.SayAddress(address)
+        } else {
+            machine.Say("fault ")
+            machine.SayNumber(vector)
+        }
+        machine.Say("\n")
+    }
+    End(memory.Core())
+}
+
+fn fill(program *Program, address usize) bool {
+    var at usize = 0
+    // SAFETY: bounds: the count of regions stays within their places.
+    unsafe {
+        while at < (*program).RegionCount {
+            const region = (*program).Regions[at]
+            if address >= region.From && address < region.End {
+                const frame = memory.NewFrame() else error {
+                    discard error
+                    return false
+                }
+                const page = address / memory.FrameSize * memory.FrameSize
+                const added = memory.Map((*program).Root, page, frame, region.Rights)
+                match added {
+                    Ok: { return true }
+                    Err(error): {
+                        discard error
+                        memory.FreeFrame(frame)
+                        return false
+                    }
+                }
+            }
+            at += 1
+        }
+    }
+    false
+}

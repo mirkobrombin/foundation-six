@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+import std.bare
+
+// The serial line, which is where the core tells what happens.
+
+const line u16 = 0x3f8
+
+fn startLine() void {
+    PortOut(line + 1, 0)
+    PortOut(line + 3, 0x80)
+    PortOut(line, 1)
+    PortOut(line + 1, 0)
+    PortOut(line + 3, 3)
+    PortOut(line + 2, 0xc7)
+    PortOut(line + 4, 3)
+}
+
+fn sendByte(value u8) void {
+    var left = 100000
+    // A machine without the line answers with all bits set, so nobody waits for it.
+    while (PortIn(line + 5) & 0x20) == 0 && left != 0 { left -= 1 }
+    PortOut(line, value)
+}
+
+/// Writes bytes of the core to the serial line.
+fn Send(bytes *const u8, length usize) void {
+    var at usize = 0
+    while at < length {
+        // SAFETY: bounds: the caller gives the length of the bytes.
+        unsafe { sendByte(*(bytes + at)) }
+        at += 1
+    }
+}
+
+extern c fn write(bytes *const u8, length usize) void as foundation_image_write {
+    Send(bytes, length)
+}
+
+fn sendName(value *const u8) void {
+    Send(value, bare.NameLength(value))
+}
+
+/// Writes a text without ending the line.
+fn Say(value String) void {
+    bare.Write(value)
+}
+
+/// Writes a number in tens.
+fn SayNumber(value usize) void {
+    if value > 9 { SayNumber(value / 10) }
+    sendByte(Byte(value % 10 + 48))
+}
+
+/// Writes an address.
+fn SayAddress(value usize) void {
+    Say("0x")
+    var left usize = 64
+    var begun = false
+    while left != 0 {
+        left -= 4
+        const digit = (value >> left) & 15
+        if digit != 0 || left == 0 { begun = true }
+        if begun { sendByte(Byte(digit + if digit < 10 { 48 } else { 87 })) }
+    }
+}
+
+/// The lowest byte of a number.
+fn Byte(value usize) u8 {
+    match u8.From(value & 255) {
+        Ok(byte): byte
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+/// The lowest half of a number.
+fn Half(value usize) u32 {
+    match u32.From(value & 0xffffffff) {
+        Ok(half): half
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+extern c fn failed(failure *const bare.Failure) never as foundation_image_failed {
+    // SAFETY: lifetime: the failure and its place live until the processor stops.
+    unsafe {
+        Say("core stopped: ")
+        Send((*failure).Message, (*failure).Length)
+        const place = (*failure).Place
+        if !isNull(place) {
+            Say(" in ")
+            sendName((*place).Function)
+            Say(", ")
+            sendName((*place).Source)
+            Say(":")
+            SayNumber(usize.From((*place).Line))
+        }
+        Say("\n")
+    }
+    Leave(1)
+}
+
+/// Ends the machine when it runs under a check, or stops it.
+fn Leave(code u8) never {
+    PortOut(0xf4, code)
+    Stop()
+}

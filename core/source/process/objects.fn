@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.machine
+import six.memory
+import std.text
+
+// The objects of the core: programs, their threads, and the doors through which they talk.
+
+/// A stretch of addresses that gets its memory when it is first used.
+@layout(c)
+struct Region {
+    From usize
+    End usize
+    Rights usize
+}
+
+/// What a program can name with a number: a door, and the mark that the other side sees.
+@layout(c)
+struct Handle {
+    Door *Door
+    Mark usize
+}
+
+@layout(c)
+struct Program {
+    Root usize
+    Number usize
+    // What to load for its tables, with a set top bit once the processor may know some of them.
+    Tables usize
+    Threads *Thread
+    Doors *Door
+    RegionCount usize
+    Regions [8]Region
+    Handles [8]Handle
+    Name [16]u8
+}
+
+/// The registers come first, so the address of a thread is that of its frame. The vector registers
+/// follow at 512 bytes, and the whole fills one frame of memory.
+@layout(c)
+struct Thread {
+    Frame machine.Frame
+    Program *Program
+    Sibling *Thread
+    // Neighbours in the one queue that a thread can wait in.
+    Next *Thread
+    Previous *Thread
+    Waiting usize
+    // The door whose queue or whose listener this thread is.
+    Door *Door
+    // The thread that waits for an answer of this one, and the other way around.
+    Serves *Thread
+    Server *Thread
+}
+
+@layout(c)
+struct Queue {
+    First *Thread
+    Last *Thread
+}
+
+/// Callers wait in the queue, or one thread of the owner waits as the listener.
+@layout(c)
+struct Door {
+    Owner *Program
+    NextOwned *Door
+    Listener *Thread
+    Callers Queue
+    Users usize
+}
+
+const Running usize = 0
+const Ready usize = 1
+const Calling usize = 2
+const Listening usize = 3
+const Answered usize = 4
+
+const vectorsAt usize = 512
+
+@layout(c)
+struct State {
+    Current *Thread
+    Ready Queue
+    FreeBefore usize
+    // One bit for each number of tables in use.
+    Numbers [64]usize
+}
+
+export c var state State as six_state = State {}
+
+fn enqueue(queue *Queue, thread *Thread) void {
+    // SAFETY: the thread waits in no other queue.
+    unsafe {
+        (*thread).Next = null<*Thread>()
+        (*thread).Previous = (*queue).Last
+        if isNull((*queue).Last) {
+            (*queue).First = thread
+        } else {
+            (*(*queue).Last).Next = thread
+        }
+        (*queue).Last = thread
+    }
+}
+
+fn dequeue(queue *Queue, thread *Thread) void {
+    // SAFETY: the thread waits in this queue.
+    unsafe {
+        const next = (*thread).Next
+        const previous = (*thread).Previous
+        if isNull(previous) { (*queue).First = next } else { (*previous).Next = next }
+        if isNull(next) { (*queue).Last = previous } else { (*next).Previous = previous }
+    }
+}
+
+fn makeReady(thread *Thread) void {
+    // SAFETY: the thread just stopped waiting, so it is in no queue.
+    unsafe {
+        (*thread).Waiting = Ready
+        enqueue(addressOf(state.Ready), thread)
+    }
+}
+
+// Makes a thread the running one, with its tables and its vector registers.
+fn switchTo(next *Thread) *Thread {
+    // SAFETY: one processor runs in the core, and both threads are alive.
+    unsafe {
+        const before = state.Current
+        if before == next return next
+        const program = (*next).Program
+        if isNull(before) || (*before).Program != program {
+            machine.UseTables((*program).Tables)
+            if (*program).Number != 0 { (*program).Tables = (*program).Tables | memory.NoExecute() }
+        }
+        if !isNull(before) { machine.SaveVectors(pointerAddress(before) + vectorsAt) }
+        machine.LoadVectors(pointerAddress(next) + vectorsAt)
+        (*next).Waiting = Running
+        state.Current = next
+    }
+    next
+}
+
+/// Continues with the thread that has waited longest.
+fn Next() *Thread {
+    // SAFETY: one processor runs in the core.
+    unsafe {
+        const next = state.Ready.First
+        if isNull(next) { finish() }
+        dequeue(addressOf(state.Ready), next)
+        return switchTo(next)
+    }
+}
+
+fn freeBefore() usize {
+    // SAFETY: one processor runs in the core.
+    unsafe { return state.FreeBefore }
+}
+
+/// Remembers how much memory is free before the first program.
+fn Begin() void {
+    // SAFETY: one processor runs in the core.
+    unsafe { state.FreeBefore = memory.FreeFrames() }
+}
+
+// Nothing can run, and nothing outside can wake anything up yet.
+fn finish() never {
+    const free = memory.FreeFrames()
+    const before = freeBefore()
+    if free == before {
+        machine.Say("no program is left, all their memory came back\n")
+        machine.Leave(0)
+    }
+    machine.Say("no program is left, frames missing: ")
+    machine.SayNumber(before - free)
+    machine.Say("\n")
+    machine.Leave(1)
+}
+
+// A number for the tables of a program. Without one, 0, the processor forgets them at each switch.
+fn takeNumber() usize {
+    if !machine.HasNumbers() return 0
+    var at usize = 1
+    const one usize = 1
+    // SAFETY: bounds: there are 4096 bits.
+    unsafe {
+        while at < 4096 {
+            if (state.Numbers[at / 64] & one << (at % 64)) == 0 {
+                state.Numbers[at / 64] = state.Numbers[at / 64] | one << (at % 64)
+                return at
+            }
+            at += 1
+        }
+    }
+    0
+}
+
+fn dropNumber(number usize) void {
+    const one usize = 1
+    // SAFETY: bounds: the number came from takeNumber.
+    unsafe {
+        if number == 0 return
+        const held = state.Numbers[number / 64]
+        state.Numbers[number / 64] = held & ~(one << (number % 64))
+    }
+}
+
+// A letter of a name that the core itself gives.
+fn letter(name String, at usize) u8 {
+    match text.ByteAt(name, u64.From(at)) {
+        Ok(value): machine.Byte(memory.Word(value))
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+/// A program without threads, or null when memory is short.
+fn NewProgram(core usize, name String) *Program {
+    // SAFETY: the object is new.
+    unsafe {
+        const program = pointerCast<*Program>(memory.NewObject(sizeOf<Program>()))
+        if isNull(program) return program
+        const root = memory.NewSpace(core) else error {
+            discard error
+            memory.FreeObject(pointerCast<*void>(program))
+            return null<*Program>()
+        }
+        (*program).Root = root
+        (*program).Number = takeNumber()
+        (*program).Tables = root | (*program).Number
+        const length = if len(name) < 15 { len(name) } else { 15 }
+        var at usize = 0
+        while at < length {
+            (*program).Name[at] = letter(name, at)
+            at += 1
+        }
+        return program
+    }
+}
+
+/// A thread that starts at an address with a stack, or null when memory is short.
+fn NewThread(program *Program, start usize, stack usize) *Thread {
+    // SAFETY: the object is new, and a thread fits into the first 512 bytes of its frame.
+    unsafe {
+        const thread = pointerCast<*Thread>(memory.NewObject(memory.FrameSize))
+        if isNull(thread) return thread
+        (*thread).Frame.Rip = start
+        (*thread).Frame.Rsp = stack
+        (*thread).Frame.Cs = 0x23
+        (*thread).Frame.Ss = 0x1b
+        (*thread).Frame.Flags = 0x202
+        // The vector unit of a new thread reports no errors by itself.
+        *pointerFromAddress<*u32>(pointerAddress(thread) + vectorsAt + 24) = 0x1f80
+        (*thread).Program = program
+        (*thread).Sibling = (*program).Threads
+        (*program).Threads = thread
+        makeReady(thread)
+        return thread
+    }
+}
+
+/// A door that belongs to a program, or null when memory is short.
+fn NewDoor(owner *Program) *Door {
+    // SAFETY: the object is new.
+    unsafe {
+        const door = pointerCast<*Door>(memory.NewObject(sizeOf<Door>()))
+        if isNull(door) return door
+        (*door).Owner = owner
+        (*door).NextOwned = (*owner).Doors
+        (*owner).Doors = door
+        return door
+    }
+}
+
+/// Lets a program name a door. The mark tells the owner who calls.
+fn Hold(program *Program, at usize, door *Door, mark usize) void {
+    // SAFETY: bounds: the caller names one of the eight free places.
+    unsafe {
+        (*program).Handles[at] = Handle { Door = door Mark = mark }
+        (*door).Users += 1
+    }
+}
+
+/// Lets a program use a stretch of addresses.
+fn AddRegion(program *Program, from usize, end usize, rights usize) bool {
+    // SAFETY: bounds: the count stays below eight.
+    unsafe {
+        const count = (*program).RegionCount
+        if count == 8 return false
+        (*program).Regions[count] = Region { From = from End = end Rights = rights }
+        (*program).RegionCount = count + 1
+    }
+    true
+}
+
+// A caller goes on without an answer.
+fn wakeRefused(thread *Thread) void {
+    // SAFETY: the thread waits, so its saved registers are complete.
+    unsafe { (*thread).Frame.Rax = refused(Gone) }
+    makeReady(thread)
+}
+
+fn endThread(thread *Thread) void {
+    // SAFETY: the thread is alive until the last line.
+    unsafe {
+        const waiting = (*thread).Waiting
+        if waiting == Ready { dequeue(addressOf(state.Ready), thread) }
+        if waiting == Calling { dequeue(addressOf((*(*thread).Door).Callers), thread) }
+        if waiting == Listening { (*(*thread).Door).Listener = null<*Thread>() }
+        if waiting == Answered { (*(*thread).Server).Serves = null<*Thread>() }
+        if !isNull((*thread).Serves) { wakeRefused((*thread).Serves) }
+        memory.FreeObject(pointerCast<*void>(thread))
+    }
+}
+
+fn dropDoor(door *Door) void {
+    // SAFETY: the object goes away with its last user, and the owner has let go of it before.
+    unsafe {
+        (*door).Users -= 1
+        if (*door).Users == 0 && isNull((*door).Owner) {
+            memory.FreeObject(pointerCast<*void>(door))
+        }
+    }
+}
+
+// Those who wait at a door that nobody will open go on.
+fn closeDoor(door *Door) void {
+    // SAFETY: the owner ends, and a door without users goes away.
+    unsafe {
+        while !isNull((*door).Callers.First) {
+            const caller = (*door).Callers.First
+            dequeue(addressOf((*door).Callers), caller)
+            wakeRefused(caller)
+        }
+        (*door).Owner = null<*Program>()
+        (*door).Users += 1
+    }
+    dropDoor(door)
+}
+
+/// Ends the program of the running thread, gives back what it had, and wakes those who wait for it.
+fn End(core usize) *Thread {
+    // SAFETY: one processor runs in the core, and it leaves the tables before they go away.
+    unsafe {
+        const program = (*state.Current).Program
+        state.Current = null<*Thread>()
+        machine.UseTables(core)
+        while !isNull((*program).Threads) {
+            const thread = (*program).Threads
+            (*program).Threads = (*thread).Sibling
+            endThread(thread)
+        }
+        while !isNull((*program).Doors) {
+            const door = (*program).Doors
+            (*program).Doors = (*door).NextOwned
+            closeDoor(door)
+        }
+        var at usize = 0
+        while at < 8 {
+            if !isNull((*program).Handles[at].Door) { dropDoor((*program).Handles[at].Door) }
+            at += 1
+        }
+        memory.EndSpace((*program).Root)
+        dropNumber((*program).Number)
+        memory.FreeObject(pointerCast<*void>(program))
+    }
+    Next()
+}

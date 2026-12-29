@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.memory
+
+// Small objects of the core. A frame holds blocks of one size, and its first 64 bytes tell about
+// them. An object that needs a whole frame has it alone, and its address ends with twelve zeros.
+// A frame whose last block comes back goes to the pool again.
+
+const headBytes usize = 64
+
+@layout(c)
+struct Head {
+    Kind usize
+    Used usize
+    First usize
+    Next *Head
+    Previous *Head
+}
+
+// For each size, the frames that still have a free block.
+@layout(c)
+struct Kinds {
+    Open [6]*Head
+}
+
+export c var kinds Kinds as six_kinds = Kinds {}
+
+// 64, 128, 256, 512, and 1024 bytes, and half a frame without the head.
+fn kindOf(size usize) usize {
+    var kind usize = 0
+    var room usize = 64
+    while kind < 5 && room < size {
+        kind += 1
+        room *= 2
+    }
+    kind
+}
+
+fn sizeOfKind(kind usize) usize {
+    if kind == 5 { 1984 } else { headBytes << kind }
+}
+
+// Puts a frame in front of those with a free block.
+fn openHead(head *Head) void {
+    // SAFETY: exclusivity: one processor runs in the core, and the frame is on no list.
+    unsafe {
+        const kind = (*head).Kind
+        const next = kinds.Open[kind]
+        (*head).Previous = null<*Head>()
+        (*head).Next = next
+        if !isNull(next) { (*next).Previous = head }
+        kinds.Open[kind] = head
+    }
+}
+
+fn closeHead(head *Head) void {
+    // SAFETY: exclusivity: one processor runs in the core, and the frame is on its list.
+    unsafe {
+        const next = (*head).Next
+        const previous = (*head).Previous
+        if isNull(previous) { kinds.Open[(*head).Kind] = next } else { (*previous).Next = next }
+        if !isNull(next) { (*next).Previous = previous }
+    }
+}
+
+// Cuts a new frame into blocks.
+fn cut(kind usize) bool {
+    const frame = NewFrame() else error {
+        discard error
+        return false
+    }
+    const base = Reach(frame)
+    const size = sizeOfKind(kind)
+    var at = headBytes
+    // SAFETY: bounds: the frame is new, and each block ends within it.
+    unsafe {
+        const head = pointerFromAddress<*Head>(base)
+        (*head).Kind = kind
+        while at + size <= FrameSize {
+            *wordAt(base + at) = (*head).First
+            (*head).First = base + at
+            at += size
+        }
+        openHead(head)
+    }
+    true
+}
+
+extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate {
+    const wanted = if length < alignment { alignment } else { length }
+    // SAFETY: one processor runs in the core, and a free block belongs to nobody else.
+    unsafe {
+        if wanted > FrameSize return null<*void>()
+        if wanted > 1984 || alignment > headBytes {
+            const frame = NewFrame() else error {
+                discard error
+                return null<*void>()
+            }
+            return pointerFromAddress<*void>(Reach(frame))
+        }
+        const kind = kindOf(wanted)
+        if isNull(kinds.Open[kind]) && !cut(kind) return null<*void>()
+        const head = kinds.Open[kind]
+        const block = (*head).First
+        (*head).First = *wordAt(block)
+        (*head).Used += 1
+        if (*head).First == 0 { closeHead(head) }
+        return pointerFromAddress<*void>(block)
+    }
+}
+
+extern c fn release(block *void) void as foundation_image_release {
+    // SAFETY: the block came from allocate and has no user left.
+    unsafe {
+        const address = pointerAddress(block)
+        if address % FrameSize == 0 {
+            FreeFrame(address - Direct())
+            return
+        }
+        const head = pointerFromAddress<*Head>(address / FrameSize * FrameSize)
+        if (*head).First == 0 { openHead(head) }
+        *wordAt(address) = (*head).First
+        (*head).First = address
+        (*head).Used -= 1
+        if (*head).Used == 0 {
+            closeHead(head)
+            FreeFrame(pointerAddress(head) - Direct())
+        }
+    }
+}
+
+/// A block of zeros for an object, or null.
+fn NewObject(size usize) *void {
+    // SAFETY: bounds: the block has the size.
+    unsafe {
+        const block = allocate(size, 16)
+        if !isNull(block) { setMemory(block, 0, size) }
+        return block
+    }
+}
+
+/// Gives an object back.
+fn FreeObject(block *void) void {
+    // SAFETY: the caller has the only pointer to the object.
+    unsafe { release(block) }
+}

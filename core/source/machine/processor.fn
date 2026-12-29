@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+// What one processor needs to enter the core: its segments, its table of interrupts, and the
+// places that start.S reaches through the segment register.
+
+/// The registers of a thread, in the order in which start.S saves them.
+@layout(c)
+struct Frame {
+    R15 usize
+    R14 usize
+    R13 usize
+    R12 usize
+    R11 usize
+    R10 usize
+    R9 usize
+    R8 usize
+    Rbp usize
+    Rdi usize
+    Rsi usize
+    Rdx usize
+    Rcx usize
+    Rbx usize
+    Rax usize
+    Vector usize
+    Error usize
+    Rip usize
+    Cs usize
+    Flags usize
+    Rsp usize
+    Ss usize
+}
+
+/// The fields up to the task have fixed places in start.S.
+@layout(c)
+struct Processor {
+    FrameEnd usize
+    Stack usize
+    Saved usize
+    VectorSize usize
+    Task [26]u32
+    Segments [7]usize
+    // Bits of table numbers, or none when the processor has no such numbers.
+    HasNumbers usize
+    TicksPerMillisecond usize
+}
+
+@layout(c)
+struct Gates {
+    Words [512]usize
+}
+
+/// Ten bytes, as the processor reads them.
+@layout(c)
+@packed
+struct Pointer {
+    Length u16
+    Address usize
+}
+
+export c var processor Processor as six_processor = Processor {}
+export c var gates Gates as six_gates = Gates {}
+
+extern c var vectorCode u8 as six_vectors
+extern c var callEntry u8 as six_call_entry
+extern c var stackEnd u8 as six_stack_end
+extern c var faultStackEnd u8 as six_fault_stack_end
+extern c var probeRead u8 as six_probe_read
+extern c var probeFailed u8 as six_probe_failed
+
+extern c fn loadSegments(segments *const Pointer, tr u16) void as six_load_segments
+extern c fn probe(address usize, into *usize) i32 as six_probe
+
+const callVector usize = 256
+
+// The features that the core cannot do without.
+fn missing() String {
+    if !has(feature(1, 0, 2), 26) return "saved vector registers"
+    if !has(feature(0x80000001, 0, 3), 20) return "pages without execution"
+    ""
+}
+
+/// Prepares this processor. Gives the name of a feature that is missing, or an empty text.
+fn Start() String {
+    startLine()
+    const lacks = missing()
+    if len(lacks) != 0 return lacks
+    startControl()
+    startSegments()
+    startGates()
+    // SAFETY: one processor runs, and nothing reads these places before they are complete.
+    unsafe {
+        processor.Stack = pointerAddress(addressOf(stackEnd))
+        setModel(0xc0000101, pointerAddress(addressOf(processor)))
+        setModel(0xc0000102, 0)
+    }
+    startCalls()
+    startInterrupts()
+    measureTicks()
+    ""
+}
+
+fn startControl() void {
+    // Global pages, saved vector registers, and the vector exceptions.
+    var bits = control() | 0x40680
+    const more = feature(7, 0, 1)
+    // The core never runs or reads a page of a program by mistake.
+    if has(more, 7) { bits = bits | 1 << 20 }
+    if has(more, 20) { bits = bits | 1 << 21 }
+    if has(feature(7, 0, 2), 2) { bits = bits | 1 << 11 }
+    const numbers = has(feature(1, 0, 2), 17)
+    if numbers { bits = bits | 1 << 17 }
+    setControl(bits)
+    // SAFETY: one processor runs.
+    unsafe { processor.HasNumbers = if numbers { 1 } else { 0 } }
+    startVectors()
+}
+
+// The vector registers that programs may use, and the bytes that they take.
+fn startVectors() void {
+    var kinds = feature(13, 0, 0) & 0xe7
+    if (kinds & 0xe0) != 0xe0 { kinds = kinds & 7 }
+    const size = usize.From(kinds)
+    // SAFETY: the processor offers each of these kinds.
+    unsafe { asm("xsetbv", "{ecx},{eax},{edx}", 0, size, 0) }
+    // SAFETY: one processor runs.
+    unsafe { processor.VectorSize = usize.From(feature(13, 0, 1)) }
+}
+
+// The word of a segment that covers everything: its rights stand in the upper half.
+fn segment(rights usize) usize {
+    rights << 32 | 0xffff
+}
+
+fn startSegments() void {
+    // SAFETY: one processor runs. The numbers are those of the manual: code and
+    // data of the core, data and code of programs, and the task in two words.
+    unsafe {
+        const held = pointerAddress(addressOf(processor.Task[0]))
+        const fault = pointerAddress(addressOf(faultStackEnd))
+        processor.Task[9] = Half(fault)
+        processor.Task[10] = Half(fault >> 32)
+        processor.Task[25] = 104 << 16
+        processor.Segments[0] = 0
+        processor.Segments[1] = segment(0x00af9b00)
+        processor.Segments[2] = segment(0x00cf9300)
+        processor.Segments[3] = segment(0x00cff300)
+        processor.Segments[4] = segment(0x00affb00)
+        const present usize = 0x89
+        processor.Segments[5] = ((held >> 24) & 255) << 56 | present << 40 |
+            (held & 0xffffff) << 16 | 103
+        processor.Segments[6] = held >> 32
+        const table = Pointer {
+            Length = 55 Address = pointerAddress(addressOf(processor.Segments[0]))
+        }
+        loadSegments(addressOf(table), 40)
+    }
+}
+
+// The entry of an interrupt in the table. A stack of 0 keeps the usual one.
+fn setGate(vector usize, stack usize) void {
+    // SAFETY: bounds: there are 256 vectors, each with 16 bytes of code.
+    unsafe {
+        const code = pointerAddress(addressOf(vectorCode)) + vector * 16
+        const rights usize = 0x8e
+        gates.Words[vector * 2] = (code >> 16 & 0xffff) << 48 | rights << 40 | stack << 32 |
+            0x80000 | code & 0xffff
+        gates.Words[vector * 2 + 1] = code >> 32
+    }
+}
+
+fn startGates() void {
+    var vector usize = 0
+    while vector < 256 {
+        setGate(vector, 0)
+        vector += 1
+    }
+    // These may come at any instruction, so they bring their own stack: the interrupt that nobody
+    // can hold back, a fault within a fault, and a broken machine.
+    setGate(2, 1)
+    setGate(8, 1)
+    setGate(18, 1)
+    // SAFETY: the table lives as long as the core.
+    unsafe {
+        const table = Pointer { Length = 4095 Address = pointerAddress(addressOf(gates)) }
+        asm("lidt (%0)", "r,~memory", addressOf(table))
+    }
+}
+
+fn startCalls() void {
+    const programs usize = 0x13
+    const core usize = 8
+    // SAFETY: the entry lives as long as the core.
+    unsafe {
+        setModel(0xc0000081, programs << 48 | core << 32)
+        setModel(0xc0000082, pointerAddress(addressOf(callEntry)))
+    }
+    // A call begins without interrupts, single steps, a direction, or access to programs.
+    setModel(0xc0000084, 0x44700)
+}
+
+// The two old interrupt controllers get numbers past those of faults, and stay silent.
+fn startInterrupts() void {
+    PortOut(0x20, 0x11)
+    PortOut(0xa0, 0x11)
+    PortOut(0x21, 0x20)
+    PortOut(0xa1, 0x28)
+    PortOut(0x21, 4)
+    PortOut(0xa1, 2)
+    PortOut(0x21, 1)
+    PortOut(0xa1, 1)
+    PortOut(0x21, 0xff)
+    PortOut(0xa1, 0xff)
+}
+
+// Counts the ticks while the old timer goes from 11932 to 0, which takes 10 milliseconds.
+fn measureTicks() void {
+    PortOut(0x61, PortIn(0x61) & 0xfd | 1)
+    PortOut(0x43, 0xb0)
+    PortOut(0x42, 0x9c)
+    PortOut(0x42, 0x2e)
+    const from = Ticks()
+    while (PortIn(0x61) & 0x20) == 0 {}
+    // SAFETY: one processor runs.
+    unsafe { processor.TicksPerMillisecond = (Ticks() - from) / 10 }
+}
+
+/// Whether tables of pages can have numbers, so that a change of tables forgets nothing.
+fn HasNumbers() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return processor.HasNumbers != 0 }
+}
+
+/// How often the counter goes up in a millisecond.
+fn TicksPerMillisecond() usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return processor.TicksPerMillisecond }
+}
+
+/// The bytes that the vector registers of a thread take.
+fn VectorSize() usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return processor.VectorSize }
+}
+
+/// Puts the vector registers into memory at an address that 64 divides.
+fn SaveVectors(at usize) void {
+    // SAFETY: the caller owns the room there.
+    unsafe { asm("xsaveopt64 (%0)", "r,{eax},{edx},~memory", at, -1, -1) }
+}
+
+/// Takes the vector registers from memory. A place of zeros gives those of a new program.
+fn LoadVectors(at usize) void {
+    // SAFETY: the memory holds what SaveVectors left there, or zeros.
+    unsafe { asm("xrstor64 (%0)", "r,{eax},{edx},~memory", at, -1, -1) }
+}
+
+/// Reads a word that may not be there.
+fn Probe(address usize) Option<usize> {
+    var found usize = 0
+    // SAFETY: a fault at this read goes on in start.S and ends the call.
+    unsafe {
+        if probe(address, addressOf(found)) != 0 return .None
+    }
+    .Some(found)
+}
+
+extern c fn ownFault(frame *Frame) void as six_own_fault {
+    // SAFETY: start.S gives the registers that it saved.
+    unsafe {
+        const fault = (*frame).Vector
+        if fault == 14 && (*frame).Rip == pointerAddress(addressOf(probeRead)) {
+            Say("page fault of the core at ")
+            SayAddress(FaultAddress())
+            Say(", wanted\n")
+            (*frame).Rip = pointerAddress(addressOf(probeFailed))
+            return
+        }
+        Say("core stopped: fault ")
+        SayNumber(fault)
+        Say(" at ")
+        SayAddress((*frame).Rip)
+        Say(", address ")
+        SayAddress(FaultAddress())
+        Say(", code ")
+        SayAddress((*frame).Error)
+        Say("\n")
+    }
+    Leave(1)
+}

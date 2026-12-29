@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+// The registers of an x86-64 processor that only the core may touch.
+
+/// The address that the last page fault asked for.
+fn FaultAddress() usize {
+    // SAFETY: reading this register changes nothing.
+    unsafe { return asm<usize>("mov %%cr2, %0", "=r") }
+}
+
+/// The table of pages in use, with its number in the low bits.
+fn Tables() usize {
+    // SAFETY: reading this register changes nothing.
+    unsafe { return asm<usize>("mov %%cr3, %0", "=r") }
+}
+
+/// Uses another table of pages.
+fn UseTables(value usize) void {
+    // SAFETY: every table maps the core at the same place, so this code goes on.
+    unsafe { asm("mov %0, %%cr3", "r,~memory", value) }
+}
+
+/// Forgets what the processor knows about one page of the tables in use.
+fn Forget(address usize) void {
+    // SAFETY: forgetting costs time and nothing else.
+    unsafe { asm("invlpg (%0)", "r,~memory", address) }
+}
+
+fn control() usize {
+    // SAFETY: reading this register changes nothing.
+    unsafe { return asm<usize>("mov %%cr4, %0", "=r") }
+}
+
+fn setControl(value usize) void {
+    // SAFETY: the caller asks only for features that the processor has.
+    unsafe { asm("mov %0, %%cr4", "r,~memory", value) }
+}
+
+fn setModel(number u32, value usize) void {
+    // SAFETY: the caller names a register that every processor of this kind has.
+    unsafe {
+        asm("mov %1, %%rdx; shr $32, %%rdx; wrmsr", "{ecx},{rax},~rdx,~memory", number, value)
+    }
+}
+
+// One of the four numbers that the processor tells about itself: 0 is EAX, 3 is EDX.
+fn feature(leaf u32, part u32, which u32) u32 {
+    // SAFETY: the instruction only reads.
+    unsafe {
+        return match which {
+            0: asm<u32>("cpuid; mov %%eax, %0", "=r,{eax},{ecx},~rax,~rbx,~rcx,~rdx", leaf, part)
+            1: asm<u32>("cpuid; mov %%ebx, %0", "=r,{eax},{ecx},~rax,~rbx,~rcx,~rdx", leaf, part)
+            2: asm<u32>("cpuid; mov %%ecx, %0", "=r,{eax},{ecx},~rax,~rbx,~rcx,~rdx", leaf, part)
+            _: asm<u32>("cpuid; mov %%edx, %0", "=r,{eax},{ecx},~rax,~rbx,~rcx,~rdx", leaf, part)
+        }
+    }
+}
+
+fn has(bits u32, at u32) bool {
+    ((bits >> at) & 1) == 1
+}
+
+/// Writes one byte to a port.
+fn PortOut(port u16, value u8) void {
+    // SAFETY: the caller owns the device behind the port.
+    unsafe { asm("outb %1, %0", "{dx},{al}", port, value) }
+}
+
+/// Reads one byte from a port.
+fn PortIn(port u16) u8 {
+    // SAFETY: the caller owns the device behind the port.
+    unsafe { return asm<u8>("inb %1, %0", "={al},{dx}", port) }
+}
+
+/// The counter that goes up with time.
+fn Ticks() usize {
+    // SAFETY: reading the counter changes nothing.
+    unsafe { return asm<usize>("rdtsc; shl $32, %%rdx; or %%rdx, %0", "={rax},~rdx") }
+}
+
+/// Stops this processor for good.
+fn Stop() never {
+    while true {
+        // SAFETY: nothing runs after this.
+        unsafe { asm("cli; hlt", "~memory") }
+    }
+    panic("a stopped processor went on")
+}

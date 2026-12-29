@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.core
+
+import six.machine
+import six.memory
+import six.process
+
+// The start of the core. start.S comes here once, and goes on with the thread that it gets back.
+
+const heap usize = 1 << 40
+const heapEnd usize = heap + 0x4000000
+
+fn give(name String) *process.Program {
+    const archive = process.Bytes { From = memory.Bundle() Size = memory.BundleSize() }
+    const program = process.NewProgram(memory.Core(), name)
+    // SAFETY: a null pointer says that memory is short.
+    unsafe { if isNull(program) { panic("too little memory for the first programs") } }
+    if !process.Load(program, process.Program(archive, name)) {
+        panic("a first program is missing or broken")
+    }
+    discard process.AddRegion(program, heap, heapEnd, memory.Write | memory.NoExecute())
+    program
+}
+
+extern c fn begin(start usize) *process.Thread as six_main {
+    const lacks = machine.Start()
+    if len(lacks) != 0 { panic(lacks) }
+    machine.Say("SIX starts\n")
+    const wrong = memory.Begin(start)
+    if len(wrong) != 0 { panic(wrong) }
+    if machine.VectorSize() + 512 > memory.FrameSize { panic("the vector registers are too many") }
+    match machine.Probe(0x1000) {
+        Some(word): {
+            discard word
+            panic("the first page answers")
+        }
+        None: {}
+    }
+    process.Begin()
+    const asks = give("ask")
+    const answers = give("answer")
+    const door = process.NewDoor(answers)
+    // SAFETY: a null pointer says that memory is short.
+    unsafe { if isNull(door) { panic("too little memory for the first programs") } }
+    process.Hold(answers, 0, door, 0)
+    process.Hold(asks, 0, door, 7)
+    machine.Say("two programs start\n")
+    process.Next()
+}

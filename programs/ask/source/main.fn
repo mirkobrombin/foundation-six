@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.ask
+
+import six.call
+
+// Sends messages, measures them, and outlives the program that answers.
+
+const fall usize = 4043309055
+const memory usize = 1 << 40
+const turns usize = 15
+const pages usize = 1024
+const first usize = 1
+
+fn check() void {
+    var message = call.Empty()
+    for index in 0..call.Words { message.Words[index] = index * 100 }
+    const status = call.Call(0, &message) else error {
+        discard error
+        panic("the first message was refused")
+    }
+    if status != 0 { panic("the first message has a mark") }
+    for index in 0..call.Words {
+        if message.Words[index] != index * 100 + 1 { panic("the answer is wrong") }
+    }
+    call.Say("ask: 64 bytes came back changed\n")
+}
+
+// Writes the middle one of fifteen rounds in billionths of a second.
+fn report(name String, &rounds [15]usize, count usize) void {
+    for index in first..turns {
+        const value = rounds[index]
+        var at = index
+        while at > 0 && rounds[at - 1] > value {
+            rounds[at] = rounds[at - 1]
+            at -= 1
+        }
+        rounds[at] = value
+    }
+    const rate = call.TicksPerMillisecond()
+    call.Say("speed: ")
+    call.Say(name)
+    call.Say(" ")
+    call.SayNumber(rounds[7] * 1000000 / rate / count)
+    call.Say(" ns, best ")
+    call.SayNumber(rounds[0] * 1000000 / rate / count)
+    call.Say(" ns\n")
+}
+
+fn measureEmpty() void {
+    var rounds [15]usize = [0; 15]
+    for round in 0..turns {
+        const from = call.Ticks()
+        for index in 0..200000 { call.Nothing() }
+        rounds[round] = call.Ticks() - from
+    }
+    report("empty request", &rounds, 200000)
+}
+
+fn measureMessages() void {
+    var rounds [15]usize = [0; 15]
+    var message = call.Empty()
+    for round in 0..turns {
+        const from = call.Ticks()
+        for index in 0..20000 { discard call.Call(0, &message) }
+        rounds[round] = call.Ticks() - from
+    }
+    if message.Words[7] != 300000 { panic("messages were lost") }
+    report("message there and back, 64 bytes", &rounds, 20000)
+}
+
+fn measurePages() void {
+    var rounds [15]usize = [0; 15]
+    for round in 0..turns {
+        const from = call.Ticks()
+        for index in 0..pages {
+            // SAFETY: the core gives this program the memory there at its first use.
+            unsafe {
+                volatileWrite(
+                    pointerFromAddress<*usize>(memory + (round * pages + index) * 4096), 1)
+            }
+        }
+        rounds[round] = call.Ticks() - from
+    }
+    report("first use of a 4 KB page", &rounds, 1024)
+}
+
+extern c fn start() never as _start {
+    check()
+    measureEmpty()
+    measureMessages()
+    measurePages()
+    var message = call.Empty()
+    message.Words[0] = fall
+    match call.Call(0, &message) {
+        Ok(status): {
+            discard status
+            panic("a program answered after its end")
+        }
+        Err(error): match error {
+            Gone: call.Say("ask: the other side is gone, this one goes on\n")
+            Wrong: panic("the last message was refused")
+        }
+    }
+    call.Leave()
+}

@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.memory
+
+import six.machine
+
+// Tables of pages: four levels with 512 entries each. The upper half is the core and the same
+// everywhere, the lower half belongs to one program.
+
+const Present usize = 1
+const Write usize = 2
+const User usize = 4
+const large usize = 0x80
+const global usize = 0x100
+
+/// The first address past what a program can have. One page below the end of the lower half stays
+/// free, because the processor trips over a call from the last bytes there.
+const UserEnd usize = 1 << 47
+
+fn NoExecute() usize {
+    const one usize = 1
+    one << 63
+}
+
+// The address in an entry: 40 bits above the first twelve.
+fn frameOf(entry usize) usize {
+    const all usize = 0
+    entry & ~all >> 24 << 12
+}
+
+fn indexAt(address usize, level usize) usize {
+    address >> (level * 9 + 12) & 511
+}
+
+// The place of the entry for an address at a level, where 0 is the table of the pages themselves.
+// Makes the tables above it when asked to, and gives 0 when they are missing.
+fn entryAt(root usize, address usize, level usize, make bool) Result<usize, Refusal> {
+    var table = root
+    var at usize = 3
+    while at != level {
+        const place = Reach(table) + indexAt(address, at) * 8
+        // SAFETY: bounds: the index stays within the table, which the core reaches.
+        unsafe {
+            const entry = *wordAt(place)
+            if (entry & Present) != 0 {
+                if (entry & large) != 0 return .Err(.BadAddress)
+                table = frameOf(entry)
+            } else {
+                if !make return .Ok(0)
+                const added = NewFrame() else error { return .Err(error) }
+                *wordAt(place) = added | Present | Write | User
+                table = added
+            }
+        }
+        at -= 1
+    }
+    .Ok(Reach(table) + indexAt(address, level) * 8)
+}
+
+fn setEntry(root usize, address usize, level usize, entry usize) Result<void, Refusal> {
+    const place = entryAt(root, address, level, true) else error { return .Err(error) }
+    // SAFETY: the place is an entry of a table that the core reaches.
+    unsafe {
+        if (*wordAt(place) & Present) != 0 return .Err(.BadAddress)
+        *wordAt(place) = entry
+    }
+    .Ok
+}
+
+/// Gives a program a frame at an address of its own.
+fn Map(root usize, address usize, frame usize, rights usize) Result<void, Refusal> {
+    if address >= UserEnd - FrameSize || address % FrameSize != 0 return .Err(.BadAddress)
+    setEntry(root, address, 0, frame | rights | Present | User)
+}
+
+/// Where the memory behind an address of a program lies, if the program may use it so.
+fn Find(root usize, address usize, rights usize) Option<usize> {
+    if address >= UserEnd - FrameSize return .None
+    const place = entryAt(root, address, 0, false) else error {
+        discard error
+        return .None
+    }
+    if place == 0 return .None
+    const wanted = rights | Present | User
+    // SAFETY: the place is an entry of a table that the core reaches.
+    unsafe {
+        const entry = *wordAt(place)
+        if (entry & wanted) != wanted return .None
+        return .Some(frameOf(entry) + address % FrameSize)
+    }
+}
+
+/// Copies bytes of a program to the core. Gives false when the program does not have them all.
+fn Read(root usize, address usize, into *u8, length usize) bool {
+    var done usize = 0
+    while done < length {
+        const from = Find(root, address + done, 0) else { return false }
+        const room = FrameSize - from % FrameSize
+        const part = if room < length - done { room } else { length - done }
+        // SAFETY: bounds: the part ends with the frame and with the place of the caller.
+        unsafe {
+            copyMemory(into + done, pointerFromAddress<*const u8>(Reach(from)), part)
+        }
+        done += part
+    }
+    true
+}
+
+/// The tables of a new program, with the core in the upper half.
+fn NewSpace(core usize) Result<usize, Refusal> {
+    const root = NewFrame() else error { return .Err(error) }
+    // SAFETY: bounds: both tables have 512 entries, and the upper half is the second 2048 bytes.
+    unsafe {
+        copyMemory(pointerFromAddress<*u8>(Reach(root) + 2048),
+            pointerFromAddress<*const u8>(Reach(core) + 2048), 2048)
+    }
+    .Ok(root)
+}
+
+/// Gives back everything that a program had. No processor may use its tables any more.
+fn EndSpace(root usize) void {
+    // SAFETY: exclusivity: the program has ended, so nothing else reaches these tables.
+    unsafe {
+        var index usize = 0
+        while index < 256 {
+            const entry = *wordAt(Reach(root) + index * 8)
+            if (entry & Present) != 0 { endTable(frameOf(entry), 2) }
+            index += 1
+        }
+    }
+    FreeFrame(root)
+}
+
+fn endTable(table usize, level usize) void {
+    var index usize = 0
+    while index < 512 {
+        // SAFETY: exclusivity: the program has ended, so nothing else reaches this table.
+        const entry = unsafeWord(Reach(table) + index * 8)
+        if (entry & Present) != 0 {
+            if level == 0 { FreeFrame(frameOf(entry)) } else { endTable(frameOf(entry), level - 1) }
+        }
+        index += 1
+    }
+    FreeFrame(table)
+}
+
+fn unsafeWord(place usize) usize {
+    // SAFETY: the callers give an entry of a table that the core reaches.
+    unsafe { return *wordAt(place) }
+}
+
+extern c var textStart u8 as six_text_start
+extern c var rodataStart u8 as six_rodata_start
+extern c var dataStart u8 as six_data_start
+extern c var coreEnd u8 as six_end
+extern c var stackGuard u8 as six_stack_guard
+
+// The core runs this far above the place where it lies.
+fn coreOffset() usize {
+    const one usize = 1
+    ~((one << 31) - 1)
+}
+
+const coreStart usize = 0x200000
+
+/// The first address of the machine past the core.
+fn CoreEnd() usize {
+    // SAFETY: only the address is used.
+    unsafe { return pointerAddress(addressOf(coreEnd)) - coreOffset() }
+}
+
+/// Adds memory of the machine to the view of all memory. The core itself stays out of it, so that
+/// no second address leads to its code.
+fn MapDirect(root usize, from usize, end usize) Result<void, Refusal> {
+    const two usize = 0x200000
+    const rights = Present | Write | global | NoExecute()
+    var at = from / FrameSize * FrameSize
+    while at < end {
+        const core = at + two > coreStart && at < CoreEnd()
+        if at % two == 0 && end - at >= two && !core {
+            const added = setEntry(root, Reach(at), 1, at | rights | large)
+            match added {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+            at += two
+        } else {
+            if at < coreStart || at >= CoreEnd() {
+                const added = setEntry(root, Reach(at), 0, at | rights)
+                match added {
+                    Ok: {}
+                    Err(error): { return .Err(error) }
+                }
+            }
+            at += FrameSize
+        }
+    }
+    .Ok
+}
+
+/// Maps the core: code that nobody writes, and data that nobody runs.
+fn MapCore(root usize) Result<void, Refusal> {
+    // SAFETY: only the addresses are used.
+    unsafe {
+        const text = pointerAddress(addressOf(textStart))
+        const rodata = pointerAddress(addressOf(rodataStart))
+        const data = pointerAddress(addressOf(dataStart))
+        const guard = pointerAddress(addressOf(stackGuard))
+        const end = pointerAddress(addressOf(coreEnd))
+        var at = text
+        while at < end {
+            var rights = Present | global
+            if at >= rodata { rights = rights | NoExecute() }
+            if at >= data { rights = rights | Write }
+            if at != guard {
+                const entry = at - coreOffset() | rights
+                const added = setEntry(root, at, 0, entry)
+                match added {
+                    Ok: {}
+                    Err(error): { return .Err(error) }
+                }
+            }
+            at += FrameSize
+        }
+    }
+    .Ok
+}
