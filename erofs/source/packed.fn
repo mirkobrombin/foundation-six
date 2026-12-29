@@ -15,6 +15,7 @@ const mostPacked usize = 1 << 20
 const mostPlain usize = 12 << 20
 // The number of a page of unpacked bytes: this bit, the place of the part, and the page in it.
 const unpackedBit usize = 1 << 62
+const boxedPlace usize = 1 << 46
 // Files share the unpacked bytes of parts up to this size through the store.
 const kept usize = 1 << 17
 
@@ -38,6 +39,9 @@ struct packing {
     TailAt usize
     TailSize usize
     IsShort bool
+    // The size of a record that describes a part, if the file has records and no clusters.
+    Record usize
+    Extents usize
 }
 
 const shortEntries usize = 0x01
@@ -74,12 +78,18 @@ struct part {
     At usize
     Size usize
     Kind usize
+    // Which method packed it, if one did.
+    Method usize
+    // The first bytes of a stored part stand behind the last ones.
+    IsTurned bool
     // It lies in the file that collects ends.
     IsCollected bool
+    // It has only zeros.
+    IsHole bool
 }
 
-fn wordAt(&disk store.Store, at usize, size usize) Result<store.Piece, files.Problem> {
-    const found = disk.Take(at, size)
+fn wordAt(&disk store.Store, &volume Volume, at usize, size usize) Result<store.Piece, files.Problem> {
+    const found = take(&disk, &volume, at, size)
     if found.Size == 0 return .Err(files.Why(disk.Failed))
     .Ok(found)
 }
@@ -90,11 +100,11 @@ fn entriesAt(node files.Node) usize {
 
 fn openPacked(&disk store.Store, &volume Volume, node files.Node) Result<packing, files.Problem> {
     const at = entriesAt(node)
-    const head = wordAt(&disk, at, 8) else error {
+    const head = wordAt(&disk, &volume, at, 8) else error {
         return .Err(error)
     }
     const how = head.Byte(7)
-    const isShort = node.Layout == packedShort
+    const isShort = (node.Layout & 15) == packedShort
     var packed = packing {
         Entries = if isShort { at + 8 } else { at + 16 }
         Advice = head.Half(4)
@@ -105,6 +115,8 @@ fn openPacked(&disk store.Store, &volume Volume, node files.Node) Result<packing
         TailAt = 0
         TailSize = 0
         IsShort = isShort
+        Record = 0
+        Extents = 0
     }
     if (how & 0x80) != 0 {
         // The whole file is one end. The number has all bits but the highest.
@@ -115,7 +127,10 @@ fn openPacked(&disk store.Store, &volume Volume, node files.Node) Result<packing
         if packed.TailAt > most return .Err(.Broken)
         return .Ok(packed)
     }
-    if packed.Bits > 14 || !isShort && (packed.Advice & shortEntries) != 0 return .Err(.Unknown)
+    if !isShort && (packed.Advice & shortEntries) != 0 {
+        return openRecords(&disk, &volume, node, at + 8, head, packed)
+    }
+    if packed.Bits > 14 return .Err(.Unknown)
     packed.Count = (node.Size + (1 << packed.Bits) - 1) >> packed.Bits
     if (packed.Advice & (tailInside | tailCollected)) != 0 {
         packed.TailAt = if (packed.Advice & tailInside) != 0 { 0 } else { head.Word(0) }
@@ -141,7 +156,7 @@ fn clusterAt(&disk store.Store, &volume Volume, packed packing, index usize) Res
     if index >= packed.Count return .Err(.Broken)
     if packed.IsShort return shortAt(&disk, &volume, packed, index)
     const at = packed.Entries + index * 8
-    const entry = wordAt(&disk, at, 8) else error {
+    const entry = wordAt(&disk, &volume, at, 8) else error {
         return .Err(error)
     }
     const kind = entry.Half(0) & 3
@@ -189,7 +204,7 @@ fn shortAt(&disk store.Store, &volume Volume, packed packing, index usize) Resul
     const low = if packed.Bits > 12 { packed.Bits } else { 12 }
     if low + 2 > width return .Err(.Unknown)
     const start = at / size * size
-    const group = wordAt(&disk, start, size) else error {
+    const group = wordAt(&disk, &volume, start, size) else error {
         return .Err(error)
     }
     const mine = (at - start) / (size / count)
@@ -288,6 +303,7 @@ fn headOf(&disk store.Store, &volume Volume, packed packing, at usize) Result<cl
 }
 
 fn partAt(&disk store.Store, &volume Volume, node files.Node, packed packing, at usize) Result<part, files.Problem> {
+    if packed.Record != 0 return recordAt(&disk, &volume, node, packed, at)
     if packed.Count == 0 {
         return .Ok(part {
             From = 0
@@ -295,7 +311,10 @@ fn partAt(&disk store.Store, &volume Volume, node files.Node, packed packing, at
             At = packed.TailAt
             Size = node.Size
             Kind = stored
+            Method = 0
+            IsTurned = false
             IsCollected = true
+            IsHole = false
         })
     }
     const head = headOf(&disk, &volume, packed, at) else error {
@@ -331,7 +350,10 @@ fn partAt(&disk store.Store, &volume Volume, node files.Node, packed packing, at
         At = head.Block << volume.BlockBits
         Size = blocks << volume.BlockBits
         Kind = head.Kind
+        Method = if head.Kind == headOne { packed.Methods & 15 } else { packed.Methods >> 4 }
+        IsTurned = (packed.Advice & turned) != 0
         IsCollected = false
+        IsHole = false
     }
     if first == packed.Tail {
         found.At = packed.TailAt
@@ -361,12 +383,12 @@ fn collected(&disk store.Store, &volume Volume, number usize, at usize, into usi
 
 // Bytes that were too bad to pack. In some files they are turned within their block, so that a byte
 // has the same place there as in its cluster.
-fn copyStored(&disk store.Store, &volume Volume, packed packing, found part, at usize, into usize,
+fn copyStored(&disk store.Store, &volume Volume, found part, at usize, into usize,
     size usize) bool {
     const block usize = 1 << volume.BlockBits
-    if (packed.Advice & turned) == 0 || found.Size < block {
+    if !found.IsTurned || found.Size < block {
         if at - found.From + size > found.Size return false
-        return disk.Copy(found.At + (at - found.From), size, into)
+        return copyFrom(&disk, &volume, found.At + (at - found.From), size, into)
     }
     if found.To - found.From > found.Size return false
     var done usize = 0
@@ -377,17 +399,16 @@ fn copyStored(&disk store.Store, &volume Volume, packed packing, found part, at 
         const turnedAt = if inside < found.Size { inside } else { inside - found.Size }
         const rest = if inside < found.Size { found.Size - inside } else { size }
         const count = if size - done < rest { size - done } else { rest }
-        if !disk.Copy(found.At + turnedAt, count, into + done) return false
+        if !copyFrom(&disk, &volume, found.At + turnedAt, count, into + done) return false
         done += count
     }
     true
 }
 
 // Unpacks a part up to a number of bytes. What it gives begins with the first byte of the part.
-fn unpackPart(&disk store.Store, &volume Volume, packed packing, found part, into usize,
+fn unpackPart(&disk store.Store, &volume Volume, found part, into usize,
     size usize) Result<void, files.Problem> {
-    const method = if found.Kind == headOne { packed.Methods & 15 } else { packed.Methods >> 4 }
-    const how unpack.Method = match method {
+    const how unpack.Method = match found.Method {
         0: .Lz4
         1: .Lzma
         2: .Deflate
@@ -395,10 +416,11 @@ fn unpackPart(&disk store.Store, &volume Volume, packed packing, found part, int
         _: { return .Err(.Unknown) }
     }
     if volume.work == 0 return .Err(.Small)
-    var bytes = disk.Page(found.At / store.PageSize).Part(found.At % store.PageSize, found.Size)
+    var bytes = within(&disk, found.At, found.Size)
     if bytes.Size == 0 {
         // SAFETY: bounds: the first part of the working memory has room for the largest part.
-        if !disk.Copy(found.At, found.Size, volume.work) return .Err(files.Why(disk.Failed))
+        const place = volume.work
+        if !copyFrom(&disk, &volume, found.At, found.Size, place) return .Err(files.Why(disk.Failed))
         bytes = store.Piece {
             From = volume.work
             Size = found.Size
@@ -429,18 +451,21 @@ fn unpack(&disk store.Store, &volume Volume, node files.Node, start usize, into 
         }
         const left = found.To - at
         const count = if size - done < left { size - done } else { left }
-        if found.IsCollected {
+        if found.IsHole {
+            // SAFETY: bounds: the counts add up to the size.
+            store.Clear(into + done, count)
+        } else if found.IsCollected {
             const from = found.At + (at - found.From)
             const read = collected(&disk, &volume, node.Number, from, into + done, count) else error {
                 return .Err(error)
             }
             if read != count return .Err(.Broken)
         } else if found.Kind == stored {
-            if !copyStored(&disk, &volume, packed, found, at, into + done, count) {
+            if !copyStored(&disk, &volume, found, at, into + done, count) {
                 return .Err(files.Why(disk.Failed))
             }
         } else {
-            const problem = copyUnpacked(&disk, &volume, packed, found, at, into + done, count)
+            const problem = copyUnpacked(&disk, &volume, found, at, into + done, count)
             match problem {
                 Ok: {}
                 Err(error): { return .Err(error) }
@@ -451,21 +476,24 @@ fn unpack(&disk store.Store, &volume Volume, node files.Node, start usize, into 
     .Ok(size)
 }
 
-fn copyUnpacked(&disk store.Store, &volume Volume, packed packing, found part, at usize, into usize,
+fn copyUnpacked(&disk store.Store, &volume Volume, found part, at usize, into usize,
     size usize) Result<void, files.Problem> {
     const whole = found.To - found.From
     const inside = at - found.From
-    const first = unpackedBit | found.At << 12
-    if disk.CopyKept(first, whole, inside, size, into) return .Ok
-    if whole > kept && size == whole return unpackPart(&disk, &volume, packed, found, into, whole)
+    // The place has room in the number of a page up to 64 TB, and nothing behind that is kept.
+    const place = if found.At < boxed { found.At } else { found.At - boxed + boxedPlace }
+    const hasPlace = place < 2 * boxedPlace
+    const first = if hasPlace { unpackedBit | place << 12 } else { unpackedBit }
+    if hasPlace && disk.CopyKept(first, whole, inside, size, into) return .Ok
+    if whole > kept && size == whole return unpackPart(&disk, &volume, found, into, whole)
     const plain = volume.work + mostPacked
-    const stays = disk.Keeps(whole)
+    const stays = hasPlace && disk.Keeps(whole)
     const isAgain = volume.lastAt == found.At
     if !isAgain || volume.lastSize < inside + size {
         // Whoever comes a second time comes again.
         const wanted = if stays || isAgain { whole } else { inside + size }
         volume.lastAt = 0
-        match unpackPart(&disk, &volume, packed, found, plain, wanted) {
+        match unpackPart(&disk, &volume, found, plain, wanted) {
             Ok: {}
             Err(error): { return .Err(error) }
         }

@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.erofs
+
+import six.store
+
+// The numbers about files stand on the disk, or in one file that has nothing else and can be packed.
+// A place in that file has a bit of its own, so all other code can treat both alike.
+
+const boxed usize = 1 << 61
+
+// Small stretches that were read from that file. A stretch stays right while less than 16 others are read.
+const ringPlaces usize = 16
+const ringPiece usize = 512
+const ringSize usize = ringPlaces * ringPiece
+
+fn take(&disk store.Store, &volume Volume, at usize, size usize) store.Piece {
+    if at < boxed return disk.Take(at, size)
+    if volume.work == 0 || size > ringPiece return store.NoPiece()
+    volume.turn = (volume.turn + 1) % ringPlaces
+    const place = volume.work + ringAt + volume.turn * ringPiece
+    if !copyFrom(&disk, &volume, at, size, place) return store.NoPiece()
+    store.Piece {
+        From = place
+        Size = size
+    }
+}
+
+fn copyFrom(&disk store.Store, &volume Volume, at usize, size usize, into usize) bool {
+    if at < boxed return disk.Copy(at, size, into)
+    if !volume.hasBox return false
+    const box = volume.box
+    const read = Read(&disk, &volume, box, at - boxed, into, size) else error {
+        discard error
+        return false
+    }
+    read == size
+}
+
+// A stretch that lies within one page of the disk, without a copy, or none.
+fn within(&disk store.Store, at usize, size usize) store.Piece {
+    if at >= boxed return store.NoPiece()
+    disk.Page(at / store.PageSize).Part(at % store.PageSize, size)
+}

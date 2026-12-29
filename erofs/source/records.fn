@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.erofs
+
+import six.files
+import six.store
+
+// Newer images can describe the packed parts of a file by records instead of clusters. A small record
+// stands for a cluster and has the size of its part and maybe the place. A large one has a place in the file
+// too, so that parts can begin anywhere.
+
+const sizeMask usize = (1 << 21) - 1
+const largeRecord usize = 16
+
+fn openRecords(&disk store.Store, &volume Volume, node files.Node, behind usize, head store.Piece,
+    given packing) Result<packing, files.Problem> {
+    if (volume.needs & wideBlocks) == 0 return .Err(.Unknown)
+    const size usize = 4 << (given.Advice >> 1 & 3)
+    var count = head.Word(0) | head.Half(6) << 32
+    if size < largeRecord {
+        if given.Bits > 24 return .Err(.Unknown)
+        count = (node.Size + (1 << given.Bits) - 1) >> given.Bits
+    }
+    if count == 0 || count > most / size return .Err(.Broken)
+    discard disk
+    .Ok(given with {
+        Entries = (behind + size - 1) / size * size
+        Record = size
+        Extents = count
+        Count = count
+    })
+}
+
+// Where in the file the part of a large record begins.
+fn beginOf(&disk store.Store, &volume Volume, packed packing, index usize) Result<usize, files.Problem> {
+    const record = wordAt(&disk, &volume, packed.Entries + index * packed.Record, packed.Record) else error {
+        return .Err(error)
+    }
+    .Ok(record.Word(12) | record.Word(16) << 32)
+}
+
+fn recordAt(&disk store.Store, &volume Volume, node files.Node, packed packing, at usize) Result<part, files.Problem> {
+    var index usize = 0
+    var from usize = 0
+    var to = node.Size
+    if packed.Record < largeRecord {
+        index = at >> packed.Bits
+        from = index << packed.Bits
+        if index + 1 < packed.Extents { to = index + 1 << packed.Bits }
+    } else {
+        // The last record that begins before the byte, or at it.
+        var low usize = 0
+        var high = packed.Extents
+        while high - low > 1 {
+            const middle = low + (high - low) / 2
+            const begin = beginOf(&disk, &volume, packed, middle) else error {
+                return .Err(error)
+            }
+            if begin <= at { low = middle } else { high = middle }
+        }
+        index = low
+        const begin = beginOf(&disk, &volume, packed, index) else error {
+            return .Err(error)
+        }
+        from = begin
+        if index + 1 < packed.Extents {
+            const end = beginOf(&disk, &volume, packed, index + 1) else error {
+                return .Err(error)
+            }
+            to = end
+        }
+    }
+    if from > at || to <= at || to > node.Size return .Err(.Broken)
+    // The smallest records have only sizes, and the place of the first part stands before them.
+    const isSmallest = packed.Record == 4
+    const start = if isSmallest { packed.Entries + 8 } else { packed.Entries }
+    const record = wordAt(&disk, &volume, start + index * packed.Record, packed.Record) else error {
+        return .Err(error)
+    }
+    const about = record.Word(0)
+    var place = record.Word(4)
+    if packed.Record >= largeRecord { place = place | record.Word(8) << 32 }
+    const isLast = index + 1 == packed.Extents
+    const isCollected = isLast && (packed.Advice & tailCollected) != 0
+    if isSmallest && !isCollected {
+        const first = wordAt(&disk, &volume, packed.Entries, 8) else error {
+            return .Err(error)
+        }
+        place = first.Long(0)
+        for before in none..index {
+            const other = wordAt(&disk, &volume, start + before * 4, 4) else error {
+                return .Err(error)
+            }
+            place = (place & most - 1) + (other.Word(0) & sizeMask)
+        }
+    }
+    if isCollected { place = about | if isSmallest { none } else { record.Word(4) << 32 } }
+    if place > most return .Err(.Broken)
+    const size = about & sizeMask
+    const method = about >> 28
+    const block usize = 1 << volume.BlockBits
+    const isHole = !isCollected && about == 0
+    if !isHole && !isCollected && (size == 0 || size > mostPacked) return .Err(.Broken)
+    if !isHole && !isCollected && to - from > mostPlain return .Err(.Broken)
+    .Ok(part {
+        From = from
+        To = to
+        At = place
+        Size = size
+        Kind = if method == 0 { stored } else { headOne }
+        Method = if method == 0 { 0 } else { method - 1 }
+        IsTurned = (packed.Advice & turned) != 0 && (place | size) % block == 0
+        IsCollected = isCollected
+        IsHole = isHole
+    })
+}

@@ -17,12 +17,12 @@ fn NextAttribute(&disk store.Store, &volume Volume, node files.Node, &place usiz
     room usize) Result<files.Attribute, files.Problem> {
     if node.More < 12 return .Err(.Missing)
     const start = node.At + node.Head
-    const head = disk.Take(start, 12)
+    const head = take(&disk, &volume, start, 12)
     if head.Size == 0 return .Err(files.Why(disk.Failed))
     const shared = head.Byte(4)
     if shared * 4 + 12 > node.More return .Err(.Broken)
     if place < shared {
-        const index = disk.Take(start + 12 + place * 4, 4)
+        const index = take(&disk, &volume, start + 12 + place * 4, 4)
         if index.Size == 0 return .Err(files.Why(disk.Failed))
         place += 1
         const from = volume.sharedAt + index.Word(0) * 4
@@ -42,14 +42,14 @@ fn NextAttribute(&disk store.Store, &volume Volume, node files.Node, &place usiz
 
 fn attributeAt(&disk store.Store, &volume Volume, at usize, left usize,
     room usize) Result<files.Attribute, files.Problem> {
-    const head = disk.Take(at, 4)
+    const head = take(&disk, &volume, at, 4)
     if head.Size == 0 return .Err(files.Why(disk.Failed))
     const nameSize = head.Byte(0)
     const space = head.Byte(1)
     const valueSize = head.Half(2)
     if nameSize + valueSize + 4 > left return .Err(.Broken)
     // SAFETY: bounds: a name has at most 255 bytes, a value 65535, and the shared part 255.
-    if !disk.Copy(at + 4, nameSize + valueSize, room) return .Err(files.Why(disk.Failed))
+    if !copyFrom(&disk, &volume, at + 4, nameSize + valueSize, room) return .Err(files.Why(disk.Failed))
     var found = files.Attribute {
         Space = space
         Shared = store.NoPiece()
@@ -98,9 +98,9 @@ fn prefixAt(&disk store.Store, &volume Volume, wanted usize, room usize) Result<
 }
 
 fn copyPrefix(&disk store.Store, &volume Volume, at usize, size usize, into usize) bool {
-    if (volume.helps & plainPrefixes) != 0 || volume.packed == 0 {
-        return disk.Copy(at, size, into)
-    }
+    const isPlain = (volume.helps & plainPrefixes) != 0
+    if !isPlain && volume.hasBox return copyFrom(&disk, &volume, boxed + at, size, into)
+    if isPlain || volume.packed == 0 return disk.Copy(at, size, into)
     const first = volume.packed
     const all = Look(&disk, &volume, first) else error {
         discard error
