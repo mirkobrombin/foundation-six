@@ -80,6 +80,9 @@ for fence in amd none; do
         start "$fence$count" FENCE=$fence PROCESSORS=$count && echo "ok    fence $fence, $count processors"
     done
 done
+for count in 1 4; do
+    start "coarse$count" COARSE=1 PROCESSORS=$count && echo "ok    without the precise timer, $count processors"
+done
 start plain ACCEL=tcg && echo "ok    without the help of the processor"
 grep -h '^speed: ' "build/said.$boots"
 exit $failed
