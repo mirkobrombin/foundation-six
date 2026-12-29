@@ -44,6 +44,12 @@ struct Work {
     // The epoch in which this processor entered the core, or 0 outside.
     Epoch atomic.Atomic<usize>
     Gone [3]Heap
+    // Objects to let go when no lock is held any more.
+    Later [16]*Object
+    LaterCount usize
+    // Programs that ended, whose memory goes back in parts.
+    FirstEnded *Trash
+    LastEnded *Trash
     Name usize
     Index usize
 }
@@ -91,7 +97,11 @@ fn Join() void {
 fn park(thread *Thread) void {
     machine.SaveVectors(pointerAddress(thread) + vectorsAt)
     // SAFETY: the place belongs to this processor.
-    unsafe { (*work()).Current = null<*Thread>() }
+    unsafe {
+        (*thread).OwnPlace = machine.OwnPlace()
+        (*thread).OtherPlace = machine.OtherPlace()
+        (*work()).Current = noThread()
+    }
 }
 
 // Puts a thread at the end of the queue of its priority. The caller holds the lock.
@@ -219,6 +229,7 @@ fn run(thread *Thread) *Thread {
         (*thread).Home = (*here).Index
         load((*thread).Program)
         machine.LoadVectors(pointerAddress(thread) + vectorsAt)
+        machine.SetPlaces((*thread).OwnPlace, (*thread).OtherPlace)
         (*here).Current = thread
     }
     thread
@@ -235,6 +246,7 @@ fn Next() *Thread {
         const here = work()
         while true {
             (*here).Again = 0
+            tidy(here)
             memory.Take(addressOf((*here).Lock))
             var next = takeReady(here, 0)
             memory.Drop(addressOf((*here).Lock))
@@ -249,11 +261,37 @@ fn Next() *Thread {
             }
             (*here).TurnEnd = machine.Ticks() + turnTicks()
             discard run(next)
-            if (*here).Bits != 0 || !isNull((*here).Sleepers) { setTimer(here) }
+            if (*here).Bits != 0 || !isNull((*here).Sleepers) || !isNull((*here).FirstEnded) {
+                setTimer(here)
+            }
             return next
         }
     }
     panic("a processor lost its loop")
+}
+
+// Lets an object go once the locks are free.
+fn letGoLater(object *Object) void {
+    // SAFETY: the list belongs to this processor.
+    unsafe {
+        const here = work()
+        const count = (*here).LaterCount
+        if count == 16 { panic("too many objects wait for their end") }
+        (*here).Later[count] = object
+        (*here).LaterCount = count + 1
+    }
+}
+
+// Work that waits for a moment without locks. An entry into the core does a part of it.
+fn tidy(here *Work) void {
+    // SAFETY: the lists belong to this processor.
+    unsafe {
+        while (*here).LaterCount != 0 {
+            (*here).LaterCount -= 1
+            letGo((*here).Later[(*here).LaterCount])
+        }
+        if !isNull((*here).FirstEnded) { discard reap(here) }
+    }
 }
 
 // Takes a ready thread of another processor.
@@ -278,6 +316,13 @@ fn steal(here *Work) *Thread {
 // Waits until something happens. The tables of the last program go first, so that it can end.
 fn rest(here *Work) void {
     load(noProgram())
+    // SAFETY: the list belongs to this processor.
+    unsafe {
+        while !isNull((*here).FirstEnded) && (*here).Bits == 0 {
+            tidy(here)
+            serveForget(here)
+        }
+    }
     // SAFETY: the places belong to this processor.
     unsafe {
         const index = (*here).Index
@@ -287,7 +332,7 @@ fn rest(here *Work) void {
             leaveEpoch(here)
             setTimer(here)
             finishIfDone()
-            if !look(here) { machine.Rest() }
+            if !lookForWork(here) { machine.Rest() }
             enterEpoch(here)
         }
         discard works.Resting[index / 64].And(~bit(index), .Release)
@@ -298,7 +343,7 @@ fn rest(here *Work) void {
 
 // Looks for work for a moment before the processor sleeps, because an interrupt from another one
 // costs both of them more than that. Says whether there is something to do.
-fn look(here *Work) bool {
+fn lookForWork(here *Work) bool {
     // SAFETY: the places belong to this processor, and others only make them say more.
     unsafe {
         (*here).Looking.Store(1, .SequentiallyConsistent)
@@ -352,7 +397,8 @@ fn setTimer(here *Work) void {
     // SAFETY: the places belong to this processor.
     unsafe {
         var date usize = 0
-        if !isNull((*here).Current) && (*here).Bits != 0 { date = (*here).TurnEnd }
+        const waiting = (*here).Bits != 0 || !isNull((*here).FirstEnded)
+        if !isNull((*here).Current) && waiting { date = (*here).TurnEnd }
         memory.Take(addressOf((*here).SleepLock))
         const first = (*here).Sleepers
         if !isNull(first) && (date == 0 || (*first).Until < date) { date = (*first).Until }

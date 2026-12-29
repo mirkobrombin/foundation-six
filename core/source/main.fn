@@ -7,27 +7,27 @@ import six.process
 
 // The start of the core. start.S comes here once, and goes on with the thread that it gets back.
 
-const heap usize = 1 << 40
-const heapEnd usize = heap + 0x4000000
-
-fn fileOf(name String) process.Bytes {
-    process.Find(process.Bytes { From = memory.Bundle() Size = memory.BundleSize() }, name)
-}
-
-fn give(name String) *process.Program {
-    const program = process.NewProgram(name)
+// Starts the first program. It gets a purse with all the memory as its handle 0 and the archive
+// of the other programs as its handle 1, and does everything else itself.
+fn startFirst() void {
+    const archive = process.Bytes { From = memory.Bundle() Size = memory.BundleSize() }
+    const file = process.Find(archive, "first")
+    const purse = process.NewPurse(process.NoPurse(), memory.FreeFrames() * memory.FrameSize)
     // SAFETY: a null pointer says that memory is short.
-    unsafe { if isNull(program) { panic("too little memory for the first programs") } }
-    if !process.Load(program, fileOf(name)) {
-        panic("a first program is missing or broken")
+    unsafe {
+        if isNull(purse) { panic(short) }
+        const program = process.NewProgram(purse)
+        const pages = (archive.Size + memory.FrameSize - 1) / memory.FrameSize
+        const others = process.NewFixed(purse, archive.From, pages, process.RightRead)
+        if isNull(program) || isNull(others) { panic(short) }
+        process.Entitle(program, "first")
+        process.HoldFirst(program, purse, others)
+        if !process.Load(program, file) { panic("the first program is missing or broken") }
+        if !process.Run(program, file, archive.Size) { panic(short) }
     }
-    discard process.AddRegion(program, heap, heapEnd, memory.Write | memory.NoExecute())
-    program
 }
 
-fn letRun(program *process.Program, name String) void {
-    if !process.Run(program, fileOf(name)) { panic("too little memory for the first programs") }
-}
+const short String = "too little memory for the first program"
 
 extern c fn begin(start usize) *process.Thread as six_main {
     const lacks = machine.Start()
@@ -48,26 +48,7 @@ extern c fn begin(start usize) *process.Thread as six_main {
     process.Join()
     process.StartProcessors()
     process.RememberFree()
-    const many = give("many")
-    const rooms = process.NewDoor(many)
-    const asks = give("ask")
-    const answers = give("answer")
-    const door = process.NewDoor(answers)
-    const quiet = process.NewDoor(asks)
-    // SAFETY: a null pointer says that memory is short.
-    unsafe {
-        if isNull(door) || isNull(rooms) || isNull(quiet) { panic("too little memory for the first programs") }
-    }
-    process.Hold(many, 0, rooms, 3)
-    process.Hold(answers, 0, door, 0)
-    process.Hold(asks, 0, door, 7)
-    // The program that measures waits here until the other one ends.
-    process.Hold(asks, 1, quiet, 0)
-    process.Hold(many, 1, quiet, 1)
-    machine.Say("three programs start\n")
-    letRun(many, "many")
-    letRun(asks, "ask")
-    letRun(answers, "answer")
+    startFirst()
     process.Begun()
     process.Work()
 }

@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.memory
+
+// Who pays for memory. A purse can never have more than the one above it, so a program that hands
+// out purses stays within its own.
+
+// What a program asks of its purse at once, so that a page costs no walk up the tree.
+const batch usize = 0x20000
+
+/// A purse within another one, or null.
+fn NewPurse(above *Purse, limit usize) *Purse {
+    // SAFETY: the object is new.
+    unsafe {
+        const purse = pointerCast<*Purse>(newObject(above, kindPurse))
+        if !isNull(purse) { (*purse).Limit = limit }
+        return purse
+    }
+}
+
+fn payPurse(purse *Purse, price usize) bool {
+    // SAFETY: a purse keeps the one above it.
+    unsafe {
+        var at = purse
+        while !isNull(at) {
+            const used = (*at).Used.Add(price, .Relaxed)
+            if used > (*at).Limit || price > (*at).Limit - used {
+                discard (*at).Used.Subtract(price, .Relaxed)
+                refundUpTo(purse, at, price)
+                return false
+            }
+            at = (*at).Object.Purse
+        }
+    }
+    true
+}
+
+fn refundPurse(purse *Purse, price usize) void {
+    // SAFETY: a null pointer names no purse.
+    unsafe { refundUpTo(purse, null<*Purse>(), price) }
+}
+
+fn refundUpTo(purse *Purse, end *Purse, price usize) void {
+    // SAFETY: a purse keeps the one above it.
+    unsafe {
+        var at = purse
+        while at != end {
+            discard (*at).Used.Subtract(price, .Relaxed)
+            at = (*at).Object.Purse
+        }
+    }
+}
+
+// Pays for something that a program uses.
+fn pay(program *Program, price usize) bool {
+    // SAFETY: the caller keeps the program, which keeps its purse.
+    unsafe {
+        var credit = (*program).Credit.Load(.Relaxed)
+        while credit >= price {
+            const found = (*program).Credit.CompareExchange(credit, credit - price, .Relaxed)
+            if found == credit return true
+            credit = found
+        }
+        const purse = (*program).Object.Purse
+        if payPurse(purse, price + batch) {
+            discard (*program).Credit.Add(batch, .Relaxed)
+            return true
+        }
+        return payPurse(purse, price)
+    }
+}
+
+// Takes back what a program paid.
+fn refund(program *Program, price usize) void {
+    if price == 0 return
+    // SAFETY: the caller keeps the program, which keeps its purse.
+    unsafe {
+        const credit = (*program).Credit.Add(price, .Relaxed) + price
+        if credit <= batch * 2 return
+        const extra = credit - batch
+        if (*program).Credit.CompareExchange(credit, batch, .Relaxed) == credit {
+            refundPurse((*program).Object.Purse, extra)
+        }
+    }
+}
+
+// Gives back what a program paid ahead, when it ends.
+fn settleCredit(program *Program) void {
+    // SAFETY: the caller keeps the program, which keeps its purse.
+    unsafe {
+        const left = (*program).Credit.Swap(0, .Relaxed)
+        if left != 0 { refundPurse((*program).Object.Purse, left) }
+    }
+}

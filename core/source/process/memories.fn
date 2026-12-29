@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// Memory that programs share, and how pages get their frames. Locks go from the program to the
+// memory that it shows.
+
+// The most pages that one use fills.
+const mostAhead usize = 16
+
+/// Memory of a number of pages that get their frames at first use, or null.
+fn NewMemory(purse *Purse, size usize) *Memory {
+    // SAFETY: the object is new.
+    unsafe {
+        const block = pointerCast<*Memory>(newObject(purse, kindMemory))
+        if isNull(block) return block
+        (*block).Size = size
+        (*block).Rights = 7
+        return block
+    }
+}
+
+/// A stretch of the machine as memory. It is never given back to the pool.
+fn NewFixed(purse *Purse, from usize, size usize, rights usize) *Memory {
+    const block = NewMemory(purse, size)
+    // SAFETY: the object is new.
+    unsafe {
+        if isNull(block) return block
+        (*block).Root = from
+        (*block).Fixed = 1
+        (*block).Rights = rights
+        return block
+    }
+}
+
+// How many levels of tables a size needs.
+fn levelsFor(size usize) usize {
+    var levels usize = 1
+    var room usize = 512
+    while room < size {
+        levels += 1
+        room *= 512
+    }
+    levels
+}
+
+// The frame of a page, or 0. With `make` a missing one is added. The caller holds the lock.
+fn frameIn(shown *Memory, index usize, make bool) usize {
+    // SAFETY: bounds: each index stays within its table. The core reaches all frames.
+    unsafe {
+        if index >= (*shown).Size return 0
+        if (*shown).Fixed != 0 return (*shown).Root + index * memory.FrameSize
+        var level = levelsFor((*shown).Size)
+        var place = addressOf((*shown).Root)
+        while true {
+            if *place == 0 {
+                if !make return 0
+                const added = paidFrame((*shown).Object.Purse)
+                if added == 0 return 0
+                *place = added
+            }
+            if level == 0 return *place
+            level -= 1
+            place = pointerFromAddress<*usize>(
+                memory.Reach(*place) + (index >> level * 9 & 511) * 8)
+        }
+    }
+    0
+}
+
+fn paidFrame(purse *Purse) usize {
+    // SAFETY: a null pointer names no purse.
+    unsafe {
+        if !isNull(purse) && !payPurse(purse, memory.FrameSize) return 0
+        match memory.NewFrame() {
+            Ok(frame): { return frame }
+            Err(error): {
+                discard error
+                if !isNull(purse) { refundPurse(purse, memory.FrameSize) }
+            }
+        }
+    }
+    0
+}
+
+fn endMemory(shown *Memory) void {
+    // SAFETY: nobody uses the memory any more.
+    unsafe {
+        if (*shown).Fixed != 0 || (*shown).Root == 0 return
+        const count = endFrames((*shown).Root, levelsFor((*shown).Size))
+        const purse = (*shown).Object.Purse
+        if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
+    }
+}
+
+fn endFrames(table usize, level usize) usize {
+    if level == 0 {
+        memory.DropFrame(table)
+        return 1
+    }
+    var count usize = 1
+    for index in none..roomSize {
+        // SAFETY: bounds: the table has 512 entries, and nobody else reaches it.
+        unsafe {
+            const next = *pointerFromAddress<*usize>(memory.Reach(table) + index * 8)
+            if next != 0 { count += endFrames(next, level - 1) }
+        }
+    }
+    memory.FreeFrame(table)
+    count
+}
+
+// The bits of an entry for the rights of a region.
+fn entryRights(rights usize) usize {
+    if rights == 0 return memory.NoExecute()
+    const write = if (rights & RightWrite) != 0 { memory.Write } else { 0 }
+    const run usize = if (rights & RightRun) != 0 { 0 } else { memory.NoExecute() }
+    memory.User | write | run
+}
+
+fn entryFrom(frame usize, rights usize, marks usize) usize {
+    frame | entryRights(rights) | memory.Present | marks
+}
+
+// The place of the entry for an address, whose tables the program pays for, or 0.
+fn leafFor(program *Program, address usize) usize {
+    var added usize = 0
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        const root = (*program).Root
+        const there = memory.Leaf(root, address, false, &added)
+        if there != 0 return there
+        if !pay(program, memory.FrameSize * 3) return 0
+        const place = memory.Leaf(root, address, true, &added)
+        refund(program, memory.FrameSize * (3 - added))
+        return place
+    }
+}
+
+// How many pages to fill when a program uses one. Going through memory in order fills twice as
+// many each time, up to the end of the region and of the table.
+fn aheadFor(region *Region, page usize) usize {
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        var count usize = 1
+        if (*region).Expected == page && (*region).Ahead != 0 { count = (*region).Ahead * 2 }
+        if count > mostAhead { count = mostAhead }
+        (*region).Ahead = count
+        const room = ((*region).End - page) / memory.FrameSize
+        if count > room { count = room }
+        const table = roomSize - page / memory.FrameSize % 512
+        if count > table { count = table }
+        (*region).Expected = page + count * memory.FrameSize
+        return count
+    }
+}
+
+// Gives memory to the page of an address after the use that the bits of a page fault describe, if
+// the program may do that.
+fn fill(program *Program, address usize, code usize) bool {
+    if address >= memory.UserEnd - memory.FrameSize return false
+    const page = address / memory.FrameSize * memory.FrameSize
+    const writing = (code & 2) != 0
+    const running = (code & 16) != 0
+    // SAFETY: the lock guards the regions and the tables.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        const region = regionAt(program, page)
+        const rights usize = if isNull(region) { 0 } else { (*region).Rights }
+        const wrong = rights == 0 || (writing && (rights & RightWrite) == 0) ||
+            (running && (rights & RightRun) == 0)
+        if wrong {
+            memory.Drop(addressOf((*program).Lock))
+            return false
+        }
+        var nothing usize = 0
+        const place = memory.Leaf((*program).Root, page, false, &nothing)
+        const entry usize = if place == 0 { 0 } else { memory.EntryAt(place) }
+        if entry == 0 && isNull((*region).Memory) {
+            const count = aheadFor(region, page)
+            memory.Drop(addressOf((*program).Lock))
+            return fillOwn(program, page, count)
+        }
+        const good = if entry == 0 { fillShown(program, region, page, writing) } else {
+            changeEntry(program, region, place, entry, writing)
+        }
+        memory.Drop(addressOf((*program).Lock))
+        return good
+    }
+}
+
+// Fills pages of the program alone. The zeros are written before anybody waits for the lock.
+fn fillOwn(program *Program, page usize, wanted usize) bool {
+    var frames [16]usize = [0; 16]
+    var count = wanted
+    if !pay(program, count * memory.FrameSize) {
+        count = 1
+        if !pay(program, memory.FrameSize) return false
+    }
+    var held usize = 0
+    while held < count {
+        const frame = memory.NewFrame() else error {
+            discard error
+            break
+        }
+        frames[held] = frame
+        held += 1
+    }
+    var used usize = 0
+    var good = false
+    // SAFETY: the lock guards the regions and the tables, and the pages lie in one table.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        const region = regionAt(program, page)
+        // Another thread may have changed everything meanwhile. Then the program tries again.
+        const same = !isNull(region) && isNull((*region).Memory) && (*region).Rights != 0
+        if !same { good = true }
+        const place = if same && held != 0 { leafFor(program, page) } else { 0 }
+        while place != 0 && used < held &&
+            page + used * memory.FrameSize < (*region).End &&
+            memory.EntryAt(place + used * 8) == 0 {
+            discard memory.SetEntryAt(place + used * 8,
+                entryFrom(frames[used], (*region).Rights, memory.Paid))
+            used += 1
+        }
+        if place != 0 { good = true }
+        memory.Drop(addressOf((*program).Lock))
+    }
+    for at in used..held { memory.FreeFrame(frames[at]) }
+    refund(program, (count - used) * memory.FrameSize)
+    good
+}
+
+// Shows a page of shared memory, and those after it that are there already.
+fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
+    const place = leafFor(program, page)
+    if place == 0 return false
+    // SAFETY: the caller holds the lock of the program, which keeps the region and its memory.
+    unsafe {
+        const shown = (*region).Memory
+        const first = offsetAt(region, page)
+        const count = aheadFor(region, page)
+        const private = (*region).Private != 0
+        const marks usize = if (*shown).Fixed == 0 { 0 } else { memory.Uncounted | deviceBits(shown) }
+        // A private page can only be read until it has its own copy.
+        const rights = if private { (*region).Rights & ~RightWrite } else { (*region).Rights }
+        memory.Take(addressOf((*shown).Lock))
+        var used usize = 0
+        while used < count && memory.EntryAt(place + used * 8) == 0 {
+            const frame = frameIn(shown, first + used, used == 0)
+            if frame == 0 break
+            if (*shown).Fixed == 0 { memory.ShareFrame(frame) }
+            discard memory.SetEntryAt(place + used * 8, entryFrom(frame, rights, marks))
+            used += 1
+        }
+        memory.Drop(addressOf((*shown).Lock))
+        if used == 0 return false
+        if !private || !writing return true
+        return changeEntry(program, region, place, memory.EntryAt(place), true)
+    }
+}
+
+fn deviceBits(shown *Memory) usize {
+    // SAFETY: the caller keeps the memory.
+    unsafe { return if ((*shown).Rights & RightDevice) != 0 { memory.Device } else { 0 } }
+}
+
+// Brings the entry of a present page up to the rights of its region. Writing to a page with other
+// users makes a copy.
+fn changeEntry(program *Program, region *Region, place usize, entry usize, writing bool) bool {
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        const frame = memory.FrameOf(entry)
+        const marks = entry & (memory.Paid | memory.Uncounted | memory.Device)
+        const rights = (*region).Rights
+        const shared = !isNull((*region).Memory) && (*region).Private == 0
+        const paid = (entry & memory.Paid) != 0
+        const alone = shared || (paid && memory.IsAlone(frame))
+        if !writing || alone {
+            const now = if alone { rights } else { rights & ~RightWrite }
+            discard memory.SetEntryAt(place, entryFrom(frame, now, marks))
+            return true
+        }
+        if !paid && !pay(program, memory.FrameSize) return false
+        const copy = memory.CopyFrame(frame) else error {
+            discard error
+            if !paid { refund(program, memory.FrameSize) }
+            return false
+        }
+        discard memory.SetEntryAt(place, entryFrom(copy, rights, memory.Paid))
+        forgetEverywhere(program)
+        if (entry & memory.Uncounted) == 0 { memory.DropFrame(frame) }
+        return true
+    }
+}
+
+// Takes a stretch of addresses away. Gives the address where it stopped, so that a long one ends
+// in several parts. The pages of a part and its regions go under one lock.
+fn takeAway(program *Program, from usize, end usize) Option<usize> {
+    var spares = noSpares()
+    if !newSpares(program, &spares) return .None
+    var loose = memory.NoLoose()
+    var at = from
+    var paid usize = 0
+    var parts usize = 0
+    var gone = noRegion()
+    // SAFETY: the lock guards the regions and the tables.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        while at < end && parts < 4 {
+            at = memory.TakePages((*program).Root, at, end, &loose)
+            if loose.Count + loose.TableCount != 0 {
+                forgetEverywhere(program)
+                paid += memory.FreeLoose(&loose)
+            }
+            parts += 1
+        }
+        gone = carve(program, from, at, &spares)
+        memory.Drop(addressOf((*program).Lock))
+    }
+    freeSpares(program, &spares)
+    endRegions(program, gone)
+    refund(program, paid)
+    .Some(at)
+}
+
+// Changes the rights of a stretch that the program has. Gives a refusal or 0.
+fn protect(program *Program, from usize, end usize, rights usize) usize {
+    var spares = noSpares()
+    if !newSpares(program, &spares) return refused(Full)
+    var good = true
+    // SAFETY: the lock guards the regions and the tables.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        var at = from
+        while at < end && good {
+            const region = regionAt(program, at)
+            good = !isNull(region) && (rights & ~(*region).Most) == 0
+            if good { at = (*region).End }
+        }
+        if good {
+            cutEnds(program, from, end, &spares)
+            at = from
+            while at < end {
+                const region = regionAt(program, at)
+                (*region).Rights = rights
+                at = (*region).End
+            }
+            if limitEntries((*program).Root, from, end, rights) { forgetEverywhere(program) }
+        }
+        memory.Drop(addressOf((*program).Lock))
+    }
+    freeSpares(program, &spares)
+    if good { 0 } else { refused(Wrong) }
+}
+
+// Takes rights away from entries. The next use gives back what the region allows.
+fn limitEntries(root usize, from usize, end usize, rights usize) bool {
+    const reach usize = 0x200000
+    var at = from
+    var changed = false
+    var nothing usize = 0
+    while at < end {
+        const next = at / reach * reach + reach
+        var place = memory.Leaf(root, at, false, &nothing)
+        const last = if next < end { next } else { end }
+        while place != 0 && at < last {
+            const entry = memory.EntryAt(place)
+            if entry != 0 {
+                const marks = entry & (memory.Paid | memory.Uncounted | memory.Device)
+                const now = entryFrom(memory.FrameOf(entry), rights & ~RightWrite, marks)
+                discard memory.SetEntryAt(place, now)
+                changed = true
+            }
+            place += 8
+            at += memory.FrameSize
+        }
+        at = last
+    }
+    changed
+}
+
+// Shows a stretch of the running program to a new one, page by page, so that both have the same
+// memory until one of them writes. Gives the address where it stopped, or a refusal.
+fn cloneFrom(program *Program, to *Program, from usize) usize {
+    const region = newRegion(to)
+    // SAFETY: the target has no threads, so nobody waits for both locks the other way around.
+    unsafe {
+        if isNull(region) return refused(Full)
+        memory.Take(addressOf((*program).Lock))
+        memory.Take(addressOf((*to).Lock))
+        const source = regionFrom(program, from)
+        if isNull(source) {
+            memory.Drop(addressOf((*to).Lock))
+            memory.Drop(addressOf((*program).Lock))
+            freeRegion(to, region)
+            return 0
+        }
+        const start = if (*source).From > from { (*source).From } else { from }
+        const whole = !isNull((*source).Memory) && (*source).Private == 0
+        const most = start + memory.FrameSize * 4096
+        const end = if whole || (*source).End < most { (*source).End } else { most }
+        *region = *source
+        (*region).From = start
+        (*region).End = end
+        (*region).Offset = offsetAt(source, start)
+        (*region).Ahead = 0
+        const shown = (*region).Memory
+        if !isNull(shown) { keep(addressOf((*shown).Object)) }
+        const used = placeRegion(to, region)
+        const good = whole || shareEntries(program, to, start, end)
+        memory.Drop(addressOf((*to).Lock))
+        if !whole { forgetEverywhere(program) }
+        memory.Drop(addressOf((*program).Lock))
+        if !used {
+            freeRegion(to, region)
+            if !isNull(shown) { letGo(addressOf((*shown).Object)) }
+        }
+        return if good { end } else { refused(Full) }
+    }
+}
+
+fn shareEntries(program *Program, to *Program, from usize, end usize) bool {
+    const reach usize = 0x200000
+    var at = from
+    var nothing usize = 0
+    // SAFETY: the caller holds both locks.
+    unsafe {
+        while at < end {
+            const next = at / reach * reach + reach
+            const last = if next < end { next } else { end }
+            var place = memory.Leaf((*program).Root, at, false, &nothing)
+            var target usize = 0
+            while place != 0 && at < last {
+                const entry = memory.EntryAt(place)
+                if entry != 0 {
+                    if target == 0 {
+                        target = leafFor(to, at)
+                        if target == 0 return false
+                    }
+                    if (entry & memory.Paid) != 0 && !pay(to, memory.FrameSize) return false
+                    const still = entry & ~memory.Write
+                    if still != entry { discard memory.SetEntryAt(place, still) }
+                    if (entry & memory.Uncounted) == 0 { memory.ShareFrame(memory.FrameOf(entry)) }
+                    discard memory.SetEntryAt(target, still)
+                }
+                place += 8
+                if target != 0 { target += 8 }
+                at += memory.FrameSize
+            }
+            at = last
+        }
+    }
+    true
+}

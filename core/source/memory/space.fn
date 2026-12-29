@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.memory
 
+import std.atomic
 import six.machine
 
 // Tables of pages: four levels with 512 entries each. The upper half is the core and the same
@@ -68,10 +69,178 @@ fn setEntry(root usize, address usize, level usize, entry usize) Result<void, Re
     .Ok
 }
 
-/// Gives a program a frame at an address of its own.
-fn Map(root usize, address usize, frame usize, rights usize) Result<void, Refusal> {
-    if address >= UserEnd - FrameSize || address % FrameSize != 0 return .Err(.BadAddress)
-    setEntry(root, address, 0, frame | rights | Present | User)
+/// A mark on an entry whose frame the program pays for.
+const Paid usize = 0x200
+/// A mark on an entry whose memory has no count of users, such as registers of a device.
+const Uncounted usize = 0x400
+
+const reach usize = 0x200000
+
+/// The place of the entry for an address, or 0 when its table is missing. With `make` it adds the
+/// tables and tells how many.
+fn Leaf(root usize, address usize, make bool, &added usize) usize {
+    if address >= UserEnd - FrameSize return 0
+    var table = root
+    var level usize = 3
+    while level != 0 {
+        const place = Reach(table) + indexAt(address, level) * 8
+        // SAFETY: bounds: the index stays within the table, which the core reaches.
+        unsafe {
+            const entry = *wordAt(place)
+            if (entry & Present) != 0 {
+                table = frameOf(entry)
+            } else {
+                if !make return 0
+                const frame = NewFrame() else error {
+                    discard error
+                    return 0
+                }
+                *wordAt(place) = frame | Present | Write | User
+                table = frame
+                added += 1
+            }
+        }
+        level -= 1
+    }
+    Reach(table) + indexAt(address, 0) * 8
+}
+
+/// What an entry says.
+fn EntryAt(place usize) usize {
+    // SAFETY: the place comes from Leaf.
+    unsafe { return volatileRead(wordAt(place)) }
+}
+
+/// Changes an entry. The processor may note its use at the same time.
+fn SetEntryAt(place usize, entry usize) usize {
+    // SAFETY: the place comes from Leaf, and the caller holds the lock of the program.
+    unsafe { return (*pointerFromAddress<*atomic.Atomic<usize>>(place)).Swap(entry, .Release) }
+}
+
+/// The frame in an entry.
+fn FrameOf(entry usize) usize {
+    frameOf(entry)
+}
+
+/// Memory that nothing leads to any more, until every processor has forgotten it.
+@layout(c)
+struct Loose {
+    Count usize
+    Entries [64]usize
+    // Tables whose pages all went away, with everything that is left in them.
+    TableCount usize
+    Tables [8]usize
+}
+
+/// An empty list of loose memory.
+fn NoLoose() Loose {
+    Loose { Count = 0 Entries = [0; 64] TableCount = 0 Tables = [0; 8] }
+}
+
+/// Takes pages of a program out of its tables until the places for them are full. Gives the
+/// address where it stopped.
+fn TakePages(root usize, from usize, end usize, &loose Loose) usize {
+    var at = from
+    var nothing usize = 0
+    while at < end {
+        const next = at / reach * reach + reach
+        const place = Leaf(root, at, false, &nothing)
+        if place == 0 {
+            at = next
+            continue
+        }
+        if at % reach == 0 && next <= end {
+            if loose.TableCount == 8 return at
+            const above = entryAt(root, at, 1, false) else error {
+                discard error
+                return end
+            }
+            loose.Tables[loose.TableCount] = frameOf(SetEntryAt(above, 0))
+            loose.TableCount += 1
+            at = next
+            continue
+        }
+        const entry = EntryAt(place)
+        if entry != 0 {
+            if loose.Count == 64 return at
+            loose.Entries[loose.Count] = SetEntryAt(place, 0)
+            loose.Count += 1
+        }
+        at += FrameSize
+    }
+    end
+}
+
+/// Gives the memory back that no processor knows any more. Tells how much was paid.
+fn FreeLoose(&loose Loose) usize {
+    var paid usize = 0
+    var at usize = 0
+    while at < loose.Count {
+        paid += freeEntry(loose.Entries[at])
+        at += 1
+    }
+    at = 0
+    while at < loose.TableCount {
+        paid += freeLeaves(loose.Tables[at])
+        at += 1
+    }
+    loose.Count = 0
+    loose.TableCount = 0
+    paid
+}
+
+fn freeEntry(entry usize) usize {
+    if (entry & Present) == 0 return 0
+    if (entry & Uncounted) == 0 { DropFrame(frameOf(entry)) }
+    if (entry & Paid) != 0 { FrameSize } else { 0 }
+}
+
+fn freeLeaves(table usize) usize {
+    var paid = FrameSize
+    var index usize = 0
+    while index < 512 {
+        paid += freeEntry(unsafeWord(Reach(table) + index * 8))
+        index += 1
+    }
+    FreeFrame(table)
+    paid
+}
+
+/// Gives back a part of what an ended program had, from an address on. Gives the address where the
+/// next part begins, or 0 when only empty tables are left.
+fn EndSome(root usize, from usize, &paid usize) usize {
+    var at = from
+    var parts usize = 0
+    while at < UserEnd {
+        var level usize = 3
+        var table = root
+        var missing = false
+        while level != 0 && !missing {
+            const place = Reach(table) + indexAt(at, level) * 8
+            const entry = unsafeWord(place)
+            if (entry & Present) == 0 {
+                missing = true
+            } else {
+                table = frameOf(entry)
+                level -= 1
+            }
+        }
+        if missing {
+            const step = FrameSize << level * 9
+            at = (at / step + 1) * step
+            continue
+        }
+        paid += freeLeaves(table)
+        const above = entryAt(root, at, 1, false) else error {
+            discard error
+            return 0
+        }
+        discard SetEntryAt(above, 0)
+        at += reach
+        parts += 1
+        if parts == 2 return at
+    }
+    0
 }
 
 /// Where the memory behind an address of a program lies, if the program may use it so.
@@ -91,22 +260,6 @@ fn Find(root usize, address usize, rights usize) Option<usize> {
     }
 }
 
-/// Copies bytes of a program to the core. Gives false when the program does not have them all.
-fn Read(root usize, address usize, into *u8, length usize) bool {
-    var done usize = 0
-    while done < length {
-        const from = Find(root, address + done, 0) else { return false }
-        const room = FrameSize - from % FrameSize
-        const part = if room < length - done { room } else { length - done }
-        // SAFETY: bounds: the part ends with the frame and with the place of the caller.
-        unsafe {
-            copyMemory(into + done, pointerFromAddress<*const u8>(Reach(from)), part)
-        }
-        done += part
-    }
-    true
-}
-
 /// The tables of a new program, with the core in the upper half.
 fn NewSpace(core usize) Result<usize, Refusal> {
     const root = NewFrame() else error { return .Err(error) }
@@ -118,31 +271,34 @@ fn NewSpace(core usize) Result<usize, Refusal> {
     .Ok(root)
 }
 
-/// Gives back everything that a program had. No processor may use its tables any more.
-fn EndSpace(root usize) void {
+/// Gives back the tables that EndSome left. Tells how much was paid.
+fn EndSpace(root usize) usize {
+    var paid = FrameSize
     // SAFETY: exclusivity: the program has ended, so nothing else reaches these tables.
     unsafe {
         var index usize = 0
         while index < 256 {
             const entry = *wordAt(Reach(root) + index * 8)
-            if (entry & Present) != 0 { endTable(frameOf(entry), 2) }
+            if (entry & Present) != 0 { paid += endTable(frameOf(entry), 2) }
             index += 1
         }
     }
     FreeFrame(root)
+    paid
 }
 
-fn endTable(table usize, level usize) void {
+// A table above the last one. EndSome took the tables of pages out already.
+fn endTable(table usize, level usize) usize {
+    var paid = FrameSize
     var index usize = 0
     while index < 512 {
         // SAFETY: exclusivity: the program has ended, so nothing else reaches this table.
         const entry = unsafeWord(Reach(table) + index * 8)
-        if (entry & Present) != 0 {
-            if level == 0 { FreeFrame(frameOf(entry)) } else { endTable(frameOf(entry), level - 1) }
-        }
+        if (entry & Present) != 0 && level > 1 { paid += endTable(frameOf(entry), level - 1) }
         index += 1
     }
     FreeFrame(table)
+    paid
 }
 
 fn unsafeWord(place usize) usize {

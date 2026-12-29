@@ -5,26 +5,8 @@ import std.atomic
 import six.machine
 import six.memory
 
-// The objects of the core: programs, their threads, and the doors through which they talk. An
-// object without users is freed only when no processor can still be looking at it (epochs.fn).
-
-/// A stretch of addresses that gets its memory when it is first used.
-@layout(c)
-struct Region {
-    From usize
-    End usize
-    Rights usize
-}
-
-/// What a program can name with a number: a door, and the mark that the other side sees.
-@layout(c)
-struct Handle {
-    Door *Door
-    Mark usize
-}
-
-const handleCount usize = 64
-const regionCount usize = 16
+// The objects of the core. Each begins with the same head, which counts its users. An object
+// without users is freed only when no processor can still be looking at it (epochs.fn).
 
 /// How an object waits for its end. The last user puts it on a list.
 @layout(c)
@@ -34,29 +16,109 @@ struct Trash {
 }
 
 @layout(c)
-struct Program {
+struct Object {
     Trash Trash
+    Users atomic.Atomic<usize>
+    Kind usize
+    // The purse that paid for it, and how much.
+    Purse *Purse
+    Price usize
+}
+
+const kindDoor usize = 1
+const kindGate usize = 2
+const kindMemory usize = 3
+const kindPurse usize = 4
+const kindProgram usize = 5
+
+/// How much memory the programs that pay from it may use. It is part of the one above it.
+@layout(c)
+struct Purse {
+    Object Object
+    Limit usize
+    Used atomic.Atomic<usize>
+}
+
+/// Pages that several programs can show at addresses of their own.
+@layout(c)
+struct Memory {
+    Object Object
+    Lock memory.Lock
+    // In pages.
+    Size usize
+    // Frames behind a tree of tables like that of the processor, or one stretch of the machine.
+    Root usize
+    Fixed usize
+    Rights usize
+}
+
+/// A stretch of addresses of a program, in a tree that is ordered by address and heaped by a
+/// number that looks like chance, so that it stays flat.
+@layout(c)
+struct Region {
+    Left *Region
+    Right *Region
+    Weight usize
+    From usize
+    End usize
+    Rights usize
+    // The rights that it can get later.
+    Most usize
+    // What it shows, from which page on. Nothing means memory of the program alone.
+    Memory *Memory
+    Offset usize
+    // Writing changes a copy, not what it shows.
+    Private usize
+    // Where the next use would be if the program goes through it in order, and how many pages
+    // that use fills.
+    Expected usize
+    Ahead usize
+}
+
+/// What a program can name with a number. An entry holds an object and rights, or the next free
+/// place with the lowest bit set.
+@layout(c)
+struct Table {
+    Lock memory.Lock
+    First usize
+    Closed usize
+    Rooms [64]usize
+}
+
+@layout(c)
+struct Program {
+    Object Object
     Lock memory.Lock
     // A number that no other program ever had.
     Name usize
     Root usize
     Ending atomic.Atomic<usize>
-    // Threads that did not end yet. The last one takes the program apart.
+    // Its threads, and one more until it begins to end. The last one takes it apart.
     Alive atomic.Atomic<usize>
+    // Handles in other programs.
+    Holders atomic.Atomic<usize>
     // Goes up whenever a page is taken away.
     Generation atomic.Atomic<usize>
     // One bit for each processor that uses the tables.
     Active [4]atomic.Atomic<usize>
     Threads *Thread
-    Doors *Door
-    RegionCount usize
-    Regions [16]Region
-    Handles [64]Handle
+    Regions *Region
+    // Paid by the purse already, but not used yet.
+    Credit atomic.Atomic<usize>
+    // The highest priority that its threads can have.
+    Ceiling usize
+    // Who hears of its end, and who decides what happens after a fault.
+    Watcher *Gate
+    WatcherBits usize
+    Keeper *Gate
+    // How far the end of its memory got.
+    Reaped usize
+    Table Table
     Title [16]u8
 }
 
 /// The registers come first, so the address of a thread is that of its frame. The vector registers
-/// follow at 512 bytes, and the whole fills one frame of memory.
+/// follow at 1024 bytes, and the whole fills one frame of memory.
 @layout(c)
 struct Thread {
     Frame machine.Frame
@@ -70,10 +132,15 @@ struct Thread {
     // What the thread waits at. The lock of that place guards the state.
     Door *Door
     Place *Place
-    // The thread that waits for an answer of this one, and the other way around.
+    // The thread that waits for an answer of this one, and the other way around. The lock of the
+    // place for the address of the one that waits guards both (bondLock).
     Serves *Thread
     Server *Thread
-    // The priority of its here, and the one that it has while it serves another.
+    // The fault that a thread has, one more than its number, or 0 for one that called itself.
+    Trouble usize
+    TroubleAt usize
+    TroubleCode usize
+    // The priority of its own, and the one that it has while it serves another.
     Base usize
     Priority usize
     // The processor where it ran last.
@@ -81,6 +148,9 @@ struct Thread {
     // What a waiting thread waits for: the address of a number, and when it gives up.
     Key usize
     Until usize
+    // The places of the program for the thread itself, which it finds through two registers.
+    OwnPlace usize
+    OtherPlace usize
     // How often it has waited, so that nobody ends the wrong wait.
     Turn usize
     // Its places in the heap of those who give up at some time.
@@ -95,18 +165,29 @@ struct Queue {
     Last *Thread
 }
 
-/// Callers wait in the queue, or one thread of the owner waits as the listener.
+/// Where calls and notes arrive. Whoever has a handle with the right to serve can listen.
 @layout(c)
 struct Door {
-    Trash Trash
+    Object Object
     Lock memory.Lock
-    Users atomic.Atomic<usize>
-    Owner *Program
-    NextOwned *Door
+    // Handles with the right to serve. The door closes with the last one.
+    Servers atomic.Atomic<usize>
+    Closed usize
     Listeners Queue
     Callers Queue
     // Notes that nobody has taken yet.
     Notes usize
+    // Gates without users that nobody has heard of yet.
+    Lost *Gate
+}
+
+/// A way to a door. The mark tells the listener which one a call came through.
+@layout(c)
+struct Gate {
+    Object Object
+    Door *Door
+    Mark usize
+    NextLost *Gate
 }
 
 /// A place where threads wait for a number in memory to change.
@@ -126,7 +207,95 @@ const Answered usize = 4
 const Waiting usize = 5
 const Ended usize = 6
 
-const vectorsAt usize = 512
+const vectorsAt usize = 1024
+
+// Head of an object of any kind.
+fn head(block *void) *Object {
+    // SAFETY: every object begins with its head.
+    unsafe { return pointerCast<*Object>(block) }
+}
+
+fn priceOf(kind usize) usize {
+    const size = match kind {
+        kindDoor: sizeOf<Door>()
+        kindGate: sizeOf<Gate>()
+        kindMemory: sizeOf<Memory>()
+        kindPurse: sizeOf<Purse>()
+        _: sizeOf<Program>()
+    }
+    memory.BlockSize(size)
+}
+
+// A new object with one user, or null when the purse or the machine has too little memory.
+fn newObject(purse *Purse, kind usize) *void {
+    const price = priceOf(kind)
+    // SAFETY: the object is new, and the caller keeps the purse.
+    unsafe {
+        if !isNull(purse) && !payPurse(purse, price) return null<*void>()
+        const block = memory.NewObject(price)
+        if isNull(block) {
+            if !isNull(purse) { refundPurse(purse, price) }
+            return block
+        }
+        const object = head(block)
+        (*object).Users.Store(1, .Relaxed)
+        (*object).Kind = kind
+        (*object).Purse = purse
+        (*object).Price = price
+        if !isNull(purse) { discard (*purse).Object.Users.Add(1, .Relaxed) }
+        return block
+    }
+}
+
+// Becomes a user of an object that has one.
+fn keep(object *Object) void {
+    // SAFETY: somebody else uses the object, so it stays.
+    unsafe { discard (*object).Users.Add(1, .Relaxed) }
+}
+
+// Becomes a user of an object that may be losing its last one. The epoch keeps its memory.
+fn tryKeep(object *Object) bool {
+    // SAFETY: the epoch keeps the object while this processor is in the core.
+    unsafe {
+        var seen = (*object).Users.Load(.Relaxed)
+        while seen != 0 {
+            const found = (*object).Users.CompareExchange(seen, seen + 1, .Acquire)
+            if found == seen return true
+            seen = found
+        }
+    }
+    false
+}
+
+// Stops using an object. The last one ends it. No lock of a door or a program may be held.
+fn letGo(object *Object) void {
+    // SAFETY: the caller was a user, and the last one alone goes on.
+    unsafe {
+        if (*object).Users.Subtract(1, .AcquireRelease) != 1 return
+        const block = pointerCast<*void>(object)
+        match (*object).Kind {
+            kindGate: endGate(pointerCast<*Gate>(block))
+            kindMemory: {
+                endMemory(pointerCast<*Memory>(block))
+                bury(object)
+            }
+            _: bury(object)
+        }
+    }
+}
+
+// Frees an object without users, and gives its price back.
+fn bury(object *Object) void {
+    // SAFETY: the last user alone comes here, and the epoch keeps the memory for those who look.
+    unsafe {
+        const purse = (*object).Purse
+        const price = (*object).Price
+        throwAway(addressOf((*object).Trash), pointerCast<*void>(object))
+        if isNull(purse) return
+        refundPurse(purse, price)
+        letGo(addressOf((*purse).Object))
+    }
+}
 
 fn enqueue(queue *Queue, thread *Thread) void {
     // SAFETY: exclusivity: the caller holds the lock of the queue, and the thread is in no other.

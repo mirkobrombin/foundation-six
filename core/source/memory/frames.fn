@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.memory
 
+import std.atomic
 import six.machine
 
 // The memory of the machine in frames of 4096 bytes. A frame that was never used comes from a
@@ -31,6 +32,63 @@ struct Pool {
 }
 
 export c var pool Pool as six_pool = Pool {}
+
+// How many users a frame has besides the first one, so that a frame with one user needs no count.
+// The numbers of all frames lie next to each other at the end of the machine's memory.
+@layout(c)
+struct Counts {
+    First *atomic.Atomic<u32>
+    Count usize
+}
+
+export c var counts Counts as six_counts = Counts {}
+
+fn countOf(frame usize) *atomic.Atomic<u32> {
+    // SAFETY: bounds: the pool gives out only frames that have a count.
+    unsafe {
+        if frame / FrameSize >= counts.Count { panic("a frame without a count") }
+        return counts.First + frame / FrameSize
+    }
+}
+
+/// How many bytes the counts take for memory up to an address.
+fn CountBytes(end usize) usize {
+    (end / FrameSize * 4 + FrameSize - 1) / FrameSize * FrameSize
+}
+
+/// Puts the counts at a place that nobody else uses.
+fn PlaceCounts(at usize, end usize) void {
+    // SAFETY: one processor runs.
+    unsafe {
+        counts.First = pointerFromAddress<*atomic.Atomic<u32>>(Reach(at))
+        counts.Count = end / FrameSize
+    }
+}
+
+/// Adds a user to a frame.
+fn ShareFrame(frame usize) void {
+    // SAFETY: the caller is a user, so the count stays valid.
+    unsafe { discard (*countOf(frame)).Add(1, .Relaxed) }
+}
+
+/// Whether a frame has one user.
+fn IsAlone(frame usize) bool {
+    // SAFETY: the caller is a user, so the count stays valid.
+    unsafe { return (*countOf(frame)).Load(.Acquire) == 0 }
+}
+
+/// Takes a user from a frame. The last one gives it back.
+fn DropFrame(frame usize) void {
+    // SAFETY: the caller is a user, and the one who finds no other is alone.
+    unsafe {
+        const count = countOf(frame)
+        if (*count).Load(.Acquire) != 0 {
+            if (*count).Subtract(1, .AcquireRelease) != 0 return
+            (*count).Store(0, .Relaxed)
+        }
+    }
+    FreeFrame(frame)
+}
 
 // Free frames that one processor keeps, so that most requests need no lock.
 @layout(c)
@@ -131,6 +189,7 @@ fn fromPool() usize {
             const next = pool.Ranges[last].Next
             if next < pool.Ranges[last].End {
                 pool.Ranges[last].Next = next + FrameSize
+                (*countOf(next)).Store(0, .Relaxed)
                 pool.Free -= 1
                 return next
             }
@@ -191,4 +250,15 @@ fn FreeFrame(frame usize) void {
         (*kept).Frames[(*kept).Count] = frame
         (*kept).Count += 1
     }
+}
+
+/// A new frame with what another one holds.
+fn CopyFrame(frame usize) Result<usize, Refusal> {
+    const taken = takeFrame() else error { return .Err(error) }
+    // SAFETY: bounds: both frames have 4096 bytes, and the new one belongs to nobody else.
+    unsafe {
+        copyMemory(pointerFromAddress<*u8>(Reach(taken)),
+            pointerFromAddress<*const u8>(Reach(frame)), FrameSize)
+    }
+    .Ok(taken)
 }

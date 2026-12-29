@@ -44,6 +44,8 @@ struct Found {
     Tables usize
     Ranges [32]Entry
     Count usize
+    Counts usize
+    CountsEnd usize
 }
 
 export c var found Found as six_found = Found {}
@@ -74,6 +76,8 @@ fn Begin(start usize) String {
             at += 1
         }
     }
+    // The counts lie in the first gigabyte, so that the first tables reach them.
+    if !placeCounts() return "too little memory for the counts of frames"
     giveRanges(0, early)
     match buildTables() {
         Ok(root): {
@@ -88,6 +92,39 @@ fn Begin(start usize) String {
             "too little memory for the tables of the core"
         }
     }
+}
+
+// Takes the end of the last stretch below the first gigabyte that has room.
+fn placeCounts() bool {
+    var end usize = 0
+    var at usize = 0
+    // SAFETY: one processor runs, and the entries end before the count.
+    unsafe {
+        while at < found.Count {
+            end = larger(end, found.Ranges[at].Address + found.Ranges[at].Size)
+            at += 1
+        }
+        const size = CountBytes(end)
+        while at != 0 {
+            at -= 1
+            const from = found.Ranges[at].Address
+            const last = smaller(from + found.Ranges[at].Size, early) / FrameSize * FrameSize
+            const low = larger(from, CoreEnd())
+            if last < low + size continue
+            const place = last - size
+            // The first programs may lie at the very end.
+            const bundle = found.Bundle / FrameSize * FrameSize
+            const above = place >= found.Bundle + found.BundleSize || last <= bundle
+            const under usize = if bundle < size { 0 } else { bundle - size }
+            const free = if above { place } else { under }
+            if free < low continue
+            found.Counts = free
+            found.CountsEnd = free + size
+            PlaceCounts(free, end)
+            return true
+        }
+    }
+    false
 }
 
 fn buildTables() Result<usize, Refusal> {
@@ -124,10 +161,19 @@ fn giveRanges(low usize, high usize) void {
         while at < found.Count {
             const from = larger(larger(found.Ranges[at].Address, low), CoreEnd())
             const end = smaller(found.Ranges[at].Address + found.Ranges[at].Size, high)
-            Give(from, smaller(end, bundle))
-            Give(larger(from, bundleEnd), end)
+            giveAround(from, smaller(end, bundle))
+            giveAround(larger(from, bundleEnd), end)
             at += 1
         }
+    }
+}
+
+// Hands over a stretch without the counts of frames.
+fn giveAround(from usize, end usize) void {
+    // SAFETY: one processor runs.
+    unsafe {
+        Give(from, smaller(end, found.Counts))
+        Give(larger(from, found.CountsEnd), end)
     }
 }
 

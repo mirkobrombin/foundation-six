@@ -20,6 +20,26 @@ const askSleep usize = 9
 const askThread usize = 10
 const askLeaveThread usize = 11
 const askProcessors usize = 12
+const askNewDoor usize = 13
+const askNewGate usize = 14
+const askDrop usize = 15
+const askCopy usize = 16
+const askNewMemory usize = 17
+const askMap usize = 18
+const askTakeAway usize = 19
+const askProtect usize = 20
+const askNewPurse usize = 21
+const askNewProgram usize = 22
+const askGive usize = 23
+const askEnd usize = 24
+const askWatch usize = 25
+const askClone usize = 26
+const askCeiling usize = 27
+const askPriority usize = 28
+const askLook usize = 29
+
+// The number that names the program itself wherever a request takes a program.
+const self usize = 0xffffffff
 
 /// The other side ended.
 const Gone usize = 1
@@ -33,6 +53,8 @@ const Changed usize = 4
 const Full usize = 5
 /// Not a refusal: a listener got bits instead of a call.
 const Noted usize = 6
+/// Not a refusal either: a listener hears that a gate lost its last user.
+const Lost usize = 7
 
 // Refusals stand at the end of the numbers, where no mark lies.
 fn refused(why usize) usize {
@@ -51,9 +73,8 @@ fn say(thread *Thread) *Thread {
     unsafe {
         var bytes [128]u8 = [0; 128]
         const length = (*thread).Frame.Rsi
-        const root = (*(*thread).Program).Root
         if length > 128 return result(thread, refused(Wrong))
-        if !memory.Read(root, (*thread).Frame.Rdi, addressOf(bytes[0]), length) {
+        if !readFrom((*thread).Program, (*thread).Frame.Rdi, addressOf(bytes[0]), length) {
             return result(thread, refused(Wrong))
         }
         machine.SendBytes(addressOf(bytes[0]), length)
@@ -79,6 +100,7 @@ extern c fn enter(thread *Thread) *Thread as six_enter {
     unsafe {
         const ending = (*(*thread).Program).Ending.Load(.Acquire) != 0
         const next = if ending { End(thread) } else { settle(serve(thread)) }
+        tidy(here)
         leaveEpoch(here)
         return next
     }
@@ -101,13 +123,305 @@ fn serve(thread *Thread) *Thread {
             askWait: waitFor(thread)
             askWake: wakeAt(thread)
             askSleep: sleep(thread)
-            askThread: newThread(thread)
+            askThread: newThread(thread, asked)
             askSay: say(thread)
             askClock: result(thread, machine.TicksPerMillisecond())
             askProcessors: result(thread, Processors())
             askLeave: leave(thread)
             askLeaveThread: leaveThread(thread)
-            _: result(thread, refused(Wrong))
+            _: result(thread, manage(thread, asked))
+        }
+    }
+}
+
+// Requests that end at once with a number.
+fn manage(thread *Thread, asked usize) usize {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        const program = (*thread).Program
+        const at = asked >> 32
+        const first = (*thread).Frame.Rdi
+        const second = (*thread).Frame.Rsi
+        const third = (*thread).Frame.Rdx
+        return match asked & 0xffffffff {
+            askDrop: dropNumber(program, at)
+            askCopy: orFull(copyHandle(program, at, first, program))
+            askMap: map(thread, at)
+            askTakeAway: takeStretch(thread, at, first, second)
+            askProtect: limit(program, at, first, second, third)
+            askNewMemory: newMemory(program, first)
+            askNewDoor: named(program, pointerCast<*void>(NewDoor((*program).Object.Purse)),
+                RightServe | RightGive)
+            askNewGate: newGate(program, at, first)
+            askNewPurse: newPurse(program, at, first)
+            askNewProgram: newProgram(program, at, first, second)
+            askGive: give(program, at, first, second)
+            askEnd: endOther(program, at)
+            askWatch: watch(program, at, first, second, third)
+            askClone: clone(thread, at, first)
+            askCeiling: setCeiling(program, at, first)
+            askPriority: setPriority(thread, first)
+            askLook: look(program, at)
+            _: refused(Wrong)
+        }
+    }
+}
+
+fn orFull(number Option<usize>) usize {
+    match number {
+        Some(value): value
+        None: refused(Full)
+    }
+}
+
+// Gives a program a number for a new object, whose user the caller was.
+fn named(program *Program, object *void, rights usize) usize {
+    // SAFETY: a null pointer says that memory is short.
+    unsafe {
+        if isNull(object) return refused(Full)
+        const added = addHandle(program, head(object), rights) else {
+            letGoLater(head(object))
+            return refused(Full)
+        }
+        return added
+    }
+}
+
+fn dropNumber(program *Program, at usize) usize {
+    const word = removeHandle(program, at)
+    if word == 0 return refused(Wrong)
+    dropEntry(word)
+    0
+}
+
+// The program that a number names, if the caller may decide about it, or null.
+fn programFor(program *Program, at usize) *Program {
+    if at == self return program
+    const word = entryFor(program, at, kindProgram, RightControl)
+    if word == 0 return noProgram()
+    // SAFETY: the entry names a program, and the epoch keeps it.
+    unsafe { return pointerCast<*Program>(pointerCast<*void>(objectOf(word))) }
+}
+
+// Whether a stretch consists of whole pages that a program can have.
+fn isStretch(from usize, end usize) bool {
+    from % memory.FrameSize == 0 && end % memory.FrameSize == 0 && from < end &&
+        end <= memory.UserEnd - memory.FrameSize
+}
+
+fn map(thread *Thread, at usize) usize {
+    // SAFETY: the registers of the running thread are saved in it, and the epoch keeps objects.
+    unsafe {
+        const asker = (*thread).Program
+        const program = programFor(asker, at)
+        const from = (*thread).Frame.Rdx
+        const end = (*thread).Frame.R8
+        const rights = (*thread).Frame.R9 & 0xffffffff
+        const private = (*thread).Frame.R9 >> 32
+        const every = RightRead | RightWrite | RightRun
+        if isNull(program) || !isStretch(from, end) || (rights & ~every) != 0 || private > 1 {
+            return refused(Wrong)
+        }
+        var shown = noMemory()
+        var most = every
+        const offset = (*thread).Frame.Rsi
+        if (*thread).Frame.Rdi != self {
+            const word = entryFor(asker, (*thread).Frame.Rdi, kindMemory, RightRead)
+            if word == 0 return refused(Wrong)
+            shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+            const pages = (end - from) / memory.FrameSize
+            if offset > (*shown).Size || pages > (*shown).Size - offset return refused(Wrong)
+            // A private page may always be written, because the memory itself stays as it is.
+            most = rightsOf(word) & every | if private == 1 { RightWrite } else { 0 }
+            if !tryKeep(objectOf(word)) return refused(Wrong)
+        }
+        const wanted = Region {
+            Left = noRegion() Right = noRegion() Weight = 0 From = from End = end Rights = rights
+            Most = most Memory = shown Offset = offset Private = private Expected = 0 Ahead = 0
+        }
+        const said = if (rights & ~most) != 0 { refused(Wrong) } else { addRegion(program, wanted) }
+        if said != 0 && !isNull(shown) { letGoLater(addressOf((*shown).Object)) }
+        return said
+    }
+}
+
+// Lets a thread ask the same again, because a part of the work is left.
+fn again(thread *Thread) void {
+    // SAFETY: the instruction that calls the core has two bytes.
+    unsafe {
+        (*thread).Frame.Rip -= 2
+        (*work()).Again = 1
+    }
+}
+
+fn takeStretch(thread *Thread, at usize, from usize, end usize) usize {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        const program = programFor((*thread).Program, at)
+        if isNull(program) || !isStretch(from, end) return refused(Wrong)
+        const next = takeAway(program, from, end) else { return refused(Full) }
+        if next >= end return 0
+        (*thread).Frame.Rdi = next
+        again(thread)
+        return (*thread).Frame.Rax
+    }
+}
+
+fn limit(asker *Program, at usize, from usize, end usize, rights usize) usize {
+    const program = programFor(asker, at)
+    // SAFETY: a null pointer says that the caller may not do this.
+    unsafe {
+        if isNull(program) || !isStretch(from, end) || rights > 7 return refused(Wrong)
+    }
+    protect(program, from, end, rights)
+}
+
+fn newMemory(program *Program, pages usize) usize {
+    if pages == 0 || pages > memory.UserEnd / memory.FrameSize return refused(Wrong)
+    // SAFETY: the program keeps its purse.
+    unsafe {
+        const made = NewMemory((*program).Object.Purse, pages)
+        return named(program, pointerCast<*void>(made),
+            RightRead | RightWrite | RightRun | RightGive)
+    }
+}
+
+fn newGate(program *Program, at usize, mark usize) usize {
+    const word = entryFor(program, at, kindDoor, RightServe)
+    // The last numbers are refusals.
+    if word == 0 || mark >= refused(255) return refused(Wrong)
+    // SAFETY: the caller serves the door, and the program keeps its purse.
+    unsafe {
+        const door = pointerCast<*Door>(pointerCast<*void>(objectOf(word)))
+        const gate = NewGate((*program).Object.Purse, door, mark)
+        return named(program, pointerCast<*void>(gate), RightGive)
+    }
+}
+
+fn newPurse(program *Program, at usize, limit usize) usize {
+    const word = entryFor(program, at, kindPurse, RightControl)
+    if word == 0 return refused(Wrong)
+    // SAFETY: the entry names a purse, and the epoch keeps it.
+    unsafe {
+        const above = pointerCast<*Purse>(pointerCast<*void>(objectOf(word)))
+        return named(program, pointerCast<*void>(NewPurse(above, limit)), RightControl | RightGive)
+    }
+}
+
+fn newProgram(program *Program, at usize, name usize, length usize) usize {
+    const word = entryFor(program, at, kindPurse, RightControl)
+    if word == 0 || length > 15 return refused(Wrong)
+    // SAFETY: the entry names a purse, and the name fits into its place with a 0 at the end.
+    unsafe {
+        const made = NewProgram(pointerCast<*Purse>(pointerCast<*void>(objectOf(word))))
+        if isNull(made) return refused(Full)
+        (*made).Ceiling = (*program).Ceiling
+        if !readFrom(program, name, addressOf((*made).Title[0]), length) {
+            endProgram(made)
+            letGoLater(addressOf((*made).Object))
+            return refused(Wrong)
+        }
+        return named(program, pointerCast<*void>(made), RightControl | RightGive)
+    }
+}
+
+fn give(asker *Program, at usize, what usize, rights usize) usize {
+    const program = programFor(asker, at)
+    // SAFETY: a null pointer says that the caller may not do this.
+    unsafe { if isNull(program) || rights > 0xffff return refused(Wrong) }
+    if entryOf(asker, what) == 0 return refused(Wrong)
+    orFull(copyHandle(asker, what, rights, program))
+}
+
+fn endOther(asker *Program, at usize) usize {
+    const program = programFor(asker, at)
+    // SAFETY: a null pointer says that the caller may not do this.
+    unsafe { if isNull(program) return refused(Wrong) }
+    endProgram(program)
+    0
+}
+
+// Sets who hears of the end of a program (0) or who decides after its faults (1).
+fn watch(asker *Program, at usize, gateAt usize, bits usize, what usize) usize {
+    const program = programFor(asker, at)
+    const word = entryFor(asker, gateAt, kindGate, 0)
+    // SAFETY: the epoch keeps the objects, and the lock guards the places.
+    unsafe {
+        if isNull(program) || word == 0 || what > 1 || !tryKeep(objectOf(word)) {
+            return refused(Wrong)
+        }
+        const gate = pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))
+        memory.Take(addressOf((*program).Lock))
+        const open = (*program).Ending.Load(.Acquire) == 0
+        var before = gate
+        if open && what == 0 {
+            before = (*program).Watcher
+            (*program).Watcher = gate
+            (*program).WatcherBits = bits
+        }
+        if open && what == 1 {
+            before = (*program).Keeper
+            (*program).Keeper = gate
+        }
+        memory.Drop(addressOf((*program).Lock))
+        if !isNull(before) { letGoLater(addressOf((*before).Object)) }
+        return if open { 0 } else { refused(Gone) }
+    }
+}
+
+fn clone(thread *Thread, at usize, from usize) usize {
+    // SAFETY: the registers of the running thread are saved in it.
+    unsafe {
+        const asker = (*thread).Program
+        const program = programFor(asker, at)
+        // Only a program that never ran can take the memory of another one.
+        if isNull(program) || program == asker || (*program).Alive.Load(.Acquire) != 1 {
+            return refused(Wrong)
+        }
+        const next = cloneFrom(asker, program, from)
+        if next == 0 || next >= refused(255) return next
+        (*thread).Frame.Rdi = next
+        again(thread)
+        return (*thread).Frame.Rax
+    }
+}
+
+fn setCeiling(asker *Program, at usize, priority usize) usize {
+    const program = programFor(asker, at)
+    // SAFETY: the epoch keeps the program.
+    unsafe {
+        if isNull(program) || priority > (*asker).Ceiling return refused(Wrong)
+        (*program).Ceiling = priority
+    }
+    0
+}
+
+fn setPriority(thread *Thread, priority usize) usize {
+    // SAFETY: the thread runs, so nobody else changes it.
+    unsafe {
+        if priority > (*(*thread).Program).Ceiling return refused(Wrong)
+        (*thread).Base = priority
+        if isNull((*thread).Serves) || (*thread).Priority < priority {
+            (*thread).Priority = priority
+        }
+        (*work()).Again = 1
+    }
+    0
+}
+
+// One number about an object: the bytes that a purse gave out, the pages of a memory, or whether
+// a program still lives.
+fn look(program *Program, at usize) usize {
+    const word = entryOf(program, at)
+    if word == 0 return refused(Wrong)
+    // SAFETY: the epoch keeps the object.
+    unsafe {
+        const block = pointerCast<*void>(objectOf(word))
+        return match (*objectOf(word)).Kind {
+            kindPurse: (*pointerCast<*Purse>(block)).Used.Load(.Relaxed)
+            kindMemory: (*pointerCast<*Memory>(block)).Size
+            kindProgram: if (*pointerCast<*Program>(block)).Root == 0 { 0 } else { 1 }
+            _: refused(Wrong)
         }
     }
 }
@@ -122,13 +436,16 @@ fn Work() *Thread {
     next
 }
 
-fn newThread(thread *Thread) *Thread {
+fn newThread(thread *Thread, asked usize) *Thread {
     // SAFETY: the registers of the running thread are saved in it.
     unsafe {
+        const program = programFor((*thread).Program, asked >> 32)
         const start = (*thread).Frame.Rdi
         const stack = (*thread).Frame.Rsi
-        if start >= memory.UserEnd || stack >= memory.UserEnd return result(thread, refused(Wrong))
-        const added = NewThread((*thread).Program, start, stack, (*thread).Frame.Rdx)
+        if isNull(program) || start >= memory.UserEnd || stack >= memory.UserEnd {
+            return result(thread, refused(Wrong))
+        }
+        const added = NewThread(program, start, stack, (*thread).Frame.Rdx)
         return result(thread, if isNull(added) { refused(Full) } else { 0 })
     }
 }
@@ -145,13 +462,25 @@ fn leave(thread *Thread) *Thread {
     End(thread)
 }
 
-// A page that a program may have gets its memory now. Everything else ends the program.
+// A page that a program may have gets its memory now. For everything else the keeper of the program
+// decides, and without one the program ends.
 fn fault(thread *Thread, vector usize) *Thread {
     const address = machine.FaultAddress()
     // SAFETY: the registers of the running thread are saved in it.
     unsafe {
         const code = (*thread).Frame.Error
-        if vector == 14 && (code & 1) == 0 && fill((*thread).Program, address) return thread
+        if vector == 14 && fill((*thread).Program, address, code) return thread
+        const program = (*thread).Program
+        memory.Take(addressOf((*program).Lock))
+        const keeper = (*program).Keeper
+        memory.Drop(addressOf((*program).Lock))
+        if !isNull(keeper) {
+            (*thread).Trouble = vector + 1
+            (*thread).TroubleAt = address
+            (*thread).TroubleCode = code
+            const next = callThrough(thread, (*keeper).Door, (*keeper).Mark)
+            if !isNull(next) return next
+        }
         sayName(thread)
         machine.Say(" stopped: ")
         if vector == 14 {

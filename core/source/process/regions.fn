@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.memory
+
+// Which addresses a program may use. The regions form a tree that is cut in two at an address and
+// joined again, so every change is one or two cuts. The lock of the program guards it.
+
+// Spreads addresses over all numbers, so that the tree stays flat whatever a program asks for.
+fn weightOf(address usize) usize {
+    var value = address >> 12
+    value = (value ^ value >> 15) & 0xffffffff
+    value = value * 0x2c1b3c6d & 0xffffffff
+    value = (value ^ value >> 12) & 0xffffffff
+    value = value * 0x297a2d39 & 0xffffffff
+    value ^ value >> 15
+}
+
+fn noRegion() *Region {
+    // SAFETY: a null pointer names no region.
+    unsafe { return null<*Region>() }
+}
+
+fn noMemory() *Memory {
+    // SAFETY: a null pointer names no memory.
+    unsafe { return null<*Memory>() }
+}
+
+// Cuts a tree into the regions that begin before an address and the others.
+fn cutTree(tree *Region, at usize, left **Region, right **Region) void {
+    var node = tree
+    var before = left
+    var after = right
+    // SAFETY: exclusivity: the caller holds the lock of the tree.
+    unsafe {
+        while !isNull(node) {
+            if (*node).From < at {
+                *before = node
+                before = addressOf((*node).Right)
+                node = (*node).Right
+            } else {
+                *after = node
+                after = addressOf((*node).Left)
+                node = (*node).Left
+            }
+        }
+        *before = noRegion()
+        *after = noRegion()
+    }
+}
+
+// Joins two trees, of which the first lies before the second.
+fn joinTrees(left *Region, right *Region) *Region {
+    var whole = noRegion()
+    // SAFETY: exclusivity: the caller holds the lock of the tree.
+    unsafe {
+        var place = addressOf(whole)
+        var before = left
+        var after = right
+        while !isNull(before) && !isNull(after) {
+            if (*before).Weight > (*after).Weight {
+                *place = before
+                place = addressOf((*before).Right)
+                before = (*before).Right
+            } else {
+                *place = after
+                place = addressOf((*after).Left)
+                after = (*after).Left
+            }
+        }
+        *place = if isNull(before) { after } else { before }
+        return whole
+    }
+}
+
+// The last region that begins at or before an address, or null.
+fn regionBefore(program *Program, address usize) *Region {
+    var found = noRegion()
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        var node = (*program).Regions
+        while !isNull(node) {
+            if (*node).From <= address {
+                found = node
+                node = (*node).Right
+            } else {
+                node = (*node).Left
+            }
+        }
+    }
+    found
+}
+
+fn regionAt(program *Program, address usize) *Region {
+    const found = regionBefore(program, address)
+    // SAFETY: the caller holds the lock of the program.
+    unsafe { return if isNull(found) || address >= (*found).End { noRegion() } else { found } }
+}
+
+// The first region that ends after an address, or null.
+fn regionFrom(program *Program, address usize) *Region {
+    const at = regionAt(program, address)
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        if !isNull(at) return at
+        var found = noRegion()
+        var node = (*program).Regions
+        while !isNull(node) {
+            if (*node).From > address {
+                found = node
+                node = (*node).Left
+            } else {
+                node = (*node).Right
+            }
+        }
+        return found
+    }
+}
+
+fn insertRegion(program *Program, region *Region) void {
+    var before = noRegion()
+    var after = noRegion()
+    // SAFETY: the caller holds the lock of the program, and the region is in no tree.
+    unsafe {
+        (*region).Weight = weightOf((*region).From)
+        (*region).Left = noRegion()
+        (*region).Right = noRegion()
+        cutTree((*program).Regions, (*region).From, addressOf(before), addressOf(after))
+        (*program).Regions = joinTrees(joinTrees(before, region), after)
+    }
+}
+
+fn newRegion(program *Program) *Region {
+    const price = memory.BlockSize(sizeOf<Region>())
+    if !pay(program, price) return noRegion()
+    // SAFETY: the object is new.
+    unsafe {
+        const region = pointerCast<*Region>(memory.NewObject(sizeOf<Region>()))
+        if isNull(region) { refund(program, price) }
+        return region
+    }
+}
+
+fn freeRegion(program *Program, region *Region) void {
+    // SAFETY: the region is in no tree any more.
+    unsafe {
+        if isNull(region) return
+        memory.FreeObject(pointerCast<*void>(region))
+    }
+    refund(program, memory.BlockSize(sizeOf<Region>()))
+}
+
+// How far into what it shows an address of a region lies, in pages.
+fn offsetAt(region *Region, address usize) usize {
+    // SAFETY: the caller holds the lock of the program, and the address is in the region.
+    unsafe { return (*region).Offset + (address - (*region).From) / memory.FrameSize }
+}
+
+// Whether one region continues the other, so that both can be one.
+fn continues(first *Region, second *Region) bool {
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        if (*first).End != (*second).From || (*first).Memory != (*second).Memory ||
+            (*first).Rights != (*second).Rights || (*first).Most != (*second).Most ||
+            (*first).Private != (*second).Private return false
+        return isNull((*first).Memory) || offsetAt(first, (*first).End) == (*second).Offset
+    }
+}
+
+// Adds a stretch of addresses, or lets the region before it grow. The region is the caller's
+// again when it was not needed, which the answer says. The caller made sure that nothing lies
+// there, and holds the lock.
+fn placeRegion(program *Program, region *Region) bool {
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        const before = regionBefore(program, (*region).From)
+        if !isNull(before) && continues(before, region) {
+            (*before).End = (*region).End
+            return false
+        }
+        insertRegion(program, region)
+        return true
+    }
+}
+
+// Whether no region has an address of the stretch.
+fn isFree(program *Program, from usize, end usize) bool {
+    const next = regionFrom(program, from)
+    // SAFETY: the caller holds the lock of the program.
+    unsafe { return isNull(next) || (*next).From >= end }
+}
+
+// Cuts the region at an address in two. The spare one becomes the second. Says whether it did.
+fn cutRegion(program *Program, at usize, spare *Region) bool {
+    const region = regionAt(program, at)
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        if isNull(region) || (*region).From == at return false
+        *spare = *region
+        (*spare).From = at
+        (*spare).Offset = offsetAt(region, at)
+        (*region).End = at
+        if !isNull((*spare).Memory) { keep(addressOf((*(*spare).Memory).Object)) }
+        insertRegion(program, spare)
+        return true
+    }
+}
+
+// Two regions for cuts at both ends of a stretch, so that nothing can fail in the middle.
+@layout(c)
+struct Spares {
+    First *Region
+    Second *Region
+}
+
+fn noSpares() Spares {
+    Spares { First = noRegion() Second = noRegion() }
+}
+
+fn newSpares(program *Program, &spares Spares) bool {
+    spares.First = newRegion(program)
+    spares.Second = newRegion(program)
+    // SAFETY: a null pointer says that memory is short.
+    unsafe {
+        if !isNull(spares.First) && !isNull(spares.Second) return true
+    }
+    freeSpares(program, &spares)
+    false
+}
+
+fn freeSpares(program *Program, &spares Spares) void {
+    freeRegion(program, spares.First)
+    freeRegion(program, spares.Second)
+    spares.First = noRegion()
+    spares.Second = noRegion()
+}
+
+fn cutEnds(program *Program, from usize, end usize, &spares Spares) void {
+    if cutRegion(program, from, spares.First) { spares.First = noRegion() }
+    if cutRegion(program, end, spares.Second) { spares.Second = noRegion() }
+}
+
+// Takes the regions of a stretch out of the tree. Gives them as a tree of their own.
+fn carve(program *Program, from usize, end usize, &spares Spares) *Region {
+    cutEnds(program, from, end, &spares)
+    var before = noRegion()
+    var rest = noRegion()
+    var middle = noRegion()
+    var after = noRegion()
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        cutTree((*program).Regions, from, addressOf(before), addressOf(rest))
+        cutTree(rest, end, addressOf(middle), addressOf(after))
+        (*program).Regions = joinTrees(before, after)
+    }
+    middle
+}
+
+// Frees a tree of regions. No lock is held.
+fn endRegions(program *Program, tree *Region) void {
+    var node = tree
+    // SAFETY: nobody else reaches the tree. Turning each left branch up needs no stack.
+    unsafe {
+        while !isNull(node) {
+            const left = (*node).Left
+            if !isNull(left) {
+                (*node).Left = (*left).Right
+                (*left).Right = node
+                node = left
+                continue
+            }
+            const next = (*node).Right
+            if !isNull((*node).Memory) { letGo(addressOf((*(*node).Memory).Object)) }
+            freeRegion(program, node)
+            node = next
+        }
+    }
+}
+
+// Lets a program use a stretch of addresses. The caller is a user of the memory, and the region
+// becomes that user if this works.
+fn addRegion(program *Program, wanted Region) usize {
+    const region = newRegion(program)
+    // SAFETY: the region is new, and the lock guards the tree.
+    unsafe {
+        if isNull(region) return refused(Full)
+        *region = wanted
+        memory.Take(addressOf((*program).Lock))
+        const free = (*program).Ending.Load(.Relaxed) == 0 &&
+            isFree(program, wanted.From, wanted.End)
+        const used = free && placeRegion(program, region)
+        memory.Drop(addressOf((*program).Lock))
+        if used return 0
+        freeRegion(program, region)
+        if !free return refused(Wrong)
+        if !isNull(wanted.Memory) { letGo(addressOf((*wanted.Memory).Object)) }
+        return 0
+    }
+}
+
+/// Lets a program use memory of its own at a stretch of addresses.
+fn AddOwn(program *Program, from usize, end usize, rights usize) bool {
+    const every usize = 7
+    addRegion(program, Region {
+        Left = noRegion() Right = noRegion() Weight = 0 From = from End = end Rights = rights
+        Most = every Memory = noMemory() Offset = 0 Private = 0 Expected = 0 Ahead = 0
+    }) == 0
+}

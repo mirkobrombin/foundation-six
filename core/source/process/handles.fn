@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.memory
+
+// The table of a program. An entry is one word, so that a call reads it without a lock: the
+// address of the object in the lower 48 bits, and the rights above them.
+
+/// Reading what an object holds.
+const RightRead usize = 1
+/// Changing what an object holds.
+const RightWrite usize = 2
+/// Running what an object holds.
+const RightRun usize = 4
+/// Passing the handle on.
+const RightGive usize = 8
+/// Listening at a door.
+const RightServe usize = 16
+/// Deciding about a program.
+const RightControl usize = 32
+/// The memory is that of a device, so the processor neither keeps nor reorders what is there.
+const RightDevice usize = 64
+
+const roomSize usize = 512
+const roomCount usize = 64
+
+fn addressBits() usize {
+    const one usize = 1
+    (one << 47) - 1
+}
+
+fn objectOf(word usize) *Object {
+    // SAFETY: an entry comes from the address of an object, all of which the core reaches there.
+    unsafe { return pointerFromAddress<*Object>((word & addressBits()) + memory.Direct()) }
+}
+
+fn rightsOf(word usize) usize {
+    word >> 48
+}
+
+fn entryPlace(program *Program, index usize) *atomic.Atomic<usize> {
+    // SAFETY: bounds: a room has 512 entries, and it stays until the program ends.
+    unsafe {
+        if index >= roomSize * roomCount return null<*atomic.Atomic<usize>>()
+        const room = volatileRead(addressOf((*program).Table.Rooms[index / roomSize]))
+        if room == 0 return null<*atomic.Atomic<usize>>()
+        return pointerFromAddress<*atomic.Atomic<usize>>(room + index % roomSize * 8)
+    }
+}
+
+// The entry of a number, or 0. The epoch keeps the object, which may be losing its last user.
+fn entryOf(program *Program, index usize) usize {
+    // SAFETY: the place lives as long as the program.
+    unsafe {
+        const place = entryPlace(program, index)
+        if isNull(place) return 0
+        const word = (*place).Load(.Acquire)
+        return if (word & 1) != 0 { 0 } else { word }
+    }
+}
+
+// The entry if it names an object of a kind with all the rights, or 0.
+fn entryFor(program *Program, index usize, kind usize, rights usize) usize {
+    const word = entryOf(program, index)
+    if word == 0 || (rightsOf(word) & rights) != rights return 0
+    // SAFETY: the epoch keeps the object.
+    unsafe { return if (*objectOf(word)).Kind == kind { word } else { 0 } }
+}
+
+// Some kinds count certain handles.
+fn countHandle(object *Object, rights usize) void {
+    // SAFETY: the caller is a user of the object.
+    unsafe {
+        const block = pointerCast<*void>(object)
+        if (*object).Kind == kindDoor && (rights & RightServe) != 0 {
+            discard (*pointerCast<*Door>(block)).Servers.Add(1, .Relaxed)
+        }
+        if (*object).Kind == kindProgram {
+            discard (*pointerCast<*Program>(block)).Holders.Add(1, .Relaxed)
+        }
+    }
+}
+
+fn uncountHandle(object *Object, rights usize) void {
+    // SAFETY: the caller is a user of the object.
+    unsafe {
+        const block = pointerCast<*void>(object)
+        if (*object).Kind == kindDoor && (rights & RightServe) != 0 {
+            const door = pointerCast<*Door>(block)
+            if (*door).Servers.Subtract(1, .AcquireRelease) == 1 { closeDoor(door) }
+        }
+        if (*object).Kind == kindProgram {
+            const program = pointerCast<*Program>(block)
+            // A program without threads that nobody can name will never have one.
+            if (*program).Holders.Subtract(1, .AcquireRelease) == 1 &&
+                (*program).Alive.Load(.Acquire) == 1 { endProgram(program) }
+        }
+    }
+}
+
+// Makes 512 more places. The caller holds the lock.
+fn addRoom(program *Program) bool {
+    // SAFETY: bounds: the frame is new and has 512 words.
+    unsafe {
+        var at usize = 0
+        while at < roomCount && (*program).Table.Rooms[at] != 0 { at += 1 }
+        if at == roomCount || !pay(program, memory.FrameSize) return false
+        const frame = memory.NewFrame() else error {
+            discard error
+            refund(program, memory.FrameSize)
+            return false
+        }
+        const room = memory.Reach(frame)
+        for index in none..roomSize {
+            const next usize = if index + 1 == roomSize { 0 } else { at * roomSize + index + 2 }
+            *pointerFromAddress<*usize>(room + index * 8) = next << 1 | 1
+        }
+        (*program).Table.First = at * roomSize + 1
+        volatileWrite(addressOf((*program).Table.Rooms[at]), room)
+    }
+    true
+}
+
+// Lets a program name an object. The handle becomes the user that the caller was.
+fn addHandle(program *Program, object *Object, rights usize) Option<usize> {
+    // SAFETY: the lock guards the free places.
+    unsafe {
+        memory.Take(addressOf((*program).Table.Lock))
+        const open = (*program).Table.Closed == 0
+        if !open || ((*program).Table.First == 0 && !addRoom(program)) {
+            memory.Drop(addressOf((*program).Table.Lock))
+            return .None
+        }
+        const index = (*program).Table.First - 1
+        const place = entryPlace(program, index)
+        (*program).Table.First = (*place).Load(.Relaxed) >> 1
+        countHandle(object, rights)
+        (*place).Store((pointerAddress(object) & addressBits()) | rights << 48, .Release)
+        memory.Drop(addressOf((*program).Table.Lock))
+        return .Some(index)
+    }
+}
+
+// Forgets a number. Gives what was there.
+fn removeHandle(program *Program, index usize) usize {
+    // SAFETY: the lock guards the places.
+    unsafe {
+        const place = entryPlace(program, index)
+        if isNull(place) return 0
+        memory.Take(addressOf((*program).Table.Lock))
+        const word = (*place).Load(.Relaxed)
+        const used = word != 0 && (word & 1) == 0
+        if used {
+            (*place).Store((*program).Table.First << 1 | 1, .Release)
+            (*program).Table.First = index + 1
+        }
+        memory.Drop(addressOf((*program).Table.Lock))
+        return if used { word } else { 0 }
+    }
+}
+
+// Ends what an entry stood for.
+fn dropEntry(word usize) void {
+    const object = objectOf(word)
+    uncountHandle(object, rightsOf(word))
+    letGo(object)
+}
+
+// Gives another program a handle for the same object with at most the same rights.
+fn copyHandle(from *Program, index usize, rights usize, to *Program) Option<usize> {
+    const word = entryOf(from, index)
+    if word == 0 || (from != to && (rightsOf(word) & RightGive) == 0) return .None
+    const object = objectOf(word)
+    if !tryKeep(object) return .None
+    const added = addHandle(to, object, rightsOf(word) & rights) else {
+        letGoLater(object)
+        return .None
+    }
+    .Some(added)
+}
+
+// Drops every handle of a program that ended.
+fn dropHandles(program *Program) void {
+    // SAFETY: the program has no threads, and nobody adds to a closed table.
+    unsafe {
+        memory.Take(addressOf((*program).Table.Lock))
+        (*program).Table.Closed = 1
+        memory.Drop(addressOf((*program).Table.Lock))
+        for at in none..roomCount {
+            const room = (*program).Table.Rooms[at]
+            if room == 0 continue
+            for index in none..roomSize {
+                const word = entryOf(program, at * roomSize + index)
+                if word != 0 { dropEntry(word) }
+            }
+            (*program).Table.Rooms[at] = 0
+            memory.FreeFrame(room - memory.Direct())
+            refund(program, memory.FrameSize)
+        }
+    }
+}

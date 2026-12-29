@@ -5,32 +5,54 @@ import std.atomic
 import six.machine
 import six.memory
 
-// Messages through doors. The lock of a door guards its queues and the bond between a caller and
-// the thread that owes it an answer.
+// Messages through doors. The lock of a door guards its queues. The bond between a caller and the
+// thread that owes it an answer has a lock of its own, because the door may be gone by then.
 
-/// A door that belongs to a program, or null when memory is short.
-fn NewDoor(owner *Program) *Door {
-    // SAFETY: the object is new, and the lock guards the list of the owner.
+/// A door that nobody can listen at yet, or null.
+fn NewDoor(purse *Purse) *Door {
+    // SAFETY: the object is new.
+    unsafe { return pointerCast<*Door>(newObject(purse, kindDoor)) }
+}
+
+/// A way to a door with a mark of its own, or null.
+fn NewGate(purse *Purse, door *Door, mark usize) *Gate {
+    // SAFETY: the object is new, and the caller keeps the door.
     unsafe {
-        const door = pointerCast<*Door>(memory.NewObject(sizeOf<Door>()))
-        if isNull(door) return door
-        // The owner itself counts as a user until it ends.
-        (*door).Users.Store(1, .Relaxed)
-        (*door).Owner = owner
-        memory.Take(addressOf((*owner).Lock))
-        (*door).NextOwned = (*owner).Doors
-        (*owner).Doors = door
-        memory.Drop(addressOf((*owner).Lock))
-        return door
+        const gate = pointerCast<*Gate>(newObject(purse, kindGate))
+        if isNull(gate) return gate
+        keep(addressOf((*door).Object))
+        (*gate).Door = door
+        (*gate).Mark = mark
+        return gate
     }
 }
 
-fn dropDoor(door *Door) void {
-    // SAFETY: the last user throws the object away, and the epoch keeps it for those who look.
+// Nobody can come through the gate any more. A listener hears of it, so that it can forget what it
+// kept for this mark.
+fn endGate(gate *Gate) void {
+    // SAFETY: the last user of the gate comes here, and the gate keeps the door.
     unsafe {
-        if (*door).Users.Subtract(1, .AcquireRelease) == 1 {
-            throwAway(addressOf((*door).Trash), pointerCast<*void>(door))
+        const door = (*gate).Door
+        memory.Take(addressOf((*door).Lock))
+        const listener = takeFirst(addressOf((*door).Listeners))
+        const waits = (*door).Closed == 0 && isNull(listener)
+        if waits {
+            (*gate).NextLost = (*door).Lost
+            (*door).Lost = gate
         }
+        if !isNull(listener) { tell(listener, Lost, (*gate).Mark) }
+        memory.Drop(addressOf((*door).Lock))
+        if !isNull(listener) { wake(listener) }
+        if !waits { buryGate(gate) }
+    }
+}
+
+fn buryGate(gate *Gate) void {
+    // SAFETY: nobody reaches the gate any more, and it kept the door until now.
+    unsafe {
+        const door = (*gate).Door
+        bury(addressOf((*gate).Object))
+        letGoLater(addressOf((*door).Object))
     }
 }
 
@@ -45,15 +67,51 @@ fn passMessage(from *Thread, to *Thread) void {
         (*to).Frame.R10 = (*from).Frame.R10
         (*to).Frame.R12 = (*from).Frame.R12
         (*to).Frame.R13 = (*from).Frame.R13
+        const given = (*from).Frame.R15
+        (*to).Frame.R15 = if given == 0 { 0 } else { passHandle(from, given, to) }
     }
 }
 
-// Hands the message of a caller to a thread of the owner, which owes it an answer from now on and
-// has its priority meanwhile. The caller keeps the mark in its first register.
-fn deliver(caller *Thread, server *Thread, mark usize) void {
-    passMessage(caller, server)
-    // SAFETY: the lock of the door guards the bond.
+// Gives the other side a handle. The lower half names it, one more than its number, and the upper
+// half says which rights it may keep. The other side gets its own number in the same way.
+fn passHandle(from *Thread, given usize, to *Thread) usize {
+    // SAFETY: both threads keep their programs.
     unsafe {
+        const index = (given & 0xffffffff) - 1
+        const added = copyHandle((*from).Program, index, given >> 32, (*to).Program) else {
+            return 0
+        }
+        return added + 1
+    }
+}
+
+// What a listener learns about a thread that did not call itself.
+fn passTrouble(from *Thread, to *Thread) void {
+    // SAFETY: both threads stand still, and the caller holds the lock that keeps them so.
+    unsafe {
+        (*to).Frame.Rdi = (*from).Trouble
+        (*to).Frame.Rsi = (*from).TroubleAt
+        (*to).Frame.Rdx = (*from).TroubleCode
+        (*to).Frame.R8 = (*from).Frame.Rip
+        (*to).Frame.R9 = (*from).Frame.Rsp
+        (*to).Frame.R10 = 0
+        (*to).Frame.R12 = 0
+        (*to).Frame.R13 = 0
+        (*to).Frame.R15 = 0
+    }
+}
+
+fn bondLock(caller *Thread) *memory.Lock {
+    // SAFETY: the places live as long as the core.
+    unsafe { return addressOf((*placeOf(pointerAddress(caller))).Lock) }
+}
+
+// Hands the message of a caller to a listener, which owes it an answer from now on and has its
+// priority meanwhile. The caller holds the lock of the door.
+fn deliver(caller *Thread, server *Thread, mark usize) void {
+    // SAFETY: the lock of the door keeps both threads still.
+    unsafe {
+        if (*caller).Trouble == 0 { passMessage(caller, server) } else { passTrouble(caller, server) }
         (*server).Frame.Rax = mark
         (*server).Serves = caller
         (*caller).Server = server
@@ -62,38 +120,60 @@ fn deliver(caller *Thread, server *Thread, mark usize) void {
     }
 }
 
-fn handleOf(thread *Thread, asked usize) Handle {
-    // SAFETY: bounds: a program has 64 handles.
+// Those with a higher priority come first, and equal ones in the order in which they came.
+fn enqueueCaller(door *Door, thread *Thread) void {
+    // SAFETY: the caller holds the lock of the door.
     unsafe {
-        const at = asked >> 32
-        if at >= handleCount return Handle { Door = null<*Door>() Mark = 0 }
-        return (*(*thread).Program).Handles[at]
+        const queue = addressOf((*door).Callers)
+        var before = (*queue).Last
+        while !isNull(before) && (*before).Priority < (*thread).Priority {
+            before = (*before).Previous
+        }
+        if before == (*queue).Last {
+            enqueue(queue, thread)
+            return
+        }
+        const after = if isNull(before) { (*queue).First } else { (*before).Next }
+        (*thread).Previous = before
+        (*thread).Next = after
+        (*after).Previous = thread
+        if isNull(before) { (*queue).First = thread } else { (*before).Next = thread }
     }
 }
 
 fn call(thread *Thread, asked usize) *Thread {
-    const handle = handleOf(thread, asked)
-    const door = handle.Door
+    // SAFETY: the epoch keeps the gate and its door.
+    unsafe {
+        const word = entryFor((*thread).Program, asked >> 32, kindGate, 0)
+        if word == 0 return result(thread, refused(Wrong))
+        const gate = pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))
+        (*thread).Trouble = 0
+        const next = callThrough(thread, (*gate).Door, (*gate).Mark)
+        return if isNull(next) { result(thread, refused(Gone)) } else { next }
+    }
+}
+
+// Makes a thread wait for an answer from a door. Gives the thread that goes on, or null when the
+// door is closed.
+fn callThrough(thread *Thread, door *Door, mark usize) *Thread {
     // SAFETY: the epoch keeps the door, and its lock guards the queues.
     unsafe {
-        if isNull(door) return result(thread, refused(Wrong))
         memory.Take(addressOf((*door).Lock))
-        if isNull((*door).Owner) {
+        if (*door).Closed != 0 {
             memory.Drop(addressOf((*door).Lock))
-            return result(thread, refused(Gone))
+            return noThread()
         }
         const listener = takeFirst(addressOf((*door).Listeners))
         park(thread)
         (*thread).Door = door
         if isNull(listener) {
             (*thread).State = Calling
-            // The mark waits in the register that the answer will overwrite.
-            (*thread).Frame.Rax = handle.Mark
-            enqueue(addressOf((*door).Callers), thread)
+            (*thread).Key = mark
+            enqueueCaller(door, thread)
             memory.Drop(addressOf((*door).Lock))
             return Next()
         }
-        deliver(thread, listener, handle.Mark)
+        deliver(thread, listener, mark)
         memory.Drop(addressOf((*door).Lock))
         return run(listener)
     }
@@ -101,25 +181,26 @@ fn call(thread *Thread, asked usize) *Thread {
 
 // Leaves bits at a door, without waiting. A listener gets them as a message of its own.
 fn note(thread *Thread, asked usize) *Thread {
-    const door = handleOf(thread, asked).Door
-    // SAFETY: the epoch keeps the door.
+    // SAFETY: the epoch keeps the gate and its door.
     unsafe {
-        if isNull(door) return result(thread, refused(Wrong))
-        if !leaveNote(door, (*thread).Frame.Rdi) return result(thread, refused(Gone))
+        const word = entryFor((*thread).Program, asked >> 32, kindGate, 0)
+        if word == 0 return result(thread, refused(Wrong))
+        const gate = pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))
+        const open = leaveNote((*gate).Door, (*thread).Frame.Rdi)
+        return result(thread, if open { 0 } else { refused(Gone) })
     }
-    result(thread, 0)
 }
 
 fn leaveNote(door *Door, bits usize) bool {
     // SAFETY: the lock guards the queues of the door.
     unsafe {
         memory.Take(addressOf((*door).Lock))
-        const open = !isNull((*door).Owner)
+        const open = (*door).Closed == 0
         const listener = takeFirst(addressOf((*door).Listeners))
         if isNull(listener) {
             (*door).Notes = (*door).Notes | bits
         } else {
-            tellNote(listener, bits)
+            tell(listener, Noted, bits)
         }
         memory.Drop(addressOf((*door).Lock))
         if !isNull(listener) { wake(listener) }
@@ -127,48 +208,67 @@ fn leaveNote(door *Door, bits usize) bool {
     }
 }
 
-fn tellNote(listener *Thread, bits usize) void {
+fn tell(listener *Thread, what usize, value usize) void {
     // SAFETY: the thread stands still.
     unsafe {
-        (*listener).Frame.Rax = refused(Noted)
-        (*listener).Frame.Rdi = bits
+        (*listener).Frame.Rax = refused(what)
+        (*listener).Frame.Rdi = value
+        (*listener).Frame.R15 = 0
     }
 }
 
 // Answers whom the thread serves. Gives the caller, which nobody else reaches now, or null.
 fn finishAnswer(thread *Thread) *Thread {
-    // SAFETY: only this thread ends the bond, or a caller that ends, under the lock of the door.
+    // SAFETY: the epoch keeps the caller, and the lock of the bond says whether it still waits.
     unsafe {
         const caller = (*thread).Serves
         if isNull(caller) return caller
-        const door = (*caller).Door
-        memory.Take(addressOf((*door).Lock))
+        const lock = bondLock(caller)
+        memory.Take(lock)
         const still = (*thread).Serves == caller
         if still {
-            passMessage(thread, caller)
-            (*caller).Frame.Rax = 0
             (*thread).Serves = noThread()
+            (*caller).Server = noThread()
+            (*caller).State = Ready
         }
         (*thread).Priority = (*thread).Base
-        memory.Drop(addressOf((*door).Lock))
+        memory.Drop(lock)
         return if still { caller } else { noThread() }
     }
 }
 
-// Takes the next note or caller, or waits for one. A thread that was just answered runs at once if
+// Gives a caller the message of the thread that served it.
+fn passAnswer(thread *Thread, caller *Thread) void {
+    // SAFETY: only this processor reaches the caller.
+    unsafe {
+        if (*caller).Trouble == 0 {
+            passMessage(thread, caller)
+            (*caller).Frame.Rax = 0
+        } else {
+            // The first number says whether the program may go on.
+            const good = (*thread).Frame.Rdi == 0
+            if !good { endProgram((*caller).Program) }
+        }
+    }
+}
+
+// Takes the next thing to do, or waits for one. A thread that was just answered runs at once if
 // this one waits.
 fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
-    const door = handleOf(thread, asked).Door
     // SAFETY: the epoch keeps the door, and its lock guards the queues.
     unsafe {
-        if isNull(door) || (*door).Owner != (*thread).Program {
+        const word = entryFor((*thread).Program, asked >> 32, kindDoor, RightServe)
+        if word == 0 {
             if !isNull(answered) { wake(answered) }
             return result(thread, refused(Wrong))
         }
+        const door = pointerCast<*Door>(pointerCast<*void>(objectOf(word)))
         memory.Take(addressOf((*door).Lock))
         const notes = (*door).Notes
-        const caller = if notes == 0 { takeFirst(addressOf((*door).Callers)) } else { noThread() }
-        if notes == 0 && isNull(caller) {
+        const lost = (*door).Lost
+        const quiet = notes == 0 && isNull(lost)
+        const caller = if quiet { takeFirst(addressOf((*door).Callers)) } else { noThread() }
+        if quiet && isNull(caller) {
             park(thread)
             (*thread).Door = door
             (*thread).State = Listening
@@ -179,18 +279,27 @@ fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
         }
         if notes != 0 {
             (*door).Notes = 0
-            tellNote(thread, notes)
+            tell(thread, Noted, notes)
         } else {
-            deliver(caller, thread, (*caller).Frame.Rax)
+            if quiet {
+                deliver(caller, thread, (*caller).Key)
+            } else {
+                (*door).Lost = (*lost).NextLost
+                tell(thread, Lost, (*lost).Mark)
+            }
         }
         memory.Drop(addressOf((*door).Lock))
+        if notes == 0 && !quiet { buryGate(lost) }
         if !isNull(answered) { wake(answered) }
     }
     thread
 }
 
 fn answer(thread *Thread, asked usize) *Thread {
-    listen(thread, asked, finishAnswer(thread))
+    const caller = finishAnswer(thread)
+    // SAFETY: a null pointer says that the caller is gone.
+    unsafe { if !isNull(caller) { passAnswer(thread, caller) } }
+    listen(thread, asked, caller)
 }
 
 fn listenOnly(thread *Thread, asked usize) *Thread {
@@ -201,19 +310,52 @@ fn listenOnly(thread *Thread, asked usize) *Thread {
     listen(thread, asked, noThread())
 }
 
-// Lets everybody go who waits at a door whose owner ends.
+// Nobody can listen at the door any more, so everybody who waits there goes on.
 fn closeDoor(door *Door) void {
-    // SAFETY: the lock guards the queues, and the owner's count keeps the door until the end.
+    // SAFETY: the lock guards the queues, and the caller is still a user of the door.
     unsafe {
         memory.Take(addressOf((*door).Lock))
-        (*door).Owner = noProgram()
-        while true {
-            const caller = takeFirst(addressOf((*door).Callers))
-            if isNull(caller) break
-            (*caller).Frame.Rax = refused(Gone)
-            wake(caller)
+        (*door).Closed = 1
+        // Their state keeps everybody else away from them until they go on below.
+        var caller = (*door).Callers.First
+        (*door).Callers = Queue { First = noThread() Last = noThread() }
+        var each = caller
+        while !isNull(each) {
+            (*each).State = Ready
+            each = (*each).Next
         }
+        while true {
+            const listener = takeFirst(addressOf((*door).Listeners))
+            if isNull(listener) break
+            (*listener).Frame.Rax = refused(Gone)
+            wake(listener)
+        }
+        var lost = (*door).Lost
+        (*door).Lost = null<*Gate>()
         memory.Drop(addressOf((*door).Lock))
+        while !isNull(caller) {
+            const next = (*caller).Next
+            letDown(caller)
+            caller = next
+        }
+        while !isNull(lost) {
+            const next = (*lost).NextLost
+            buryGate(lost)
+            lost = next
+        }
     }
-    dropDoor(door)
+}
+
+// A caller whose answer will never come goes on. A fault that nobody looks at ends its program.
+fn letDown(caller *Thread) void {
+    // SAFETY: only this processor reaches the caller.
+    unsafe {
+        if (*caller).Trouble == 0 {
+            (*caller).Frame.Rax = refused(Gone)
+            (*caller).Frame.R15 = 0
+        } else {
+            endProgram((*caller).Program)
+        }
+    }
+    wake(caller)
 }

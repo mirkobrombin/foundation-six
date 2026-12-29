@@ -162,7 +162,7 @@ fn waitFor(thread *Thread) *Thread {
         const expected = (*thread).Frame.Rsi & 0xffffffff
         const until = (*thread).Frame.Rdx
         if address % 4 != 0 return result(thread, refused(Wrong))
-        const key = reachWord(thread, address, 0) else { return result(thread, refused(Wrong)) }
+        const key = reachFor((*thread).Program, address, 0) else { return result(thread, refused(Wrong)) }
         if until != 0 && until <= machine.Ticks() return result(thread, refused(Late))
         const place = placeOf(key)
         // Whoever changes the number and then finds nobody coming did so before the look below.
@@ -216,7 +216,7 @@ fn wakeAt(thread *Thread) *Thread {
     // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
     unsafe {
         const most = (*thread).Frame.Rsi
-        const key = reachWord(thread, (*thread).Frame.Rdi, 0) else {
+        const key = reachFor((*thread).Program, (*thread).Frame.Rdi, 0) else {
             return result(thread, refused(Wrong))
         }
         const place = placeOf(key)
@@ -245,18 +245,36 @@ fn wakeAt(thread *Thread) *Thread {
     result(thread, woken)
 }
 
-// Where a number of a program lies, after its page got its memory if it had none.
-fn reachWord(thread *Thread, address usize, rights usize) Option<usize> {
+// Where the memory behind an address of a program lies for a use like that of a page fault, after
+// its page got its memory if it had none.
+fn reachFor(program *Program, address usize, code usize) Option<usize> {
+    const rights = if (code & 2) != 0 { memory.Write } else { 0 }
     // SAFETY: the program of a running thread is alive.
     unsafe {
-        const program = (*thread).Program
-        match memory.Find((*program).Root, address, rights) {
+        const there = memory.Find((*program).Root, address, rights)
+        match there {
             Some(found): { return .Some(found) }
             None: {}
         }
-        if !fill(program, address) return .None
+        if !fill(program, address, code) return .None
         return memory.Find((*program).Root, address, rights)
     }
+}
+
+// Copies bytes of a program to the core. Gives false when the program does not have them all.
+fn readFrom(program *Program, address usize, into *u8, length usize) bool {
+    var done usize = 0
+    while done < length {
+        const from = reachFor(program, address + done, 0) else { return false }
+        const room = memory.FrameSize - from % memory.FrameSize
+        const part = if room < length - done { room } else { length - done }
+        // SAFETY: bounds: the part ends with the frame and with the place of the caller.
+        unsafe {
+            copyMemory(into + done, pointerFromAddress<*const u8>(memory.Reach(from)), part)
+        }
+        done += part
+    }
+    true
 }
 
 // Forgets what this processor knows about pages that went away.
@@ -282,6 +300,7 @@ fn forgetEverywhere(program *Program) void {
     // SAFETY: bounds: an index is below 256.
     unsafe {
         const here = work()
+        // A program that no processor uses is forgotten when one uses it again.
         discard (*program).Generation.Add(1, .SequentiallyConsistent)
         var word usize = 0
         while word < 4 {
