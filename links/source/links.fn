@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.links
+
+import std.atomic
+import six.call
+import six.ring
+import six.store
+
+// How a program sends and receives packets through a network card of another program. Both share memory
+// with places for packets, and four rings that say whose turn each place is. Messages are only needed to
+// begin, and notes to wake a side that sleeps.
+
+/// What a message asks for, in its first number. `Join` brings the shared memory, and `Bell` a gate to the
+/// door where the client sleeps. `Look` only asks.
+const Join usize = 1
+const Bell usize = 2
+const Look usize = 3
+
+/// What an answer says, in its first number.
+const Done usize = 0
+const Refused usize = 1
+/// The program with the card began anew and does not know this one yet.
+const Unknown usize = 2
+
+/// The bit that a client leaves at the door of the card.
+const Awake usize = 1
+
+/// How many bytes a place has. It holds the longest packet, with the head of Ethernet and without its sum.
+const PlaceSize usize = 2048
+const MostSize usize = 1514
+const LeastSize usize = 14
+/// The most places, and the size of each ring.
+const MostPlaces usize = 512
+
+const page usize = store.PageSize
+/// The shared pages in front of the places: one with the counters, and one for the list of each ring.
+const Heads usize = 5
+/// The rings: packets to send, places that were sent, empty places, and packets that came.
+const ToSend usize = 0
+const Sent usize = 1
+const Empty usize = 2
+const Came usize = 3
+/// Where each side says in the first page that it sleeps.
+const CardSleeps usize = 1024
+const ClientSleeps usize = 1088
+const none usize = 0
+
+const low usize = 0xffffffff
+
+/// One end of a ring in the shared memory.
+fn RingIn(memory usize, which usize, isGiver bool) ring.Ring {
+    const list = memory + (which + 1) * page
+    const counters = memory + which * ring.CounterRoom
+    if isGiver { ring.Giver(list, counters, MostPlaces) } else { ring.Taker(list, counters, MostPlaces) }
+}
+
+/// Says in the shared memory whether a side sleeps.
+fn SetSleeps(memory usize, side usize, value usize) void {
+    // SAFETY: the callers have the shared memory.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(memory + side), value) }
+    // Whoever says so looks at the rings once more afterwards, or both could sleep.
+    atomic.Fence(.SequentiallyConsistent)
+}
+
+/// Whether the other side sleeps, seen after everything that this one put into the rings.
+fn DoesSleep(memory usize, side usize) bool {
+    atomic.Fence(.SequentiallyConsistent)
+    // SAFETY: the callers have the shared memory.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(memory + side)) != 0 }
+}
+
+/// A packet that lies in the shared memory until `Return` gives its place back.
+struct Packet {
+    From usize
+    Size usize
+    place usize
+}
+
+/// A network card that this program can use.
+struct Link {
+    /// The address of the card, its first byte in the lowest bits.
+    Address usize
+    /// The most bytes that a packet carries behind its head.
+    Carries usize
+    /// The other side broke the rules, and `Again` begins anew.
+    IsBroken bool
+    gate usize
+    bell usize
+    memory usize
+    shared usize
+    places usize
+    toSend ring.Ring
+    sent ring.Ring
+    empty ring.Ring
+    came ring.Ring
+    // A stack of free places to send from, in memory of this program.
+    free usize
+    freeCount usize
+}
+
+/// How many pages have to be shared for a number of places, half of them for each direction.
+fn PagesFor(places usize) usize {
+    Heads + (places * PlaceSize + page - 1) / page
+}
+
+/// Begins with a card. The memory is shared, zeros, and of `PagesFor` pages. The bell is a gate to a door
+/// of this program. The list has 8 bytes for each place and is not shared.
+fn Open(gate usize, bell usize, memory usize, address usize, places usize, list usize) Option<Link> {
+    if places < 2 || places > MostPlaces return .None
+    var link = Link {
+        Address = 0
+        Carries = 0
+        IsBroken = false
+        gate = gate
+        bell = bell
+        memory = address
+        shared = memory
+        places = places
+        toSend = RingIn(address, ToSend, true)
+        sent = RingIn(address, Sent, false)
+        empty = RingIn(address, Empty, true)
+        came = RingIn(address, Came, false)
+        free = list
+        freeCount = 0
+    }
+    if !link.Again() return .None
+    .Some(link)
+}
+
+methods Link {
+    fn ask(self, &message call.Message) bool {
+        match call.Call(self.gate, &message) {
+            Ok(value): {
+                discard value
+                message.Words[0] == Done
+            }
+            Err(error): {
+                discard error
+                false
+            }
+        }
+    }
+
+    /// Begins anew, after the program with the card did. Packets on the way are lost.
+    fn Again(&self) bool {
+        store.Clear(self.memory, Heads * page)
+        self.toSend = RingIn(self.memory, ToSend, true)
+        self.sent = RingIn(self.memory, Sent, false)
+        self.empty = RingIn(self.memory, Empty, true)
+        self.came = RingIn(self.memory, Came, false)
+        self.IsBroken = false
+        const half = self.places / 2
+        for place in none..half { discard self.empty.Give(place) }
+        self.freeCount = 0
+        for place in half..self.places { self.keepFree(place) }
+        var message = call.Empty()
+        message.Words[0] = Join
+        message.Words[1] = self.places
+        call.Attach(&message, self.shared, call.Read | call.Write)
+        if !self.ask(&message) return false
+        self.Address = message.Words[1]
+        self.Carries = message.Words[2]
+        message = call.Empty()
+        message.Words[0] = Bell
+        call.Attach(&message, self.bell, 0)
+        self.ask(&message)
+    }
+
+    /// Whether the program with the card is still the one that this link began with.
+    fn IsAlive(self) bool {
+        var message = call.Empty()
+        message.Words[0] = Look
+        self.ask(&message)
+    }
+
+    fn keepFree(&self, place usize) void {
+        if self.freeCount == self.places {
+            self.IsBroken = true
+            return
+        }
+        // SAFETY: bounds: the list has room for every place.
+        unsafe { *pointerFromAddress<*usize>(self.free + self.freeCount * 8) = place }
+        self.freeCount += 1
+    }
+
+    fn placeAt(self, place usize) usize {
+        self.memory + Heads * page + place * PlaceSize
+    }
+
+    /// A place for a packet, or nothing while all are on the way. Write at most `MostSize` bytes there and
+    /// send it.
+    fn Place(&self) Option<Packet> {
+        while true {
+            const back = self.sent.Take() else { break }
+            if back >= self.places {
+                self.IsBroken = true
+                return .None
+            }
+            self.keepFree(back)
+        }
+        if self.sent.IsBroken { self.IsBroken = true }
+        if self.IsBroken || self.freeCount == 0 return .None
+        self.freeCount -= 1
+        const last = store.Piece {
+            From = self.free + self.freeCount * 8
+            Size = 8
+        }
+        const place = last.Long(0)
+        .Some(Packet {
+            From = self.placeAt(place)
+            Size = 0
+            place = place
+        })
+    }
+
+    /// Sends a packet of so many bytes from a place. `Wake` follows after the last one of a group.
+    fn Send(&self, packet Packet, size usize) void {
+        if size < LeastSize || size > MostSize { panic("a packet has a wrong size") }
+        // The ring has room for every place there is.
+        if !self.toSend.Give(size << 32 | packet.place) { self.IsBroken = true }
+    }
+
+    /// The next packet that came, if there is one.
+    fn Receive(&self) Option<Packet> {
+        const came = self.came.Take() else {
+            if self.came.IsBroken { self.IsBroken = true }
+            return .None
+        }
+        const place = came & low
+        const size = came >> 32
+        if place >= self.places || size > PlaceSize {
+            self.IsBroken = true
+            return .None
+        }
+        .Some(Packet {
+            From = self.placeAt(place)
+            Size = size
+            place = place
+        })
+    }
+
+    /// Gives the place of a packet back, so that another one can come.
+    fn Return(&self, packet Packet) void {
+        if !self.empty.Give(packet.place) { self.IsBroken = true }
+    }
+
+    /// Wakes the card if it sleeps, after sending or giving places back.
+    fn Wake(self) void {
+        if DoesSleep(self.memory, CardSleeps) { discard call.Note(self.gate, Awake) }
+    }
+
+    /// Says that this program goes to sleep at its door. Gives false when something came meanwhile, so
+    /// that it must not. Call `Rise` afterwards in any case.
+    fn Rest(&self) bool {
+        self.Wake()
+        SetSleeps(self.memory, ClientSleeps, 1)
+        self.came.Waiting() == 0 && self.sent.Waiting() == 0
+    }
+
+    fn Rise(self) void {
+        SetSleeps(self.memory, ClientSleeps, 0)
+    }
+}

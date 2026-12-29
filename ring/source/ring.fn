@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.ring
+
+import std.atomic
+
+// A list in shared memory through which one program hands numbers to another one, without a call. Each
+// side counts for itself and only reads what the other one counted, so a program that writes nonsense
+// there harms nobody but itself.
+
+/// How many bytes the counters of a ring take. The two sides write to different lines of the cache.
+const CounterRoom usize = 128
+const tookAt usize = 64
+
+/// One end of a ring.
+@layout(c)
+struct Ring {
+    list usize
+    counters usize
+    size usize
+    // How many numbers this side put in or took out.
+    count usize
+    // The other counter as it was read last.
+    other usize
+    isGiver bool
+    /// The other side wrote a counter that cannot be.
+    IsBroken bool
+}
+
+fn load(at usize) usize {
+    // SAFETY: the callers stay within the shared memory.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn keep(at usize, value usize) void {
+    // SAFETY: the callers stay within the shared memory.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn end(list usize, counters usize, size usize, isGiver bool) Ring {
+    if size == 0 || (size & size - 1) != 0 { panic("a ring has a wrong size") }
+    Ring {
+        list = list
+        counters = counters
+        size = size
+        count = 0
+        other = 0
+        isGiver = isGiver
+        IsBroken = false
+    }
+}
+
+/// The end that puts numbers into a ring of zeros. The size is a power of two, and the list has 8 bytes
+/// for each number.
+fn Giver(list usize, counters usize, size usize) Ring {
+    end(list, counters, size, true)
+}
+
+/// The end that takes them out.
+fn Taker(list usize, counters usize, size usize) Ring {
+    end(list, counters, size, false)
+}
+
+methods Ring {
+    // How many numbers are in the ring.
+    fn filled(&self) usize {
+        self.other = load(self.counters + if self.isGiver { tookAt } else { 0 })
+        const from = if self.isGiver { self.other } else { self.count }
+        const to = if self.isGiver { self.count } else { self.other }
+        if to < from || to - from > self.size {
+            self.IsBroken = true
+            return if self.isGiver { self.size } else { 0 }
+        }
+        to - from
+    }
+
+    /// How many numbers can be put in.
+    fn Room(&self) usize {
+        if self.IsBroken return 0
+        const left = self.size - self.filled()
+        // What is written next must not come before the other side read the old number.
+        atomic.Fence(.Acquire)
+        left
+    }
+
+    /// How many numbers can be taken out.
+    fn Waiting(&self) usize {
+        if self.IsBroken return 0
+        self.filled()
+    }
+
+    /// Puts a number in. Gives false when the ring is full.
+    fn Give(&self, value usize) bool {
+        // The other counter is only read again when the last look at it left no room.
+        if self.count - self.other >= self.size && self.Room() == 0 return false
+        keep(self.list + (self.count & self.size - 1) * 8, value)
+        atomic.Fence(.Release)
+        self.count += 1
+        keep(self.counters, self.count)
+        true
+    }
+
+    /// Takes the next number out, if there is one.
+    fn Take(&self) Option<usize> {
+        if self.count >= self.other && self.Waiting() == 0 return .None
+        atomic.Fence(.Acquire)
+        const value = load(self.list + (self.count & self.size - 1) * 8)
+        atomic.Fence(.Release)
+        self.count += 1
+        keep(self.counters + tookAt, self.count)
+        .Some(value)
+    }
+}

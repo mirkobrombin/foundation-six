@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.wire
+
+import six.call
+import six.links
+import six.store
+
+// Tests network cards. With number 1 it asks the other end of a network for echoes, as QEMU gives them at
+// 10.0.2.2, and measures how long they take. With number 2 it has two cards on the same wire, sends
+// packets of every size both ways at once, and looks at every byte that comes.
+//
+// It begins with a purse and a gate to each card.
+
+const purse usize = 0
+const none usize = 0
+const page usize = 4096
+const places usize = 256
+const links0At usize = 2 << 40
+const linkStep usize = 1 << 30
+const listAt usize = 1 << 29
+const rings usize = 1
+const late usize = 2
+
+const ownAddress usize = 0x0f02000a
+const otherAddress usize = 0x0202000a
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("wire: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn putByte(at usize, value usize) void {
+    const number = u8.From(value & 255) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers write into the place of a packet.
+    unsafe { *pointerFromAddress<*u8>(at) = number }
+}
+
+// Numbers of a network have the highest byte first.
+fn putBig(at usize, value usize, size usize) void {
+    for byte in none..size { putByte(at + byte, value >> (size - 1 - byte) * 8) }
+}
+
+fn putSmall(at usize, value usize, size usize) void {
+    for byte in none..size { putByte(at + byte, value >> byte * 8) }
+}
+
+fn getBig(piece store.Piece, at usize, size usize) usize {
+    var value usize = 0
+    for byte in none..size { value = value << 8 | piece.Byte(at + byte) }
+    value
+}
+
+fn getSmall(piece store.Piece, at usize, size usize) usize {
+    var value usize = 0
+    for byte in none..size { value = value | piece.Byte(at + byte) << byte * 8 }
+    value
+}
+
+// The sum of the internet: 16 bit numbers with the carry added again.
+fn sumOf(piece store.Piece) usize {
+    var sum usize = 0
+    var at usize = 0
+    while at + 1 < piece.Size {
+        sum += getBig(piece, at, 2)
+        at += 2
+    }
+    if at < piece.Size { sum += piece.Byte(at) << 8 }
+    while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
+    65535 - sum
+}
+
+fn all(packet links.Packet) store.Piece {
+    store.Piece {
+        From = packet.From
+        Size = packet.Size
+    }
+}
+
+// Where this program sleeps.
+struct Bed {
+    door usize
+    gate usize
+    timer usize
+}
+
+fn newBed() Bed {
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    Bed {
+        door = door
+        gate = gate
+        timer = must(call.NewTimer(gate, late), "a timer")
+    }
+}
+
+methods Bed {
+    // Sleeps until a note comes. Gives false after half a second without one.
+    fn sleep(self) bool {
+        const date = call.Ticks() + call.TicksPerMillisecond() * 500
+        discard must(call.SetTimer(self.timer, date, 0), "to set a timer")
+        var message = call.Empty()
+        discard call.Listen(self.door, &message)
+        (message.Words[0] & rings) != 0
+    }
+}
+
+fn openLink(gate usize, bed Bed, index usize) links.Link {
+    const from = links0At + index * linkStep
+    const memory = give(from, links.PagesFor(places))
+    discard give(from + listAt, 1)
+    const link = links.Open(gate, bed.gate, memory, from, places, from + listAt) else {
+        panic("the card does not answer")
+    }
+    link
+}
+
+// The next packet, or nothing when none comes for half a second.
+fn waitFor(&link links.Link, bed Bed) Option<links.Packet> {
+    while true {
+        const packet = link.Receive() else {
+            if link.IsBroken { panic("the card broke the rules") }
+            var isLate = false
+            if link.Rest() { isLate = !bed.sleep() }
+            link.Rise()
+            if isLate {
+                // Perhaps the program with the card failed. What was on the way is lost then.
+                if !link.IsAlive() && !link.Again() { panic("the card does not come back") }
+                return .None
+            }
+            continue
+        }
+        return .Some(packet)
+    }
+    .None
+}
+
+fn placeIn(&link links.Link, bed Bed) links.Packet {
+    while true {
+        const packet = link.Place() else {
+            if link.IsBroken { panic("the card broke the rules") }
+            if link.Rest() { discard bed.sleep() }
+            link.Rise()
+            continue
+        }
+        return packet
+    }
+    panic("no place came back")
+}
+
+fn sendQuestion(&link links.Link, bed Bed) void {
+    const packet = placeIn(&link, bed)
+    const at = packet.From
+    for byte in none..6 { putByte(at + byte, 255) }
+    putSmall(at + 6, link.Address, 6)
+    putBig(at + 12, 0x0806, 2)
+    putBig(at + 14, 1, 2)
+    putBig(at + 16, 0x0800, 2)
+    putBig(at + 18, 0x0604, 2)
+    putBig(at + 20, 1, 2)
+    putSmall(at + 22, link.Address, 6)
+    putSmall(at + 28, ownAddress, 4)
+    putSmall(at + 32, 0, 6)
+    putSmall(at + 38, otherAddress, 4)
+    link.Send(packet, 42)
+}
+
+fn sendEcho(&link links.Link, bed Bed, to usize, number usize, size usize) void {
+    const packet = placeIn(&link, bed)
+    const at = packet.From
+    putSmall(at, to, 6)
+    putSmall(at + 6, link.Address, 6)
+    putBig(at + 12, 0x0800, 2)
+    const ip = at + 14
+    putBig(ip, 0x4500, 2)
+    putBig(ip + 2, 28 + size, 2)
+    putBig(ip + 4, number & 65535, 2)
+    putBig(ip + 6, 0, 2)
+    putBig(ip + 8, 0x4001, 2)
+    putBig(ip + 10, 0, 2)
+    putSmall(ip + 12, ownAddress, 4)
+    putSmall(ip + 16, otherAddress, 4)
+    putBig(ip + 10, sumOf(store.Piece { From = ip Size = 20 }), 2)
+    const echo = ip + 20
+    putBig(echo, 0x0800, 2)
+    putBig(echo + 2, 0, 2)
+    putBig(echo + 4, 0x5136, 2)
+    putBig(echo + 6, number & 65535, 2)
+    for byte in none..size { putByte(echo + 8 + byte, byte + number) }
+    putBig(echo + 2, sumOf(store.Piece { From = echo Size = 8 + size }), 2)
+    link.Send(packet, 42 + size)
+}
+
+// The number of an echo, if a packet is a right one.
+fn echoOf(piece store.Piece, size usize) Option<usize> {
+    if piece.Size < 42 + size || getBig(piece, 12, 2) != 0x0800 || piece.Byte(23) != 1 return .None
+    if piece.Byte(34) != 0 || getBig(piece, 38, 2) != 0x5136 return .None
+    if sumOf(piece.Part(34, 8 + size)) != 0 { panic("an echo has a wrong sum") }
+    const number = getBig(piece, 40, 2)
+    for byte in none..size {
+        if piece.Byte(42 + byte) != (byte + number & 255) { panic("an echo has other bytes") }
+    }
+    .Some(number)
+}
+
+fn ping() void {
+    const bed = newBed()
+    var link = openLink(1, bed, 0)
+    call.Say("wire: packets carry ")
+    call.SayNumber(link.Carries)
+    call.Say(" bytes\n")
+    var to usize = 0
+    var turns usize = 0
+    while to == 0 {
+        if turns == 20 { panic("nobody answers") }
+        turns += 1
+        sendQuestion(&link, bed)
+        const packet = waitFor(&link, bed) else { continue }
+        const piece = all(packet)
+        if getBig(piece, 12, 2) == 0x0806 && getBig(piece, 20, 2) == 2 &&
+            getSmall(piece, 28, 4) == otherAddress { to = getSmall(piece, 22, 6) }
+        link.Return(packet)
+    }
+    const count usize = 2000
+    var lost usize = 0
+    var best usize = 1 << 60
+    const begin = call.Ticks()
+    for number in none..count {
+        const from = call.Ticks()
+        sendEcho(&link, bed, to, number, 56)
+        var isBack = false
+        while !isBack {
+            const packet = waitFor(&link, bed) else { break }
+            const found = echoOf(all(packet), 56) else { 65536 }
+            isBack = found == (number & 65535)
+            link.Return(packet)
+        }
+        if !isBack {
+            lost += 1
+            continue
+        }
+        const time = call.Ticks() - from
+        if time < best { best = time }
+    }
+    const each = (call.Ticks() - begin) / count
+    call.Say("wire: ")
+    call.SayNumber(count)
+    call.Say(" echoes, ")
+    call.SayNumber(lost)
+    call.Say(" lost, there and back ")
+    call.SayNumber(each * 1000 / call.TicksPerMillisecond())
+    call.Say(" us, best ")
+    call.SayNumber(best * 1000 / call.TicksPerMillisecond())
+    call.Say(" us\n")
+}
+
+// What two sides of a wire know.
+struct Side {
+    sent usize
+    came usize
+    bytes usize
+}
+
+fn sizeFor(number usize) usize {
+    30 + number * 7919 % 1485
+}
+
+fn sendNumber(&link links.Link, packet links.Packet, to usize, number usize) void {
+    const at = packet.From
+    const size = sizeFor(number)
+    putSmall(at, to, 6)
+    putSmall(at + 6, link.Address, 6)
+    putBig(at + 12, 0x88b5, 2)
+    putSmall(at + 14, number, 8)
+    // The rest is quick to make and to look at: numbers that follow from the first one.
+    var place usize = 22
+    while place + 8 <= size {
+        // SAFETY: bounds: the packet has so many bytes.
+        unsafe { *pointerFromAddress<*usize>(at + place) = number * 1000003 + place }
+        place += 8
+    }
+    while place < size {
+        putByte(at + place, number + place)
+        place += 1
+    }
+    link.Send(packet, size)
+}
+
+fn check(piece store.Piece, number usize) void {
+    // Short packets get zeros behind them on the way.
+    const size = sizeFor(number)
+    if piece.Size < size || getSmall(piece, 14, 8) != number { panic("a packet is missing or cut") }
+    var place usize = 22
+    while place + 8 <= size {
+        if piece.Long(place) != number * 1000003 + place { panic("a packet has other bytes") }
+        place += 8
+    }
+    while place < size {
+        if piece.Byte(place) != (number + place & 255) { panic("a packet has other bytes") }
+        place += 1
+    }
+}
+
+fn move(&mine links.Link, &other links.Link, &out Side, &back Side, count usize) bool {
+    var isNews = false
+    // So many packets are on the way at most, so that no place is missing on the other side.
+    while out.sent < count && out.sent - out.came < places / 4 {
+        const packet = mine.Place() else { break }
+        sendNumber(&mine, packet, other.Address, out.sent)
+        out.sent += 1
+        isNews = true
+    }
+    while true {
+        const packet = mine.Receive() else { break }
+        const piece = all(packet)
+        if getBig(piece, 12, 2) == 0x88b5 {
+            check(piece, back.came)
+            back.came += 1
+            back.bytes += piece.Size
+        }
+        mine.Return(packet)
+        isNews = true
+    }
+    if mine.IsBroken { panic("the card broke the rules") }
+    isNews
+}
+
+fn wire(count usize) void {
+    const bed = newBed()
+    var one = openLink(1, bed, 0)
+    var two = openLink(2, bed, 1)
+    var there = Side { sent = 0 came = 0 bytes = 0 }
+    var back = Side { sent = 0 came = 0 bytes = 0 }
+    const begin = call.Ticks()
+    while there.came < count || back.came < count {
+        const isFirst = move(&one, &two, &there, &back, count)
+        const isSecond = move(&two, &one, &back, &there, count)
+        one.Wake()
+        two.Wake()
+        if isFirst || isSecond { continue }
+        const isIdle = one.Rest()
+        const isIdleToo = two.Rest()
+        if isIdle && isIdleToo {
+            if !bed.sleep() { panic("the wire is silent") }
+        }
+        one.Rise()
+        two.Rise()
+    }
+    const milliseconds = (call.Ticks() - begin) / call.TicksPerMillisecond() + 1
+    call.Say("wire: ")
+    call.SayNumber(count * 2)
+    call.Say(" packets both ways, all bytes right, ")
+    call.SayNumber((there.bytes + back.bytes) / 1000 / milliseconds)
+    call.Say(" MB in a second, ")
+    call.SayNumber(count * 2 / milliseconds)
+    call.Say(" packets in a millisecond\n")
+}
+
+extern c fn begin(number usize) never as _start {
+    if number == 1 { ping() } else { wire(100000) }
+    call.Leave()
+}

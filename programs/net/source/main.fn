@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.net
+
+import six.call
+import six.links
+import six.pci
+import six.queue
+import six.ring
+import six.virtio
+
+// The network card of a virtual machine (virtio-net). Packets go straight between the card and the memory
+// that it shares with its client, which is the one program that knows about networks.
+//
+// It begins with a purse, the board, and a door. Its first number says which card it takes. One thread
+// does everything: notes of the client and interrupts wake it at the same door.
+
+const board usize = 1
+const door usize = 2
+const none usize = 0
+const page usize = 4096
+const low usize = 0xffffffff
+
+// What the device can do.
+const hasMtu usize = 1 << 3
+const hasAddress usize = 1 << 5
+
+const rang usize = 2
+const strayed usize = 4
+const goesOn usize = 8
+
+const receiving usize = 0
+const sending usize = 1
+
+// Each packet has a head in front (VIRTIO 1.3, 5.1.6). The client neither sees nor writes it.
+const headSize usize = 12
+const mostEntries usize = 256
+
+// Memory of this program: for each queue a stretch with its pages, what is kept about it, the numbers of
+// the places in it, and the list of parts. Then a page with the heads.
+const queuesAt usize = 2 << 40
+const queueStep usize = 1 << 20
+const queuePages usize = 8
+const headsAt usize = queuesAt + (2 << 20)
+const headsSeenAt usize = headsAt + page
+const clientAt usize = 3 << 40
+const seenAt usize = 4 << 40
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("net: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers name a number of their own.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn get(at usize) usize {
+    // SAFETY: the callers name a number that this program can read.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+// One of the two queues of the card.
+struct Way {
+    queue queue.Queue
+    index usize
+    size usize
+    from usize
+    bell usize
+}
+
+struct Client {
+    IsHere bool
+    Mark usize
+    Memory usize
+    Places usize
+    // Bits come here while the client sleeps.
+    Bell usize
+    toSend ring.Ring
+    sent ring.Ring
+    empty ring.Ring
+    came ring.Ring
+}
+
+// The card, with the queue of what comes home and the one of what goes away.
+struct Card {
+    device virtio.Device
+    gate usize
+    line usize
+    address usize
+    carries usize
+    client Client
+    home Way
+    away Way
+}
+
+fn noClient() Client {
+    const nothing = ring.Taker(headsAt, headsAt, 1)
+    Client {
+        IsHere = false
+        Mark = 0
+        Memory = call.None
+        Places = 0
+        Bell = call.None
+        toSend = nothing
+        sent = nothing
+        empty = nothing
+        came = nothing
+    }
+}
+
+fn newWay(index usize) Way {
+    const from = queuesAt + index * queueStep
+    Way {
+        queue = queue.New(1, from, from + 3 * page, false)
+        index = index
+        size = 1
+        from = from
+        bell = 0
+    }
+}
+
+methods Way {
+    // Connects a queue that the device forgot. Its pages are seen at a list behind them.
+    fn begin(&self, device virtio.Device) void {
+        const entries = device.Entries(self.index)
+        self.size = if entries > mostEntries { mostEntries } else { entries }
+        if self.size < 4 { panic("a queue of the card is too small") }
+        for at in none..queue.Pages * page / 8 { put(self.from + at * 8, 0) }
+        self.queue = queue.New(self.size, self.from, self.from + 3 * page, device.Has(virtio.Events))
+        self.bell = device.Connect(self.index, self.size, self.from + 7 * page, 0)
+    }
+
+    // Lends the device a place with a head in front.
+    fn lend(&self, place usize, size usize, readable usize) void {
+        const parts = self.from + 6 * page
+        // Each chain has two entries, so half of the tokens is enough for a head of its own.
+        const head = if readable == 0 { place % (mostEntries / 2) * 16 + 16 } else { 0 }
+        put(parts, get(headsSeenAt) + head)
+        put(parts + 8, headSize)
+        put(parts + 16, get(seenAt + place / 2 * 8) + place % 2 * links.PlaceSize)
+        put(parts + 24, size)
+        const token = self.queue.Add(parts, 2, readable) else {
+            panic("a queue has less room than it said")
+        }
+        put(self.from + 5 * page + token * 8, place)
+    }
+
+    fn placeOf(self, token usize) usize {
+        get(self.from + 5 * page + token * 8)
+    }
+
+    fn tell(&self) void {
+        if self.queue.MustTell() { virtio.Tell(self.bell, self.index) }
+    }
+}
+
+methods Card {
+    fn wanted(self) usize {
+        discard self
+        virtio.Events | hasMtu | hasAddress
+    }
+
+    // Shows the pages of a queue to the device, which writes only to the last one.
+    fn show(&self, memory usize, from usize) bool {
+        const list = from + 7 * page
+        self.device.Show(memory, 0, 2, call.Read, list) &&
+            self.device.Show(memory, 2, 1, call.Read | call.Write, list + 16)
+    }
+
+    // Everything that was on the way is lost, and the device keeps nothing of the client.
+    fn leave(&self) void {
+        if !self.client.IsHere return
+        self.device.Stop()
+        self.client.IsHere = false
+        const pages = links.PagesFor(self.client.Places)
+        self.device.Hide(pages - links.Heads, seenAt)
+        discard call.TakeAway(call.None, clientAt, clientAt + pages * page)
+        discard call.Drop(self.client.Memory)
+        if self.client.Bell != call.None { discard call.Drop(self.client.Bell) }
+        self.client = noClient()
+    }
+
+    fn join(&self, mark usize, memory usize, places usize) usize {
+        if memory == call.None return links.Refused
+        const has = call.Look(memory) else error {
+            discard error
+            return links.Refused
+        }
+        // One client is enough, and the last one counts, because the one before may have failed.
+        self.leave()
+        const isFit = places >= 2 && places <= links.MostPlaces && places % 2 == 0
+        if !isFit || has < links.PagesFor(places) return links.Refused
+        const pages = links.PagesFor(places)
+        match call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = clientAt End = clientAt + pages * page
+            Rights = call.Read | call.Write Private = false
+        }) {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                return links.Refused
+            }
+        }
+        // The device sees the places and not the rings.
+        const seen = self.device.Show(memory, links.Heads, pages - links.Heads, call.Read | call.Write,
+            seenAt)
+        if !seen {
+            discard call.TakeAway(call.None, clientAt, clientAt + pages * page)
+            return links.Refused
+        }
+        self.client = Client {
+            IsHere = true
+            Mark = mark
+            Memory = memory
+            Places = places
+            Bell = call.None
+            toSend = links.RingIn(clientAt, links.ToSend, false)
+            sent = links.RingIn(clientAt, links.Sent, true)
+            empty = links.RingIn(clientAt, links.Empty, false)
+            came = links.RingIn(clientAt, links.Came, true)
+        }
+        self.device.Agree(self.wanted())
+        self.home.begin(self.device)
+        self.away.begin(self.device)
+        self.device.Go()
+        links.Done
+    }
+
+    fn serve(&self, mark usize, &message call.Message) void {
+        const what = message.Words[0]
+        const attached = call.Attached(&message)
+        if what == links.Join {
+            const answer = self.join(mark, attached, message.Words[1])
+            if answer != links.Done && attached != call.None { discard call.Drop(attached) }
+            message.Words = [answer, self.address, self.carries, 0, 0, 0, 0, 0]
+            return
+        }
+        const isKnown = self.client.IsHere && self.client.Mark == mark
+        if what == links.Bell && isKnown && attached != call.None {
+            if self.client.Bell != call.None { discard call.Drop(self.client.Bell) }
+            self.client.Bell = attached
+            message.Words[0] = links.Done
+            return
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        message.Words[0] = if !isKnown { links.Unknown } else if what == links.Look { links.Done } else {
+            links.Refused
+        }
+    }
+
+    // Moves everything that can be moved. Gives whether there was something.
+    fn pump(&self) bool {
+        if !self.client.IsHere return false
+        var isNews = false
+        var isForClient = false
+        while true {
+            const used = self.away.queue.Take() else { break }
+            discard self.client.sent.Give(self.away.placeOf(used.Token))
+            isForClient = true
+        }
+        while true {
+            const used = self.home.queue.Take() else { break }
+            const size = if used.Size > headSize { used.Size - headSize } else { 0 }
+            discard self.client.came.Give(size << 32 | self.home.placeOf(used.Token))
+            isForClient = true
+        }
+        while self.away.queue.Free() >= 2 {
+            const next = self.client.toSend.Take() else { break }
+            const place = next & low
+            const size = next >> 32
+            if place >= self.client.Places || size < links.LeastSize || size > links.MostSize {
+                self.leave()
+                return true
+            }
+            self.away.lend(place, size, 2)
+            isNews = true
+        }
+        while self.home.queue.Free() >= 2 {
+            const place = self.client.empty.Take() else { break }
+            if place >= self.client.Places {
+                self.leave()
+                return true
+            }
+            self.home.lend(place, links.PlaceSize, 0)
+            isNews = true
+        }
+        const isBroken = self.client.toSend.IsBroken || self.client.empty.IsBroken ||
+            self.client.sent.IsBroken || self.client.came.IsBroken
+        if isBroken {
+            self.leave()
+            return true
+        }
+        if self.home.queue.IsBroken || self.away.queue.IsBroken {
+            panic("the card broke the rules of its queue")
+        }
+        self.away.tell()
+        self.home.tell()
+        if isForClient && self.client.Bell != call.None &&
+            links.DoesSleep(clientAt, links.ClientSleeps) {
+            discard call.Note(self.client.Bell, links.Awake)
+        }
+        isNews || isForClient
+    }
+
+    // Whether nothing is left to do, so that this program can sleep until somebody wakes it.
+    fn rest(&self) bool {
+        if !self.client.IsHere return true
+        links.SetSleeps(clientAt, links.CardSleeps, 1)
+        const isIn = self.home.queue.AskForNext()
+        const isOut = self.away.queue.Pending() != 0 && self.away.queue.AskForNext()
+        const canSend = self.away.queue.Free() >= 2 && self.client.toSend.Waiting() != 0
+        const canLend = self.home.queue.Free() >= 2 && self.client.empty.Waiting() != 0
+        !isIn && !isOut && !canSend && !canLend
+    }
+
+    fn rise(&self) void {
+        if !self.client.IsHere return
+        links.SetSleeps(clientAt, links.CardSleeps, 0)
+        self.home.queue.AskForNothing()
+        self.away.queue.AskForNothing()
+    }
+
+    fn run(&self) never {
+        var message = call.Empty()
+        var isAnswer = false
+        while true {
+            // Sleep only when nothing is left. A caller gets its answer at once, and then a note of this
+            // program to itself brings it back.
+            if self.pump() || !self.rest() {
+                self.rise()
+                if !isAnswer { continue }
+                discard call.Note(self.gate, goesOn)
+            }
+            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            isAnswer = false
+            self.rise()
+            match heard {
+                Ok(mark): {
+                    self.serve(mark, &message)
+                    isAnswer = true
+                }
+                Err(error): match error {
+                    Lost: { if self.client.IsHere && self.client.Mark == message.Words[0] { self.leave() } }
+                    Noted: {
+                        const bits = message.Words[0]
+                        // A client can leave these bits as well, so they only say where to look.
+                        if (bits & strayed) != 0 && self.device.HasStrayed() {
+                            panic("the card reached for memory of others")
+                        }
+                        if (bits & rang) != 0 { discard call.Arm(self.line) }
+                    }
+                    _: { call.Leave() }
+                }
+            }
+        }
+        call.Leave()
+    }
+}
+
+fn sayByte(value usize) void {
+    const letters = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    call.Say(letters[value >> 4 & 15])
+    call.Say(letters[value & 15])
+}
+
+extern c fn begin(wanted usize) never as _start {
+    var bus = pci.Open(board)
+    var number = virtio.Find(&bus, virtio.Network, call.Any)
+    var left = wanted
+    while left > 0 && number != call.Any {
+        number = virtio.Find(&bus, virtio.Network, number)
+        left -= 1
+    }
+    if number == call.Any { panic("the network card is missing") }
+    const gate = must(call.NewGate(door, 0), "a gate")
+    const homePages = give(queuesAt, queuePages)
+    const awayPages = give(queuesAt + queueStep, queuePages)
+    const heads = give(headsAt, 2)
+    discard give(seenAt, 1)
+    var card = Card {
+        device = virtio.Open(board, bus, number, virtio.Events | hasMtu | hasAddress, gate, strayed)
+        gate = gate
+        line = 0
+        address = 0
+        carries = 1500
+        client = noClient()
+        home = newWay(receiving)
+        away = newWay(sending)
+    }
+    // The device writes the heads of what comes and reads the empty one at the start of the page.
+    const areShown = card.show(homePages, queuesAt) && card.show(awayPages, queuesAt + queueStep) &&
+        card.device.Show(heads, 0, 1, call.Read | call.Write, headsSeenAt)
+    if !areShown { panic("the card sees no memory") }
+    if card.device.Vectors == 0 || card.device.Queues < 2 { panic("the card is too small") }
+    card.line = must(call.NewLine(board, number, call.Any, 0, gate, rang), "a line")
+    card.device.SetVector(0, card.line)
+    if card.device.Has(hasAddress) {
+        card.address = card.device.Setting(4, 2) << 32 | card.device.Setting(0, 4)
+    }
+    if card.device.Has(hasMtu) {
+        const most = card.device.Setting(10, 2)
+        if most >= 68 && most < card.carries { card.carries = most }
+    }
+    card.device.Stop()
+    call.Say("net: ")
+    for at in none..6 {
+        if at != 0 { call.Say(":") }
+        sayByte(card.address >> at * 8 & 255)
+    }
+    call.Say("\n")
+    card.run()
+}

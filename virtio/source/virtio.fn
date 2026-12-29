@@ -146,31 +146,52 @@ fn Open(board usize, bus pci.Bus, number usize, wanted usize, gate usize, bits u
     bus.TurnOn(number)
     device.findWindows()
     if device.common == 0 || device.bells == 0 { panic("a device is older than virtio 1.0") }
-    write8(device.common + 20, 0)
-    while read8(device.common + 20) != 0 { call.Pause() }
-    write8(device.common + 20, seen)
-    write8(device.common + 20, seen | driven)
-    write32(device.common, 0)
-    const low = read32(device.common + 4)
-    write32(device.common, 1)
-    const offered = read32(device.common + 4) << 32 | low
-    if (offered & modern) == 0 { panic("a device does not know virtio 1.0") }
-    // Without this one the device does not ask the fence, and would reach memory that is not its own.
-    if device.isFenced && (offered & fenced) == 0 { panic("a device goes around the fence") }
-    device.Features = offered & (wanted | modern | fenced)
-    write32(device.common + 8, 0)
-    write32(device.common + 12, device.Features & 0xffffffff)
-    write32(device.common + 8, 1)
-    write32(device.common + 12, device.Features >> 32)
-    write8(device.common + 20, seen | driven | agreed)
-    if (read8(device.common + 20) & agreed) == 0 { panic("a device does not agree") }
+    device.Agree(wanted)
     device.Queues = read16(device.common + 18)
-    // No interrupt for changes of the settings.
-    write16(device.common + 16, noVector)
     device
 }
 
 methods Device {
+    /// Stops the device. It touches no memory any more and forgets its queues, until `Agree` starts it.
+    fn Stop(self) void {
+        write8(self.common + 20, 0)
+        while read8(self.common + 20) != 0 { call.Pause() }
+    }
+
+    /// Starts the device again and agrees with it on what is wanted and offered.
+    fn Agree(&self, wanted usize) void {
+        self.Stop()
+        write8(self.common + 20, seen)
+        write8(self.common + 20, seen | driven)
+        write32(self.common, 0)
+        const low = read32(self.common + 4)
+        write32(self.common, 1)
+        const offered = read32(self.common + 4) << 32 | low
+        if (offered & modern) == 0 { panic("a device does not know virtio 1.0") }
+        // Without this one the device does not ask the fence, and would reach memory that is not its own.
+        if self.isFenced && (offered & fenced) == 0 { panic("a device goes around the fence") }
+        self.Features = offered & (wanted | modern | fenced)
+        write32(self.common + 8, 0)
+        write32(self.common + 12, self.Features & 0xffffffff)
+        write32(self.common + 8, 1)
+        write32(self.common + 12, self.Features >> 32)
+        write8(self.common + 20, seen | driven | agreed)
+        if (read8(self.common + 20) & agreed) == 0 { panic("a device does not agree") }
+        // No interrupt for changes of the settings.
+        write16(self.common + 16, noVector)
+    }
+
+    /// Whether the device reached for memory that it was not shown, since the last look.
+    fn HasStrayed(self) bool {
+        const why = call.LookRefused(self.sight, true) else error {
+            discard error
+            return false
+        }
+        if why == 0 return false
+        discard call.Arm(self.sight)
+        true
+    }
+
     // Shows a part of a window of the device to this program.
     fn window(&self, index usize, offset usize, size usize) usize {
         const base = self.bus.Window(self.number, index)
