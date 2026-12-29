@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.verity
+
+import std.text
+import six.store
+import six.sums
+
+// Checks every page of a disk against a tree of sums, whose root somebody signed. The tree is the one of
+// dm-verity in format 1 with SHA-256 and pages of 4096 bytes. It lies behind the data, after one page
+// that `veritysetup` writes and nobody here reads: the shape comes from the signed anchor alone.
+
+const none usize = 0
+const sumSize usize = 32
+const inPage usize = 128
+
+/// How many bytes an anchor has.
+const AnchorSize usize = 112
+
+/// What has to be known and signed about a disk.
+@layout(c)
+struct Anchor {
+    /// How many pages of data there are.
+    Pages usize
+    Salt [4]usize
+    Root [4]usize
+    /// Grows with every release, so that an old one can be told.
+    Sequence usize
+}
+
+/// Reads an anchor, unless it is another kind of file or names another shape of tree.
+fn AnchorFrom(bytes store.Piece) Option<Anchor> {
+    if bytes.Size != AnchorSize return .None
+    const magic = "SIXROOT"
+    for at in none..7 {
+        const letter = text.ByteAt(magic, u64.From(at)) else error {
+            discard error
+            return .None
+        }
+        if u64.From(bytes.Byte(at)) != letter return .None
+    }
+    if bytes.Byte(7) != 0 || bytes.Word(8) != 1 || bytes.Word(12) != store.PageSize return .None
+    if bytes.Word(16) != store.PageSize || bytes.Word(20) != sumSize return .None
+    const pages = bytes.Long(24)
+    if pages == 0 || pages > 1 << 48 return .None
+    var salt [4]usize = [0; 4]
+    var root [4]usize = [0; 4]
+    var isEmpty = true
+    for at in none..4 {
+        salt[at] = bytes.Long(32 + at * 8)
+        root[at] = bytes.Long(64 + at * 8)
+        if root[at] != 0 { isEmpty = false }
+    }
+    if isEmpty return .None
+    .Some(Anchor {
+        Pages = pages
+        Salt = salt
+        Root = root
+        Sequence = bytes.Long(96)
+    })
+}
+
+// The first page of each level, the lowest level first, and how many there are.
+@layout(c)
+struct Guard {
+    read extern c fn(usize, usize, usize, usize) usize
+    owner usize
+    anchor Anchor
+    levels usize
+    starts [8]usize
+    // Which places in memory each level has. A page can only be in one of them, which keeps its number
+    // plus one.
+    firsts [8]usize
+    shares [8]usize
+    pages usize
+    numbers usize
+    refused usize
+}
+
+/// The least memory that a guard can work with.
+const LeastMemory usize = 1 << 16
+
+/// How many pages a disk has with its tree.
+fn PagesWithTree(anchor Anchor) usize {
+    var all = anchor.Pages + 1
+    var level = anchor.Pages
+    while level > 1 {
+        level = (level + inPage - 1) / inPage
+        all += level
+    }
+    all
+}
+
+/// Puts a guard into memory that begins at a page, and gives the number that `Read` takes for its owner.
+/// The reader below gives the pages of the whole disk, as for a store.
+///
+/// SAFETY: the memory belongs to the guard alone, as long as somebody reads through it.
+fn Guarded(read extern c fn(usize, usize, usize, usize) usize, owner usize, anchor Anchor, memory usize,
+    room usize) usize {
+    if room < LeastMemory { panic("a guard has too little memory") }
+    store.Clear(memory, store.PageSize)
+    // The first page is for the guard itself.
+    const slots = (room - store.PageSize) / (store.PageSize + 8)
+    const pages = memory + store.PageSize
+    store.Clear(pages + slots * store.PageSize, slots * 8)
+    var counts [8]usize = [0; 8]
+    var levels usize = 0
+    var level = anchor.Pages
+    while level > 1 {
+        level = (level + inPage - 1) / inPage
+        counts[levels] = level
+        levels += 1
+    }
+    // The root comes first on the disk, and the lowest level last.
+    var starts [8]usize = [0; 8]
+    var at = anchor.Pages + 1
+    var left = levels
+    while left > 0 {
+        left -= 1
+        starts[left] = at
+        at += counts[left]
+    }
+    // The levels above are small, and the lowest one takes the rest.
+    var firsts [8]usize = [0; 8]
+    var shares [8]usize = [0; 8]
+    var taken usize = 0
+    left = levels
+    while left > 0 {
+        left -= 1
+        const fair = if left == 0 { slots - taken } else { slots / 8 }
+        shares[left] = if counts[left] < fair { counts[left] } else { fair }
+        firsts[left] = taken
+        taken += shares[left]
+    }
+    // SAFETY: bounds: a guard is smaller than a page.
+    unsafe {
+        *pointerFromAddress<*Guard>(memory) = Guard {
+            read = read
+            owner = owner
+            anchor = anchor
+            levels = levels
+            starts = starts
+            firsts = firsts
+            shares = shares
+            pages = pages
+            numbers = pages + slots * store.PageSize
+            refused = 0
+        }
+    }
+    memory
+}
+
+/// How many pages were refused, because somebody changed them or the tree above them.
+fn Refused(guard usize) usize {
+    // SAFETY: the number came from `Guarded`.
+    unsafe { return (*pointerFromAddress<*Guard>(guard)).refused }
+}
+
+/// Reads pages of data and checks them. It is a reader for a store of `Pages` pages.
+extern c fn ReadChecked(guard usize, first usize, count usize,
+    places usize) usize as six_verity_read_checked {
+    // SAFETY: the number came from `Guarded`, and a store asks for one thing at a time.
+    unsafe {
+        const mine = pointerFromAddress<*Guard>(guard)
+        const all = *mine
+        if first >= all.anchor.Pages || count > all.anchor.Pages - first return 0
+        const read = all.read
+        if read(all.owner, first, count, places) == 0 return 0
+        const list = store.Piece {
+            From = places
+            Size = count * 8
+        }
+        for at in none..count {
+            if !isRight(all, first + at, 0, list.Long(at * 8)) {
+                (*mine).refused += 1
+                return 0
+            }
+        }
+        return 1
+    }
+}
+
+fn sumOf(guard Guard, page usize) [4]usize {
+    var found [4]usize = [0; 4]
+    var sum = sums.New256()
+    var salt = guard.anchor.Salt
+    // SAFETY: the numbers live as long as this function.
+    unsafe {
+        sum.Add(store.Piece {
+            From = pointerAddress(addressOf(salt[0]))
+            Size = sumSize
+        })
+        sum.Add(store.Piece {
+            From = page
+            Size = store.PageSize
+        })
+        sum.Finish(pointerAddress(addressOf(found[0])))
+    }
+    found
+}
+
+fn isEqual(left [4]usize, right [4]usize) bool {
+    ((left[0] ^ right[0]) | (left[1] ^ right[1]) | (left[2] ^ right[2]) | (left[3] ^ right[3])) == 0
+}
+
+// Whether a page has the sum that the level above keeps for it. Level 0 is the data.
+fn isRight(guard Guard, index usize, level usize, page usize) bool {
+    const found = sumOf(guard, page)
+    if level == guard.levels return isEqual(found, guard.anchor.Root)
+    const above = treePage(guard, index / inPage, level)
+    if above == 0 return false
+    const place = store.Piece {
+        From = above
+        Size = store.PageSize
+    }
+    const at = index % inPage * sumSize
+    isEqual(found, [place.Long(at), place.Long(at + 8), place.Long(at + 16), place.Long(at + 24)])
+}
+
+// A page of the tree that was checked, or 0. Each level has places of its own, so a page stays while the
+// ones above it are checked.
+fn treePage(guard Guard, index usize, level usize) usize {
+    const number = guard.starts[level] + index
+    const slot = guard.firsts[level] + index % guard.shares[level]
+    const place = guard.pages + slot * store.PageSize
+    // SAFETY: bounds: the places of all levels together are as many as there are pages.
+    unsafe {
+        const kept = pointerFromAddress<*usize>(guard.numbers + slot * 8)
+        if *kept == number + 1 return place
+        *kept = 0
+        const read = guard.read
+        var only = place
+        if read(guard.owner, number, 1, pointerAddress(addressOf(only))) == 0 return 0
+        if !isRight(guard, index, level + 1, place) return 0
+        *kept = number + 1
+        return place
+    }
+}

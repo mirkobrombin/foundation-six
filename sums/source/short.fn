@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.sums
+
+import std.atomic
+import six.store
+
+// SHA-256 of FIPS 180-4. Processors with instructions for it take them.
+
+const none usize = 0
+const low usize = 0xffffffff
+const blockSize usize = 64
+
+// The numbers of the rounds, and behind them the order that turns four bytes of a word around.
+@layout(c)
+struct roundNumbers {
+    Words [64]u32
+    Turn [16]u8
+}
+
+export c var rounds roundNumbers as six_sums_rounds = roundNumbers {
+    Words = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+    Turn = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]
+}
+
+// 0 while nobody asked the processor, 1 without the instructions, and 2 with them.
+export c const able atomic.Atomic<u32> as six_sums_able = atomic.New<u32>(0)
+
+fn isAble() bool {
+    const known = able.Load(.Relaxed)
+    if known != 0 return known == 2
+    // SAFETY: the instruction only tells what the processor can do.
+    unsafe {
+        const extended = asm<usize>("mov $7, %%eax; xor %%ecx, %%ecx; cpuid; mov %%rbx, %0",
+            "=r,~rax,~rbx,~rcx,~rdx")
+        const found u32 = if (extended >> 29 & 1) != 0 { 2 } else { 1 }
+        able.Store(found, .Relaxed)
+        return found == 2
+    }
+}
+
+/// Leaves the instructions for it aside, so that a test sees the other way as well.
+fn TakePlainWay() void {
+    able.Store(1, .Relaxed)
+}
+
+/// A sum that goes on while bytes come.
+@layout(c)
+struct Sum256 {
+    state [8]u32
+    left [64]u8
+    held usize
+    total usize
+}
+
+/// A new sum of nothing yet.
+fn New256() Sum256 {
+    Sum256 {
+        state = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+        ]
+        left = [0; 64]
+        held = 0
+        total = 0
+    }
+}
+
+// Four rounds in a row for each step, with the message made on the way.
+fn mixFast(state usize, bytes usize, count usize) void {
+    // SAFETY: bounds: the state has 32 bytes, and there are as many blocks as the count says.
+    unsafe {
+        discard asm<usize>("mov %1, %%rdi; mov %2, %%rsi; mov %3, %%rcx; mov %4, %%rdx; movdqu (%%rdi), %%xmm7; movdqu 16(%%rdi), %%xmm2; pshufd $0xb1, %%xmm7, %%xmm7; pshufd $0x1b, %%xmm2, %%xmm2; movdqa %%xmm7, %%xmm1; palignr $8, %%xmm2, %%xmm1; pblendw $0xf0, %%xmm7, %%xmm2; movdqu 256(%%rdx), %%xmm8; 1:; movdqa %%xmm1, %%xmm9; movdqa %%xmm2, %%xmm10; movdqu 0(%%rsi), %%xmm3; pshufb %%xmm8, %%xmm3; movdqu 0(%%rdx), %%xmm0; paddd %%xmm3, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; movdqu 16(%%rsi), %%xmm4; pshufb %%xmm8, %%xmm4; movdqu 16(%%rdx), %%xmm0; paddd %%xmm4, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm4, %%xmm3; movdqu 32(%%rsi), %%xmm5; pshufb %%xmm8, %%xmm5; movdqu 32(%%rdx), %%xmm0; paddd %%xmm5, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm5, %%xmm4; movdqu 48(%%rsi), %%xmm6; pshufb %%xmm8, %%xmm6; movdqu 48(%%rdx), %%xmm0; paddd %%xmm6, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm6, %%xmm7; palignr $4, %%xmm5, %%xmm7; paddd %%xmm7, %%xmm3; sha256msg2 %%xmm6, %%xmm3; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm6, %%xmm5; movdqu 64(%%rdx), %%xmm0; paddd %%xmm3, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm3, %%xmm7; palignr $4, %%xmm6, %%xmm7; paddd %%xmm7, %%xmm4; sha256msg2 %%xmm3, %%xmm4; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm3, %%xmm6; movdqu 80(%%rdx), %%xmm0; paddd %%xmm4, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm4, %%xmm7; palignr $4, %%xmm3, %%xmm7; paddd %%xmm7, %%xmm5; sha256msg2 %%xmm4, %%xmm5; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm4, %%xmm3; movdqu 96(%%rdx), %%xmm0; paddd %%xmm5, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm5, %%xmm7; palignr $4, %%xmm4, %%xmm7; paddd %%xmm7, %%xmm6; sha256msg2 %%xmm5, %%xmm6; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm5, %%xmm4; movdqu 112(%%rdx), %%xmm0; paddd %%xmm6, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm6, %%xmm7; palignr $4, %%xmm5, %%xmm7; paddd %%xmm7, %%xmm3; sha256msg2 %%xmm6, %%xmm3; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm6, %%xmm5; movdqu 128(%%rdx), %%xmm0; paddd %%xmm3, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm3, %%xmm7; palignr $4, %%xmm6, %%xmm7; paddd %%xmm7, %%xmm4; sha256msg2 %%xmm3, %%xmm4; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm3, %%xmm6; movdqu 144(%%rdx), %%xmm0; paddd %%xmm4, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm4, %%xmm7; palignr $4, %%xmm3, %%xmm7; paddd %%xmm7, %%xmm5; sha256msg2 %%xmm4, %%xmm5; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm4, %%xmm3; movdqu 160(%%rdx), %%xmm0; paddd %%xmm5, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm5, %%xmm7; palignr $4, %%xmm4, %%xmm7; paddd %%xmm7, %%xmm6; sha256msg2 %%xmm5, %%xmm6; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm5, %%xmm4; movdqu 176(%%rdx), %%xmm0; paddd %%xmm6, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm6, %%xmm7; palignr $4, %%xmm5, %%xmm7; paddd %%xmm7, %%xmm3; sha256msg2 %%xmm6, %%xmm3; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm6, %%xmm5; movdqu 192(%%rdx), %%xmm0; paddd %%xmm3, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm3, %%xmm7; palignr $4, %%xmm6, %%xmm7; paddd %%xmm7, %%xmm4; sha256msg2 %%xmm3, %%xmm4; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; sha256msg1 %%xmm3, %%xmm6; movdqu 208(%%rdx), %%xmm0; paddd %%xmm4, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm4, %%xmm7; palignr $4, %%xmm3, %%xmm7; paddd %%xmm7, %%xmm5; sha256msg2 %%xmm4, %%xmm5; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; movdqu 224(%%rdx), %%xmm0; paddd %%xmm5, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; movdqa %%xmm5, %%xmm7; palignr $4, %%xmm4, %%xmm7; paddd %%xmm7, %%xmm6; sha256msg2 %%xmm5, %%xmm6; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; movdqu 240(%%rdx), %%xmm0; paddd %%xmm6, %%xmm0; sha256rnds2 %%xmm0, %%xmm1, %%xmm2; pshufd $0x0e, %%xmm0, %%xmm0; sha256rnds2 %%xmm0, %%xmm2, %%xmm1; paddd %%xmm9, %%xmm1; paddd %%xmm10, %%xmm2; add $64, %%rsi; dec %%rcx; jnz 1b; pshufd $0x1b, %%xmm1, %%xmm7; pshufd $0xb1, %%xmm2, %%xmm2; movdqa %%xmm7, %%xmm1; pblendw $0xf0, %%xmm2, %%xmm1; palignr $8, %%xmm7, %%xmm2; movdqu %%xmm1, (%%rdi); movdqu %%xmm2, 16(%%rdi)",
+            "=&{rax},r,r,r,r,~rdi,~rsi,~rcx,~rdx,~xmm0,~xmm1,~xmm2,~xmm3,~xmm4,~xmm5,~xmm6,~xmm7,~xmm8,~xmm9,~xmm10,~cc,~memory",
+            state, bytes, count, pointerAddress(addressOf(rounds.Words[0])))
+    }
+}
+
+fn turned(value usize, by usize) usize {
+    (value >> by | value << 32 - by) & low
+}
+
+fn mixSlow(state usize, block store.Piece) void {
+    var words [64]usize = [0; 64]
+    for at in none..16 {
+        const from = at * 4
+        words[at] = block.Byte(from) << 24 | block.Byte(from + 1) << 16 | block.Byte(from + 2) << 8 |
+            block.Byte(from + 3)
+    }
+    for at in none..48 {
+        const early = words[at + 1]
+        const late = words[at + 14]
+        const one = turned(early, 7) ^ turned(early, 18) ^ early >> 3
+        const two = turned(late, 17) ^ turned(late, 19) ^ late >> 10
+        words[at + 16] = words[at] + one + words[at + 9] + two & low
+    }
+    const start = store.Piece {
+        From = state
+        Size = 32
+    }
+    var now [8]usize = [0; 8]
+    for at in none..8 { now[at] = start.Word(at * 4) }
+    for at in none..64 {
+        const e = now[4]
+        const a = now[0]
+        var number usize = 0
+        // SAFETY: the numbers of the rounds never change.
+        unsafe { number = usize.From(rounds.Words[at]) }
+        const first = now[7] + (turned(e, 6) ^ turned(e, 11) ^ turned(e, 25)) +
+            (e & now[5] ^ (e ^ low) & now[6]) + number + words[at]
+        const second = (turned(a, 2) ^ turned(a, 13) ^ turned(a, 22)) +
+            (a & now[1] ^ a & now[2] ^ now[1] & now[2])
+        now = [first + second & low, a, now[1], now[2], now[3] + first & low, e, now[5], now[6]]
+    }
+    for at in none..8 {
+        putWord(state + at * 4, start.Word(at * 4) + now[at] & low)
+    }
+}
+
+fn putWord(at usize, value usize) void {
+    const number = u32.From(value & low) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a word of their own.
+    unsafe { *pointerFromAddress<*u32>(at) = number }
+}
+
+methods Sum256 {
+    fn mix(&self, bytes store.Piece) void {
+        const count = bytes.Size / blockSize
+        if count == 0 return
+        // SAFETY: the state belongs to this sum.
+        unsafe {
+            const state = pointerAddress(addressOf(self.state[0]))
+            if isAble() {
+                mixFast(state, bytes.From, count)
+                return
+            }
+            for at in none..count { mixSlow(state, bytes.Part(at * blockSize, blockSize)) }
+        }
+    }
+
+    // Copies bytes behind those that wait for a whole block.
+    fn hold(&self, bytes store.Piece) void {
+        // SAFETY: bounds: the callers give at most what is missing in the block.
+        unsafe { bytes.CopyTo(pointerAddress(addressOf(self.left[0])) + self.held) }
+        self.held += bytes.Size
+        if self.held < blockSize return
+        self.held = 0
+        const from = self.leftAt()
+        self.mix(store.Piece {
+            From = from
+            Size = blockSize
+        })
+    }
+
+    fn leftAt(&self) usize {
+        // SAFETY: the address is used only while the sum is.
+        unsafe { return pointerAddress(addressOf(self.left[0])) }
+    }
+
+    /// Adds bytes.
+    fn Add(&self, bytes store.Piece) void {
+        self.total += bytes.Size
+        var at usize = 0
+        if self.held != 0 {
+            const missing = blockSize - self.held
+            at = if bytes.Size < missing { bytes.Size } else { missing }
+            self.hold(bytes.Part(0, at))
+        }
+        const whole = (bytes.Size - at) / blockSize * blockSize
+        self.mix(bytes.Part(at, whole))
+        const rest = bytes.Size - at - whole
+        if rest != 0 { self.hold(bytes.Part(at + whole, rest)) }
+    }
+
+    /// Ends the sum and writes its 32 bytes.
+    ///
+    /// SAFETY: the caller owns 32 bytes there.
+    fn Finish(&self, into usize) void {
+        const bits = self.total * 8
+        const left = self.leftAt()
+        // SAFETY: bounds: at most 63 bytes wait, so one more fits.
+        store.Clear(left + self.held, blockSize - self.held)
+        putByte(left + self.held, 0x80)
+        if self.held >= 56 {
+            self.mix(store.Piece {
+                From = left
+                Size = blockSize
+            })
+            store.Clear(left, blockSize)
+        }
+        for at in none..8 { putByte(left + 63 - at, bits >> at * 8 & 255) }
+        self.mix(store.Piece {
+            From = left
+            Size = blockSize
+        })
+        for at in none..8 {
+            const word = usize.From(self.state[at])
+            for byte in none..4 { putByte(into + at * 4 + byte, word >> 24 - byte * 8 & 255) }
+        }
+    }
+}
+
+fn putByte(at usize, value usize) void {
+    const number = u8.From(value & 255) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a byte of their own.
+    unsafe { *pointerFromAddress<*u8>(at) = number }
+}

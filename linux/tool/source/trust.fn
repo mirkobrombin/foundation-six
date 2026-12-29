@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.release
+import six.sign
+import six.store
+import six.sums
+import six.system
+
+// Shows sums and checks signatures, so that other programs can be asked for the same.
+
+fn wholeFile(name store.Piece) store.Piece {
+    const file = system.OpenFile(name.From)
+    need(file, "the file")
+    const size = system.SizeOfFile(file)
+    const memory = system.Memory(size + 4096)
+    var at usize = 0
+    while at < size {
+        const read = system.ReadFile(file, memory + at, size - at, at)
+        need(read, "the bytes")
+        if read == 0 { panic("the file became shorter") }
+        at += read
+    }
+    system.CloseFile(file)
+    store.Piece {
+        From = memory
+        Size = size
+    }
+}
+
+fn showBytes(bytes store.Piece) void {
+    const letters = "0123456789abcdef"
+    const from = store.Piece {
+        From = system.Name(letters)
+        Size = 16
+    }
+    for at in none..bytes.Size {
+        system.SayBytes(from.From + (bytes.Byte(at) >> 4), 1)
+        system.SayBytes(from.From + (bytes.Byte(at) & 15), 1)
+    }
+    system.Say("\n")
+}
+
+// The step cuts the file into parts, which must never change the sum.
+fn showSum(name store.Piece, step store.Piece, way store.Piece) void {
+    if is(way, "plain") { sums.TakePlainWay() }
+    const all = wholeFile(name)
+    const room = system.Memory(4096)
+    var sum = sums.New256()
+    const wanted = number(step)
+    const size = if wanted == 0 { all.Size + 1 } else { wanted }
+    const start = system.Clock()
+    var at usize = 0
+    while at < all.Size {
+        const count = if all.Size - at < size { all.Size - at } else { size }
+        sum.Add(all.Part(at, count))
+        at += count
+    }
+    sum.Finish(room)
+    const end = system.Clock()
+    showBytes(store.Piece {
+        From = room
+        Size = 32
+    })
+    sums.Sum512(all, store.NoPiece(), store.NoPiece(), room)
+    showBytes(store.Piece {
+        From = room
+        Size = 64
+    })
+    if is(way, "time") {
+        system.SayNumber(all.Size * 1000 / (end - start + 1))
+        system.Say(" MB in a second\n")
+    }
+}
+
+// Every part of the file of cases is a key, a signature, the size of a message in 2 bytes, and it.
+fn showSigned(cases store.Piece, unused store.Piece, other store.Piece) void {
+    discard unused
+    discard other
+    const all = wholeFile(cases)
+    var at usize = 0
+    const start = system.Clock()
+    var count usize = 0
+    while at + 98 <= all.Size {
+        const size = all.Half(at + 96)
+        const isSigned = sign.IsSigned(all.Part(at + 98, size), all.Part(at + 32, 64), all.Part(at, 32))
+        system.Say(if isSigned { "1" } else { "0" })
+        at += 98 + size
+        count += 1
+    }
+    system.Say("\n")
+    if count == 0 return
+    system.SayNumber((system.Clock() - start) / count / 1000)
+    system.Say(" microseconds for one\n")
+}
+
+// tool release MANIFEST SIGNATURE KEY SYSTEM OLDEST PAYLOAD
+fn showRelease() void {
+    const manifest = wholeFile(argument(2))
+    const found = release.Check(manifest, wholeFile(argument(3)), wholeFile(argument(4)), argument(5),
+        number(argument(6))) else error {
+        system.Say(match error {
+            Unsigned: "unsigned\n"
+            Unclear: "unclear\n"
+            Foreign: "foreign\n"
+            Old: "old\n"
+            Changed: "changed\n"
+        })
+        return
+    }
+    if !release.IsPayload(found, wholeFile(argument(7))) {
+        system.Say("changed\n")
+        return
+    }
+    system.Say("starts ")
+    system.SayBytes(found.Name.From, found.Name.Size)
+    system.Say(" ")
+    system.SayNumber(found.Sequence)
+    system.Say("\n")
+}

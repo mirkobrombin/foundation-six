@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.sign
+
+import six.store
+
+// Numbers below 2^255 - 19, in sixteen parts of 16 bits. A part can be larger or below zero between two
+// steps. Everything here works on public numbers, so the time that it takes may depend on them.
+
+const none usize = 0
+const parts usize = 16
+
+fn zero() [16]i64 {
+    [0; 16]
+}
+
+fn one() [16]i64 {
+    var value [16]i64 = [0; 16]
+    value[0] = 1
+    value
+}
+
+// The number of the curve, twice it, a root of -1, and the point where all begins.
+fn curve() [16]i64 {
+    [
+        0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+        0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203
+    ]
+}
+
+fn curveTwice() [16]i64 {
+    [
+        0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+        0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406
+    ]
+}
+
+fn root() [16]i64 {
+    [
+        0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+        0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83
+    ]
+}
+
+fn baseX() [16]i64 {
+    [
+        0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+        0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169
+    ]
+}
+
+fn baseY() [16]i64 {
+    [
+        0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+        0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666
+    ]
+}
+
+fn sum(left [16]i64, right [16]i64) [16]i64 {
+    var value = left
+    for at in none..parts { value[at] += right[at] }
+    value
+}
+
+fn difference(left [16]i64, right [16]i64) [16]i64 {
+    var value = left
+    for at in none..parts { value[at] -= right[at] }
+    value
+}
+
+// Brings every part back to 16 bits. What leaves at the top comes back 38 times at the bottom.
+fn settle(&value [16]i64) void {
+    for at in none..parts {
+        const over = value[at] >> 16
+        value[at] -= over * 65536
+        if at == 15 { value[0] += over * 38 } else { value[at + 1] += over }
+    }
+}
+
+fn product(left [16]i64, right [16]i64) [16]i64 {
+    var wide [31]i64 = [0; 31]
+    for at in none..parts {
+        const factor = left[at]
+        for other in none..parts { wide[at + other] += factor * right[other] }
+    }
+    var value [16]i64 = [0; 16]
+    for at in none..parts {
+        value[at] = wide[at] + if at < 15 { 38 * wide[at + 16] } else { 0 }
+    }
+    settle(&value)
+    settle(&value)
+    value
+}
+
+// The number to the power of 2^252 - 3, which is a step to its root.
+fn power(value [16]i64) [16]i64 {
+    var result = value
+    var bit usize = 251
+    while bit > 0 {
+        bit -= 1
+        result = product(result, result)
+        if bit != 1 { result = product(result, value) }
+    }
+    result
+}
+
+// The number to the power of p - 2, which is one divided by it.
+fn inverse(value [16]i64) [16]i64 {
+    var result = value
+    var bit usize = 254
+    while bit > 0 {
+        bit -= 1
+        result = product(result, result)
+        if bit != 2 && bit != 4 { result = product(result, value) }
+    }
+    result
+}
+
+// The one form of a number between 0 and p - 1, in four words.
+fn packed(value [16]i64) [4]usize {
+    var whole = value
+    settle(&whole)
+    settle(&whole)
+    settle(&whole)
+    for round in 0..2 {
+        discard round
+        var less [16]i64 = [0; 16]
+        less[0] = whole[0] - 0xffed
+        for at in 1..parts {
+            const limit i64 = if at == 15 { 0x7fff } else { 0xffff }
+            less[at] = whole[at] - limit - (less[at - 1] >> 16 & 1)
+            less[at - 1] = less[at - 1] & 0xffff
+        }
+        const isLess = (less[15] >> 16 & 1) != 0
+        less[15] = less[15] & 0xffff
+        if !isLess { whole = less }
+    }
+    var words [4]usize = [0; 4]
+    for at in none..parts {
+        const part = usize.From(whole[at]) else error {
+            discard error
+            panic("a number is not in its one form")
+        }
+        words[at / 4] = words[at / 4] | part << at % 4 * 16
+    }
+    words
+}
+
+fn same(left [16]i64, right [16]i64) bool {
+    const mine = packed(left)
+    const other = packed(right)
+    for at in none..4 {
+        if mine[at] != other[at] return false
+    }
+    true
+}
+
+fn unpacked(bytes store.Piece) [16]i64 {
+    var value [16]i64 = [0; 16]
+    for at in none..parts {
+        const part = i64.From(bytes.Half(at * 2)) else error {
+            discard error
+            0
+        }
+        value[at] = if at == 15 { part & 0x7fff } else { part }
+    }
+    value
+}

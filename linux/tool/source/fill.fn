@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.files
+import six.store
+import six.system
+
+// Lets Linux itself write a disk: it copies a folder, takes some of it away again, and writes over
+// parts, so that the disk looks like one that was used.
+
+struct Copier {
+    From usize
+    To usize
+    Buffer usize
+    Count usize
+}
+
+fn copyFolder(&copier Copier, fromSize usize, toSize usize) void {
+    store.Clear(copier.From + fromSize, 1)
+    const folder = system.OpenFile(copier.From)
+    need(folder, "a folder to copy")
+    const room usize = 32768
+    const list = system.Memory(room)
+    while true {
+        const read = system.Ask(217, folder, list, room, 0, 0)
+        if read == 0 || system.Failed(read) { break }
+        const all = store.Piece {
+            From = list
+            Size = read
+        }
+        var at usize = 0
+        while at < read {
+            const next = all.Half(at + 16)
+            var length usize = 0
+            while all.Byte(at + 19 + length) != 0 { length += 1 }
+            const name = all.Part(at + 19, length)
+            at += next
+            const isSelf = name.Byte(0) == 46 && (length == 1 || length == 2 && name.Byte(1) == 46)
+            if isSelf { continue }
+            copyOne(&copier, name, fromSize, toSize)
+        }
+    }
+    discard system.Ask(11, list, room, 0, 0, 0)
+    system.CloseFile(folder)
+}
+
+fn copyOne(&copier Copier, name store.Piece, fromSize usize, toSize usize) void {
+    const from = copier.From
+    const to = copier.To
+    const fromEnd = fromSize + 1 + name.Size
+    const toEnd = toSize + 1 + name.Size
+    // SAFETY: bounds: the folders of the tests have no path near the size of the room.
+    slash().CopyTo(from + fromSize)
+    name.CopyTo(from + fromSize + 1)
+    store.Clear(from + fromEnd, 1)
+    slash().CopyTo(to + toSize)
+    name.CopyTo(to + toSize + 1)
+    store.Clear(to + toEnd, 1)
+    var status [18]usize = [0; 18]
+    var about = store.NoPiece()
+    // SAFETY: the numbers live as long as this call.
+    unsafe {
+        about.From = pointerAddress(addressOf(status[0]))
+        about.Size = 144
+    }
+    need(system.Ask(6, from, about.From, 0, 0, 0), "a status")
+    const mode = about.Word(24)
+    copier.Count += 1
+    const count = copier.Count
+    match files.KindOf(mode) {
+        Folder: {
+            need(system.Ask(83, to, mode & 4095, 0, 0, 0), "a new folder")
+            copyFolder(&copier, fromEnd, toEnd)
+            store.Clear(from + fromEnd, 1)
+            store.Clear(to + toEnd, 1)
+        }
+        Link: {
+            const size = system.Ask(89, from, copier.Buffer, 8192, 0, 0)
+            store.Clear(copier.Buffer + size, 1)
+            discard system.Ask(88, copier.Buffer, to, 0, 0, 0)
+        }
+        File: { copyBytes(copier.From, to, copier.Buffer, count) }
+        _: { discard system.Ask(133, to, mode, 0, 0, 0) }
+    }
+    copyAttributes(from, to)
+    // Every seventh file goes away again, and leaves holes in tables and folders.
+    if count % 7 == 0 && files.KindOf(mode) == .File { discard system.Ask(87, to, 0, 0, 0, 0) }
+    if count % 97 == 0 { discard system.Ask(162, 0, 0, 0, 0, 0) }
+}
+
+fn copyBytes(from usize, to usize, buffer usize, count usize) void {
+    const source = system.OpenFile(from)
+    need(source, "a file to copy")
+    const target = system.Ask(257, ~none - 99, to, 0x42, 0x1a4, 0)
+    need(target, "a new file")
+    var at usize = 0
+    while true {
+        const read = system.ReadFile(source, buffer, chunk, at)
+        need(read, "bytes")
+        if read == 0 { break }
+        need(system.Ask(18, target, buffer, read, at, 0), "room for bytes")
+        at += read
+    }
+    // Some files get another start, a hole, or a longer end.
+    if count % 5 == 0 { discard system.Ask(18, target, buffer, 1000, 0, 0) }
+    if count % 11 == 0 { discard system.Ask(77, target, at + 100000, 0, 0, 0) }
+    if count % 13 == 0 { discard system.Ask(18, target, buffer, 5000, at + 9000000, 0) }
+    // One file, whose bytes end behind two levels of nodes.
+    if count == 1000 { discard system.Ask(18, target, buffer, 5000, 9 << 30, 0) }
+    if count % 17 == 0 { discard system.Ask(74, target, 0, 0, 0, 0) }
+    system.CloseFile(target)
+    system.CloseFile(source)
+}
+
+fn copyAttributes(from usize, to usize) void {
+    const names = system.Memory(files.AttributeRoom)
+    const all = system.Ask(195, from, names, 65536, 0, 0)
+    if !system.Failed(all) {
+        const list = store.Piece {
+            From = names
+            Size = all
+        }
+        var at usize = 0
+        while at < all {
+            const read = system.Ask(192, from, names + at, names + 65536, 65536, 0)
+            discard system.Ask(189, to, names + at, names + 65536, read, 0)
+            while list.Byte(at) != 0 { at += 1 }
+            at += 1
+        }
+    }
+    discard system.Ask(11, names, files.AttributeRoom, 0, 0, 0)
+}
+
+// Fills the first disk from the third one. Without an end the machine stops as if the power went.
+fn fill(kind usize, how usize, isEnded bool) void {
+    need(system.Ask(165, system.Name("/dev/vda"), system.Name("/mnt"), kind, 0, how), "the disk")
+    need(system.Ask(165, system.Name("/dev/vdc"), system.Name("/src"), system.Name("erofs"), 1, 0),
+        "the source")
+    var copier = Copier {
+        From = system.Memory(pathRoom * 2)
+        To = system.Memory(pathRoom * 2)
+        Buffer = system.Memory(chunk)
+        Count = 0
+    }
+    slash().CopyTo(copier.From)
+    const source = store.Piece {
+        From = system.Name("/src")
+        Size = 4
+    }
+    const target = store.Piece {
+        From = system.Name("/mnt")
+        Size = 4
+    }
+    source.CopyTo(copier.From)
+    target.CopyTo(copier.To)
+    copyFolder(&copier, 4, 4)
+    system.SayNumber(copier.Count)
+    system.Say(" files copied\n")
+    if isEnded { need(system.Ask(166, system.Name("/mnt"), 0, 0, 0, 0), "the end") }
+}

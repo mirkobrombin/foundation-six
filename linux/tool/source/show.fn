@@ -3,8 +3,10 @@ package six.tool
 
 import six.files
 import six.store
+import six.sums
 import six.system
 import six.tree
+import six.verity
 
 // One line for each file, with everything about it and a number made of its bytes.
 
@@ -34,6 +36,13 @@ fn newShown() Shown {
 }
 
 // Mixes eight bytes at a time, so that the order counts.
+// Where to go on reading. Only the first and the last part of a very large file count.
+fn after(at usize, size usize) usize {
+    const part usize = 64 << 20
+    const last = size / chunk * chunk
+    if at == part && last > part * 2 { last - part } else { at }
+}
+
 fn mix(start usize, bytes store.Piece) usize {
     var sum = start
     var at usize = 0
@@ -118,6 +127,55 @@ fn say(problem files.Problem) void {
 
 fn showImage(name store.Piece, megabytes store.Piece) void {
     var disk = openImage(name, megabytes)
+    showDisk(&disk)
+}
+
+// The same through a guard, with an anchor that says what the image has to be.
+fn showChecked(name store.Piece, megabytes store.Piece, anchorName store.Piece) void {
+    const file = system.OpenFile(name.From)
+    need(file, "the image")
+    const anchor = verity.AnchorFrom(wholeFile(anchorName)) else {
+        panic("this is no anchor")
+    }
+    const room = number(megabytes) << 20
+    const guard = verity.Guarded(readPages, file, anchor, system.Memory(room), room)
+    var disk = store.Cached(verity.ReadChecked, guard, anchor.Pages * store.PageSize,
+        system.Memory(room), room)
+    showDisk(&disk)
+    if verity.Refused(guard) != 0 { system.Say("a changed page was refused\n") }
+}
+
+// The sum of all pages, read through a guard, and the time that the guard needs.
+fn showGuarded(name store.Piece, anchorName store.Piece) void {
+    const file = system.OpenFile(name.From)
+    need(file, "the image")
+    const anchor = verity.AnchorFrom(wholeFile(anchorName)) else {
+        panic("this is no anchor")
+    }
+    const room usize = 1 << 20
+    const guard = verity.Guarded(readPages, file, anchor, system.Memory(room), room)
+    const size = anchor.Pages * store.PageSize
+    var disk = store.Cached(verity.ReadChecked, guard, size, system.Memory(room), room)
+    const buffer = system.Memory(room)
+    var sum = sums.New256()
+    var at usize = 0
+    while at < size {
+        const count = if size - at < room { size - at } else { room }
+        if !disk.Copy(at, count, buffer) { panic("a page was refused") }
+        sum.Add(store.Piece {
+            From = buffer
+            Size = count
+        })
+        at += count
+    }
+    sum.Finish(buffer)
+    showBytes(store.Piece {
+        From = buffer
+        Size = 32
+    })
+}
+
+fn showDisk(&disk store.Store) void {
     const volume = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
         system.Say("cannot open: ")
         say(error)
@@ -238,8 +296,7 @@ fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, s
     var sum usize = 0
     if kind == .File || kind == .Link {
         var at usize = 0
-        // A damaged file can claim any size, so only the first part of a large one counts.
-        while at < node.Size && at < 1 << 30 {
+        while at < node.Size {
             const read = tree.Read(&disk, volume, node, at, shown.Buffer, chunk) else error {
                 complain(shown.Path, size, error)
                 break
@@ -248,7 +305,8 @@ fn showNode(&disk store.Store, volume tree.Volume, number usize, &shown Shown, s
                 From = shown.Buffer
                 Size = read
             })
-            at += read
+            if read == 0 { break }
+            at = after(at + read, node.Size)
         }
     }
     line(node, store.Piece {
@@ -325,7 +383,8 @@ fn showPath(&shown Shown, size usize, root usize, isRoot bool) void {
                 From = shown.Buffer
                 Size = read
             })
-            at += read
+            if read == 0 { break }
+            at = after(at + read, node.Size)
         }
         system.CloseFile(file)
     }

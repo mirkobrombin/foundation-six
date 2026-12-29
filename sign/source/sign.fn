@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.sign
+
+import six.store
+import six.sums
+
+// Checks signatures of Ed25519, after RFC 8032.
+
+/// How many bytes a key and a signature have.
+const KeySize usize = 32
+const SignatureSize usize = 64
+
+struct point {
+    X [16]i64
+    Y [16]i64
+    Z [16]i64
+    T [16]i64
+}
+
+fn nothing() point {
+    point {
+        X = zero()
+        Y = one()
+        Z = one()
+        T = zero()
+    }
+}
+
+fn together(left point, right point) point {
+    const a = product(difference(left.Y, left.X), difference(right.Y, right.X))
+    const b = product(sum(left.X, left.Y), sum(right.X, right.Y))
+    const c = product(product(left.T, right.T), curveTwice())
+    const half = product(left.Z, right.Z)
+    const d = sum(half, half)
+    const e = difference(b, a)
+    const f = difference(d, c)
+    const g = sum(d, c)
+    const h = sum(b, a)
+    point {
+        X = product(e, f)
+        Y = product(h, g)
+        Z = product(g, f)
+        T = product(e, h)
+    }
+}
+
+fn base() point {
+    const x = baseX()
+    const y = baseY()
+    point {
+        X = x
+        Y = y
+        Z = one()
+        T = product(x, y)
+    }
+}
+
+// The point on the other side of the one that the bytes name, if they name one in its one form.
+fn opposite(bytes store.Piece) Option<point> {
+    const y = unpacked(bytes)
+    const words = packed(y)
+    for at in none..4 {
+        const word = bytes.Long(at * 8)
+        const wanted = if at == 3 { word & (1 << 63) - 1 } else { word }
+        if words[at] != wanted return .None
+    }
+    const square = product(y, y)
+    const above = difference(square, one())
+    const below = sum(product(square, curve()), one())
+    const second = product(below, below)
+    const sixth = product(product(second, second), second)
+    const middle = power(product(product(sixth, above), below))
+    const cubed = product(second, below)
+    var x = product(product(middle, above), cubed)
+    if !same(product(product(x, x), below), above) {
+        x = product(x, root())
+        if !same(product(product(x, x), below), above) return .None
+    }
+    const found = packed(x)
+    const isOdd = (found[0] & 1) != 0
+    const wantsOdd = bytes.Byte(31) >> 7 != 0
+    if wantsOdd && (found[0] | found[1] | found[2] | found[3]) == 0 return .None
+    if isOdd == wantsOdd { x = difference(zero(), x) }
+    .Some(point {
+        X = x
+        Y = y
+        Z = one()
+        T = product(x, y)
+    })
+}
+
+// How many times the start can be added until it comes back.
+fn order() [4]usize {
+    const lowest usize = 0x5812631a << 32 | 0x5cf5d3ed
+    const second usize = 0x14def9de << 32 | 0xa2f79cd6
+    const highest usize = 1 << 60
+    [lowest, second, 0, highest]
+}
+
+fn isBelow(value [4]usize, limit [4]usize) bool {
+    var at usize = 4
+    while at > 0 {
+        at -= 1
+        if value[at] != limit[at] return value[at] < limit[at]
+    }
+    false
+}
+
+// The rest of a number of 64 bytes, the lowest first, when the order is taken away as often as it goes.
+fn restOf(bytes store.Piece) [4]usize {
+    const limit = order()
+    var value [4]usize = [0; 4]
+    var bit usize = 512
+    while bit > 0 {
+        bit -= 1
+        // The value stays below 2^253, so twice it never leaves the four words.
+        value = [
+            (value[0] & (1 << 63) - 1) << 1 | bytes.Byte(bit / 8) >> bit % 8 & 1,
+            (value[1] & (1 << 63) - 1) << 1 | value[0] >> 63,
+            (value[2] & (1 << 63) - 1) << 1 | value[1] >> 63,
+            value[3] << 1 | value[2] >> 63
+        ]
+        if !isBelow(value, limit) {
+            var less usize = 0
+            for at in none..4 {
+                const wanted = limit[at]
+                const mine = value[at]
+                const isShort = mine < wanted || mine == wanted && less != 0
+                // The next word lends one when this one is too small.
+                value[at] = if isShort { ~none - (wanted - mine) + 1 - less } else { mine - wanted - less }
+                less = if isShort { 1 } else { 0 }
+            }
+        }
+    }
+    value
+}
+
+/// Whether a key signed a message.
+fn IsSigned(message store.Piece, signature store.Piece, key store.Piece) bool {
+    if signature.Size != SignatureSize || key.Size != KeySize return false
+    const factor [4]usize = [signature.Long(32), signature.Long(40), signature.Long(48),
+        signature.Long(56)]
+    if !isBelow(factor, order()) return false
+    const other = opposite(key) else {
+        return false
+    }
+    var digest [8]usize = [0; 8]
+    var bytes = store.NoPiece()
+    // SAFETY: the sum has 64 bytes and lives as long as this function.
+    unsafe { bytes.From = pointerAddress(addressOf(digest[0])) }
+    bytes.Size = 64
+    sums.Sum512(signature.Part(0, 32), key, message, bytes.From)
+    const second = restOf(bytes)
+    // The first factor counts the start, and the second one the point of the key.
+    const start = base()
+    const both = together(start, other)
+    var result = nothing()
+    var bit usize = 256
+    while bit > 0 {
+        bit -= 1
+        result = together(result, result)
+        const isOne = (factor[bit / 64] >> bit % 64 & 1) != 0
+        const isTwo = (second[bit / 64] >> bit % 64 & 1) != 0
+        if isOne && isTwo {
+            result = together(result, both)
+        } else if isOne {
+            result = together(result, start)
+        } else if isTwo {
+            result = together(result, other)
+        }
+    }
+    const divided = inverse(result.Z)
+    const x = packed(product(result.X, divided))
+    var y = packed(product(result.Y, divided))
+    y[3] = y[3] | (x[0] & 1) << 63
+    for at in none..4 {
+        if y[at] != signature.Long(at * 8) return false
+    }
+    true
+}

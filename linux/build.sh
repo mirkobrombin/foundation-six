@@ -6,4 +6,4 @@ cd "$(dirname "$0")/.."
 compiler=${FOUNDATIONC:-foundationc}
 mkdir -p build
 "$compiler" package resolve linux/tool --target freestanding > /dev/null
-"$compiler" build-image linux/tool -o build/tool --script linux/program.ld --triple x86_64-unknown-none-elf
+"$compiler" build-image linux/tool -o build/${OUT:-tool} --script linux/program.ld --triple x86_64-unknown-none-elf

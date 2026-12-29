@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.release
+
+import std.text
+import six.sign
+import six.store
+import six.sums
+
+// Decides whether something may start. A release has a manifest, a signature over it, and a payload. The
+// manifest has one form only, letter for letter, so that nothing can be read in two ways.
+
+const none usize = 0
+const largest usize = (1 << 63) - 1
+const mostManifest usize = 4096
+
+/// Why a release may not start.
+enum Refusal {
+    /// The key did not sign this manifest.
+    Unsigned
+    /// The manifest is not in its one form.
+    Unclear
+    /// It is for another system.
+    Foreign
+    /// It is older than the oldest one that may still start.
+    Old
+    /// The payload is not the one that was signed.
+    Changed
+}
+
+/// What a manifest says. Its pieces lie in the manifest.
+struct Release {
+    Sequence usize
+    /// Once this release proved itself, nothing older than this may start.
+    Minimum usize
+    PayloadSize usize
+    PayloadSum store.Piece
+    Name store.Piece
+}
+
+struct reader {
+    All store.Piece
+    At usize
+    IsWrong bool
+}
+
+
+methods reader {
+    // Goes over a text that has to be there.
+    fn Expect(&self, value String) void {
+        const size = len(value)
+        if !self.All.Holds(self.At, size) {
+            self.IsWrong = true
+            return
+        }
+        for at in none..size {
+            const letter = text.ByteAt(value, u64.From(at)) else error {
+                discard error
+                0
+            }
+            if u64.From(self.All.Byte(self.At + at)) != letter { self.IsWrong = true }
+        }
+        self.At += size
+    }
+
+    // A number without zeros in front, from 0 to 2^63 - 1.
+    fn Number(&self) usize {
+        const start = self.At
+        var value usize = 0
+        while isDigit(self.All.Byte(self.At)) {
+            const digit = self.All.Byte(self.At) - 48
+            if value > (largest - digit) / 10 {
+                self.IsWrong = true
+                return 0
+            }
+            value = value * 10 + digit
+            self.At += 1
+        }
+        const size = self.At - start
+        if size == 0 || size > 1 && self.All.Byte(start) == 48 { self.IsWrong = true }
+        value
+    }
+
+    // Letters up to the next quote, at most 64.
+    fn Letters(&self) store.Piece {
+        const start = self.At
+        while self.All.Holds(self.At, 1) && self.All.Byte(self.At) != 34 { self.At += 1 }
+        const size = self.At - start
+        if size == 0 || size > 64 { self.IsWrong = true }
+        self.All.Part(start, size)
+    }
+}
+
+fn isDigit(letter usize) bool {
+    letter >= 48 && letter <= 57
+}
+
+fn isSmall(letter usize) bool {
+    letter >= 97 && letter <= 122
+}
+
+// A name begins and ends with a letter or a digit.
+fn isName(name store.Piece) bool {
+    for at in none..name.Size {
+        const letter = name.Byte(at)
+        const isCapital = letter >= 65 && letter <= 90
+        const isPlain = isDigit(letter) || isSmall(letter) || isCapital
+        const isInside = at != 0 && at + 1 != name.Size
+        const isSign = letter == 46 || letter == 95 || letter == 43 || letter == 45
+        if !isPlain && !(isInside && isSign) return false
+    }
+    true
+}
+
+fn isSum(value store.Piece) bool {
+    if value.Size != 64 return false
+    for at in none..value.Size {
+        const letter = value.Byte(at)
+        if !isDigit(letter) && !(letter >= 97 && letter <= 102) return false
+    }
+    true
+}
+
+/// Reads a manifest and checks who signed it, for which system it is, and that it is not too old. The
+/// payload still has to be compared.
+fn Check(manifest store.Piece, signature store.Piece, key store.Piece, system store.Piece,
+    oldest usize) Result<Release, Refusal> {
+    if manifest.Size > mostManifest || !sign.IsSigned(manifest, signature, key) return .Err(.Unsigned)
+    var from = reader {
+        All = manifest
+        At = 0
+        IsWrong = false
+    }
+    from.Expect("{\"algorithm\":\"ed25519\",\"minimum_sequence\":")
+    const minimum = from.Number()
+    from.Expect(",\"payload_sha256\":\"")
+    const sum = from.Letters()
+    from.Expect("\",\"payload_size\":")
+    const size = from.Number()
+    from.Expect(",\"release_id\":\"")
+    const name = from.Letters()
+    from.Expect("\",\"sequence\":")
+    const sequence = from.Number()
+    from.Expect(",\"system_id\":\"")
+    const place = from.Letters()
+    from.Expect("\",\"version\":1}\n")
+    if from.IsWrong || from.At != manifest.Size return .Err(.Unclear)
+    if !isSum(sum) || !isName(name) || !isName(place) return .Err(.Unclear)
+    if minimum == 0 || sequence == 0 || minimum > sequence return .Err(.Unclear)
+    if !place.Same(system) return .Err(.Foreign)
+    if sequence < oldest return .Err(.Old)
+    .Ok(Release {
+        Sequence = sequence
+        Minimum = minimum
+        PayloadSize = size
+        PayloadSum = sum
+        Name = name
+    })
+}
+
+/// Whether a payload is the signed one.
+fn IsPayload(release Release, payload store.Piece) bool {
+    if payload.Size != release.PayloadSize return false
+    var found [4]usize = [0; 4]
+    var bytes = store.NoPiece()
+    // SAFETY: the sum lives as long as this function.
+    unsafe { bytes.From = pointerAddress(addressOf(found[0])) }
+    bytes.Size = 32
+    var sum = sums.New256()
+    sum.Add(payload)
+    sum.Finish(bytes.From)
+    for at in none..32 {
+        if letterOf(bytes.Byte(at) >> 4) != release.PayloadSum.Byte(at * 2) return false
+        if letterOf(bytes.Byte(at) & 15) != release.PayloadSum.Byte(at * 2 + 1) return false
+    }
+    true
+}
+
+fn letterOf(value usize) usize {
+    if value < 10 { value + 48 } else { value + 87 }
+}
