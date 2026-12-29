@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.look
+
+import six.call
+import six.files
+import six.paths
+import six.store
+import six.sums
+
+// Tests the service of files. It shows every file with a sum of its bytes, in the same lines that the
+// program for Linux writes, or it measures how long it takes to open and read the small ones.
+//
+// It begins with a purse and a gate to the service. Its first number is 1 to show, and 2 to measure.
+
+const gate usize = 1
+const none usize = 0
+const page usize = 4096
+
+// What both sides share: names first, then lists, then bytes.
+const sharedAt usize = 2 << 40
+const pathRoom usize = 2 * page
+const listAt usize = pathRoom
+const listRoom usize = 56 << 10
+const bytesAt usize = 64 << 10
+const chunk usize = 1 << 20
+const sharedSize usize = bytesAt + chunk
+
+// What only this program sees: a path, the names of folders on the way, and all paths for the measure.
+const pathAt usize = 3 << 40
+const foldersAt usize = 4 << 40
+const placesAt usize = 5 << 40
+const mostNames usize = 65536
+const textAt usize = 6 << 40
+const textRoom usize = 8 << 20
+const mostDepth usize = 80
+const rounds usize = 15
+
+extern c fn write(bytes *const u8, length usize) void as foundation_image_write
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("look: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, size usize) usize {
+    const pages = (size + page - 1) / page
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers name a place of their own.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn sayBytes(piece store.Piece) void {
+    // SAFETY: bounds: a piece knows its size.
+    unsafe { write(pointerFromAddress<*const u8>(piece.From), piece.Size) }
+}
+
+fn sayHex(value usize) void {
+    const letters = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    for at in none..16 { call.Say(letters[value >> 60 - at * 4 & 15]) }
+}
+
+fn pathOf(size usize) store.Piece {
+    store.Piece {
+        From = pathAt
+        Size = size
+    }
+}
+
+fn openPath(all paths.Tree, size usize, how usize, room usize) Result<paths.About, usize> {
+    // SAFETY: bounds: the shared memory has room for a path.
+    pathOf(size).CopyTo(sharedAt)
+    all.Get(paths.Root, 0, size, how, bytesAt, room)
+}
+
+// Where to go on reading. Only the first and the last part of a very large file count.
+fn after(at usize, size usize) usize {
+    const part usize = 64 << 20
+    const last = size / chunk * chunk
+    if at == part && last > part * 2 { last - part } else { at }
+}
+
+fn complain(size usize, what String) void {
+    call.Say("! ")
+    call.Say(what)
+    call.Say(" ")
+    sayBytes(pathOf(size))
+    call.Say("\n")
+}
+
+fn showNode(all paths.Tree, size usize, depth usize) void {
+    // The first folder has no name.
+    const wanted usize = if size == 0 { 1 } else { size }
+    if size == 0 { put(pathAt, 47) }
+    const about = openPath(all, wanted, paths.Stay, chunk) else error {
+        complain(size, if error == paths.Missing { "missing" } else { "broken" })
+        return
+    }
+    const kind = files.KindOf(about.Mode)
+    var sum usize = 0
+    if kind == .File || kind == .Link {
+        var read = about.Read
+        var at usize = 0
+        while read != 0 {
+            sum = sums.Quick(sum, store.Piece {
+                From = sharedAt + bytesAt
+                Size = read
+            })
+            at = after(at + read, about.Size)
+            if at >= about.Size { break }
+            const more = all.Read(about.Number, at, bytesAt, chunk) else error {
+                discard error
+                complain(size, "broken")
+                break
+            }
+            read = more
+        }
+    }
+    const isDevice = kind == .Blocks || kind == .Characters
+    sayHex(about.Mode)
+    for value in [about.User, about.Group, about.Links, about.Size, about.Seconds, about.Nanoseconds,
+        if isDevice { about.Read } else { 0 }] {
+        call.Say(" ")
+        call.SayNumber(value)
+    }
+    call.Say(" ")
+    sayHex(sum)
+    call.Say(" ")
+    sayBytes(pathOf(size))
+    call.Say("\n")
+    showAttributes(all, about.Number, size)
+    if kind == .Folder { showFolder(all, about.Number, size, depth) }
+}
+
+fn showAttributes(all paths.Tree, number usize, size usize) void {
+    var place usize = 0
+    while true {
+        const got = all.Attributes(number, &place, bytesAt, chunk) else error {
+            discard error
+            complain(size, "broken")
+            return
+        }
+        if got == 0 return
+        const list = store.Piece {
+            From = sharedAt + bytesAt
+            Size = got
+        }
+        var at usize = 0
+        while at < got {
+            const name = list.Word(at)
+            const value = list.Word(at + 4)
+            call.Say("@ ")
+            sayBytes(pathOf(size))
+            call.Say(" ")
+            call.SayNumber(value)
+            call.Say(" ")
+            sayHex(sums.Quick(0, list.Part(at + 8 + name, value)))
+            call.Say(" ")
+            sayBytes(list.Part(at + 8, name))
+            call.Say("\n")
+            at += 8 + name + value
+        }
+    }
+}
+
+// Goes through the names of a folder. The list is copied, because what lies in it is shown on the way.
+fn showFolder(all paths.Tree, number usize, size usize, depth usize) void {
+    if depth == mostDepth {
+        complain(size, "deep")
+        return
+    }
+    const mine = foldersAt + depth * (listRoom + page)
+    var place usize = 0
+    while true {
+        const got = all.List(number, &place, listAt, listRoom) else error {
+            discard error
+            complain(size, "broken")
+            return
+        }
+        if got == 0 return
+        const shared = store.Piece {
+            From = sharedAt + listAt
+            Size = got
+        }
+        // SAFETY: bounds: a list has at most the room.
+        shared.CopyTo(mine)
+        const list = store.Piece {
+            From = mine
+            Size = got
+        }
+        var at usize = 0
+        while at < got {
+            const length = list.Half(at + 8)
+            const name = list.Part(at + 10, length)
+            at += 10 + length
+            const isSelf = name.Byte(0) == 46 && (length == 1 || length == 2 && name.Byte(1) == 46)
+            if isSelf || size + length + 1 > pathRoom { continue }
+            put(pathAt + size, 47)
+            // SAFETY: bounds: the path has room for the name and a slash.
+            name.CopyTo(pathAt + size + 1)
+            showNode(all, size + 1 + length, depth + 1)
+        }
+    }
+}
+
+struct Names {
+    Count usize
+    Used usize
+}
+
+fn collect(all paths.Tree, number usize, size usize, depth usize, &names Names) void {
+    const mine = foldersAt + depth * (listRoom + page)
+    var place usize = 0
+    while true {
+        const got = all.List(number, &place, listAt, listRoom) else error {
+            discard error
+            panic("a folder is broken")
+        }
+        if got == 0 return
+        const shared = store.Piece {
+            From = sharedAt + listAt
+            Size = got
+        }
+        // SAFETY: bounds: a list has at most the room.
+        shared.CopyTo(mine)
+        const list = store.Piece {
+            From = mine
+            Size = got
+        }
+        var at usize = 0
+        while at < got {
+            const length = list.Half(at + 8)
+            const name = list.Part(at + 10, length)
+            at += 10 + length
+            if name.Byte(0) == 46 { continue }
+            const whole = size + 1 + length
+            put(pathAt + size, 47)
+            // SAFETY: bounds: the images of the tests have no path near the size of the room.
+            name.CopyTo(pathAt + size + 1)
+            const about = openPath(all, whole, paths.Stay, 0) else error {
+                discard error
+                panic("a file is broken")
+            }
+            const kind = files.KindOf(about.Mode)
+            if kind == .Folder { collect(all, about.Number, whole, depth + 1, &names) }
+            const fits = names.Count < mostNames && names.Used + whole <= textRoom
+            if kind == .File && about.Size <= 16384 && fits {
+                // SAFETY: bounds: the room was checked.
+                pathOf(whole).CopyTo(textAt + names.Used)
+                put(placesAt + names.Count * 16, textAt + names.Used)
+                put(placesAt + names.Count * 16 + 8, whole)
+                names.Count += 1
+                names.Used += whole
+            }
+        }
+    }
+}
+
+fn readAll(all paths.Tree, names Names) usize {
+    var bytes usize = 0
+    for index in none..names.Count {
+        const entry = store.Piece {
+            From = placesAt + index * 16
+            Size = 16
+        }
+        const path = store.Piece {
+            From = entry.Long(0)
+            Size = entry.Long(8)
+        }
+        // SAFETY: bounds: the shared memory has room for a path.
+        path.CopyTo(sharedAt)
+        const about = all.Get(paths.Root, 0, path.Size, 0, bytesAt, 16384) else error {
+            discard error
+            panic("a file was not read")
+        }
+        bytes += about.Read
+    }
+    bytes
+}
+
+fn nanoseconds(ticks usize) usize {
+    ticks * 1000 / (call.TicksPerMillisecond() / 1000)
+}
+
+fn measure(all paths.Tree) void {
+    discard give(placesAt, mostNames * 16)
+    discard give(textAt, textRoom)
+    var names = Names {
+        Count = 0
+        Used = 0
+    }
+    collect(all, 0, 0, 0, &names)
+    const bytes = readAll(all, names)
+    var times [15]usize = [0; 15]
+    for round in none..rounds {
+        const from = call.Ticks()
+        discard readAll(all, names)
+        times[round] = nanoseconds(call.Ticks() - from)
+    }
+    var sorted usize = 1
+    while sorted < rounds {
+        var at = sorted
+        while at > 0 && times[at - 1] > times[at] {
+            const other = times[at]
+            times[at] = times[at - 1]
+            times[at - 1] = other
+            at -= 1
+        }
+        sorted += 1
+    }
+    call.SayNumber(names.Count)
+    call.Say(" files, ")
+    call.SayNumber(bytes)
+    call.Say(" bytes\nopen and read by path ")
+    call.SayNumber(times[rounds / 2] / names.Count)
+    call.Say(" ns each, best ")
+    call.SayNumber(times[0] / names.Count)
+    call.Say("\n")
+}
+
+extern c fn begin(what usize) never as _start {
+    const shared = give(sharedAt, sharedSize)
+    discard give(pathAt, pathRoom + page)
+    discard give(foldersAt, mostDepth * (listRoom + page))
+    const all = paths.Open(gate, shared, sharedSize, sharedAt) else {
+        panic("the files do not answer")
+    }
+    if what == 1 { showNode(all, 0, 0) } else { measure(all) }
+    call.Say("END\n")
+    call.Leave()
+}

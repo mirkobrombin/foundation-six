@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import std.text
+import six.blocks
+import six.call
+import six.files
+import six.paths
+import six.store
+import six.tree
+import six.verity
+
+// Gives other programs the files of a disk. What a client may see goes through memory that both share.
+//
+// It begins with a purse, a gate to a disk, a door, and perhaps memory with an anchor. Its first number
+// has a bit for the anchor, and above it the megabytes that it keeps in memory.
+
+const diskGate usize = 1
+const door usize = 2
+const anchorMemory usize = 3
+const none usize = 0
+const page usize = 4096
+
+const mostClients usize = 16
+const mostShared usize = 64 << 20
+
+const anchorAt usize = 2 << 40
+const areaAt usize = 3 << 40
+const guardAt usize = 4 << 40
+const guardRoom usize = 4 << 20
+const cacheAt usize = 5 << 40
+const workAt usize = 6 << 40
+const memoAt usize = 7 << 40
+const memoCount usize = 16384
+const clientsAt usize = 8 << 40
+const clientStep usize = 1 << 32
+
+@layout(c)
+struct Client {
+    Mark usize
+    Size usize
+    Memory usize
+}
+
+struct Server {
+    clients [16]Client
+    volume tree.Volume
+    path usize
+    room usize
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("files: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, size usize) usize {
+    const pages = (size + page - 1) / page
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn why(problem files.Problem) usize {
+    match problem {
+        Missing: paths.Missing
+        Wrong: paths.Wrong
+        Small: paths.Wrong
+        _: paths.Broken
+    }
+}
+
+methods Server {
+    // The place of a client plus one, or 0.
+    fn find(self, mark usize) usize {
+        for at in none..mostClients {
+            if self.clients[at].Size != 0 && self.clients[at].Mark == mark return at + 1
+        }
+        0
+    }
+
+    fn forget(&self, mark usize) void {
+        const found = self.find(mark)
+        if found == 0 return
+        const client = self.clients[found - 1]
+        const from = clientsAt + (found - 1) * clientStep
+        discard call.TakeAway(call.None, from, from + client.Size)
+        discard call.Drop(client.Memory)
+        self.clients[found - 1].Size = 0
+    }
+
+    fn join(&self, mark usize, memory usize, size usize) usize {
+        if memory == call.None return paths.Wrong
+        self.forget(mark)
+        var index = mostClients
+        for at in none..mostClients {
+            if self.clients[at].Size == 0 { index = at }
+        }
+        const isFit = index != mostClients && size != 0 && size <= mostShared && size % page == 0
+        var isShown = false
+        if isFit {
+            const from = clientsAt + index * clientStep
+            const shown = call.Map(call.None, call.Stretch {
+                Memory = memory Offset = 0 From = from End = from + size
+                Rights = call.Read | call.Write Private = false
+            })
+            match shown {
+                Ok(value): {
+                    discard value
+                    isShown = true
+                }
+                Err(error): { discard error }
+            }
+        }
+        if !isShown {
+            discard call.Drop(memory)
+            return paths.Wrong
+        }
+        self.clients[index] = Client {
+            Mark = mark
+            Size = size
+            Memory = memory
+        }
+        paths.Done
+    }
+
+    fn get(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const path = message.Words[2]
+        const size = message.Words[3]
+        const into = message.Words[5]
+        const room = message.Words[6]
+        if !holds(client, path, size) || size > page || !holds(client, into, room) return paths.Wrong
+        // The client could change the path while somebody follows it.
+        const given = store.Piece {
+            From = from + path
+            Size = size
+        }
+        // SAFETY: bounds: a page is there for a path.
+        given.CopyTo(self.path)
+        const wanted = store.Piece {
+            From = self.path
+            Size = size
+        }
+        const first = if message.Words[1] == paths.Root { self.volume.Root } else { message.Words[1] }
+        const folder = tree.Look(&disk, self.volume, first) else error {
+            return why(error)
+        }
+        const node = tree.Walk(&disk, self.volume, folder, wanted, (message.Words[4] & paths.Stay) != 0) else error {
+            return why(error)
+        }
+        const kind = files.KindOf(node.Mode)
+        var read usize = 0
+        if room != 0 && (kind == .File || kind == .Link) {
+            const got = tree.Read(&disk, self.volume, node, 0, from + into, room) else error {
+                return why(error)
+            }
+            read = got
+        }
+        // These have no bytes, so the number of the device takes that place.
+        if kind == .Blocks || kind == .Characters { read = node.Device }
+        const low usize = 0xffffffff
+        message.Words = [paths.Done, node.Number, node.Mode, node.Size, read,
+            node.User << 32 | node.Group & low, node.Links << 32 | node.Nanoseconds & low,
+            node.Seconds]
+        paths.Done
+    }
+
+    fn read(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const into = message.Words[3]
+        const room = message.Words[4]
+        if !holds(client, into, room) return paths.Wrong
+        const node = tree.Look(&disk, self.volume, message.Words[1]) else error {
+            return why(error)
+        }
+        const kind = files.KindOf(node.Mode)
+        if kind != .File && kind != .Link return paths.Wrong
+        const read = tree.Read(&disk, self.volume, node, message.Words[2], from + into, room) else error {
+            return why(error)
+        }
+        message.Words[1] = read
+        paths.Done
+    }
+
+    fn list(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const into = message.Words[3]
+        const room = message.Words[4]
+        if !holds(client, into, room) return paths.Wrong
+        const node = tree.Look(&disk, self.volume, message.Words[1]) else error {
+            return why(error)
+        }
+        if files.KindOf(node.Mode) != .Folder return paths.Wrong
+        var place = message.Words[2]
+        var done usize = 0
+        while true {
+            var next = place
+            const entry = tree.Next(&disk, self.volume, node, &next) else error {
+                if error != .Missing return why(error)
+                break
+            }
+            const size = entry.Name.Size
+            if done + 10 + size > room {
+                if done == 0 return paths.Wrong
+                break
+            }
+            const at = from + into + done
+            // SAFETY: bounds: the room was measured above.
+            putLong(at, entry.Number)
+            putByte(at + 8, size & 255)
+            putByte(at + 9, size >> 8)
+            entry.Name.CopyTo(at + 10)
+            done += 10 + size
+            place = next
+        }
+        message.Words[1] = done
+        message.Words[2] = place
+        paths.Done
+    }
+
+    fn attributes(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const into = message.Words[3]
+        const room = message.Words[4]
+        if !holds(client, into, room) return paths.Wrong
+        const node = tree.Look(&disk, self.volume, message.Words[1]) else error {
+            return why(error)
+        }
+        var place = message.Words[2]
+        var done usize = 0
+        while true {
+            var next = place
+            const found = tree.NextAttribute(&disk, self.volume, node, &next, self.room) else error {
+                if error != .Missing return why(error)
+                break
+            }
+            const space = files.SpaceName(found.Space)
+            const start usize = len(space)
+            const name = start + found.Shared.Size + found.Name.Size
+            if done + 8 + name + found.Value.Size > room {
+                if done == 0 return paths.Wrong
+                break
+            }
+            const at = from + into + done
+            // SAFETY: bounds: the room was measured above.
+            for byte in none..4 {
+                putByte(at + byte, name >> byte * 8 & 255)
+                putByte(at + 4 + byte, found.Value.Size >> byte * 8 & 255)
+            }
+            putText(at + 8, space)
+            found.Shared.CopyTo(at + 8 + start)
+            found.Name.CopyTo(at + 8 + start + found.Shared.Size)
+            found.Value.CopyTo(at + 8 + name)
+            done += 8 + name + found.Value.Size
+            place = next
+        }
+        message.Words[1] = done
+        message.Words[2] = place
+        paths.Done
+    }
+
+    fn serve(&self, &disk store.Store, mark usize, &message call.Message) void {
+        const attached = call.Attached(&message)
+        const what = message.Words[0]
+        if what == paths.Join {
+            message.Words[0] = self.join(mark, attached, message.Words[1])
+            return
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        const found = self.find(mark)
+        if found == 0 {
+            message.Words[0] = paths.Unknown
+            return
+        }
+        const client = self.clients[found - 1]
+        const from = clientsAt + (found - 1) * clientStep
+        // A disk that failed once is asked again for the next one.
+        disk.Failed = false
+        message.Words[0] = match what {
+            2: self.get(&disk, client, from, &message)
+            3: self.read(&disk, client, from, &message)
+            4: self.list(&disk, client, from, &message)
+            5: self.attributes(&disk, client, from, &message)
+            _: paths.Wrong
+        }
+    }
+}
+
+fn holds(client Client, at usize, size usize) bool {
+    at <= client.Size && size <= client.Size - at
+}
+
+fn putByte(at usize, value usize) void {
+    const number = u8.From(value & 255) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers stay within the memory of a client.
+    unsafe { *pointerFromAddress<*u8>(at) = number }
+}
+
+fn putLong(at usize, value usize) void {
+    for byte in none..8 { putByte(at + byte, value >> byte * 8 & 255) }
+}
+
+fn putText(at usize, value String) void {
+    const size usize = len(value)
+    for index in none..size {
+        const letter = text.ByteAt(value, u64.From(index)) else error {
+            discard error
+            return
+        }
+        const number = usize.From(letter) else error {
+            discard error
+            return
+        }
+        putByte(at + index, number)
+    }
+}
+
+// The disk below, where a store and a guard find it. Its gate is its first number.
+export c var under blocks.Disk as six_files_under = blocks.Disk {}
+
+fn start(given usize) void {
+    const area = give(areaAt, blocks.PagesFor(1) * page)
+    const opened = blocks.Open(diskGate, area, blocks.PagesFor(1), areaAt, 0) else {
+        panic("the disk does not answer")
+    }
+    var owner usize = 0
+    // SAFETY: the disk lives as long as this program.
+    unsafe {
+        under = opened
+        owner = pointerAddress(addressOf(under.Gate))
+    }
+    const size = opened.Size
+    const cache = (given >> 8) << 20
+    discard give(cacheAt, cache)
+    var disk = store.Cached(blocks.ReadPages, owner, size, cacheAt, cache)
+    if (given & 1) != 0 {
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = anchorMemory Offset = 0 From = anchorAt End = anchorAt + page
+            Rights = call.Read Private = false
+        }), "to show the anchor")
+        const anchor = verity.AnchorFrom(store.Piece {
+            From = anchorAt
+            Size = verity.AnchorSize
+        }) else {
+            panic("the anchor is broken")
+        }
+        if verity.PagesWithTree(anchor) > size / page { panic("the disk is too small") }
+        discard give(guardAt, guardRoom)
+        const guard = verity.Guarded(blocks.ReadPages, owner, anchor, guardAt, guardRoom)
+        disk = store.Cached(verity.ReadChecked, guard, anchor.Pages * page, cacheAt, cache)
+    }
+    discard give(workAt, tree.WorkSize + page + files.AttributeRoom)
+    const found = tree.Open(&disk, workAt) else error {
+        discard error
+        panic("the disk has no files that can be read")
+    }
+    var volume = found
+    discard give(memoAt, tree.MemoSize(memoCount))
+    tree.Remember(&volume, memoAt, memoCount)
+    var server = Server {
+        clients = [Client { Mark = 0 Size = 0 Memory = 0 }; 16]
+        volume = volume
+        path = workAt + tree.WorkSize
+        room = workAt + tree.WorkSize + page
+    }
+    var message = call.Empty()
+    var isAnswer = false
+    while true {
+        const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+        isAnswer = false
+        match heard {
+            Ok(mark): {
+                server.serve(&disk, mark, &message)
+                isAnswer = true
+            }
+            Err(error): match error {
+                Lost: { server.forget(message.Words[0]) }
+                Noted: {}
+                _: { call.Leave() }
+            }
+        }
+    }
+}
+
+extern c fn begin(given usize) never as _start {
+    start(given)
+    call.Leave()
+}

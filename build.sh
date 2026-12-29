@@ -33,8 +33,9 @@ image() {
 
 lock load
 programs='first ask answer many rules stray device'
+services='disk files look sinit'
 jobs=
-for program in $programs; do
+for program in $programs $services; do
     lock "programs/$program"
     image "build/bundle/$program" "programs/$program" programs/program.ld &
     jobs="$jobs $!"

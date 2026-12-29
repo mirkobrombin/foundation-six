@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.sinit
+
+import six.archive
+import six.call
+import six.load
+import six.release
+import six.store
+
+// The first program of a system. It checks that the rest of the system is the one that somebody signed,
+// starts the services in it, and starts them again when they fail.
+//
+// The archive of the start has this program as `first`, and `release.key`, `release.json`,
+// `release.sig`, `release.system` with the name of the system, and `system`, which is what was signed:
+// an archive with the programs, a text called `services`, and other files for them. docs/services.md
+// describes the text.
+
+const purse usize = 0
+const bundle usize = 1
+const board usize = 2
+const none usize = 0
+const page usize = 4096
+
+const bundleAt usize = 1 << 40
+const fileAt usize = 2 << 40
+
+const mostServices usize = 16
+const mostThings usize = 8
+
+// A service that lived so long starts from the shortest delay again.
+const goodMilliseconds usize = 10000
+const longestDelay usize = 5000
+
+@layout(c)
+struct Service {
+    Name store.Piece
+    Program store.Piece
+    // What it may use, in bytes.
+    Limit usize
+    Number usize
+    // How often it may fail in a row. A service with 0 is a job that ends by itself.
+    Patience usize
+    Things [8]store.Piece
+    ThingCount usize
+    // A door that stays when the service starts again, or `call.None`.
+    Door usize
+    Purse usize
+    Handle usize
+    IsRunning bool
+    Timer usize
+    Failures usize
+    Started usize
+    // How long the time without this service was, for the one line that tells about it.
+    Ended usize
+}
+
+@layout(c)
+struct System {
+    Services [16]Service
+    Count usize
+    Jobs usize
+    // Grows with every gate, so that a new one is never taken for an old one.
+    Marks usize
+    News usize
+    Gate usize
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("sinit: refused, ")
+            panic(what)
+        }
+    }
+}
+
+extern c fn write(bytes *const u8, length usize) void as foundation_image_write
+
+fn sayPiece(piece store.Piece) void {
+    // SAFETY: bounds: a piece knows its size.
+    unsafe { write(pointerFromAddress<*const u8>(piece.From), piece.Size) }
+}
+
+fn bytesOf(piece store.Piece) archive.Bytes {
+    archive.Bytes {
+        From = piece.From
+        Size = piece.Size
+    }
+}
+
+fn pieceOf(bytes archive.Bytes) store.Piece {
+    store.Piece {
+        From = bytes.From
+        Size = bytes.Size
+    }
+}
+
+// The next word of a line. A line ends the text that is given.
+fn nextWord(line store.Piece, &at usize) store.Piece {
+    while at < line.Size && line.Byte(at) <= 32 { at += 1 }
+    const start = at + 0
+    while at < line.Size && line.Byte(at) > 32 { at += 1 }
+    line.Part(start, at - start)
+}
+
+fn numberOf(word store.Piece) usize {
+    var value usize = 0
+    if word.Size == 0 || word.Size > 12 { panic("a number is missing in the list of services") }
+    for at in none..word.Size {
+        const digit = word.Byte(at)
+        if digit < 48 || digit > 57 { panic("a number is wrong in the list of services") }
+        value = value * 10 + (digit - 48)
+    }
+    value
+}
+
+fn isText(word store.Piece, value String) bool {
+    const size usize = len(value)
+    if word.Size != size return false
+    startsWith(word, value)
+}
+
+fn startsWith(word store.Piece, value String) bool {
+    const size usize = len(value)
+    word.Size >= size && archive.Begins(bytesOf(word), value)
+}
+
+fn noService() Service {
+    Service {
+        Name = store.NoPiece()
+        Program = store.NoPiece()
+        Limit = 0
+        Number = 0
+        Patience = 0
+        Things = [store.NoPiece(); 8]
+        ThingCount = 0
+        Door = call.None
+        Purse = 0
+        Handle = 0
+        IsRunning = false
+        Timer = 0
+        Failures = 0
+        Started = 0
+        Ended = 0
+    }
+}
+
+methods System {
+    fn read(&self, text store.Piece) void {
+        var at usize = 0
+        while at < text.Size {
+            const start = at
+            while at < text.Size && text.Byte(at) != 10 { at += 1 }
+            self.readLine(text.Part(start, at - start))
+            at += 1
+        }
+    }
+
+    // NAME PROGRAM MEGABYTES NUMBER PATIENCE THING...
+    fn readLine(&self, line store.Piece) void {
+        var at usize = 0
+        const name = nextWord(line, &at)
+        if name.Size == 0 || name.Byte(0) == 35 return
+        if self.Count == mostServices { panic("the list has too many services") }
+        var one = noService()
+        one.Name = name
+        one.Program = nextWord(line, &at)
+        one.Limit = numberOf(nextWord(line, &at)) << 20
+        one.Number = numberOf(nextWord(line, &at))
+        one.Patience = numberOf(nextWord(line, &at))
+        while true {
+            const thing = nextWord(line, &at)
+            if thing.Size == 0 { break }
+            if one.ThingCount == mostThings { panic("a service needs too many things") }
+            one.Things[one.ThingCount] = thing
+            one.ThingCount += 1
+            if isText(thing, "door") { one.Door = must(call.NewDoor(), "a door") }
+        }
+        if one.Patience == 0 { self.Jobs += 1 }
+        one.Timer = must(call.NewTimer(self.Gate, 1 << mostServices + self.Count), "a timer")
+        self.Services[self.Count] = one
+        self.Count += 1
+    }
+
+    // Gives a program one of the things that its line names.
+    fn hand(&self, system archive.Bytes, program usize, thing store.Piece, door usize) bool {
+        if isText(thing, "board") return isDone(call.GiveTo(program, board, call.Control))
+        if isText(thing, "door") return isDone(call.GiveTo(program, door, call.Serve))
+        if startsWith(thing, "gate:") {
+            const wanted = thing.Part(5, thing.Size - 5)
+            for at in none..self.Count {
+                const other = self.Services[at]
+                if !other.Name.Same(wanted) || other.Door == call.None { continue }
+                self.Marks += 1
+                const gate = call.NewGate(other.Door, self.Marks) else error {
+                    discard error
+                    return false
+                }
+                const good = isDone(call.GiveTo(program, gate, none))
+                discard call.Drop(gate)
+                return good
+            }
+            panic("a service needs one that is not there")
+        }
+        if startsWith(thing, "file:") {
+            const file = archive.FindNamed(system, bytesOf(thing.Part(5, thing.Size - 5)))
+            if file.Size == 0 { panic("a service needs a file that is not there") }
+            return handFile(program, file)
+        }
+        panic("a service needs something unknown")
+    }
+
+    fn start(&self, system archive.Bytes, index usize) void {
+        const one = self.Services[index]
+        const from = must(call.NewPurse(purse, one.Limit, 0), "a purse")
+        self.Services[index].Purse = from
+        self.Services[index].Started = call.Ticks()
+        self.Services[index].IsRunning = true
+        const program = call.NewProgramNamed(from, one.Name.From, one.Name.Size) else error {
+            discard error
+            panic("a program could not be made")
+        }
+        const file = archive.FindNamed(system, bytesOf(one.Program))
+        if file.Size == 0 { panic("a program is missing") }
+        const loaded = load.Fill(program, file) else error {
+            discard error
+            panic("a program could not be loaded")
+        }
+        self.Services[index].Handle = program
+        var isGood = isDone(call.GiveTo(program, from, call.Control))
+        for at in none..one.ThingCount {
+            isGood = isGood && self.hand(system, program, one.Things[at], one.Door)
+        }
+        isGood = isGood && isDone(call.Watch(program, self.Gate, 1 << index))
+        if !isGood || !load.Run(loaded, one.Number) { panic("a program could not be started") }
+    }
+
+    // Takes back everything that a service had, and everything that it started.
+    fn end(&self, index usize) void {
+        const one = self.Services[index]
+        self.Services[index].IsRunning = false
+        self.Services[index].Ended = call.Ticks()
+        discard call.Drop(one.Handle)
+        discard must(call.TakeBack(one.Purse), "to take a purse back")
+        const date = call.Ticks() + call.TicksPerMillisecond() * 5000
+        while must(call.Look(one.Purse), "to look at a purse") != 0 {
+            if call.Ticks() > date { panic("a service did not give its memory back") }
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 10)
+        }
+        discard must(call.Drop(one.Purse), "to forget a purse")
+    }
+
+    // A program ended. A job is over then, and a service starts again after a while.
+    fn hear(&self, index usize) void {
+        const one = self.Services[index]
+        if !one.IsRunning return
+        self.end(index)
+        if one.Patience == 0 {
+            self.Jobs -= 1
+            return
+        }
+        const milliseconds = (call.Ticks() - one.Started) / call.TicksPerMillisecond()
+        const failures usize = if milliseconds > goodMilliseconds { 1 } else { one.Failures + 1 }
+        self.Services[index].Failures = failures
+        call.Say("sinit: ")
+        sayPiece(one.Name)
+        if failures > one.Patience {
+            call.Say(" failed too often and stays away\n")
+            return
+        }
+        call.Say(" ended and starts again\n")
+        // At once after the first failure, and twice as late after each further one.
+        var delay usize = 0
+        if failures > 1 { delay = 10 << failures - 2 }
+        if delay > longestDelay { delay = longestDelay }
+        const date = call.Ticks() + delay * call.TicksPerMillisecond() + 1
+        discard must(call.SetTimer(one.Timer, date, 0), "to set a timer")
+    }
+}
+
+fn isDone(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+// A copy of a file that a service can read.
+fn handFile(program usize, file archive.Bytes) bool {
+    const pages = (file.Size + page - 1) / page
+    const memory = call.NewMemory(pages) else error {
+        discard error
+        return false
+    }
+    const end = fileAt + pages * page
+    var isGood = isDone(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = fileAt End = end Rights = call.Read | call.Write
+        Private = false
+    }))
+    if isGood {
+        // SAFETY: bounds: the memory has room for the file.
+        pieceOf(file).CopyTo(fileAt)
+        discard call.TakeAway(call.None, fileAt, end)
+        isGood = isDone(call.GiveTo(program, memory, call.Read))
+    }
+    discard call.Drop(memory)
+    isGood
+}
+
+// The archive with the system, if the right key signed it.
+fn checked(all archive.Bytes) archive.Bytes {
+    const system = archive.Find(all, "system")
+    const found = release.Check(pieceOf(archive.Find(all, "release.json")),
+        pieceOf(archive.Find(all, "release.sig")), pieceOf(archive.Find(all, "release.key")),
+        pieceOf(archive.Find(all, "release.system")), 1) else error {
+        panic(match error {
+            Unsigned: "nobody signed this system"
+            Unclear: "the release of the system is not clear"
+            Foreign: "this is the release of another system"
+            Old: "this release is too old"
+            Changed: "the system is not the signed one"
+        })
+    }
+    if !release.IsPayload(found, pieceOf(system)) { panic("the system is not the signed one") }
+    call.Say("sinit: release ")
+    sayPiece(found.Name)
+    call.Say(" is signed\n")
+    system
+}
+
+export c var here System as six_sinit_here = System {}
+
+extern c fn begin(size usize) never as _start {
+    const end = bundleAt + (size + page - 1) / page * page
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = bundle Offset = 0 From = bundleAt End = end Rights = call.Read Private = false
+    }), "to see the archive")
+    const system = checked(archive.Bytes { From = bundleAt Size = size })
+    // SAFETY: this program has one thread.
+    unsafe {
+        here.News = must(call.NewDoor(), "a door")
+        here.Gate = must(call.NewGate(here.News, 1), "a gate")
+        here.read(pieceOf(archive.Find(system, "services")))
+        for index in none..here.Count { here.start(system, index) }
+        var message = call.Empty()
+        while here.Jobs != 0 {
+            match call.Listen(here.News, &message) {
+                Ok(mark): {
+                    discard mark
+                    panic("somebody calls the first program")
+                }
+                Err(error): {
+                    if error != .Noted { panic("no news of the services") }
+                }
+            }
+            const news = message.Words[0]
+            for index in none..here.Count {
+                if (news >> index & 1) != 0 { here.hear(index) }
+                if (news >> mostServices + index & 1) != 0 { here.start(system, index) }
+            }
+        }
+        // The services end last first, so that none of them loses what it needs.
+        var left = here.Count
+        while left > 0 {
+            left -= 1
+            if here.Services[left].IsRunning { here.end(left) }
+        }
+    }
+    call.Say("sinit: all jobs are done\n")
+    call.Leave()
+}

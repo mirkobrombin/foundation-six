@@ -15,6 +15,6 @@ case ${FENCE:-intel} in
 esac
 timeout "${LIMIT:-60}" qemu-system-x86_64 -machine "q35,kernel-irqchip=$chip" $fence \
     -device edu,dma_mask=0xffffffffff -accel "$accel" -cpu "$cpu" -m "${MEMORY:-256}" -smp "${PROCESSORS:-4}" \
-    -kernel build/six -initrd build/bundle.cpio -nodefaults -display none -serial stdio \
+    -kernel build/six -initrd "${BUNDLE:-build/bundle.cpio}" -nodefaults -display none -serial stdio \
     -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=4 "$@"
 [ $? = 1 ]

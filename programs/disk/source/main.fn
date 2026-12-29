@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.disk
+
+import std.atomic
+import six.blocks
+import six.call
+import six.pci
+import six.queue
+import six.store
+import six.virtio
+
+// The disk of a virtual machine (virtio-blk). It reads and writes straight between the disk and the
+// memory of the programs that use it. Several threads serve, each with a queue of its own.
+//
+// It begins with a purse, the board, and a door. Its first number says which disk it takes.
+
+const board usize = 1
+const door usize = 2
+const none usize = 0
+const page usize = 4096
+
+const mostWorkers usize = 4
+const mostClients usize = 16
+const mostShared usize = 1 << 18
+
+// What the device can do.
+const readsOnly usize = 1 << 5
+const hasFlush usize = 1 << 9
+const hasQueues usize = 1 << 12
+const hasMostParts usize = 1 << 2
+
+const rang usize = 1
+const strayed usize = 2
+
+// Where this program has its things. Each worker and each client gets a stretch.
+const workersAt usize = 2 << 40
+const workerStep usize = 1 << 24
+const clientsAt usize = 3 << 40
+const clientStep usize = 1 << 32
+const listsAt usize = 1 << 31
+const stackSize usize = 65536
+
+@layout(c)
+struct Client {
+    Mark usize
+    IsUsed usize
+    Busy usize
+    Pages usize
+    Memory usize
+    Table usize
+}
+
+@layout(c)
+struct Place {
+    Lock atomic.Atomic<u32>
+    Clients [16]Client
+    Size usize
+    Features usize
+    MostParts usize
+    // One for each worker: how often its bell rang.
+    Rings [4]atomic.Atomic<u32>
+    Bells [4]usize
+    Lines [4]usize
+    Queues [4]usize
+}
+
+export c var here Place as six_disk_here = Place {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("disk: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn lock() void {
+    // SAFETY: the lock is atomic.
+    unsafe { while here.Lock.Swap(1, .Acquire) != 0 { call.Pause() } }
+}
+
+fn unlock() void {
+    // SAFETY: the lock is atomic.
+    unsafe { here.Lock.Store(0, .Release) }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers name a number of their own.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn get(at usize) usize {
+    // SAFETY: the callers name a number that this program can read.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+// A client whose memory is in use until `leave`, as its place in the table plus one, or 0.
+fn enter(mark usize) usize {
+    var found usize = 0
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe {
+        for at in none..mostClients {
+            if here.Clients[at].IsUsed != 0 && here.Clients[at].Mark == mark {
+                here.Clients[at].Busy += 1
+                found = at + 1
+            }
+        }
+    }
+    unlock()
+    found
+}
+
+fn leave(index usize) void {
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe { here.Clients[index].Busy -= 1 }
+    unlock()
+}
+
+// The device is one for all workers, so only the holder of the lock shows it memory.
+export c var device virtio.Device as six_disk_device = virtio.Device {}
+
+fn join(mark usize, memory usize, pages usize) usize {
+    if memory == call.None return blocks.Refused
+    const has = call.Look(memory) else error {
+        discard error
+        return blocks.Refused
+    }
+    if pages <= blocks.Lists || pages > mostShared || has < pages return blocks.Refused
+    forget(mark)
+    var index = mostClients
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe {
+        for at in none..mostClients {
+            if here.Clients[at].IsUsed == 0 && here.Clients[at].Busy == 0 {
+                index = at
+                here.Clients[at].Busy = 1
+                break
+            }
+        }
+    }
+    unlock()
+    if index == mostClients return blocks.Refused
+    const from = clientsAt + index * clientStep
+    const tablePages = (pages * 8 + page - 1) / page
+    const table = give(from, tablePages)
+    var isShown = false
+    const lists = call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from + listsAt End = from + listsAt + blocks.Lists * page
+        Rights = call.Read Private = false
+    })
+    match lists {
+        Ok(value): {
+            discard value
+            isShown = true
+        }
+        Err(error): { discard error }
+    }
+    lock()
+    // SAFETY: the lock guards the table and the device.
+    unsafe {
+        if isShown { isShown = device.Show(memory, 0, pages, call.Read | call.Write, from) }
+        here.Clients[index] = Client {
+            Mark = mark
+            IsUsed = if isShown { 1 } else { 0 }
+            Busy = 0
+            Pages = pages
+            Memory = memory
+            Table = table
+        }
+    }
+    unlock()
+    if isShown { blocks.Done } else { blocks.Refused }
+}
+
+// Takes the memory of a client away from the device, after the last request that uses it.
+fn forget(mark usize) void {
+    while true {
+        const found = enter(mark)
+        if found == 0 return
+        const index = found - 1
+        // SAFETY: the lock guards the table, and nobody enters a client that is not used.
+        unsafe {
+            lock()
+            here.Clients[index].IsUsed = 0
+            unlock()
+            while true {
+                lock()
+                const busy = here.Clients[index].Busy
+                unlock()
+                if busy == 1 { break }
+                call.Pause()
+            }
+            const from = clientsAt + index * clientStep
+            const client = here.Clients[index]
+            lock()
+            device.Hide(client.Pages, from)
+            unlock()
+            discard call.TakeAway(call.None, from + listsAt, from + listsAt + blocks.Lists * page)
+            discard call.TakeAway(call.None, from, from + (client.Pages * 8 + page - 1) / page * page)
+            discard call.Drop(client.Memory)
+            discard call.Drop(client.Table)
+        }
+        leave(index)
+    }
+}
+
+// One worker, with a queue in its first pages, then a page for the head and the end of its requests, and
+// one for lists of its own.
+struct Worker {
+    index usize
+    queue queue.Queue
+    bell usize
+    control usize
+    controlSeen usize
+    parts usize
+}
+
+fn newWorker(index usize) Worker {
+    const from = workersAt + index * workerStep
+    var size usize = 0
+    // SAFETY: the main thread made all of it before the workers began.
+    unsafe {
+        size = here.Queues[index]
+        return Worker {
+            index = index
+            queue = queue.New(size, from, from + 5 * page, device.Has(virtio.Events))
+            bell = here.Bells[index]
+            control = from + 3 * page
+            controlSeen = get(from + 4 * page + 24)
+            parts = from + 6 * page
+        }
+    }
+}
+
+methods Worker {
+    // Sends one chain and waits for it. Its head and its end lie in the page for them.
+    fn send(&self, kind usize, sector usize, count usize) usize {
+        put(self.control, kind)
+        put(self.control + 8, sector)
+        put(self.control + 16, 0xff)
+        put(self.parts, self.controlSeen)
+        put(self.parts + 8, 16)
+        put(self.parts + (count + 1) * 16, self.controlSeen + 16)
+        put(self.parts + (count + 1) * 16 + 8, 1)
+        const readable usize = if kind == 0 { 1 } else { count + 1 }
+        const token = self.queue.Add(self.parts, count + 2, readable) else {
+            return blocks.Failed
+        }
+        self.queue.AskForNothing()
+        if self.queue.MustTell() { virtio.Tell(self.bell, self.index) }
+        const used = self.wait() else {
+            return blocks.Failed
+        }
+        if used.Token != token || (get(self.control + 16) & 255) != 0 return blocks.Failed
+        blocks.Done
+    }
+
+    // Looks a short time for the end, because most answers come at once, and then sleeps.
+    fn wait(&self) Option<queue.Used> {
+        const end = call.Ticks() + call.TicksPerMillisecond() / 20
+        while call.Ticks() < end {
+            const used = self.queue.Take() else {
+                call.Pause()
+                continue
+            }
+            return .Some(used)
+        }
+        // SAFETY: the numbers are atomic.
+        unsafe {
+            while !self.queue.IsBroken {
+                const rings = here.Rings[self.index].Load(.Acquire)
+                if !self.queue.AskForNext() {
+                    // A device that lost an interrupt is looked at again after a while.
+                    const date = call.Ticks() + call.TicksPerMillisecond() * 1000
+                    discard call.Wait(here.Rings[self.index], rings, date)
+                }
+                const used = self.queue.Take() else {
+                    if device.IsLost() return .None
+                    continue
+                }
+                return .Some(used)
+            }
+        }
+        .None
+    }
+
+    fn move(&self, client Client, table usize, what usize, first usize, count usize,
+        list usize) usize {
+        // SAFETY: the size never changes.
+        unsafe {
+            if count == 0 || count > blocks.MostPages || list >= blocks.Lists return blocks.Refused
+            const pages = here.Size / 512 / 8
+            const end = (here.Size + page - 1) / page
+            if first >= end || count > end - first return blocks.Refused
+            if what == blocks.Write && ((here.Features & readsOnly) != 0 || first + count > pages) {
+                return blocks.Refused
+            }
+        }
+        // Pages that follow each other for the device become one part.
+        var parts usize = 0
+        var at usize = 0
+        while at < count {
+            const wanted = get(table + listsAt + list * page + at * 8)
+            if wanted < blocks.Lists || wanted >= client.Pages return blocks.Refused
+            const address = get(table + wanted * 8)
+            const last = self.parts + parts * 16
+            if parts != 0 && get(last) + get(last + 8) == address {
+                put(last + 8, get(last + 8) + page)
+            } else {
+                parts += 1
+                put(self.parts + parts * 16, address)
+                put(self.parts + parts * 16 + 8, page)
+            }
+            at += 1
+        }
+        // SAFETY: the size never changes.
+        unsafe {
+            // The last page of a disk can be shorter.
+            const over = (first + count) * page
+            if over > here.Size {
+                const last = self.parts + parts * 16 + 8
+                put(last, get(last) - (over - here.Size))
+            }
+            if parts > here.MostParts return self.moveSlowly(what, first, parts)
+        }
+        self.send(if what == blocks.Read { 0 } else { 1 }, first * 8, parts)
+    }
+
+    // One request for each part, for a device that takes few of them.
+    fn moveSlowly(&self, what usize, first usize, parts usize) usize {
+        var kept [64]usize = [0; 64]
+        for at in none..parts * 2 { kept[at] = get(self.parts + 16 + at * 8) }
+        var sector = first * 8
+        for at in none..parts {
+            put(self.parts + 16, kept[at * 2])
+            put(self.parts + 24, kept[at * 2 + 1])
+            const done = self.send(if what == blocks.Read { 0 } else { 1 }, sector, 1)
+            if done != blocks.Done return done
+            sector += kept[at * 2 + 1] / 512
+        }
+        blocks.Done
+    }
+
+    fn serve(&self, mark usize, &message call.Message) void {
+        const what = message.Words[0]
+        const attached = call.Attached(&message)
+        if what == blocks.Join {
+            message.Words[0] = join(mark, attached, message.Words[1])
+            // SAFETY: the size never changes.
+            unsafe { message.Words[1] = here.Size }
+            return
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        if what == blocks.Flush {
+            // SAFETY: the features never change.
+            unsafe {
+                const canFlush = (here.Features & hasFlush) != 0
+                message.Words[0] = if canFlush { self.send(4, 0, 0) } else { blocks.Done }
+            }
+            return
+        }
+        const found = enter(mark)
+        if found == 0 || what != blocks.Read && what != blocks.Write {
+            message.Words[0] = if found == 0 { blocks.Unknown } else { blocks.Refused }
+            if found != 0 { leave(found - 1) }
+            return
+        }
+        const index = found - 1
+        // SAFETY: a client that is busy stays as it is.
+        unsafe {
+            const client = here.Clients[index]
+            message.Words[0] = self.move(client, clientsAt + index * clientStep, what,
+                message.Words[1], message.Words[2], message.Words[3])
+        }
+        leave(index)
+    }
+}
+
+extern c fn work(index usize) never as six_disk_work {
+    var worker = newWorker(index)
+    var message = call.Empty()
+    var isAnswer = false
+    while true {
+        const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+        isAnswer = false
+        match heard {
+            Ok(mark): {
+                worker.serve(mark, &message)
+                isAnswer = true
+            }
+            Err(error): match error {
+                Lost: { forget(message.Words[0]) }
+                Noted: {}
+                _: { call.Leave() }
+            }
+        }
+        if worker.queue.IsBroken { panic("the device broke the rules of its queue") }
+    }
+    call.Leave()
+}
+
+// Brings the interrupts of one queue to its worker, which cannot listen while it owes an answer.
+extern c fn ring(index usize) never as six_disk_ring {
+    var message = call.Empty()
+    const bellDoor = get(workersAt + index * workerStep + 4 * page + 32)
+    while true {
+        discard call.Listen(bellDoor, &message)
+        if (message.Words[0] & strayed) != 0 { panic("the device reached for memory of others") }
+        // SAFETY: the numbers are atomic, and the lines never change.
+        unsafe {
+            discard here.Rings[index].Add(1, .Release)
+            discard call.Wake(here.Rings[index], 1)
+            discard call.Arm(here.Lines[index])
+        }
+    }
+    call.LeaveThread()
+}
+
+fn startThread(first extern c fn(usize) never, stackEnd usize, index usize) void {
+    discard give(stackEnd - stackSize, stackSize / page)
+    discard must(call.Start(first, stackEnd, index), "a thread")
+}
+
+fn start(wanted usize) void {
+    var bus = pci.Open(board)
+    var number = virtio.Find(&bus, virtio.Disk, call.Any)
+    var left = wanted
+    while left > 0 && number != call.Any {
+        number = virtio.Find(&bus, virtio.Disk, number)
+        left -= 1
+    }
+    if number == call.Any { panic("the disk is missing") }
+    // SAFETY: the other threads begin after this.
+    unsafe {
+        var gates [4]usize = [0; 4]
+        for index in none..mostWorkers {
+            const from = workersAt + index * workerStep
+            const memory = give(from, 7)
+            discard memory
+            const bellDoor = must(call.NewDoor(), "a door")
+            put(from + 4 * page + 32, bellDoor)
+            put(from + 4 * page + 40, memory)
+            gates[index] = must(call.NewGate(bellDoor, 1), "a gate")
+        }
+        const features = virtio.Events | readsOnly | hasFlush | hasQueues | hasMostParts
+        device = virtio.Open(board, bus, number, features, gates[0], strayed)
+        here.Features = device.Features
+        here.Size = (device.Setting(4, 4) << 32 | device.Setting(0, 4)) * 512
+        const most = if device.Has(hasMostParts) { device.Setting(12, 4) } else { 1 }
+        here.MostParts = if most == 0 { 1 } else { most }
+        var workers = if device.Has(hasQueues) { device.Setting(34, 2) } else { 1 }
+        for limit in [mostWorkers, device.Queues, device.Vectors, call.Processors()] {
+            if workers > limit { workers = limit }
+        }
+        if workers == 0 { panic("the disk has no queue or no interrupt") }
+        for index in none..workers {
+            const from = workersAt + index * workerStep
+            const memory = get(from + 4 * page + 40)
+            const list = from + 4 * page
+            const shown = device.Show(memory, 0, 2, call.Read, list) &&
+                device.Show(memory, 2, 2, call.Read | call.Write, list + 16)
+            if !shown { panic("the device sees no memory") }
+            here.Lines[index] = must(call.NewLine(board, number, call.Any, 0, gates[index], rang),
+                "a line")
+            device.SetVector(index, here.Lines[index])
+            var size = device.Entries(index)
+            if size < 4 { panic("a queue of the disk is too small") }
+            if size - 2 < here.MostParts { here.MostParts = size - 2 }
+            here.Queues[index] = size
+            here.Bells[index] = device.Connect(index, size, list, index)
+        }
+        device.Go()
+        call.Say("disk: ")
+        call.SayNumber(here.Size >> 20)
+        call.Say(" MB, ")
+        call.SayNumber(workers)
+        call.Say(" queues\n")
+        for index in none..workers {
+            const from = workersAt + index * workerStep
+            startThread(ring, from + (1 << 20), index)
+            if index != 0 { startThread(work, from + (2 << 20), index) }
+        }
+    }
+    work(0)
+}
+
+extern c fn begin(wanted usize) never as _start {
+    start(wanted)
+    call.Leave()
+}

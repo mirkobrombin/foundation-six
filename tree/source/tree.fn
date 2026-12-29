@@ -30,6 +30,9 @@ struct Volume {
     f2fs f2fs.Volume
     // Memory for a path with links in it.
     path usize
+    // What was found before, or 0.
+    memo usize
+    memoMask usize
 }
 
 /// How much memory a volume needs. Only the part that is used is touched.
@@ -47,6 +50,8 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
             erofs = found
             f2fs = f2fs.NoVolume()
             path = path
+            memo = 0
+            memoMask = 0
         })
         Err(error): if error != .Unknown { .Err(error) } else { openOther(&disk, work, path) }
     }
@@ -60,13 +65,73 @@ fn openOther(&disk store.Store, work usize, path usize) Result<Volume, files.Pro
             erofs = erofs.NoVolume()
             f2fs = found
             path = path
+            memo = 0
+            memoMask = 0
         })
         Err(error): .Err(error)
     }
 }
 
+/// How much memory it takes to remember a number of names and as many files. The number is a power of two.
+fn MemoSize(count usize) usize {
+    count * (nameStep + nodeStep)
+}
+
+/// Lets a volume remember names and files that it found, as long as nobody changes the disk.
+///
+/// SAFETY: the memory of `MemoSize` bytes is all zeros and belongs to the volume alone.
+fn Remember(&volume Volume, memory usize, count usize) void {
+    if (count & count - 1) != 0 { panic("a memory for names has a wrong size") }
+    volume.memo = memory
+    volume.memoMask = count - 1
+}
+
+// A name lies behind the numbers of its folder and its file and its size.
+const nameStep usize = 128
+const longestName usize = nameStep - 24
+const nodeStep usize = 128
+
+// A number that names of any folder rarely share.
+fn mark(folder usize, name store.Piece) usize {
+    const low usize = 0xffffffff
+    var value = (folder ^ folder >> 32 ^ name.Size << 24) & low
+    var at usize = 0
+    while at < name.Size {
+        // Past the end the bytes are zeros, but only a whole number may cross it.
+        const left = name.Size - at
+        const part = if left >= 4 { name.Word(at) } else {
+            name.Byte(at) | name.Byte(at + 1) << 8 | name.Byte(at + 2) << 16
+        }
+        value = ((value ^ part) & low) * 0x9e3779b1
+        value = value ^ value >> 29
+        at += 4
+    }
+    value & low
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: bounds: the callers stay within the memory of a volume.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
 /// Everything about the file of a number.
 fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
+    if volume.memo == 0 return lookOnDisk(&disk, volume, number)
+    const place = volume.memo + (volume.memoMask + 1) * nameStep + (number & volume.memoMask) * nodeStep
+    // SAFETY: bounds: the place is one of the files that are remembered, and a node is smaller.
+    unsafe {
+        const kept = pointerFromAddress<*files.Node>(place + 8)
+        if *pointerFromAddress<*usize>(place) == number + 1 return .Ok(*kept)
+        const found = lookOnDisk(&disk, volume, number) else error {
+            return .Err(error)
+        }
+        *kept = found
+        put(place, number + 1)
+        return .Ok(found)
+    }
+}
+
+fn lookOnDisk(&disk store.Store, volume Volume, number usize) Result<files.Node, files.Problem> {
     match volume.System {
         Erofs: erofs.Look(&disk, volume.erofs, number)
         F2fs: f2fs.Look(&disk, volume.f2fs, number)
@@ -75,6 +140,27 @@ fn Look(&disk store.Store, volume Volume, number usize) Result<files.Node, files
 
 /// The number of the file with a name in a folder.
 fn Find(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
+    if volume.memo == 0 || name.Size > longestName return findOnDisk(&disk, volume, folder, name)
+    const place = volume.memo + (mark(folder.Number, name) & volume.memoMask) * nameStep
+    const kept = store.Piece {
+        From = place
+        Size = nameStep
+    }
+    if kept.Long(0) == folder.Number + 1 && kept.Part(24, kept.Long(16)).Same(name) {
+        return .Ok(kept.Long(8))
+    }
+    const found = findOnDisk(&disk, volume, folder, name) else error {
+        return .Err(error)
+    }
+    put(place, folder.Number + 1)
+    put(place + 8, found)
+    put(place + 16, name.Size)
+    // SAFETY: bounds: the name fits behind the numbers.
+    name.CopyTo(place + 24)
+    .Ok(found)
+}
+
+fn findOnDisk(&disk store.Store, volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     match volume.System {
         Erofs: erofs.Find(&disk, volume.erofs, folder, name)
         F2fs: f2fs.Find(&disk, volume.f2fs, folder, name)

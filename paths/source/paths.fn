@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.paths
+
+import six.call
+
+// How a program reads files of another program. Both share some memory, in which names and bytes go from
+// one to the other. One message opens a file, tells what it is, and reads it.
+
+/// What a message asks for, in its first number.
+const Join usize = 1
+const Get usize = 2
+const Read usize = 3
+const List usize = 4
+const Attributes usize = 5
+
+/// What an answer says, in its first number.
+const Done usize = 0
+const Missing usize = 1
+const Broken usize = 2
+const Wrong usize = 3
+/// The program with the files began anew and does not know this one yet.
+const Unknown usize = 4
+
+/// Look at a link itself, not at what it leads to.
+const Stay usize = 1
+/// The first folder.
+const Root usize = 0
+
+/// Files that this program can read, with the memory that both sides share.
+struct Tree {
+    Gate usize
+    Memory usize
+    Size usize
+    // What is shared, so that it can be shared again.
+    shared usize
+}
+
+/// What a file is.
+struct About {
+    Number usize
+    Mode usize
+    Size usize
+    /// How many bytes were read at once, or the number of the device for a file that is one.
+    Read usize
+    User usize
+    Group usize
+    Links usize
+    Seconds usize
+    Nanoseconds usize
+}
+
+fn ask(gate usize, &message call.Message) usize {
+    match call.Call(gate, &message) {
+        Ok(value): {
+            discard value
+            message.Words[0]
+        }
+        Err(error): if error == .Gone { Unknown } else { Broken }
+    }
+}
+
+fn join(gate usize, memory usize, size usize) bool {
+    var message = call.Empty()
+    message.Words[0] = Join
+    message.Words[1] = size
+    call.Attach(&message, memory, call.Read | call.Write)
+    ask(gate, &message) == Done
+}
+
+/// Shares memory with a program that has files.
+fn Open(gate usize, memory usize, size usize, address usize) Option<Tree> {
+    if !join(gate, memory, size) return .None
+    .Some(Tree {
+        Gate = gate
+        Memory = address
+        Size = size
+        shared = memory
+    })
+}
+
+methods Tree {
+    // Asks once more if the program on the other side began anew.
+    fn request(self, words [8]usize, &message call.Message) usize {
+        for turn in 0..3 {
+            discard turn
+            message = call.Empty()
+            message.Words = words
+            const answer = ask(self.Gate, &message)
+            if answer != Unknown return answer
+            if !join(self.Gate, self.shared, self.Size) return Broken
+        }
+        Broken
+    }
+
+    /// Finds a file by the path that stands in the shared memory, from a folder or from `Root`, and reads
+    /// its first bytes to a place in that memory if there is room for some.
+    fn Get(self, folder usize, path usize, size usize, how usize, into usize,
+        room usize) Result<About, usize> {
+        var message = call.Empty()
+        const answer = self.request([Get, folder, path, size, how, into, room, 0], &message)
+        if answer != Done return .Err(answer)
+        const low usize = 0xffffffff
+        .Ok(About {
+            Number = message.Words[1]
+            Mode = message.Words[2]
+            Size = message.Words[3]
+            Read = message.Words[4]
+            User = message.Words[5] >> 32
+            Group = message.Words[5] & low
+            Links = message.Words[6] >> 32
+            Nanoseconds = message.Words[6] & low
+            Seconds = message.Words[7]
+        })
+    }
+
+    /// Reads a part of a file into the shared memory. Gives how many bytes there were.
+    fn Read(self, number usize, at usize, into usize, room usize) Result<usize, usize> {
+        var message = call.Empty()
+        const answer = self.request([Read, number, at, into, room, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        .Ok(message.Words[1])
+    }
+
+    /// Writes the next names of a folder into the shared memory, and gives how many bytes they take, or 0
+    /// after the last one. Each has its number in 8 bytes, the size of the name in 2, and the name. The
+    /// place begins with 0.
+    fn List(self, number usize, &place usize, into usize, room usize) Result<usize, usize> {
+        self.next(List, number, &place, into, room)
+    }
+
+    /// The same for the attributes of a file. Each has the sizes of its name and its value in 4 bytes
+    /// each, and then both.
+    fn Attributes(self, number usize, &place usize, into usize, room usize) Result<usize, usize> {
+        self.next(Attributes, number, &place, into, room)
+    }
+
+    fn next(self, what usize, number usize, &place usize, into usize, room usize) Result<usize, usize> {
+        var message = call.Empty()
+        const answer = self.request([what, number, place + 0, into, room, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        place = message.Words[2]
+        .Ok(message.Words[1])
+    }
+}

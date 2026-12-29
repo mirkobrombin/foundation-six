@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.virtio
+
+import six.call
+import six.pci
+import six.queue
+import six.store
+
+// Reaches a virtio device over the PCI bus, after VIRTIO 1.3, section 4.1. It sees only the memory that
+// this program shows it.
+
+const none usize = 0
+const page usize = 4096
+const maker usize = 0x1af4
+
+/// The kinds of devices.
+const Network usize = 1
+const Disk usize = 2
+
+/// Both sides say from which entry of a queue on they want to be told.
+const Events usize = 1 << 29
+const modern usize = 1 << 32
+const fenced usize = 1 << 33
+
+// The states that a driver goes through.
+const seen usize = 1
+const driven usize = 2
+const ready usize = 4
+const agreed usize = 8
+const lostDevice usize = 64
+
+// Where this program sees a device, one window after the other.
+const windows usize = 1 << 40
+const noVector usize = 0xffff
+
+/// A device that a driver works with.
+@layout(c)
+struct Device {
+    /// What both sides agreed on.
+    Features usize
+    /// How many queues it has.
+    Queues usize
+    /// How many bytes its own settings have.
+    Settings usize
+    /// How many interrupts it can tell apart.
+    Vectors usize
+    board usize
+    bus pci.Bus
+    number usize
+    sight usize
+    isFenced bool
+    common usize
+    bells usize
+    bellStep usize
+    bellsSize usize
+    special usize
+    vectors usize
+    isr usize
+    // Where the next window and the next shown memory go.
+    free usize
+    shown usize
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("virtio: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn read32(at usize) usize {
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u32>(at))) }
+}
+
+fn read16(at usize) usize {
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u16>(at))) }
+}
+
+fn read8(at usize) usize {
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u8>(at))) }
+}
+
+fn write32(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(at), number) }
+}
+
+fn write16(at usize, value usize) void {
+    const number = u16.From(value & 0xffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u16>(at), number) }
+}
+
+fn write8(at usize, value usize) void {
+    const number = u8.From(value & 0xff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u8>(at), number) }
+}
+
+/// Finds the device of a kind that comes after another one, or gives `call.Any`.
+fn Find(&bus pci.Bus, kind usize, last usize) usize {
+    bus.Next(last, (0x1040 + kind) << 16 | maker, (0x0fff + kind) << 16 | maker)
+}
+
+/// Starts a device again and agrees with it on what is wanted and offered. When it reaches for memory
+/// that it was not shown, the gate gets the bits.
+fn Open(board usize, bus pci.Bus, number usize, wanted usize, gate usize, bits usize) Device {
+    var device = Device {
+        Features = 0
+        Queues = 0
+        Settings = 0
+        Vectors = 0
+        board = board
+        bus = bus
+        number = number
+        sight = must(call.NewSight(board, gate, bits), "a sight")
+        isFenced = (must(call.LookFences(board), "to look at the board") & 1) != 0
+        common = 0
+        bells = 0
+        bellStep = 0
+        bellsSize = 0
+        special = 0
+        vectors = 0
+        isr = 0
+        free = windows
+        shown = page
+    }
+    discard must(call.PutBehind(board, device.sight, number), "to attach the device")
+    bus.TurnOn(number)
+    device.findWindows()
+    if device.common == 0 || device.bells == 0 { panic("a device is older than virtio 1.0") }
+    write8(device.common + 20, 0)
+    while read8(device.common + 20) != 0 { call.Pause() }
+    write8(device.common + 20, seen)
+    write8(device.common + 20, seen | driven)
+    write32(device.common, 0)
+    const low = read32(device.common + 4)
+    write32(device.common, 1)
+    const offered = read32(device.common + 4) << 32 | low
+    if (offered & modern) == 0 { panic("a device does not know virtio 1.0") }
+    // Without this one the device does not ask the fence, and would reach memory that is not its own.
+    if device.isFenced && (offered & fenced) == 0 { panic("a device goes around the fence") }
+    device.Features = offered & (wanted | modern | fenced)
+    write32(device.common + 8, 0)
+    write32(device.common + 12, device.Features & 0xffffffff)
+    write32(device.common + 8, 1)
+    write32(device.common + 12, device.Features >> 32)
+    write8(device.common + 20, seen | driven | agreed)
+    if (read8(device.common + 20) & agreed) == 0 { panic("a device does not agree") }
+    device.Queues = read16(device.common + 18)
+    // No interrupt for changes of the settings.
+    write16(device.common + 16, noVector)
+    device
+}
+
+methods Device {
+    // Shows a part of a window of the device to this program.
+    fn window(&self, index usize, offset usize, size usize) usize {
+        const base = self.bus.Window(self.number, index)
+        if base == 0 || size == 0 || offset > 1 << 32 || size > 1 << 24 return 0
+        const first = (base + offset) / page * page
+        const end = (base + offset + size + page - 1) / page * page
+        const memory = must(call.NewDeviceMemory(self.board, first, (end - first) / page, false),
+            "a window of the device")
+        const place = self.free
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = place End = place + (end - first)
+            Rights = call.Read | call.Write Private = false
+        }), "to show a window of the device")
+        discard must(call.Drop(memory), "to forget a window")
+        self.free += end - first + page
+        place + (base + offset - first)
+    }
+
+    fn findWindows(&self) void {
+        const bus = self.bus
+        var at = bus.NextPart(self.number, 9, pci.NoPlace)
+        while at != pci.NoPlace {
+            const kind = bus.Read(self.number, at) >> 24
+            const index = bus.Read(self.number, at + 4) & 255
+            const offset = bus.Read(self.number, at + 8)
+            const size = bus.Read(self.number, at + 12)
+            // The first one of each kind that lies in memory counts.
+            if kind == 1 && self.common == 0 && size >= 56 {
+                self.common = self.window(index, offset, size)
+            } else if kind == 2 && self.bells == 0 {
+                self.bells = self.window(index, offset, size)
+                self.bellsSize = size
+                self.bellStep = bus.Read(self.number, at + 16)
+            } else if kind == 3 && self.isr == 0 {
+                self.isr = self.window(index, offset, size)
+            } else if kind == 4 && self.special == 0 {
+                self.special = self.window(index, offset, size)
+                self.Settings = if self.special == 0 { 0 } else { size }
+            }
+            at = bus.NextPart(self.number, 9, at)
+        }
+        const messages = bus.NextPart(self.number, 17, pci.NoPlace)
+        if messages == pci.NoPlace return
+        const control = bus.Read(self.number, messages)
+        const table = bus.Read(self.number, messages + 4)
+        const count = (control >> 16 & 0x7ff) + 1
+        self.vectors = self.window(table & 7, table & 0xfffffff8, count * 16)
+        if self.vectors == 0 return
+        self.Vectors = count
+        // Messages are on, and none of them is held back for all.
+        bus.Write(self.number, messages, control & 0x3fffffff | 0x80000000)
+    }
+
+    /// Shows a stretch of memory to the device, and writes for each page where it sees it into a list of
+    /// numbers of 8 bytes.
+    fn Show(&self, memory usize, first usize, pages usize, rights usize, list usize) bool {
+        // Behind a fence the whole stretch is in a row. Without one only each page is.
+        const step = if self.isFenced { pages } else { 1 }
+        var done usize = 0
+        while done < pages {
+            const from = self.shown
+            const shown = call.ShowDevices(self.sight, call.Stretch {
+                Memory = memory Offset = first + done From = from End = from + step * page
+                Rights = rights Private = false
+            }) else error {
+                discard error
+                return false
+            }
+            self.shown = from + step * page
+            for at in none..step {
+                // SAFETY: the caller owns the list.
+                unsafe { *pointerFromAddress<*usize>(list + (done + at) * 8) = shown + at * page }
+            }
+            done += step
+        }
+        true
+    }
+
+    /// Hides everything again that was shown with a list. Without a fence nothing hides it.
+    fn Hide(self, pages usize, list usize) void {
+        if !self.isFenced || pages == 0 return
+        const first = store.Piece {
+            From = list
+            Size = 8
+        }
+        const from = first.Long(0)
+        discard must(call.HideDevices(self.sight, from, from + pages * page), "to hide memory")
+    }
+
+    /// Lets an interrupt of the device come through a line.
+    fn SetVector(self, vector usize, line usize) void {
+        if vector >= self.Vectors { panic("a device has too few interrupts") }
+        const place = self.vectors + vector * 16
+        write32(place + 12, 1)
+        const address = must(call.LookLine(line, false), "to look at a line")
+        write32(place, address & 0xffffffff)
+        write32(place + 4, address >> 32)
+        write32(place + 8, must(call.LookLine(line, true), "to look at a line"))
+        write32(place + 12, 0)
+    }
+
+    /// The most entries that a queue can have, 0 when there is none.
+    fn Entries(self, index usize) usize {
+        write16(self.common + 22, index)
+        const most = read16(self.common + 24)
+        if most > queue.MostEntries { queue.MostEntries } else { most }
+    }
+
+    /// Gives the device a queue, whose three pages it sees at the addresses of a list. Gives where it is
+    /// told about news.
+    fn Connect(self, index usize, size usize, list usize, vector usize) usize {
+        const pages = store.Piece {
+            From = list
+            Size = queue.Pages * 8
+        }
+        write16(self.common + 22, index)
+        write16(self.common + 24, size)
+        write16(self.common + 26, vector)
+        if read16(self.common + 26) != vector { panic("a device takes no interrupt for a queue") }
+        for part in none..queue.Pages {
+            const address = pages.Long(part * 8)
+            write32(self.common + 32 + part * 8, address & 0xffffffff)
+            write32(self.common + 36 + part * 8, address >> 32)
+        }
+        const bell = read16(self.common + 30) * self.bellStep
+        if bell + 2 > self.bellsSize { panic("a device has its bell elsewhere") }
+        write16(self.common + 28, 1)
+        self.bells + bell
+    }
+
+    /// Lets the device work with its queues.
+    fn Go(self) void {
+        write8(self.common + 20, seen | driven | agreed | ready)
+    }
+
+    /// Whether the device gave up.
+    fn IsLost(self) bool {
+        (read8(self.common + 20) & lostDevice) != 0
+    }
+
+    /// Whether an agreement holds.
+    fn Has(self, feature usize) bool {
+        (self.Features & feature) != 0
+    }
+
+    /// A number of 1, 2, or 4 bytes from the settings of this kind of device.
+    fn Setting(self, at usize, size usize) usize {
+        if at + size > self.Settings return 0
+        if size == 1 { read8(self.special + at) } else if size == 2 { read16(self.special + at) } else {
+            read32(self.special + at)
+        }
+    }
+}
+
+/// Tells a device about news in a queue.
+fn Tell(bell usize, index usize) void {
+    write16(bell, index)
+}

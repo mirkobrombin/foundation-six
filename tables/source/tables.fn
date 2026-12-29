@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tables
+
+import six.call
+import six.store
+
+// Finds the tables in which the firmware describes the machine, after the ACPI specification.
+
+const none usize = 0
+const page usize = 4096
+const headSize usize = 36
+const mostTable usize = 1 << 20
+
+// Shows a stretch of the machine's memory at an address of this program. Gives where it begins.
+fn show(board usize, from usize, size usize, at usize) usize {
+    const first = from / page * page
+    const pages = (from + size - first + page - 1) / page
+    const memory = call.NewDeviceMemory(board, first, pages, true) else error {
+        discard error
+        return 0
+    }
+    const shown = call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = at End = at + pages * page Rights = call.Read Private = false
+    })
+    discard call.Drop(memory)
+    match shown {
+        Ok(value): {
+            discard value
+            at + (from - first)
+        }
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn hide(at usize, from usize, size usize) void {
+    const pages = (from % page + size + page - 1) / page
+    discard call.TakeAway(call.None, at, at + pages * page)
+}
+
+fn isRight(table store.Piece) bool {
+    var sum usize = 0
+    for at in none..table.Size { sum += table.Byte(at) }
+    (sum & 255) == 0
+}
+
+/// Copies the table with a name of four letters, given as a number, into memory of this program. Gives
+/// its size, or 0 when there is none that is whole and fits. The window is a free stretch of a megabyte
+/// and two pages where nothing else is shown.
+fn Find(board usize, name usize, window usize, into usize, room usize) usize {
+    const root = call.LookFirmware(board) else error {
+        discard error
+        return 0
+    }
+    if root == 0 return 0
+    const seen = show(board, root, headSize, window)
+    if seen == 0 return 0
+    const head = store.Piece {
+        From = seen
+        Size = headSize
+    }
+    // Newer firmware has a list with addresses of 8 bytes.
+    const isWide = head.Byte(15) >= 2 && head.Long(24) != 0
+    const list = if isWide { head.Long(24) } else { head.Word(16) }
+    hide(window, root, headSize)
+    const step usize = if isWide { 8 } else { 4 }
+    var at = headSize
+    while true {
+        // One entry after the other, because each table takes the same window.
+        const size = lengthOf(board, list, window)
+        if at + step > size return 0
+        const place = show(board, list + at, step, window)
+        if place == 0 return 0
+        const entry = store.Piece {
+            From = place
+            Size = step
+        }
+        const table = if isWide { entry.Long(0) } else { entry.Word(0) }
+        hide(window, list + at, step)
+        at += step
+        if nameOf(board, table, window) != name { continue }
+        const found = lengthOf(board, table, window)
+        if found == 0 || found > room return 0
+        const from = show(board, table, found, window)
+        if from == 0 return 0
+        const whole = store.Piece {
+            From = from
+            Size = found
+        }
+        const good = isRight(whole)
+        // SAFETY: bounds: the size was compared with the room.
+        if good { whole.CopyTo(into) }
+        hide(window, table, found)
+        if good return found
+    }
+    0
+}
+
+fn lengthOf(board usize, table usize, window usize) usize {
+    const size = wordOf(board, table, 4, window)
+    if size < headSize || size > mostTable { 0 } else { size }
+}
+
+fn nameOf(board usize, table usize, window usize) usize {
+    wordOf(board, table, 0, window)
+}
+
+fn wordOf(board usize, table usize, at usize, window usize) usize {
+    if table == 0 return 0
+    const seen = show(board, table, headSize, window)
+    if seen == 0 return 0
+    const head = store.Piece {
+        From = seen
+        Size = headSize
+    }
+    const value = head.Word(at)
+    hide(window, table, headSize)
+    value
+}

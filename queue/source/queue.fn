@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.queue
+
+import std.atomic
+import six.store
+
+// The queue through which a driver and a virtio device pass memory, as the split virtqueue of VIRTIO 1.3,
+// section 2.7. The device is not trusted: whatever it writes, the driver keeps what it knows in memory
+// that the device cannot reach, and stops when an answer makes no sense.
+
+const none usize = 0
+const round usize = 65535
+
+/// The most entries that a queue can have.
+const MostEntries usize = 256
+/// A queue takes three pages that the device sees, one for each of its parts: the entries, what is
+/// offered, and what was used. The device writes only to the last one.
+const Pages usize = 3
+/// The bytes that a queue takes in memory of the driver alone.
+const KeptRoom usize = MostEntries * 16
+
+const goesOn usize = 1
+const isWritable usize = 2
+
+/// One end of a piece of memory that a device can read or write.
+@layout(c)
+struct Part {
+    /// Where the device sees it.
+    Address usize
+    Size usize
+}
+
+/// What a device gave back.
+struct Used {
+    /// The number that `Add` gave.
+    Token usize
+    /// How many bytes it says that it wrote.
+    Size usize
+}
+
+/// The side of the driver.
+@layout(c)
+struct Queue {
+    size usize
+    memory usize
+    // For each entry the next one of its chain or of the free ones. For each first entry also how many
+    // there are, and how many bytes the device may write.
+    kept usize
+    free usize
+    freeCount usize
+    // Counters of what was offered, told to the device, and taken back. They only grow.
+    offered usize
+    told usize
+    taken usize
+    hasEvents bool
+    /// The device broke the rules. Nothing it says counts any more.
+    IsBroken bool
+}
+
+fn putNumber(at usize, value usize, size usize) void {
+    // SAFETY: the callers stay within the pages of the queue.
+    unsafe {
+        if size == 8 {
+            volatileWrite(pointerFromAddress<*usize>(at), value)
+        } else if size == 4 {
+            const number = u32.From(value & 0xffffffff) else error {
+                discard error
+                0
+            }
+            volatileWrite(pointerFromAddress<*u32>(at), number)
+        } else {
+            volatileWrite(pointerFromAddress<*u16>(at), shortOf(value))
+        }
+    }
+}
+
+fn shortOf(value usize) u16 {
+    const number = u16.From(value & round) else error {
+        discard error
+        0
+    }
+    number
+}
+
+fn takeNumber(at usize, size usize) usize {
+    // SAFETY: the callers stay within the pages of the queue.
+    unsafe {
+        if size == 8 return volatileRead(pointerFromAddress<*const usize>(at))
+        if size == 4 return usize.From(volatileRead(pointerFromAddress<*const u32>(at)))
+        return usize.From(volatileRead(pointerFromAddress<*const u16>(at)))
+    }
+}
+
+/// A queue in memory of zeros. The size is a power of two, at most `MostEntries`. With events both sides
+/// say from which entry on they want to be told.
+///
+/// SAFETY: the memory has `Pages` pages, and the kept memory `KeptRoom` bytes, for this queue alone.
+fn New(size usize, memory usize, kept usize, hasEvents bool) Queue {
+    if size == 0 || size > MostEntries || (size & size - 1) != 0 { panic("a queue has a wrong size") }
+    for at in none..size {
+        putNumber(kept + at * 16, at + 1, 8)
+        putNumber(kept + at * 16 + 8, 0, 8)
+    }
+    Queue {
+        size = size
+        memory = memory
+        kept = kept
+        free = 0
+        freeCount = size
+        offered = 0
+        told = 0
+        taken = 0
+        hasEvents = hasEvents
+        IsBroken = false
+    }
+}
+
+methods Queue {
+    fn offeredAt(self) usize {
+        self.memory + store.PageSize
+    }
+
+    fn usedAt(self) usize {
+        self.memory + 2 * store.PageSize
+    }
+
+    /// How many entries are free.
+    fn Free(self) usize {
+        self.freeCount
+    }
+
+    /// How many chains the device still has.
+    fn Pending(self) usize {
+        self.offered - self.taken
+    }
+
+    /// Offers a chain of parts from a list, of which the device may read the first ones and write the
+    /// others. Gives a token for it, or nothing when there is no room.
+    ///
+    /// SAFETY: the memory of the parts belongs to the device until it is given back.
+    fn Add(&self, parts usize, count usize, readable usize) Option<usize> {
+        if self.IsBroken || count == 0 || count > self.freeCount return .None
+        const list = store.Piece {
+            From = parts
+            Size = count * 16
+        }
+        const first = self.free
+        var entry = first
+        var writable usize = 0
+        for at in none..count {
+            const next = takeNumber(self.kept + entry * 16, 8)
+            const place = self.memory + entry * 16
+            const size = list.Long(at * 16 + 8)
+            const more usize = if at + 1 < count { goesOn } else { 0 }
+            const kind usize = if at >= readable { isWritable } else { 0 }
+            if at >= readable { writable += size }
+            putNumber(place, list.Long(at * 16), 8)
+            putNumber(place + 8, size, 4)
+            putNumber(place + 12, more | kind, 2)
+            putNumber(place + 14, if more != 0 { next } else { 0 }, 2)
+            entry = next
+        }
+        self.free = entry
+        self.freeCount -= count
+        // The first entry keeps what the chain is, away from the device.
+        putNumber(self.kept + first * 16 + 8, count << 40 | writable, 8)
+        putNumber(self.offeredAt() + 4 + (self.offered & self.size - 1) * 2, first, 2)
+        self.offered += 1
+        // Everything above is there before the device sees the new count.
+        atomic.Fence(.Release)
+        putNumber(self.offeredAt() + 2, self.offered & round, 2)
+        .Some(first)
+    }
+
+    /// Whether the device has to be told about what was offered since the last time. The caller tells it.
+    fn MustTell(&self) bool {
+        // The count is out before the wish of the device is read, or both sides could sleep.
+        atomic.Fence(.SequentiallyConsistent)
+        const before = self.told
+        self.told = self.offered
+        if before == self.offered return false
+        if !self.hasEvents return (takeNumber(self.usedAt(), 2) & 1) == 0
+        const wish = takeNumber(self.usedAt() + 4 + self.size * 8, 2)
+        // The device wants to know when the entry with this number is offered.
+        const behind = (self.offered & round) + round - wish & round
+        behind < self.offered - before
+    }
+
+    /// Asks the device to ring when it gives back the next chain. Gives true when that happened already,
+    /// so that there is nothing to wait for.
+    fn AskForNext(&self) bool {
+        if self.hasEvents {
+            putNumber(self.offeredAt() + 4 + self.size * 2, self.taken & round, 2)
+        } else {
+            putNumber(self.offeredAt(), 0, 2)
+        }
+        atomic.Fence(.SequentiallyConsistent)
+        takeNumber(self.usedAt() + 2, 2) != (self.taken & round)
+    }
+
+    /// Asks the device not to ring. It may do so all the same.
+    fn AskForNothing(&self) void {
+        // With events the wish stays at a number that was passed already.
+        if !self.hasEvents { putNumber(self.offeredAt(), 1, 2) }
+    }
+
+    /// The next chain that the device gave back, if there is one.
+    fn Take(&self) Option<Used> {
+        if self.IsBroken return .None
+        const count = takeNumber(self.usedAt() + 2, 2)
+        const news = count + round + 1 - (self.taken & round) & round
+        if news == 0 return .None
+        atomic.Fence(.Acquire)
+        const place = self.usedAt() + 4 + (self.taken & self.size - 1) * 8
+        const first = takeNumber(place, 4)
+        const size = takeNumber(place + 4, 4)
+        if news > self.offered - self.taken || first >= self.size {
+            self.IsBroken = true
+            return .None
+        }
+        const chain = takeNumber(self.kept + first * 16 + 8, 8)
+        const entries = chain >> 40
+        if entries == 0 || size > (chain & (1 << 40) - 1) {
+            self.IsBroken = true
+            return .None
+        }
+        putNumber(self.kept + first * 16 + 8, 0, 8)
+        // The chain goes back to the free ones in one piece.
+        var last = first
+        for at in 1..entries {
+            discard at
+            last = takeNumber(self.kept + last * 16, 8)
+        }
+        putNumber(self.kept + last * 16, self.free, 8)
+        self.free = first
+        self.freeCount += entries
+        self.taken += 1
+        .Some(Used {
+            Token = first
+            Size = size
+        })
+    }
+}

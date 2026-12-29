@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.pci
+
+import six.call
+import six.store
+import six.tables
+
+// Finds devices on the PCI bus and reads their settings, which lie in memory that a table of the firmware
+// names. Several programs can do so at the same time.
+
+const none usize = 0
+const page usize = 4096
+// Where this program sees the settings of each bus, and one table of the firmware for a moment.
+const settingsAt usize = 32 << 40
+const tableAt usize = 33 << 40
+const busSize usize = 1 << 20
+
+/// The settings of all devices.
+@layout(c)
+struct Bus {
+    board usize
+    base usize
+    first usize
+    last usize
+    // One bit for each bus that is shown.
+    shown [4]usize
+    // One bit for each bus that a bridge leads to, as far as somebody searched.
+    known [4]usize
+}
+
+/// No part of the settings.
+const NoPlace usize = 0
+
+/// Finds the settings.
+fn Open(board usize) Bus {
+    var room [64]usize = [0; 64]
+    var table = store.NoPiece()
+    // SAFETY: the room lives as long as this function.
+    unsafe {
+        table.From = pointerAddress(addressOf(room[0]))
+        table.Size = tables.Find(board, 0x4746434d, tableAt, table.From, 512)
+    }
+    // Each entry has an address, a group of buses, and its first and last bus.
+    var at usize = 44
+    while at + 16 <= table.Size {
+        if table.Half(at + 8) == 0 && table.Byte(at + 10) == 0 {
+            return Bus {
+                board = board
+                base = table.Long(at)
+                first = 0
+                last = table.Byte(at + 11)
+                shown = [0; 4]
+                known = [1, 0, 0, 0]
+            }
+        }
+        at += 16
+    }
+    panic("the firmware does not say where the settings of devices are")
+}
+
+methods Bus {
+    // Shows the settings of the bus of a device, or gives false when there is none.
+    fn reach(&self, device usize) bool {
+        const bus = device >> 8
+        if bus > self.last return false
+        if (self.shown[bus / 64] >> bus % 64 & 1) != 0 return true
+        const memory = call.NewDeviceMemory(self.board, self.base + bus * busSize, busSize / page, false) else error {
+            discard error
+            return false
+        }
+        const from = settingsAt + bus * busSize
+        const seen = call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = from End = from + busSize
+            Rights = call.Read | call.Write Private = false
+        })
+        discard call.Drop(memory)
+        match seen {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                return false
+            }
+        }
+        self.shown[bus / 64] = self.shown[bus / 64] | 1 << bus % 64
+        true
+    }
+
+    /// Four bytes of the settings of a device, which `Next` found. The place is a multiple of 4.
+    fn Read(self, device usize, at usize) usize {
+        // SAFETY: bounds: the settings of a device are one page, and its bus is shown.
+        unsafe {
+            const place = settingsAt + device * page + at % page
+            return usize.From(volatileRead(pointerFromAddress<*const u32>(place)))
+        }
+    }
+
+    /// Changes four bytes of the settings of a device.
+    fn Write(self, device usize, at usize, value usize) void {
+        const number = u32.From(value & 0xffffffff) else error {
+            discard error
+            return
+        }
+        // SAFETY: bounds: the settings of a device are one page, and its bus is shown.
+        unsafe {
+            volatileWrite(pointerFromAddress<*u32>(settingsAt + device * page + at % page), number)
+        }
+    }
+
+    /// The device behind another one that has one of two names, or `call.Any`. The search begins with
+    /// `call.Any`, and goes on with the last device. A device is its bus, slot, and function in one
+    /// number, and its name has the maker in the lower half.
+    fn Next(&self, last usize, one usize, other usize) usize {
+        var device = if last == call.Any { none } else { last + 1 }
+        while device >> 8 <= self.last {
+            // A bus is there when a bridge on one before leads to it.
+            if (device & 0xff) == 0 && !self.isKnown(device >> 8) || !self.reach(device) {
+                device = (device >> 8) + 1 << 8
+                continue
+            }
+            const name = self.Read(device, 0)
+            if (name & 0xffff) != 0xffff && (self.Read(device, 12) >> 16 & 0x7f) == 1 {
+                const behind = self.Read(device, 24) >> 8 & 255
+                self.known[behind / 64] = self.known[behind / 64] | 1 << behind % 64
+            }
+            if name == one || name == other return device
+            // A slot whose first function is empty has no others.
+            const isMissing = (name & 0xffff) == 0xffff
+            const isWhole = (device & 7) == 0 && (isMissing || (self.Read(device, 12) >> 23 & 1) == 0)
+            device += if isWhole { 8 } else { 1 }
+        }
+        call.Any
+    }
+
+    fn isKnown(self, bus usize) bool {
+        (self.known[bus / 64] >> bus % 64 & 1) != 0
+    }
+
+    /// The next part of the settings with a number, behind another one or from the start.
+    fn NextPart(self, device usize, number usize, last usize) usize {
+        if (self.Read(device, 4) >> 20 & 1) == 0 return NoPlace
+        var at = if last == NoPlace { self.Read(device, 0x34) & 0xfc } else {
+            self.Read(device, last) >> 8 & 0xfc
+        }
+        // A list that goes round ends here as well.
+        for turn in none..48 {
+            discard turn
+            if at == NoPlace return NoPlace
+            const word = self.Read(device, at)
+            if (word & 255) == number return at
+            at = word >> 8 & 0xfc
+        }
+        NoPlace
+    }
+
+    /// Where a window of the device lies in the memory of the machine, or 0. A device has up to 6.
+    fn Window(self, device usize, index usize) usize {
+        if index > 5 return 0
+        const low = self.Read(device, 16 + index * 4)
+        if (low & 1) != 0 return 0
+        const isWide = (low >> 1 & 3) == 2
+        if isWide && index == 5 return 0
+        const high = if isWide { self.Read(device, 20 + index * 4) } else { none }
+        high << 32 | low & 0xfffffff0
+    }
+
+    /// Lets a device answer at its windows and reach memory, and turns its pins off.
+    fn TurnOn(self, device usize) void {
+        self.Write(device, 4, self.Read(device, 4) & 0xffff | 0x406)
+    }
+}

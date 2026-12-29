@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.blocks
+
+import six.call
+import six.store
+
+// How a program uses a disk of another program. Both share some memory. A message names pages of the disk,
+// and a list in the shared memory names a page of that memory for each of them. What was read is copied
+// out before anybody looks at it, so neither the disk nor its program can change it later.
+
+const none usize = 0
+
+/// What a message asks for, in its first number.
+const Join usize = 1
+const Read usize = 2
+const Write usize = 3
+const Flush usize = 4
+
+/// What an answer says, in its first number.
+const Done usize = 0
+const Failed usize = 1
+const Refused usize = 2
+/// The program with the disk began anew and does not know this one yet.
+const Unknown usize = 3
+
+/// The first pages of the shared memory are for lists. Whoever asks uses one of them alone.
+const Lists usize = 8
+/// The most pages of one request.
+const MostPages usize = 32
+
+/// A disk that this program can use.
+@layout(c)
+struct Disk {
+    Gate usize
+    /// Where this program has the shared memory.
+    Memory usize
+    /// How many bytes the disk has.
+    Size usize
+    // Which list belongs to this one.
+    list usize
+    // What is shared, so that it can be shared again.
+    memory usize
+    pages usize
+}
+
+// What the disk answers to a message.
+fn ask(gate usize, &message call.Message) usize {
+    match call.Call(gate, &message) {
+        Ok(value): {
+            discard value
+            message.Words[0]
+        }
+        Err(error): if error == .Gone { Unknown } else { Refused }
+    }
+}
+
+fn join(gate usize, memory usize, pages usize, &message call.Message) bool {
+    message = call.Empty()
+    message.Words[0] = Join
+    message.Words[1] = pages
+    call.Attach(&message, memory, call.Read | call.Write)
+    ask(gate, &message) == Done
+}
+
+/// How many pages have to be shared for a number of threads that ask at the same time.
+fn PagesFor(threads usize) usize {
+    Lists + threads * MostPages
+}
+
+/// Shares memory with a disk. This program has it at an address, and as many pages as `PagesFor` says.
+/// Each thread uses a list of its own.
+fn Open(gate usize, memory usize, pages usize, address usize, list usize) Option<Disk> {
+    var message = call.Empty()
+    if !join(gate, memory, pages, &message) return .None
+    .Some(Disk {
+        Gate = gate
+        Memory = address
+        Size = message.Words[1]
+        list = list
+        memory = memory
+        pages = pages
+    })
+}
+
+methods Disk {
+    fn areaAt(self) usize {
+        self.Memory + (Lists + self.list * MostPages) * store.PageSize
+    }
+
+    fn move(self, what usize, first usize, count usize) bool {
+        for at in none..count {
+            // SAFETY: bounds: the list has a page of its own.
+            unsafe {
+                const place = self.Memory + self.list * store.PageSize + at * 8
+                volatileWrite(pointerFromAddress<*usize>(place), Lists + self.list * MostPages + at)
+            }
+        }
+        self.request(what, first, count)
+    }
+
+    // Asks once more if the program on the other side began anew.
+    fn request(self, what usize, first usize, count usize) bool {
+        for turn in none..3 {
+            discard turn
+            var message = call.Empty()
+            message.Words[0] = what
+            message.Words[1] = first
+            message.Words[2] = count
+            message.Words[3] = self.list
+            const answer = ask(self.Gate, &message)
+            if answer != Unknown return answer == Done
+            if !join(self.Gate, self.memory, self.pages, &message) || message.Words[1] != self.Size {
+                return false
+            }
+        }
+        false
+    }
+}
+
+/// Reads pages into the places of a list. A store and a guard can use this, with the address of a disk as
+/// their owner.
+extern c fn ReadPages(owner usize, first usize, count usize,
+    places usize) usize as six_blocks_read_pages {
+    if count == 0 || count > MostPages return 0
+    // SAFETY: the owner is a disk that somebody opened, and the places belong to the caller.
+    unsafe {
+        const disk = *pointerFromAddress<*Disk>(owner)
+        if !disk.move(Read, first, count) return 0
+        copyPages(disk.areaAt(), places, count, false)
+    }
+    1
+}
+
+/// Writes pages from the places of a list.
+extern c fn WritePages(owner usize, first usize, count usize,
+    places usize) usize as six_blocks_write_pages {
+    if count == 0 || count > MostPages return 0
+    // SAFETY: the owner is a disk that somebody opened, and the places belong to the caller.
+    unsafe {
+        const disk = *pointerFromAddress<*Disk>(owner)
+        copyPages(disk.areaAt(), places, count, true)
+        return if disk.move(Write, first, count) { 1 } else { 0 }
+    }
+}
+
+fn copyPages(area usize, places usize, count usize, isOut bool) void {
+    const list = store.Piece {
+        From = places
+        Size = count * 8
+    }
+    for at in none..count {
+        const here = area + at * store.PageSize
+        const there = list.Long(at * 8)
+        const page = store.Piece {
+            From = if isOut { there } else { here }
+            Size = store.PageSize
+        }
+        // SAFETY: bounds: the area has a page for each page of a request.
+        page.CopyTo(if isOut { here } else { there })
+    }
+}
+
+/// Waits until everything that was written stays there without power.
+fn Keep(disk Disk) bool {
+    disk.request(Flush, 0, 0)
+}
