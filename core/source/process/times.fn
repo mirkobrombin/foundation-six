@@ -28,9 +28,14 @@ fn nextPeriod(ticks usize) usize {
     (ticks / length + 1) * length
 }
 
-// What a word says about the time that was used in a period.
-fn usedIn(word usize, number usize) usize {
-    if word >> usedBits == number { word & ((1 << usedBits) - 1) } else { 0 }
+// What a word says about the time that was used in a period. When a late interrupt let a program run
+// past its limit, what it had too much counts in the periods after that.
+fn usedIn(word usize, number usize, limit usize) usize {
+    const used = word & ((1 << usedBits) - 1)
+    const before = word >> usedBits
+    if before == number return used
+    const paid = limit * if number > before { number - before } else { 1 }
+    if used > paid { used - paid } else { 0 }
 }
 
 // Takes at most the wanted time from one purse. Says how much it got.
@@ -41,7 +46,7 @@ fn takeFrom(purse *Purse, number usize, wanted usize) usize {
         if limit == 0 return wanted
         var word = (*purse).Time.Load(.Relaxed)
         while true {
-            const used = usedIn(word, number)
+            const used = usedIn(word, number, limit)
             if used >= limit return 0
             const got = if wanted < limit - used { wanted } else { limit - used }
             const next = number << usedBits | used + got
@@ -53,15 +58,30 @@ fn takeFrom(purse *Purse, number usize, wanted usize) usize {
     0
 }
 
-// Corrects what one purse gave, unless its period is over: some time was not used after all, or a
-// late interrupt made it more.
-fn correct(purse *Purse, number usize, less usize, more usize) void {
+// Gives time back to one purse, unless its period is over.
+fn giveTo(purse *Purse, number usize, time usize) void {
     // SAFETY: the caller keeps the purse.
     unsafe {
         if (*purse).TimeLimit == 0 return
         var word = (*purse).Time.Load(.Relaxed)
         while word >> usedBits == number {
-            const found = (*purse).Time.CompareExchange(word, word - less + more, .Relaxed)
+            const found = (*purse).Time.CompareExchange(word, word - time, .Relaxed)
+            if found == word return
+            word = found
+        }
+    }
+}
+
+// Counts time that a program had without asking.
+fn charge(purse *Purse, number usize, time usize) void {
+    // SAFETY: the caller keeps the purse.
+    unsafe {
+        const limit = (*purse).TimeLimit
+        if limit == 0 return
+        var word = (*purse).Time.Load(.Relaxed)
+        while true {
+            const next = number << usedBits | usedIn(word, number, limit) + time
+            const found = (*purse).Time.CompareExchange(word, next, .Relaxed)
             if found == word return
             word = found
         }
@@ -79,7 +99,7 @@ fn takeTime(purse *Purse, number usize, wanted usize) usize {
             if got < most {
                 var before = purse
                 while before != at {
-                    correct(before, number, most - got, 0)
+                    giveTo(before, number, most - got)
                     before = (*before).Object.Purse
                 }
                 most = got
@@ -115,11 +135,11 @@ fn stopTime(here *Work) void {
         const from = (*here).TimeFrom
         const end = (*here).TimeEnd
         (*here).TimeEnd = 0
-        const less = if now < end { end - now } else { 0 }
-        const more = if now > end { now - end } else { 0 }
+        const number = periodAt(now)
         var at = (*here).TimePurse
         while !isNull(at) {
-            correct(at, (*here).TimePeriod, less, more)
+            if now < end { giveTo(at, (*here).TimePeriod, end - now) }
+            if now > end { charge(at, number, now - end) }
             discard (*at).TimeTotal.Add(now - from, .Relaxed)
             at = (*at).Object.Purse
         }

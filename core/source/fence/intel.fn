@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.fence
+
+import std.atomic
+import six.machine
+import six.memory
+
+// The units of Intel, from the public description "Intel Virtualization Technology for Directed
+// I/O, Architecture Specification". Numbers of registers and bits are those of its chapter 11.
+
+const capability usize = 0x08
+const capability2 usize = 0x10
+const command usize = 0x18
+const status usize = 0x1c
+const rootTable usize = 0x20
+const faultStatus usize = 0x34
+const faultControl usize = 0x38
+const queueHead usize = 0x80
+const queueTail usize = 0x88
+const queuePlace usize = 0x90
+const lineTable usize = 0xb8
+
+const translate usize = 1 << 31
+const setRoot usize = 1 << 30
+const flushWrites usize = 1 << 27
+const useQueue usize = 1 << 26
+const useLines usize = 1 << 25
+const setLines usize = 1 << 24
+
+const queueSize usize = 256
+const anySource usize = 0xffffffff
+
+// Reads the table of the firmware that names the units, and starts them all.
+fn startIntel(table memory.Table) String {
+    if !findUnits(table) return ""
+    // SAFETY: one processor runs.
+    unsafe {
+        var levels usize = 0x1f
+        all.Sights = SightCount
+        var lines = (memory.Field(table, 37, 1) & 1) != 0
+        var long = true
+        for at in none..all.Count {
+            const registers = all.Units[at].Registers
+            const can = read8(registers + capability)
+            const more = read8(registers + capability2)
+            if (more & 2) == 0 return "the fence around devices is too old for this core"
+            levels = levels & (can >> 8)
+            const known usize = 16 << (can & 7) * 2
+            if known < all.Sights { all.Sights = known }
+            if (can >> 7 & 1) != 0 { all.Remembers = 1 }
+            if (more & 1) == 0 { all.Behind = 1 }
+            if (more >> 3 & 1) == 0 { lines = false }
+            if (more >> 4 & 1) == 0 { long = false }
+        }
+        all.Levels = if (levels & 4) != 0 { 4 } else { if (levels & 2) != 0 { 3 } else { 0 } }
+        if all.Levels == 0 || all.Sights <= FirstSight return "the units of the fence around devices have no size in common"
+        all.LongNames = if long { 1 } else { 0 }
+        const devices = memory.NewRun(1)
+        const places = if lines { memory.NewRun(LineCount * 16 / memory.FrameSize) } else { 0 }
+        if devices == 0 || (lines && places == 0) return "too little memory for the fence around devices"
+        writeOutFrame(devices)
+        all.Devices = devices
+        all.Lines = places
+        all.Kind = intel
+        keepFirmwareMemory(table)
+        for at in none..all.Count { startUnit(addressOf(all.Units[at])) }
+    }
+    ""
+}
+
+fn findUnits(table memory.Table) bool {
+    var at usize = 48
+    // SAFETY: one processor runs.
+    unsafe {
+        while at + 4 <= table.Size {
+            const kind = memory.Field(table, at, 2)
+            const size = memory.Field(table, at + 2, 2)
+            if size < 4 break
+            // Devices of other segments stay without a sight, so nobody can use them.
+            if kind == 0 && memory.Field(table, at + 6, 2) == 0 && all.Count < mostUnits {
+                const place = memory.Field(table, at + 8, 8)
+                if !addUnit(place) return false
+            }
+            at += size
+        }
+        return all.Count != 0
+    }
+}
+
+fn addUnit(place usize) bool {
+    const first = memory.Show(place, memory.FrameSize, memory.Write | memory.Device) else error {
+        discard error
+        return false
+    }
+    const can = read8(first + capability)
+    const more = read8(first + capability2)
+    // The records of faults and the old way to forget may lie past the first page.
+    const records = (can >> 24 & 0x3ff) * 16 + ((can >> 40 & 255) + 1) * 16
+    const others = (more >> 8 & 0x3ff) * 16 + 16
+    const end = if records > others { records } else { others }
+    const size = (end + memory.FrameSize - 1) / memory.FrameSize * memory.FrameSize
+    const shown = memory.Show(place, size, memory.Write | memory.Device) else error {
+        discard error
+        return false
+    }
+    const queue = memory.NewRun(1)
+    const reply = memory.NewRun(1)
+    if queue == 0 || reply == 0 return false
+    // SAFETY: one processor runs.
+    unsafe {
+        const here = addressOf(all.Units[all.Count])
+        (*here).Registers = shown
+        (*here).Place = place
+        (*here).Size = size
+        (*here).Queue = queue
+        (*here).Reply = reply
+        all.Count += 1
+    }
+    true
+}
+
+// Changes one bit of the command register and waits until the unit has done it.
+fn tell(registers usize, bit usize, on bool) void {
+    // The bits that last, without those that only start something.
+    const lasting = read4(registers + status) & 0x96ffffff
+    write4(registers + command, if on { lasting | bit } else { lasting & ~bit })
+    await(registers + status, bit, if on { bit } else { 0 })
+}
+
+fn startUnit(here *Unit) void {
+    // SAFETY: one processor runs, and the registers are those of a unit.
+    unsafe {
+        const registers = (*here).Registers
+        // The firmware may have used the unit.
+        const now = read4(registers + status)
+        if (now & translate) != 0 { tell(registers, translate, false) }
+        if (now & useLines) != 0 { tell(registers, useLines, false) }
+        if (now & useQueue) != 0 { tell(registers, useQueue, false) }
+        write8(registers + rootTable, all.Devices)
+        tell(registers, setRoot, true)
+        write8(registers + queueTail, 0)
+        write8(registers + queuePlace, (*here).Queue)
+        tell(registers, useQueue, true)
+        memory.Take(addressOf((*here).Lock))
+        ask(here, 0x11, 0)
+        ask(here, 0x12, 0)
+        ask(here, 0x04, 0)
+        finish(here)
+        memory.Drop(addressOf((*here).Lock))
+        if all.Lines != 0 {
+            // The table has two to the power of this number and one entries.
+            const long usize = if all.LongNames != 0 { 0x800 } else { 0 }
+            write8(registers + lineTable, all.Lines | long | 11)
+            tell(registers, setLines, true)
+            memory.Take(addressOf((*here).Lock))
+            ask(here, 0x04, 0)
+            finish(here)
+            memory.Drop(addressOf((*here).Lock))
+            tell(registers, useLines, true)
+        }
+        // Faults come to this processor.
+        const name = machine.OwnName()
+        write4(registers + faultControl + 4, FaultVector)
+        write4(registers + faultControl + 8, 0xfee00000 | (name & 255) << 12)
+        write4(registers + faultControl + 12, name >> 8 << 8)
+        write4(registers + faultControl, 0)
+        tell(registers, translate, true)
+    }
+}
+
+// Adds a request to the queue of a unit. The caller holds its lock and finishes at most 200 at once.
+fn ask(here *Unit, low usize, high usize) void {
+    // SAFETY: bounds: the queue is one frame with 256 places.
+    unsafe {
+        const place = memory.Reach((*here).Queue) + (*here).Next * 16
+        write8(place + 8, high)
+        write8(place, low)
+        if all.Behind != 0 { machine.WriteOut(place) }
+        (*here).Next = ((*here).Next + 1) % queueSize
+    }
+}
+
+// Lets the unit work and waits until it has done everything.
+fn finish(here *Unit) void {
+    // SAFETY: the caller holds the lock of the unit.
+    unsafe {
+        const reply = memory.Reach((*here).Reply)
+        write4(reply, 0)
+        const one usize = 1
+        ask(here, one << 32 | 0x25, (*here).Reply)
+        // What a processor wrote before has to be there when the unit reads it.
+        atomic.Fence(.SequentiallyConsistent)
+        write8((*here).Registers + queueTail, (*here).Next * 16)
+        await(reply, 1, 1)
+    }
+}
+
+// The entry for a device in the table of its bus, or 0 when the bus has no table.
+fn contextOf(device usize, make bool) usize {
+    // SAFETY: the tables live as long as the core.
+    unsafe {
+        const place = memory.Reach(all.Devices) + (device >> 8 & 255) * 16
+        var entry = read8(place)
+        if entry == 0 {
+            if !make return 0
+            const frame = memory.NewFrame() else error {
+                discard error
+                return 0
+            }
+            writeOutFrame(frame)
+            all.Kept += 1
+            entry = frame | 1
+            setWord(place, entry)
+        }
+        return memory.Reach(memory.FrameOf(entry)) + (device & 255) * 16
+    }
+}
+
+fn putIntel(device usize, root usize, number usize) bool {
+    const place = contextOf(device, number != 0)
+    if place == 0 return number == 0
+    const before = read8(place + 8) >> 8 & 0xffff
+    // Nobody may see half of the entry, so it is empty while it changes.
+    setWord(place, 0)
+    forgetDevices(before)
+    if number == 0 {
+        setWord(place + 8, 0)
+        return true
+    }
+    setWord(place + 8, number << 8 | Levels() - 2)
+    setWord(place, root | 1)
+    forgetDevices(number)
+    true
+}
+
+fn sightIntel(device usize) usize {
+    const place = contextOf(device, false)
+    if place == 0 || (read8(place) & 1) == 0 return 0
+    read8(place + 8) >> 8 & 0xffff
+}
+
+fn forgetDevices(number usize) void {
+    // SAFETY: the lock guards the queue of the unit.
+    unsafe {
+        for at in none..all.Count {
+            const here = addressOf(all.Units[at])
+            memory.Take(addressOf((*here).Lock))
+            ask(here, 0x11, 0)
+            ask(here, number << 16 | 0xe2, 0)
+            finish(here)
+            memory.Drop(addressOf((*here).Lock))
+        }
+    }
+}
+
+fn forgetIntel(number usize, from usize, pages usize) void {
+    // SAFETY: the lock guards the queue of the unit.
+    unsafe {
+        for at in none..all.Count {
+            const here = addressOf(all.Units[at])
+            const can = read8((*here).Registers + capability)
+            // The oldest ones have to push out what a processor wrote.
+            if (can >> 4 & 1) != 0 { tell((*here).Registers, flushWrites, true) }
+            memory.Take(addressOf((*here).Lock))
+            if pages <= 32 && (can >> 39 & 1) != 0 {
+                for page in none..pages {
+                    ask(here, number << 16 | 0xf2, from + page * memory.FrameSize)
+                }
+            } else {
+                ask(here, number << 16 | 0xe2, 0)
+            }
+            finish(here)
+            memory.Drop(addressOf((*here).Lock))
+        }
+    }
+}
+
+fn setLine(index usize, low usize, high usize) void {
+    // SAFETY: bounds: the callers stay below the count of lines.
+    unsafe {
+        const place = memory.Reach(all.Lines) + index * 16
+        setWord(place, 0)
+        setWord(place + 8, high)
+        setWord(place, low)
+        for at in none..all.Count {
+            const here = addressOf(all.Units[at])
+            memory.Take(addressOf((*here).Lock))
+            ask(here, index << 32 | 0x14, 0)
+            finish(here)
+            memory.Drop(addressOf((*here).Lock))
+        }
+    }
+}
+
+fn lineIntel(index usize, vector usize, name usize, source usize, level bool) void {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        const target = if all.LongNames != 0 { name } else { (name & 255) << 8 }
+        const kind usize = if level { 16 } else { 0 }
+        const check usize = if source == anySource { 0 } else { 1 << 18 | source & 0xffff }
+        setLine(index, target << 32 | vector << 16 | kind | 1, check)
+    }
+}
+
+fn noLineIntel(index usize) void {
+    setLine(index, 0, 0)
+}
+
+fn faultIntel() Option<Fault> {
+    // SAFETY: the registers belong to the units.
+    unsafe {
+        for at in none..all.Count {
+            const registers = all.Units[at].Registers
+            const can = read8(registers + capability)
+            const first = registers + (can >> 24 & 0x3ff) * 16
+            for record in none..(can >> 40 & 255) + 1 {
+                const place = first + record * 16
+                const high = read8(place + 8)
+                if high >> 63 == 0 continue
+                const address = read8(place) >> 12 << 12
+                write4(place + 12, 1 << 31)
+                return .Some(Fault {
+                    Device = high & 0xffff Address = address Why = high >> 32 & 255
+                    Wrote = if (high >> 62 & 1) == 0 { 1 } else { 0 }
+                })
+            }
+            // Records may have been missing, which matters no more once all are read.
+            write4(registers + faultStatus, 1)
+        }
+    }
+    .None
+}
+
+// The firmware says which memory some devices still use on their own, such as the picture that a
+// screen shows. Each of these devices gets a sight of nothing but that memory until a program takes
+// it over.
+fn keepFirmwareMemory(table memory.Table) void {
+    var at usize = 48
+    while at + 4 <= table.Size {
+        const size = memory.Field(table, at + 2, 2)
+        if size < 4 return
+        if memory.Field(table, at, 2) == 1 && memory.Field(table, at + 6, 2) == 0 {
+            var scope = at + 24
+            while scope + 8 <= at + size {
+                const length = memory.Field(table, scope + 1, 1)
+                if length < 8 break
+                const device = deviceAt(table, scope, length)
+                keepFor(device, memory.Field(table, at + 8, 8), memory.Field(table, at + 16, 8))
+                scope += length
+            }
+        }
+        at += size
+    }
+}
+
+// A device is named by a bus and the way from there through bridges.
+fn deviceAt(table memory.Table, scope usize, length usize) usize {
+    var bus = memory.Field(table, scope + 5, 1)
+    var at usize = 6
+    var device usize = 0
+    while at + 2 <= length {
+        device = bus << 8 | memory.Field(table, scope + at, 1) << 3 | memory.Field(table, scope + at + 1, 1)
+        at += 2
+        if at + 2 <= length { bus = busBehind(device) }
+    }
+    device
+}
+
+// The number of the bus behind a bridge, from the registers of the bridge itself.
+fn busBehind(bridge usize) usize {
+    const list = memory.FirmwareTable(0x4746434d)
+    const base = memory.Field(list, 44, 8)
+    if base == 0 return 0
+    const page = memory.Show(base + bridge * memory.FrameSize, memory.FrameSize, memory.Device) else error {
+        discard error
+        return 0
+    }
+    read4(page + 0x18) >> 8 & 255
+}
+
+/// A stretch of memory that the firmware reserved for a device.
+@layout(c)
+struct Reserved {
+    Device usize
+    From usize
+    End usize
+}
+
+@layout(c)
+struct Reservations {
+    Count usize
+    All [32]Reserved
+    // The tables of the sights until programs take over.
+    Roots [32]usize
+}
+
+export c var reserved Reservations as six_fence_reserved = Reservations {}
+
+fn keepFor(device usize, from usize, last usize) void {
+    // SAFETY: one processor runs.
+    unsafe {
+        if reserved.Count == 32 || last < from return
+        const index = reserved.Count
+        reserved.All[index] = Reserved { Device = device From = from End = last + 1 }
+        reserved.Count += 1
+        // All stretches of one device lie in one sight, whose number is that of the first.
+        var first = index
+        while first != 0 && reserved.All[first - 1].Device == device { first -= 1 }
+        if first == index {
+            const root = memory.NewFrame() else error {
+                discard error
+                return
+            }
+            writeOutFrame(root)
+            reserved.Roots[index] = root
+        }
+        const root = reserved.Roots[first]
+        reserved.Roots[index] = root
+        discard Same(root, reserved.All[index])
+        const place = contextOf(device, true)
+        if place == 0 return
+        setWord(place + 8, first + 1 << 8 | Levels() - 2)
+        setWord(place, root | 1)
+    }
+}
+
+/// Shows a reserved stretch at its own address. Tells whether there was room for it.
+fn Same(root usize, stretch Reserved) bool {
+    var at = stretch.From / memory.FrameSize * memory.FrameSize
+    var added usize = 0
+    while at < stretch.End {
+        const place = Leaf(root, at, true, &added)
+        if place == 0 || (At(place) != 0 && memory.FrameOf(At(place)) != at) return false
+        Set(place, at, true, true, false)
+        at += memory.FrameSize
+    }
+    true
+}
+
+/// A stretch that the firmware reserved, by its number.
+fn ReservedAt(index usize) Option<Reserved> {
+    // SAFETY: the values change only at the start.
+    unsafe { return if index < reserved.Count { .Some(reserved.All[index]) } else { .None } }
+}

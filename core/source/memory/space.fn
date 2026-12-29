@@ -74,6 +74,32 @@ const Paid usize = 0x200
 /// A mark on an entry whose memory has no count of users, such as registers of a device.
 const Uncounted usize = 0x400
 
+/// The same mark in the tables of devices, where only the highest bit is free.
+fn Alien() usize {
+    const one usize = 1
+    one << 63
+}
+
+/// Whether memory of the machine is part of what the core gives out to programs.
+fn IsPooled(from usize, end usize) bool {
+    // SAFETY: the values change only at the start.
+    unsafe {
+        var at usize = 0
+        while at < found.Count {
+            const first = found.Ranges[at].Address
+            if from < first + found.Ranges[at].Size && end > first return true
+            at += 1
+        }
+    }
+    false
+}
+
+/// Where the firmware put its list of tables.
+fn FirmwareRoot() usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return found.Tables }
+}
+
 const reach usize = 0x200000
 
 /// The place of the entry for an address, or 0 when its table is missing. With `make` it adds the
@@ -241,6 +267,38 @@ fn EndSome(root usize, from usize, &paid usize) usize {
         if parts == 2 return at
     }
     0
+}
+
+/// Gives back a part of a tree of tables whose entries lead to frames, and tells how many frames
+/// that were. Says whether the whole tree is gone.
+fn EndTree(root usize, levels usize, &count usize) bool {
+    var table = root
+    var level = levels
+    var above usize = 0
+    while level > 1 {
+        var index usize = 0
+        while index < 512 && unsafeWord(Reach(table) + index * 8) == 0 { index += 1 }
+        if index == 512 break
+        above = Reach(table) + index * 8
+        table = frameOf(unsafeWord(above))
+        level -= 1
+    }
+    if level == 1 {
+        const all usize = 512
+        const zero usize = 0
+        for index in zero..all {
+            const entry = unsafeWord(Reach(table) + index * 8)
+            if entry == 0 || (entry & Alien()) != 0 continue
+            DropFrame(frameOf(entry))
+            count += 1
+        }
+    }
+    FreeFrame(table)
+    count += 1
+    if above == 0 return true
+    // SAFETY: exclusivity: nobody else uses the tree.
+    unsafe { *wordAt(above) = 0 }
+    false
 }
 
 /// Where the memory behind an address of a program lies, if the program may use it so.

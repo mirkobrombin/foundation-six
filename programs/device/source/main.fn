@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.device
+
+import six.call
+
+// Works with a device of the virtual machine that exists for teaching (edu in QEMU): it computes,
+// copies memory, and sends interrupts. The program lets it copy where it may and where it may not.
+
+const board usize = 1
+const none usize = 0
+const page usize = 4096
+const registers usize = 1 << 40
+const mine usize = 2 << 40
+// Where the device sees the memory that it may use.
+const seen usize = 0x100000
+
+// The bits of the notes.
+const rang usize = 1
+const strayed usize = 2
+const pinned usize = 0x100
+
+// Registers of the device.
+const name usize = 0x00
+const factorial usize = 0x08
+const status usize = 0x20
+const why usize = 0x24
+const raise usize = 0x60
+const done usize = 0x64
+const copyFrom usize = 0x80
+const copyTo usize = 0x88
+const copySize usize = 0x90
+const copyStart usize = 0x98
+// Where the memory of the device itself begins for a copy.
+const inside usize = 0x40000
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("device: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn expect(good bool, what String) void {
+    if !good { panic(what) }
+}
+
+fn isRefused(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            false
+        }
+        Err(error): {
+            discard error
+            true
+        }
+    }
+}
+
+fn read(address usize) usize {
+    // SAFETY: the caller names memory that this program has.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(address)) }
+}
+
+fn write(address usize, value usize) void {
+    // SAFETY: the caller names memory that this program has.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(address), value) }
+}
+
+fn half(value usize) u32 {
+    match u32.From(value & 0xffffffff) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn readRegister(at usize) usize {
+    // SAFETY: the registers are shown there.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u32>(registers + at))) }
+}
+
+fn writeRegister(at usize, value usize) void {
+    // SAFETY: the registers are shown there.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(registers + at), half(value)) }
+}
+
+const enabled usize = 0x80000000
+
+// The settings of a device lie behind two ports: one takes the place, the other has the value.
+fn setting(ports usize, device usize, at usize) usize {
+    const place = enabled | device << 8 | at
+    discard must(call.WritePort(ports, 0, place, 4), "a port")
+    must(call.ReadPort(ports, 4, 4), "a port")
+}
+
+fn setSetting(ports usize, device usize, at usize, value usize) void {
+    const place = enabled | device << 8 | at
+    discard must(call.WritePort(ports, 0, place, 4), "a port")
+    discard must(call.WritePort(ports, 4, value, 4), "a port")
+}
+
+fn findDevice(ports usize) usize {
+    for slot in none..32 {
+        if setting(ports, slot << 3, 0) == 0x11e81234 return slot << 3
+    }
+    panic("the device is missing")
+}
+
+// Where the settings for interrupts by message begin.
+fn findMessages(ports usize, device usize) usize {
+    var at = setting(ports, device, 0x34) & 0xfc
+    while at != 0 {
+        const word = setting(ports, device, at)
+        if (word & 255) == 5 return at
+        at = word >> 8 & 0xfc
+    }
+    panic("the device sends no messages")
+}
+
+fn waitFor(door usize, wanted usize) void {
+    var message = call.Empty()
+    match call.Listen(door, &message) {
+        Ok(mark): {
+            discard mark
+            panic("somebody calls")
+        }
+        Err(error): match error {
+            Noted: { expect(message.Words[0] == wanted, "another note came") }
+            _: panic("no note")
+        }
+    }
+}
+
+fn transfer(from usize, to usize, inward bool) void {
+    write(registers + copyFrom, from)
+    write(registers + copyTo, to)
+    write(registers + copySize, 256)
+    // The lowest bit starts the copy, the next one is its direction, and the third asks for an
+    // interrupt at the end.
+    write(registers + copyStart, if inward { 5 } else { 7 })
+}
+
+// Waits for the interrupt at the end of a copy and looks after the device.
+fn finishCopy(door usize, line usize) void {
+    waitFor(door, rang)
+    expect(readRegister(why) == 0x100, "the interrupt has another reason")
+    writeRegister(done, 0x100)
+    discard must(call.Arm(line), "to arm a line")
+}
+
+fn checkCopies(door usize, gate usize, line usize, device usize, fenced bool) void {
+    const memory = must(call.NewMemory(2), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = mine End = mine + 2 * page Rights = call.Read | call.Write
+        Private = false
+    }), "to show memory")
+    for at in none..64 {
+        write(mine + at * 8, at * 0x1234567)
+        write(mine + page + at * 8, 7)
+    }
+    const sight = must(call.NewSight(board, gate, strayed), "a sight")
+    discard must(call.PutBehind(board, sight, device), "to attach the device")
+    const other = must(call.NewSight(board, gate, strayed), "a sight")
+    expect(isRefused(call.PutBehind(board, other, device)) == fenced, "two sights have one device")
+    discard must(call.Drop(other), "to drop a sight")
+    const shown = must(call.ShowDevices(sight, call.Stretch {
+        Memory = memory Offset = 0 From = seen End = seen + page Rights = call.Read | call.Write
+        Private = false
+    }), "to show memory to the device")
+    transfer(shown, inside, true)
+    finishCopy(door, line)
+    transfer(inside, shown + 2048, false)
+    finishCopy(door, line)
+    for at in none..32 {
+        expect(read(mine + 2048 + at * 8) == at * 0x1234567, "the device copied something else")
+    }
+    call.Say("device: copied memory that it may use\n")
+    if fenced {
+        // The page behind the one that it may use, and then that one after it was taken away.
+        transfer(inside, seen + page, false)
+        checkStray(door, line, sight, seen + page, device)
+        discard must(call.HideDevices(sight, seen, seen + page), "to hide memory")
+        for at in none..32 { write(mine + 2048 + at * 8, 9) }
+        transfer(inside, seen + 2048, false)
+        checkStray(door, line, sight, seen, device)
+        for at in none..32 {
+            expect(read(mine + 2048 + at * 8) == 9, "the device wrote to hidden memory")
+            expect(read(mine + page + at * 8) == 7, "the device wrote outside its memory")
+        }
+    }
+    call.Say(if fenced { "device: could not leave the memory that it may use\n" } else {
+        "device: nothing holds it back on this machine\n"
+    })
+    discard must(call.Drop(sight), "to drop a sight")
+    discard must(call.TakeAway(call.None, mine, mine + 2 * page), "to take pages away")
+    discard must(call.Drop(memory), "to drop memory")
+}
+
+// Both the end of the copy and the refusal are told, in any order.
+fn checkStray(door usize, line usize, sight usize, address usize, device usize) void {
+    var message = call.Empty()
+    var left = rang | strayed
+    while left != 0 {
+        match call.Listen(door, &message) {
+            Ok(mark): {
+                discard mark
+                panic("somebody calls")
+            }
+            Err(error): match error {
+                Noted: { left = left & ~message.Words[0] }
+                _: panic("no note")
+            }
+        }
+    }
+    writeRegister(done, 0x100)
+    discard must(call.Arm(line), "to arm a line")
+    expect(must(call.LookRefused(sight, false), "to look at a sight") == address,
+        "another address was refused")
+    const reason = must(call.LookRefused(sight, true), "to look at a sight")
+    expect((reason & 0xffff) == device && (reason >> 16 & 1) == 1, "another device was refused")
+}
+
+// A device that rings without end is cut off, and comes back when somebody looks after it.
+fn checkStorm(door usize, line usize) void {
+    for round in none..5000 {
+        discard round
+        writeRegister(raise, 1)
+        writeRegister(done, 1)
+    }
+    waitFor(door, rang)
+    // One more was told or remembered. Afterwards it is quiet, and the next ring comes through.
+    discard must(call.Arm(line), "to arm a line")
+    waitFor(door, rang)
+    discard must(call.Arm(line), "to arm a line")
+    writeRegister(raise, 1)
+    waitFor(door, rang)
+    writeRegister(done, 1)
+    discard must(call.Arm(line), "to arm a line")
+    call.Say("device: rang 5000 times without harm\n")
+}
+
+// The same device without messages, through a pin that keeps its level.
+fn checkPins(ports usize, device usize, messages usize, door usize, gate usize) void {
+    setSetting(ports, device, messages, setting(ports, device, messages) & 0xfffeffff)
+    var lines [8]usize = [0; 8]
+    for at in none..8 {
+        lines[at] = must(call.NewLine(board, call.Any, 16 + at, call.PinLevel, gate, pinned << at),
+            "a line for a pin")
+    }
+    var before usize = 0
+    for round in none..3 {
+        writeRegister(raise, 2)
+        var message = call.Empty()
+        expect(isRefused(call.Listen(door, &message)), "somebody calls")
+        const bits = message.Words[0]
+        expect(bits >= pinned && (bits & bits - 1) == 0, "more than one pin rang")
+        expect(round == 0 || bits == before, "another pin rang")
+        before = bits
+        writeRegister(done, 2)
+        var at usize = 0
+        while pinned << at != bits { at += 1 }
+        discard must(call.Arm(lines[at]), "to arm a line")
+    }
+    for at in none..8 { discard must(call.Drop(lines[at]), "to drop a line") }
+    call.Say("device: rang three times through a pin\n")
+}
+
+fn start() void {
+    const fences = must(call.LookFences(board), "to look at the board")
+    const ports = must(call.NewPorts(board, 0xcf8, 8), "ports")
+    expect(isRefused(call.ReadPort(ports, 6, 4)), "a port outside the stretch answered")
+    const device = findDevice(ports)
+    const base = setting(ports, device, 0x10) & 0xfffffff0
+    // The device may be reached, and may reach memory.
+    setSetting(ports, device, 4, setting(ports, device, 4) | 6)
+    expect(isRefused(call.NewDeviceMemory(board, 0x300000, 1, false)), "memory of the core was given")
+    expect(isRefused(call.NewDeviceMemory(board, 0xfee00000, 1, false)), "interrupts were given")
+    const memory = must(call.NewDeviceMemory(board, base, 1, false), "the registers")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = registers End = registers + page
+        Rights = call.Read | call.Write Private = false
+    }), "to show the registers")
+    expect((readRegister(name) & 0xffff) == 0xed, "the device has another name")
+    writeRegister(factorial, 10)
+    while (readRegister(status) & 1) != 0 { call.Pause() }
+    expect(readRegister(factorial) == 3628800, "the device computes wrong")
+    call.Say("device: computed the factorial of 10\n")
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    const line = must(call.NewLine(board, device, call.Any, 0, gate, rang), "a line")
+    const messages = findMessages(ports, device)
+    const control = setting(ports, device, messages)
+    setSetting(ports, device, messages + 4, must(call.LookLine(line, false), "to look at a line"))
+    const wide usize = if (control >> 23 & 1) != 0 { 12 } else { 8 }
+    if wide == 12 { setSetting(ports, device, messages + 8, 0) }
+    setSetting(ports, device, messages + wide, must(call.LookLine(line, true), "to look at a line"))
+    setSetting(ports, device, messages, control | 0x10000)
+    checkCopies(door, gate, line, device, (fences & 1) != 0)
+    checkStorm(door, line)
+    checkPins(ports, device, messages, door, gate)
+    discard must(call.Drop(line), "to drop a line")
+}
+
+extern c fn begin() never as _start {
+    start()
+    call.Leave()
+}

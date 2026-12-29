@@ -80,6 +80,30 @@ fn PortIn(port u16) u8 {
     unsafe { return asm<u8>("inb %1, %0", "={al},{dx}", port) }
 }
 
+/// Writes 1, 2, or 4 bytes to a port.
+fn WritePort(port usize, value usize, size usize) void {
+    // SAFETY: the caller owns the device behind the port.
+    unsafe {
+        match size {
+            1: asm("outb %%al, %%dx", "{edx},{eax}", Half(port), Half(value))
+            2: asm("outw %%ax, %%dx", "{edx},{eax}", Half(port), Half(value))
+            _: asm("outl %%eax, %%dx", "{edx},{eax}", Half(port), Half(value))
+        }
+    }
+}
+
+/// Reads 1, 2, or 4 bytes from a port.
+fn ReadPort(port usize, size usize) usize {
+    // SAFETY: the caller owns the device behind the port.
+    unsafe {
+        return usize.From(match size {
+            1: asm<u32>("xor %%eax, %%eax; inb %%dx, %%al", "={eax},{edx}", Half(port))
+            2: asm<u32>("xor %%eax, %%eax; inw %%dx, %%ax", "={eax},{edx}", Half(port))
+            _: asm<u32>("inl %%dx, %%eax", "={eax},{edx}", Half(port))
+        })
+    }
+}
+
 /// The counter that goes up with time.
 fn Ticks() usize {
     // SAFETY: reading the counter changes nothing.
@@ -136,4 +160,10 @@ fn OtherPlace() usize {
 fn SetPlaces(first usize, other usize) void {
     // SAFETY: nothing can interrupt the core while its own place is away.
     unsafe { asm("wrfsbase %0; swapgs; wrgsbase %1; swapgs", "r,r", first, other) }
+}
+
+/// Writes a word out of the caches, for devices that read past them.
+fn WriteOut(address usize) void {
+    // SAFETY: the instruction only moves what is there already.
+    unsafe { asm("clflush (%0); mfence", "r,~memory", address) }
 }

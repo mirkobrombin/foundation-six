@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.fence
+
+import std.atomic
+import six.machine
+import six.memory
+
+// The fence around devices (IOMMU). A device reaches only the memory of the sight that it belongs
+// to, and one without a sight reaches nothing. The interrupts of devices go through a table as
+// well, so a device cannot send one that is not its own.
+//
+// All units of the machine use the same tables. The core needs no list of which unit stands before
+// which device, and the units have in common what the weakest of them can do.
+
+const none usize = 0
+const mostUnits usize = 16
+/// How many lines for interrupts the table has.
+const LineCount usize = 4096
+/// Sights have numbers from this one on. The ones below are for memory of the firmware.
+const FirstSight usize = 33
+/// No sight has this number or a higher one.
+const SightCount usize = 1024
+/// The interrupt with which a unit reports a device that left its sight.
+const FaultVector usize = 0xf3
+
+const intel usize = 1
+const amd usize = 2
+
+@layout(c)
+struct Unit {
+    Lock memory.Lock
+    // Where the core reaches the registers, and where they lie in the machine.
+    Registers usize
+    Place usize
+    Size usize
+    // The queue of requests, where the next one goes, and the word that a request changes.
+    Queue usize
+    Next usize
+    Reply usize
+}
+
+@layout(c)
+struct State {
+    Kind usize
+    Count usize
+    Units [16]Unit
+    // How deep the tables of sights are.
+    Levels usize
+    // Whether a unit reads past the cache of the processors.
+    Behind usize
+    // Whether a unit remembers what was missing.
+    Remembers usize
+    // The table of devices and that of lines.
+    Devices usize
+    Lines usize
+    // The first number that a unit does not know.
+    Sights usize
+    // How many frames the tables of devices took since the start.
+    Kept usize
+    // Whether names of processors have 32 bits in the table of lines.
+    LongNames usize
+}
+
+export c var all State as six_fence = State {}
+
+/// Why a device was stopped.
+@layout(c)
+struct Fault {
+    Device usize
+    Address usize
+    // The number that the maker of the unit gives to the reason.
+    Why usize
+    Wrote usize
+}
+
+/// Whether sights hold devices back.
+fn Stands() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return all.Kind != 0 }
+}
+
+/// Whether interrupts go through the table of lines.
+fn HasLines() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return all.Lines != 0 }
+}
+
+/// Puts the fence up, before any program runs. Says what the user should know, or nothing.
+fn Start() String {
+    startPins()
+    const table = memory.FirmwareTable(0x52414d44)
+    if table.Size != 0 {
+        const wrong = startIntel(table)
+        if len(wrong) != 0 return wrong
+    }
+    if Stands() return ""
+    "this machine has no fence around devices: a driver can reach all memory"
+}
+
+fn read4(at usize) usize {
+    // SAFETY: the callers name registers that the core reaches.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u32>(at))) }
+}
+
+fn write4(at usize, value usize) void {
+    // SAFETY: the callers name registers that the core reaches.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(at), machine.Half(value)) }
+}
+
+fn read8(at usize) usize {
+    // SAFETY: the callers name registers or tables that the core reaches.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn write8(at usize, value usize) void {
+    // SAFETY: the callers name registers or tables that the core reaches.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+// Writes a word of a table that the units read.
+fn setWord(at usize, value usize) void {
+    write8(at, value)
+    // SAFETY: the value changes only at the start.
+    unsafe { if all.Behind != 0 { machine.WriteOut(at) } }
+}
+
+// Waits until some bits of a register say what they should. A unit that does not answer guards
+// nothing, so the machine must not go on.
+fn await(at usize, bits usize, wanted usize) void {
+    const end = machine.Ticks() + machine.TicksPerMillisecond() * 1000
+    while (read4(at) & bits) != wanted {
+        if machine.Ticks() > end { panic("the fence around devices does not answer") }
+        machine.Pause()
+    }
+}
+
+/// Whether some memory of the machine holds registers with which a program could take the fence
+/// down or send interrupts as it likes.
+fn Guards(from usize, end usize) bool {
+    if from < 0xfef00000 && end > 0xfee00000 return true
+    // SAFETY: the values change only at the start.
+    unsafe {
+        for at in none..all.Count {
+            const place = all.Units[at].Place
+            if from < place + all.Units[at].Size && end > place return true
+        }
+    }
+    isPin(from, end)
+}
+
+// The tables of a sight are like those of the processor, with other bits.
+
+fn linkBits(level usize) usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return if all.Kind == amd { amdLink(level) } else { 3 } }
+}
+
+fn leafBits(read bool, write bool) usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { if all.Kind == amd return amdLeaf(read, write) }
+    const first usize = if read { 1 } else { 0 }
+    const second usize = if write { 2 } else { 0 }
+    first | second
+}
+
+/// How many levels the tables of a sight have.
+fn Levels() usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return all.Levels }
+}
+
+/// How many frames the fence took while programs ran. They stay with it.
+fn Kept() usize {
+    // SAFETY: the callers rule out that it changes meanwhile.
+    unsafe { return all.Kept }
+}
+
+/// The first number that no sight can have on this machine.
+fn SightLimit() usize {
+    // SAFETY: the value changes only at the start.
+    unsafe { return all.Sights }
+}
+
+/// The first address that no sight can have.
+fn End() usize {
+    1 << (Levels() * 9 + 12)
+}
+
+/// The place of the entry for an address of a sight, or 0. With `make` it adds the missing tables
+/// and tells how many.
+fn Leaf(root usize, address usize, make bool, &added usize) usize {
+    var table = root
+    var level = Levels() - 1
+    while level != 0 {
+        const place = memory.Reach(table) + (address >> (level * 9 + 12) & 511) * 8
+        var entry = read8(place)
+        if entry == 0 {
+            if !make return 0
+            const frame = memory.NewFrame() else error {
+                discard error
+                return 0
+            }
+            writeOutFrame(frame)
+            entry = frame | linkBits(level)
+            setWord(place, entry)
+            added += 1
+        }
+        table = memory.FrameOf(entry)
+        level -= 1
+    }
+    memory.Reach(table) + (address >> 12 & 511) * 8
+}
+
+/// Lets the devices of a sight reach a frame.
+fn Set(place usize, frame usize, read bool, write bool, counted bool) void {
+    const mark usize = if counted { 0 } else { memory.Alien() }
+    setWord(place, frame | leafBits(read, write) | mark)
+}
+
+/// Takes an entry out. The units know it until they are told to forget.
+fn Take(place usize) usize {
+    const entry = read8(place)
+    if entry != 0 { setWord(place, 0) }
+    entry
+}
+
+/// What an entry says.
+fn At(place usize) usize {
+    read8(place)
+}
+
+// A new table is all zeros, and the units must not read what was there before.
+fn writeOutFrame(frame usize) void {
+    // SAFETY: the value changes only at the start.
+    unsafe { if all.Behind == 0 return }
+    var at usize = 0
+    while at < memory.FrameSize {
+        machine.WriteOut(memory.Reach(frame) + at)
+        at += 64
+    }
+}
+
+/// Puts a device behind the sight with a number, or behind none with number 0.
+fn PutDevice(device usize, root usize, number usize) bool {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        return match all.Kind {
+            intel: putIntel(device, root, number)
+            amd: putAmd(device, root, number)
+            _: true
+        }
+    }
+}
+
+/// The number of the sight of a device, or 0.
+fn SightOf(device usize) usize {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        return match all.Kind {
+            intel: sightIntel(device)
+            amd: sightAmd(device)
+            _: 0
+        }
+    }
+}
+
+/// Makes the units forget a stretch of a sight. Afterwards its frames can go to somebody else.
+fn Forget(number usize, from usize, pages usize) void {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        match all.Kind {
+            intel: forgetIntel(number, from, pages)
+            amd: forgetAmd(number, from, pages)
+            _: {}
+        }
+    }
+}
+
+/// Whether the units also remember what was missing, so that a new entry needs Forget.
+fn RemembersMissing() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return all.Remembers != 0 }
+}
+
+/// Lets a line lead to a processor. A source other than 0xffffffff is the only device that may use
+/// it.
+fn PutLine(index usize, vector usize, name usize, source usize, level bool) void {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        match all.Kind {
+            intel: lineIntel(index, vector, name, source, level)
+            _: {}
+        }
+    }
+}
+
+/// Lets a line lead nowhere.
+fn TakeLine(index usize) void {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        match all.Kind {
+            intel: noLineIntel(index)
+            _: {}
+        }
+    }
+}
+
+/// The address that a device writes to in order to use a line.
+fn MessagePlace(index usize, name usize) usize {
+    if HasLines() return 0xfee00010 | (index & 0x7fff) << 5 | index >> 15 << 2
+    0xfee00000 | (name & 255) << 12
+}
+
+/// What the device writes there.
+fn MessageValue(vector usize) usize {
+    if HasLines() { 0 } else { vector }
+}
+
+/// The next device that was stopped.
+fn TakeFault() Option<Fault> {
+    // SAFETY: the value changes only at the start.
+    unsafe {
+        return match all.Kind {
+            intel: faultIntel()
+            _: .None
+        }
+    }
+}

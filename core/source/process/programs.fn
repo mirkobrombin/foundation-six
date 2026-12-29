@@ -3,6 +3,7 @@ package six.process
 
 import std.atomic
 import std.text
+import six.fence
 import six.machine
 import six.memory
 
@@ -67,11 +68,12 @@ fn NoPurse() *Purse {
 
 /// Lets the first program name what it needs to start the others. The program becomes the only
 /// user of both, and nobody else holds a handle for the program itself.
-fn HoldFirst(program *Program, purse *Purse, others *Memory) void {
+fn HoldFirst(program *Program, purse *Purse, others *Memory, board *Board) void {
     // SAFETY: the objects are new, and only the start uses them.
     unsafe {
         discard addHandle(program, head(pointerCast<*void>(purse)), RightControl | RightGive)
         discard addHandle(program, head(pointerCast<*void>(others)), RightRead | RightGive)
+        discard addHandle(program, head(pointerCast<*void>(board)), RightControl | RightGive)
         letGo(addressOf((*program).Object))
         (*program).Ceiling = priorities - 1
     }
@@ -251,8 +253,17 @@ fn takeApart(program *Program) void {
     unsafe {
         const here = work()
         if (*here).Loaded == program { load(noProgram()) }
-        const trash = addressOf((*program).Object.Trash)
-        (*trash).Block = pointerCast<*void>(program)
+        endLater(addressOf((*program).Object))
+    }
+}
+
+// Puts an object whose end takes long on the list of this processor.
+fn endLater(object *Object) void {
+    // SAFETY: nobody uses the object any more, and the list belongs to this processor.
+    unsafe {
+        const here = work()
+        const trash = addressOf((*object).Trash)
+        (*trash).Block = pointerCast<*void>(object)
         (*trash).Next = null<*Trash>()
         if isNull((*here).LastEnded) {
             (*here).FirstEnded = trash
@@ -264,13 +275,27 @@ fn takeApart(program *Program) void {
     }
 }
 
-// One part of the end of a program. Says whether more waits.
+// One part of the end of the first object on the list. Says whether more waits.
 fn reap(here *Work) bool {
     // SAFETY: the list belongs to this processor, and nobody else reaches what the program had.
     unsafe {
         const trash = (*here).FirstEnded
         if isNull(trash) return false
-        const program = pointerCast<*Program>((*trash).Block)
+        const block = (*trash).Block
+        const object = head(block)
+        if (*object).Kind != kindProgram {
+            const over = if (*object).Kind == kindMemory {
+                const shown = pointerCast<*Memory>(block)
+                endPart(object, addressOf((*shown).Root), levelsFor((*shown).Size))
+            } else {
+                endPart(object, addressOf((*pointerCast<*Sight>(block)).Root), fence.Levels())
+            }
+            if !over return true
+            takeFirstEnded(here)
+            bury(object)
+            return !isNull((*here).FirstEnded)
+        }
+        const program = pointerCast<*Program>(block)
         if isUsed(program) return true
         if (*program).Root != 0 {
             var paid usize = 0
@@ -283,10 +308,17 @@ fn reap(here *Work) bool {
             refund(program, paid)
             return true
         }
-        (*here).FirstEnded = (*trash).Next
-        if isNull((*trash).Next) { (*here).LastEnded = null<*Trash>() }
+        takeFirstEnded(here)
         finish(program)
         return !isNull((*here).FirstEnded)
+    }
+}
+
+fn takeFirstEnded(here *Work) void {
+    // SAFETY: the list belongs to this processor and is not empty.
+    unsafe {
+        (*here).FirstEnded = (*(*here).FirstEnded).Next
+        if isNull((*here).FirstEnded) { (*here).LastEnded = null<*Trash>() }
     }
 }
 

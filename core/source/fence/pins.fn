@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.fence
+
+import six.machine
+import six.memory
+
+// The pins for interrupts of devices that send no messages (I/O APIC). A pin that keeps its level
+// is closed as soon as it rang, until the program that serves the device has looked after it.
+
+@layout(c)
+struct Pins {
+    Registers usize
+    Place usize
+    First usize
+    Count usize
+    Lock memory.Lock
+}
+
+@layout(c)
+struct Sockets {
+    Count usize
+    All [8]Pins
+}
+
+export c var sockets Sockets as six_pins = Sockets {}
+
+const closed usize = 0x10000
+
+fn startPins() void {
+    const table = memory.FirmwareTable(0x43495041)
+    var at usize = 44
+    while at + 2 <= table.Size {
+        const size = memory.Field(table, at + 1, 1)
+        if size < 2 return
+        if memory.Field(table, at, 1) == 1 {
+            addPins(memory.Field(table, at + 4, 4), memory.Field(table, at + 8, 4))
+        }
+        at += size
+    }
+}
+
+fn addPins(place usize, first usize) void {
+    const shown = memory.Show(place, memory.FrameSize, memory.Write | memory.Device) else error {
+        discard error
+        return
+    }
+    // SAFETY: one processor runs.
+    unsafe {
+        if sockets.Count == 8 return
+        const here = addressOf(sockets.All[sockets.Count])
+        (*here).Registers = shown
+        (*here).Place = place
+        (*here).First = first
+        write4(shown, 1)
+        (*here).Count = (read4(shown + 16) >> 16 & 255) + 1
+        sockets.Count += 1
+        for pin in none..(*here).Count { setPin(here, pin, closed, 0) }
+    }
+}
+
+fn setPin(here *Pins, pin usize, low usize, high usize) void {
+    // SAFETY: the registers come in pairs of a number and its value, so the lock keeps both.
+    unsafe {
+        memory.Take(addressOf((*here).Lock))
+        const registers = (*here).Registers
+        write4(registers, 0x10 + pin * 2)
+        write4(registers + 16, closed)
+        write4(registers, 0x11 + pin * 2)
+        write4(registers + 16, high)
+        write4(registers, 0x10 + pin * 2)
+        write4(registers + 16, low)
+        memory.Drop(addressOf((*here).Lock))
+    }
+}
+
+fn isPin(from usize, end usize) bool {
+    // SAFETY: the values change only at the start.
+    unsafe {
+        for at in none..sockets.Count {
+            const place = sockets.All[at].Place
+            if from < place + memory.FrameSize && end > place return true
+        }
+    }
+    false
+}
+
+/// Whether the machine has a pin with this number.
+fn HasPin(number usize) bool {
+    // SAFETY: the values change only at the start.
+    unsafe {
+        for at in none..sockets.Count {
+            const here = addressOf(sockets.All[at])
+            if number >= (*here).First && number - (*here).First < (*here).Count return true
+        }
+    }
+    false
+}
+
+/// Opens or closes a pin. Its line leads to the vector of a processor.
+fn PutPin(number usize, index usize, vector usize, name usize, how usize, open bool) void {
+    const level usize = if (how & PinLevel) != 0 { 0x8000 } else { 0 }
+    const low usize = if (how & PinLow) != 0 { 0x2000 } else { 0 }
+    const shut usize = if open { 0 } else { closed }
+    var first = vector | level | low | shut
+    var second = (name & 255) << 24
+    if HasLines() {
+        first = first | index >> 15 << 11
+        second = (index & 0x7fff) << 17 | 0x10000
+    }
+    // SAFETY: the values change only at the start.
+    unsafe {
+        for at in none..sockets.Count {
+            const here = addressOf(sockets.All[at])
+            if number >= (*here).First && number - (*here).First < (*here).Count {
+                setPin(here, number - (*here).First, first, second)
+            }
+        }
+    }
+}
+
+/// The pin keeps its level until somebody has looked after the device.
+const PinLevel usize = 1
+/// The pin rings when it is low.
+const PinLow usize = 2

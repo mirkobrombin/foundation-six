@@ -306,6 +306,105 @@ fn LookTime(purse usize) Result<usize, Refusal> {
     outcome(request(purse << 32 | 29, 1, 0, 0))
 }
 
+/// The right to reach what a device does, for memory that is no ordinary one.
+const Device usize = 64
+/// No device or no pin in particular.
+const Any usize = 0xffffffff
+/// The pin of a line keeps its level, or rings when it is low.
+const PinLevel usize = 1
+const PinLow usize = 2
+
+/// What the machine has: 1 for a fence around devices, 2 for a fence around interrupts.
+fn LookFences(board usize) Result<usize, Refusal> {
+    outcome(request(board << 32 | 29, 0, 0, 0))
+}
+
+/// Where the firmware put the list of its tables.
+fn LookFirmware(board usize) Result<usize, Refusal> {
+    outcome(request(board << 32 | 29, 1, 0, 0))
+}
+
+/// Memory of a device at an address of the machine. With `kept` the processor may keep copies of
+/// it, as for tables of the firmware.
+fn NewDeviceMemory(board usize, from usize, pages usize, kept bool) Result<usize, Refusal> {
+    outcome(request(board << 32 | 30, from, pages, if kept { 1 } else { 0 }))
+}
+
+/// A stretch of ports.
+fn NewPorts(board usize, from usize, count usize) Result<usize, Refusal> {
+    outcome(request(board << 32 | 31, from, count, 0))
+}
+
+/// Reads 1, 2, or 4 bytes from a port, which counts from the start of the stretch.
+fn ReadPort(ports usize, at usize, size usize) Result<usize, Refusal> {
+    outcome(request(ports << 32 | 32, at, 0, size))
+}
+
+/// Writes 1, 2, or 4 bytes to a port.
+fn WritePort(ports usize, at usize, value usize, size usize) Result<usize, Refusal> {
+    outcome(request(ports << 32 | 32, at, value, 8 | size))
+}
+
+/// The memory that a group of devices reaches, which is none at first. The gate gets the bits when
+/// one of them wants something else.
+fn NewSight(board usize, gate usize, bits usize) Result<usize, Refusal> {
+    outcome(request(board << 32 | 33, gate, bits, 0))
+}
+
+/// Lets a device use a sight. The device is its bus, slot, and function in 16 bits.
+fn PutBehind(board usize, sight usize, device usize) Result<usize, Refusal> {
+    outcome(request(board << 32 | 34, sight, device, 0))
+}
+
+/// Shows memory to the devices of a sight. Gives the address where they find it. That is the wanted
+/// one, except on a machine without a fence, which can show one page at a time.
+fn ShowDevices(sight usize, stretch Stretch) Result<usize, Refusal> {
+    // SAFETY: the core changes only the first register and the two that every call loses.
+    unsafe {
+        return outcome(asm<usize>("syscall",
+            "={rax},{rax},{rdi},{rsi},{rdx},{r8},{r9},~rcx,~r11,~memory", sight << 32 | 35,
+            stretch.Memory, stretch.Offset, stretch.From, stretch.End, stretch.Rights))
+    }
+}
+
+/// Hides memory from the devices of a sight.
+fn HideDevices(sight usize, from usize, end usize) Result<usize, Refusal> {
+    outcome(request(sight << 32 | 36, from, end, 0))
+}
+
+/// The address that a device was refused last, and in one number why, whether it wanted to write,
+/// and which device it was.
+fn LookRefused(sight usize, why bool) Result<usize, Refusal> {
+    outcome(request(sight << 32 | 29, if why { 1 } else { 0 }, 0, 0))
+}
+
+/// A line that brings the interrupts of one device, or of one pin, to a gate as bits. The next one
+/// comes after Arm.
+fn NewLine(board usize, device usize, pin usize, how usize, gate usize, bits usize) Result<usize, Refusal> {
+    // SAFETY: the core changes only the first register and the two that every call loses.
+    unsafe {
+        return outcome(asm<usize>("syscall",
+            "={rax},{rax},{rdi},{rsi},{rdx},{r8},{r9},~rcx,~r11,~memory", board << 32 | 37,
+            device, pin, gate, bits, how))
+    }
+}
+
+/// Where a device has to write in order to use a line, and what.
+fn LookLine(line usize, value bool) Result<usize, Refusal> {
+    outcome(request(line << 32 | 29, if value { 1 } else { 0 }, 0, 0))
+}
+
+/// Says that the device was looked after, so that the next interrupt is told.
+fn Arm(line usize) Result<usize, Refusal> {
+    outcome(request(line << 32 | 38, 0, 0, 0))
+}
+
+/// Tells the processor that a loop waits for something else.
+fn Pause() void {
+    // SAFETY: the instruction only waits a moment.
+    unsafe { asm("pause", "~memory") }
+}
+
 /// Ends the thread that asks for it.
 fn LeaveThread() never {
     discard request(11, 0, 0, 0)

@@ -32,7 +32,7 @@ image() {
 }
 
 lock load
-programs='first ask answer many rules'
+programs='first ask answer many rules device'
 jobs=
 for program in $programs; do
     lock "programs/$program"

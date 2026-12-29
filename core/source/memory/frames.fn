@@ -231,6 +231,38 @@ fn NewFrame() Result<usize, Refusal> {
     .Ok(taken)
 }
 
+/// Frames of zeros that lie next to each other, or 0. They come from memory that nobody used yet, so
+/// a machine that ran for long may have none.
+fn NewRun(count usize) usize {
+    var from usize = 0
+    Take(poolLock())
+    // SAFETY: exclusivity: the lock guards the ranges.
+    unsafe {
+        var at = pool.Count
+        while at != 0 && from == 0 {
+            at -= 1
+            const next = pool.Ranges[at].Next
+            if (pool.Ranges[at].End - next) / FrameSize >= count {
+                from = next
+                pool.Ranges[at].Next = next + count * FrameSize
+                pool.Free -= count
+            }
+        }
+    }
+    Drop(poolLock())
+    if from == 0 return 0
+    const zero usize = 0
+    for at in zero..count {
+        // SAFETY: the frames belong to nobody else.
+        unsafe {
+            (*countOf(from + at * FrameSize)).Store(0, .Relaxed)
+            asm("mov %0, %%rdi; mov $512, %%ecx; xor %%eax, %%eax; rep stosq",
+                "r,~rax,~rcx,~rdi,~memory", Reach(from + at * FrameSize))
+        }
+    }
+    from
+}
+
 /// Gives a frame back. The caller made sure that no table leads to it.
 fn FreeFrame(frame usize) void {
     const kept = store()

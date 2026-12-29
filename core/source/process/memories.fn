@@ -86,31 +86,36 @@ fn paidFrame(purse *Purse) usize {
     0
 }
 
+// The end of memory that nobody uses any more. A lot of it goes back in parts.
 fn endMemory(shown *Memory) void {
     // SAFETY: nobody uses the memory any more.
     unsafe {
-        if (*shown).Fixed != 0 || (*shown).Root == 0 return
-        const count = endFrames((*shown).Root, levelsFor((*shown).Size))
-        const purse = (*shown).Object.Purse
-        if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
+        const object = addressOf((*shown).Object)
+        if (*shown).Fixed != 0 || (*shown).Root == 0 {
+            bury(object)
+            return
+        }
+        if (*shown).Size > roomSize {
+            endLater(object)
+            return
+        }
+        discard endPart(object, addressOf((*shown).Root), levelsFor((*shown).Size))
+        bury(object)
     }
 }
 
-fn endFrames(table usize, level usize) usize {
-    if level == 0 {
-        memory.DropFrame(table)
-        return 1
+// Gives back a part of the frames behind an object. Says whether that was all.
+fn endPart(object *Object, root *usize, levels usize) bool {
+    // SAFETY: nobody uses the object any more.
+    unsafe {
+        if *root == 0 return true
+        var count usize = 0
+        const over = memory.EndTree(*root, levels, &count)
+        if over { *root = 0 }
+        const purse = (*object).Purse
+        if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
+        return over
     }
-    var count usize = 1
-    for index in none..roomSize {
-        // SAFETY: bounds: the table has 512 entries, and nobody else reaches it.
-        unsafe {
-            const next = *pointerFromAddress<*usize>(memory.Reach(table) + index * 8)
-            if next != 0 { count += endFrames(next, level - 1) }
-        }
-    }
-    memory.FreeFrame(table)
-    count
 }
 
 // The bits of an entry for the rights of a region.

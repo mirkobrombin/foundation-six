@@ -2,6 +2,7 @@
 package six.process
 
 import std.atomic
+import six.fence
 import six.machine
 import six.memory
 
@@ -357,6 +358,7 @@ fn rest(here *Work) void {
             finishIfDone()
             if !lookForWork(here) { machine.Rest() }
             enterEpoch(here)
+            serveRang(here)
         }
         discard works.Resting[index / 64].And(~bit(index), .Release)
     }
@@ -446,6 +448,27 @@ fn setTimer(here *Work) void {
     }
 }
 
+// Looks after the interrupts that came while this processor had nothing to do.
+fn serveRang(here *Work) void {
+    // SAFETY: the bits belong to this processor, whose interrupts are off.
+    unsafe {
+        const bits = addressOf((*machine.Here()).Rang[0])
+        for word in none..4 {
+            while *(bits + word) != 0 {
+                const vector = word * 64 + machine.LowestBit(*(bits + word))
+                *(bits + word) = *(bits + word) & *(bits + word) - 1
+                serveDevice(here, vector)
+            }
+        }
+    }
+}
+
+// What an interrupt from outside the processors asks for.
+fn serveDevice(here *Work, vector usize) void {
+    if vector == fence.FaultVector { reportFaults() }
+    if vector >= firstVector && vector < firstVector + vectorCount { ring(here, vector) }
+}
+
 // Takes an interrupt that came while a program ran.
 fn interrupted(vector usize) void {
     machine.Accept(vector)
@@ -454,6 +477,7 @@ fn interrupted(vector usize) void {
         const here = work()
         serveForget(here)
         if vector == machine.TimerVector { (*here).TimerSet = 0 }
+        serveDevice(here, vector)
         expire(here)
         // Whoever sent the interrupt queued a thread here, or the turn is over.
         (*here).Again = 1
@@ -468,7 +492,7 @@ fn finishIfDone() void {
         // One processor says so, the others rest for good.
         if works.Programs.CompareExchange(0, 1, .AcquireRelease) != 0 return
         drainEpochs()
-        const free = memory.FreeFrames()
+        const free = memory.FreeFrames() + fence.Kept()
         if free == works.FreeBefore {
             machine.Say("no program is left, all their memory came back\n")
             machine.Leave(0)
@@ -491,5 +515,5 @@ fn Begin() void {
 /// Remembers how much memory is free before the first program.
 fn RememberFree() void {
     // SAFETY: the other processors rest.
-    unsafe { works.FreeBefore = memory.FreeFrames() }
+    unsafe { works.FreeBefore = memory.FreeFrames() + fence.Kept() }
 }
