@@ -361,6 +361,62 @@ extern c fn asking(number usize) never as six_rules_asking {
     call.LeaveThread()
 }
 
+const nudged usize = 0x30000000
+
+// Changes one of many numbers after another, and waits each time until that was seen.
+extern c fn nudging(count usize) never as six_rules_nudging {
+    // SAFETY: the number was written before this thread began.
+    unsafe {
+        for round in none..1000 {
+            const seen = shared.Count.Load(.Acquire)
+            const at = pointerFromAddress<*const atomic.Atomic<u32>>(nudged + round * 7 % count * 64)
+            discard (*at).Add(1, .Release)
+            discard call.Wake(*at, 1)
+            while shared.Count.Load(.Acquire) == seen { discard call.Wait(shared.Count, seen, 0) }
+        }
+    }
+    call.LeaveThread()
+}
+
+// Waits for many numbers at once, of which another thread changes one at a time.
+fn checkSeveral() void {
+    const count usize = 200
+    const list = nudged + 4 * page
+    discard must(show(call.None, nudged, 5, call.Read | call.Write, false), "memory")
+    for index in none..count { write(list + index * 16, nudged + index * 64) }
+    const step = call.TicksPerMillisecond()
+    expect(why(call.WaitAny(list, count, call.Ticks() + step)) == 3, "nothing happened, and it was told")
+    write(list + 24, 9)
+    expect(why(call.WaitAny(list, count, 0)) == 4, "a changed number was not seen")
+    write(list + 24, 0)
+    expect(why(call.WaitAny(list, 257, 0)) == 2 && why(call.WaitAny(list, 0, 0)) == 2, "a wrong count is good")
+    expect(why(call.WaitAny(0x1000, 1, 0)) == 2, "a list without memory is good")
+    const stack = newStack(8)
+    discard must(call.Start(nudging, stack, count), "a thread")
+    var slept usize = 0
+    // SAFETY: both threads change their own numbers only.
+    unsafe {
+        for round in none..1000 {
+            const wanted = round * 7 % count
+            match call.WaitAny(list, count, 0) {
+                Ok(index): {
+                    expect(index == wanted, "another number was told")
+                    slept += 1
+                }
+                Err(error): expect(match error { Changed: true _: false }, "waiting for many is refused")
+            }
+            const value = read(nudged + wanted * 64)
+            expect(value == read(list + wanted * 16 + 8) + 1, "a number changed twice")
+            write(list + wanted * 16 + 8, value)
+            discard shared.Count.Add(1, .Release)
+            discard call.Wake(shared.Count, 1)
+        }
+    }
+    expect(slept > 0, "nobody had to wait")
+    hide(nudged, 5)
+    call.Say("rules: one of many numbers woke a thread\n")
+}
+
 // A thread that owes an answer listens at doors, where only notes and lost gates reach it.
 fn checkDebts() void {
     const step = call.TicksPerMillisecond()
@@ -435,7 +491,7 @@ fn checkTime() void {
     expect(ran <= most, "a program ran longer than its purse allows")
     // The purse also counts when something below this machine stopped the processor.
     expect(counted >= ran / 10 * 9, "the purse counted less than the program ran")
-    expect(ran > most / 8, "a program got much less than its purse allows")
+    expect(counted > most / 3, "a program got much less than its purse allows")
     discard must(call.Drop(program), "to forget a program")
     discard must(call.Drop(inner), "to drop a purse")
     discard must(call.Drop(from), "to drop a purse")
@@ -588,6 +644,7 @@ extern c fn start() never as _start {
     checkFaults()
     checkMessages()
     checkDebts()
+    checkSeveral()
     checkEnds()
     checkLoans()
     checkReturn()

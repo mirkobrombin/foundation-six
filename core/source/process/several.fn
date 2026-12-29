@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// Waiting for several numbers at once. The thread itself waits like one that sleeps, at a place of its
+// own, and leaves a lookout at the place of each number. Whoever wakes takes the lookout away and ends
+// the wait. Lookouts that nobody met stay until the thread waits for several again or ends: one that
+// is met later belongs to an old turn and wakes nobody.
+
+@layout(c)
+struct Lookout {
+    Next *Lookout
+    Previous *Lookout
+    // Null when it is at no place. The lock of the place guards this and its neighbours.
+    Place *Place
+    Key usize
+    Thread *Thread
+    Turn usize
+    Index usize
+}
+
+@layout(c)
+struct Lookouts {
+    First *Lookout
+    Last *Lookout
+}
+
+const lookoutFrames usize = 4
+const lookoutsInFrame usize = 64
+const mostNumbers usize = 256
+const several usize = 5
+
+fn lookoutOf(thread *Thread, index usize) *Lookout {
+    // SAFETY: bounds: the caller made sure of a frame for the index.
+    unsafe {
+        const frame = memory.Reach((*thread).Lookouts[index / lookoutsInFrame])
+        return pointerFromAddress<*Lookout>(frame + index % lookoutsInFrame * sizeOf<Lookout>())
+    }
+}
+
+fn placeLookout(place *Place, lookout *Lookout) void {
+    // SAFETY: the caller holds the lock of the place, and the lookout is at none.
+    unsafe {
+        const last = (*place).Several.Last
+        (*lookout).Next = null<*Lookout>()
+        (*lookout).Previous = last
+        (*lookout).Place = place
+        if isNull(last) { (*place).Several.First = lookout } else { (*last).Next = lookout }
+        (*place).Several.Last = lookout
+    }
+}
+
+fn takeLookout(place *Place, lookout *Lookout) void {
+    // SAFETY: the caller holds the lock of the place, where the lookout is.
+    unsafe {
+        const next = (*lookout).Next
+        const previous = (*lookout).Previous
+        if isNull(previous) { (*place).Several.First = next } else { (*previous).Next = next }
+        if isNull(next) { (*place).Several.Last = previous } else { (*next).Previous = previous }
+        (*lookout).Place = null<*Place>()
+    }
+}
+
+// Takes the lookouts of a thread away that nobody met. Only the thread itself or its end comes here.
+fn callBack(thread *Thread) void {
+    // SAFETY: the lock of each place guards the lookouts there.
+    unsafe {
+        for index in none..(*thread).Posted {
+            const lookout = lookoutOf(thread, index)
+            const place = volatileRead(addressOf((*lookout).Place))
+            if isNull(place) continue
+            memory.Take(addressOf((*place).Lock))
+            if (*lookout).Place == place { takeLookout(place, lookout) }
+            memory.Drop(addressOf((*place).Lock))
+        }
+        (*thread).Posted = 0
+    }
+}
+
+// Gives back what the lookouts of a thread took.
+fn endLookouts(thread *Thread) void {
+    callBack(thread)
+    // SAFETY: bounds: the thread is over, and nobody meets its lookouts any more.
+    unsafe {
+        const purse = (*(*thread).Program).Object.Purse
+        for index in none..lookoutFrames {
+            const frame = (*thread).Lookouts[index]
+            if frame == 0 continue
+            (*thread).Lookouts[index] = 0
+            memory.FreeFrame(frame)
+            if !isNull(purse) { refundPurse(purse, memory.FrameSize) }
+        }
+    }
+}
+
+// Waits while each of several numbers is the expected one, at most until a date. The list has the
+// address and the expected number of each, 8 bytes both. Gives the index of the one that was woken.
+fn waitForAny(thread *Thread) *Thread {
+    // SAFETY: the registers of the running thread are saved, and locks guard the places.
+    unsafe {
+        const program = (*thread).Program
+        const list = (*thread).Frame.Rdi
+        const count = (*thread).Frame.Rsi
+        const until = (*thread).Frame.Rdx
+        if list % 8 != 0 || count == 0 || count > mostNumbers return result(thread, refused(Wrong))
+        callBack(thread)
+        for index in none..(count + lookoutsInFrame - 1) / lookoutsInFrame {
+            if (*thread).Lookouts[index] == 0 {
+                (*thread).Lookouts[index] = paidFrame((*program).Object.Purse)
+                if (*thread).Lookouts[index] == 0 return result(thread, refused(Full))
+            }
+        }
+        if until != 0 && until <= machine.Ticks() return result(thread, refused(Late))
+        if wasAlerted(thread) return result(thread, refused(Alerted))
+        (*thread).Turn += 1
+        for index in none..count {
+            const why = postLookout(thread, list + index * 16, index)
+            if why != 0 {
+                callBack(thread)
+                return result(thread, refused(why))
+            }
+        }
+        park(thread)
+        (*thread).Frame.Rax = 0
+        const place = placeOf(pointerAddress(thread))
+        memory.Take(addressOf((*place).Lock))
+        (*thread).Key = several
+        (*thread).Place = place
+        (*thread).State = Waiting
+        enqueue(addressOf((*place).Waiting), thread)
+        if until != 0 { addSleeper(addressOf((*thread).Sleeper), until) }
+        const turn = (*thread).Turn
+        const met = (*thread).Met.Load(.Relaxed)
+        memory.Drop(addressOf((*place).Lock))
+        // Somebody may have met a lookout before the thread was here.
+        if met / meetings == turn { discard endWait(thread, turn, met % meetings) }
+        lastLook(thread)
+        lookAlert(thread)
+    }
+    Next()
+}
+
+@layout(c)
+struct Pair {
+    Address usize
+    Value usize
+}
+
+// Puts a lookout at the place of a number. Gives why not, if the number is another one already.
+fn postLookout(thread *Thread, at usize, index usize) usize {
+    var wanted = Pair { Address = 0 Value = 0 }
+    // SAFETY: the lock guards the place, and the number is read after the thread counts as coming.
+    unsafe {
+        const program = (*thread).Program
+        if !readFrom(program, at, pointerCast<*u8>(addressOf(wanted)), 16) || wanted.Address % 4 != 0 return Wrong
+        const key = reachFor(program, wanted.Address, 0) else { return Wrong }
+        const place = placeOf(key)
+        const lookout = lookoutOf(thread, index)
+        discard (*place).Coming.Add(1, .SequentiallyConsistent)
+        memory.Take(addressOf((*place).Lock))
+        const now = volatileRead(pointerFromAddress<*const u32>(memory.Reach(key)))
+        const same = usize.From(now) == wanted.Value % (1 << 32)
+        (*lookout).Place = null<*Place>()
+        if same {
+            (*lookout).Key = key
+            (*lookout).Thread = thread
+            (*lookout).Turn = (*thread).Turn
+            (*lookout).Index = index
+            placeLookout(place, lookout)
+        }
+        discard (*place).Coming.Subtract(1, .Release)
+        memory.Drop(addressOf((*place).Lock))
+        (*thread).Posted = index + 1
+        return if same { 0 } else { Changed }
+    }
+}
+
+// A meeting is a turn and the index of a number.
+const meetings usize = 1 << 16
+
+// Notes the last turn in which somebody met a lookout. An older one never hides a newer one.
+fn meet(thread *Thread, turn usize, index usize) void {
+    const met = turn * meetings + index
+    // SAFETY: the epoch keeps the thread.
+    unsafe {
+        var known = (*thread).Met.Load(.Relaxed)
+        while known / meetings < turn {
+            const found = (*thread).Met.CompareExchange(known, met, .AcquireRelease)
+            if found == known return
+            known = found
+        }
+    }
+}
+
+// Ends the wait of a thread for several numbers, if it is still in that turn.
+fn endWait(thread *Thread, turn usize, index usize) bool {
+    // SAFETY: the epoch keeps the thread, and the lock of its place guards the state.
+    unsafe {
+        const place = placeOf(pointerAddress(thread))
+        memory.Take(addressOf((*place).Lock))
+        const waits = (*thread).State == Waiting && (*thread).Key == several && (*thread).Turn == turn
+        if waits {
+            dequeue(addressOf((*place).Waiting), thread)
+            (*thread).Place = null<*Place>()
+            dropSleeper(addressOf((*thread).Sleeper))
+            (*thread).Frame.Rax = index
+        }
+        memory.Drop(addressOf((*place).Lock))
+        if waits { wake(thread) }
+        return waits
+    }
+}
+
+// Wakes up to a count of those that look out for a number.
+fn wakeSeveral(place *Place, key usize, most usize) usize {
+    var woken usize = 0
+    // SAFETY: the lock guards the lookouts, and the epoch keeps their threads.
+    unsafe {
+        while woken < most {
+            memory.Take(addressOf((*place).Lock))
+            var lookout = (*place).Several.First
+            while !isNull(lookout) && (*lookout).Key != key { lookout = (*lookout).Next }
+            if isNull(lookout) {
+                memory.Drop(addressOf((*place).Lock))
+                return woken
+            }
+            const thread = (*lookout).Thread
+            const turn = (*lookout).Turn
+            const index = (*lookout).Index
+            takeLookout(place, lookout)
+            // The thread takes the lock of the place before it ends, so it is still there.
+            meet(thread, turn, index)
+            memory.Drop(addressOf((*place).Lock))
+            if endWait(thread, turn, index) { woken += 1 }
+        }
+    }
+    woken
+}

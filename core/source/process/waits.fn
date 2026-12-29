@@ -152,7 +152,8 @@ fn giveUp(thread *Thread, turn usize) void {
         if waits {
             dequeue(addressOf((*place).Waiting), thread)
             (*thread).Place = null<*Place>()
-            if (*thread).Key % 2 == 0 { (*thread).Frame.Rax = refused(Late) }
+            const counts = (*thread).Key % 2 == 0 || (*thread).Key == several
+            if counts { (*thread).Frame.Rax = refused(Late) }
         }
         memory.Drop(addressOf((*place).Lock))
         if waits { wake(thread) }
@@ -252,7 +253,8 @@ fn wakeAt(thread *Thread) *Thread {
         // second, because a thread counts as coming until it is there.
         atomic.Fence(.SequentiallyConsistent)
         const coming = (*place).Coming.Load(.Acquire)
-        if coming == 0 && isNull(volatileRead(addressOf((*place).Waiting.First))) {
+        const others = !isNull(volatileRead(addressOf((*place).Several.First)))
+        if coming == 0 && !others && isNull(volatileRead(addressOf((*place).Waiting.First))) {
             return result(thread, 0)
         }
         memory.Take(addressOf((*place).Lock))
@@ -268,7 +270,9 @@ fn wakeAt(thread *Thread) *Thread {
                 woken += 1
             }
         }
+        const more = !isNull((*place).Several.First)
         memory.Drop(addressOf((*place).Lock))
+        if more { woken += wakeSeveral(place, key, most - woken) }
     }
     result(thread, woken)
 }
