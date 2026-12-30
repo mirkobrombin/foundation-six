@@ -10,46 +10,182 @@ const listHead usize = 24
 const nodeEnd usize = 4072
 const listMagic usize = 0xf2f52011
 
+// The part of the list in the node of the file: where it begins, and its size.
+fn insideList(node files.Node) store.Piece {
+    if (node.Layout & keptAttributes) == 0 return store.NoPiece()
+    // The addresses end where the attributes begin, also when a packed file uses fewer of them.
+    const fitting = if files.KindOf(node.Mode) == .Folder { node.More } else { node.Start }
+    const from = node.Head + fitting * 4
+    store.Piece {
+        From = from
+        Size = addressesAt + addressesInNode * 4 - from
+    }
+}
+
+// Copies both parts of the list into a room.
+fn gather(&disk store.Store, &volume Volume, node files.Node, room usize) Result<store.Piece, files.Problem> {
+    const top = nodeAt(&disk, &volume, node.Number, node.Number) else error {
+        return .Err(error)
+    }
+    const next = top.Word(76)
+    const inside = insideList(node)
+    // SAFETY: bounds: both parts together are smaller than the room.
+    top.Part(inside.From, inside.Size).CopyTo(room)
+    var size = inside.Size
+    if next != 0 {
+        const more = nodeAt(&disk, &volume, next, node.Number) else error {
+            return .Err(error)
+        }
+        more.Part(0, nodeEnd).CopyTo(room + inside.Size)
+        size += nodeEnd
+    }
+    .Ok(store.Piece {
+        From = room
+        Size = size
+    })
+}
+
 /// The next attribute of a file. The place begins with 0 and goes on by itself. The room has
 /// `files.AttributeRoom` bytes, and the answer lies in it.
 ///
 /// SAFETY: the caller owns the room.
 fn NextAttribute(&disk store.Store, &volume Volume, node files.Node, &place usize,
     room usize) Result<files.Attribute, files.Problem> {
-    const top = nodeAt(&disk, &volume, node.Number, node.Number) else error {
+    const all = gather(&disk, &volume, node, room) else error {
         return .Err(error)
     }
-    const next = top.Word(76)
-    // The addresses end where the attributes begin, also when a packed file uses fewer of them.
-    const fitting = if files.KindOf(node.Mode) == .Folder { node.More } else { node.Start }
-    const from = node.Head + fitting * 4
-    const isInside = (node.Layout & keptAttributes) != 0
-    const inside usize = if isInside { addressesAt + addressesInNode * 4 - from } else { 0 }
-    // SAFETY: bounds: both parts together are smaller than the room.
-    top.Part(from, inside).CopyTo(room)
-    var size = inside
-    if next != 0 {
-        const more = nodeAt(&disk, &volume, next, node.Number) else error {
-            return .Err(error)
-        }
-        more.Part(0, nodeEnd).CopyTo(room + inside)
-        size += nodeEnd
-    }
-    const all = store.Piece {
-        From = room
-        Size = size
-    }
-    if size == 0 || all.Word(0) != listMagic return .Err(.Missing)
+    if all.Size == 0 || all.Word(0) != listMagic return .Err(.Missing)
     const at = listHead + place
-    if at + 4 > size || all.Word(at) == 0 return .Err(.Missing)
+    if at + 4 > all.Size || all.Word(at) == 0 return .Err(.Missing)
     const nameSize = all.Byte(at + 1)
     const valueSize = all.Half(at + 2)
     if !all.Holds(at + 4, nameSize + valueSize) return .Err(.Broken)
-    place += (nameSize + valueSize + 7) / 4 * 4
+    place += sizeOfAttribute(nameSize, valueSize)
     .Ok(files.Attribute {
         Space = all.Byte(at)
         Shared = store.NoPiece()
         Name = all.Part(at + 4, nameSize)
         Value = all.Part(at + 4 + nameSize, valueSize)
     })
+}
+
+fn sizeOfAttribute(name usize, value usize) usize { (name + value + 7) / 4 * 4 }
+
+/// Gives a file an attribute, or takes it away when `isGone`. With `Stop` nothing happens to one that is there, and
+/// with `Exchange` there has to be one.
+fn SetAttribute(&disk store.Store, &volume Volume, number usize, space usize, name store.Piece, value store.Piece,
+    meeting files.Meeting, isGone bool) Result<void, files.Problem> {
+    if name.Size > 255 || name.Size == 0 && space != 2 && space != 3 return .Err(.Wrong)
+    if value.Size > nodeEnd return .Err(.Full)
+    match begin(&disk, &volume, 0, 4, 1) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const node = mayChange(&disk, &volume, number, false) else error {
+        return .Err(error)
+    }
+    const from = volume.scratchAt + 4 * blockSize
+    const into = from + files.AttributeRoom
+    const old = gather(&disk, &volume, node, from) else error {
+        return .Err(error)
+    }
+    const inside = insideList(node)
+    const most = inside.Size + nodeEnd
+    store.Clear(into, files.AttributeRoom)
+    store.PutWord(into, listMagic)
+    store.PutWord(into + 4, 1)
+    var size = listHead
+    var isKnown = false
+    var at = listHead
+    while old.Word(0) == listMagic && at + 4 <= old.Size && old.Word(at) != 0 {
+        const nameSize = old.Byte(at + 1)
+        const valueSize = old.Half(at + 2)
+        if !old.Holds(at + 4, nameSize + valueSize) return .Err(.Broken)
+        const step = sizeOfAttribute(nameSize, valueSize)
+        if old.Byte(at) == space && old.Part(at + 4, nameSize).Same(name) {
+            isKnown = true
+        } else {
+            old.Part(at, 4 + nameSize + valueSize).CopyTo(into + size)
+            size += step
+        }
+        at += step
+    }
+    if isKnown && meeting == .Stop return .Err(.Exists)
+    if !isKnown && (isGone || meeting == .Exchange) return .Err(.Missing)
+    if !isGone {
+        const step = sizeOfAttribute(name.Size, value.Size)
+        // Four bytes of zeros end the list.
+        if size + step + 4 > most return .Err(.Full)
+        store.PutByte(into + size, space)
+        store.PutByte(into + size + 1, name.Size)
+        store.PutHalf(into + size + 2, value.Size)
+        // SAFETY: bounds: the list still fits into both parts, which are smaller than the room.
+        name.CopyTo(into + size + 4)
+        value.CopyTo(into + size + 4 + name.Size)
+        size += step
+    }
+    match putList(&disk, &volume, node, inside, into, size + 4) {
+        Ok: .Ok
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+fn putList(&disk store.Store, &volume Volume, node files.Node, inside store.Piece, list usize,
+    size usize) Result<void, files.Problem> {
+    const number = node.Number
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, false)
+    setBit(volume.specialAt, number, true)
+    bytesAt(list, inside.Size).CopyTo(top + inside.From)
+    const more = pageOf(top).Word(76)
+    if size <= inside.Size {
+        if more == 0 return .Ok
+        store.PutWord(top + 76, 0)
+        takeBlocks(top, 1)
+        return dropNode(&disk, &volume, more)
+    }
+    var place usize = 0
+    if more == 0 {
+        var made usize = 0
+        const newPlace = newNode(&disk, &volume, number, attributesOffset, files.KindOf(node.Mode) == .Folder,
+            &made) else error {
+            return .Err(error)
+        }
+        place = newPlace
+        store.PutWord(top + 76, made)
+        addBlocks(top, 1)
+    } else {
+        const newPlace = changeOwn(&disk, &volume, more, number) else error {
+            return .Err(error)
+        }
+        place = newPlace
+    }
+    bytesAt(list + inside.Size, nodeEnd).CopyTo(place)
+    .Ok
+}
+
+/// Changes who may use a file, whose it is, or when its bytes changed. The kind stays as it is.
+fn ChangeAbout(&disk store.Store, &volume Volume, number usize, which usize, about files.About, seconds usize,
+    nanoseconds usize) Result<void, files.Problem> {
+    match begin(&disk, &volume, 0, 2, 0) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const node = mayChange(&disk, &volume, number, false) else error {
+        return .Err(error)
+    }
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, false)
+    if (which & files.NewMode) != 0 { store.PutHalf(top, node.Mode & 0xf000 | about.Mode & 0xfff) }
+    if (which & files.NewUser) != 0 { store.PutWord(top + 4, about.User) }
+    if (which & files.NewGroup) != 0 { store.PutWord(top + 8, about.Group) }
+    if (which & files.NewTime) != 0 {
+        store.PutLong(top + 48, seconds)
+        store.PutWord(top + 64, nanoseconds)
+    }
+    .Ok
 }

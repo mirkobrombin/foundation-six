@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Before a volume changes, what `fsync` made safe after the last checkpoint has to become part of it. Until then
+// it is only a list of nodes that readers look at first. Here each of those files gets the numbers and blocks of
+// its newest nodes, and its name, and a checkpoint keeps all of it.
+
+// Two pages in the room for attributes, which this does not need.
+fn restoredAt(&volume Volume, index usize) usize { volume.scratchAt + (4 + index) * blockSize }
+
+// A block that nobody may write over, although the last checkpoint does not know it.
+fn fence(&volume Volume, block usize, log usize) void {
+    if !isIn(&volume, block) || isUsed(&volume, block) || isHeld(&volume, block) return
+    const segment = (block - volume.mainAt) / segmentBlocks
+    if segment >= volume.segments return
+    hold(&volume, block)
+    volume.kept += 1
+    // SAFETY: bounds: the segment exists.
+    unsafe {
+        const info = infoOf(&volume, segment)
+        if bitAt(volume.clearAt, segment) {
+            setBit(volume.clearAt, segment, false)
+            volume.clear -= 1
+            (*info).Kind = log
+            volume.holes[classOf(log)] += segmentBlocks
+        }
+        (*info).Busy += 1
+        const class = classOf((*info).Kind)
+        volume.holes[class] -= 1
+    }
+}
+
+// Goes along the nodes that were written after the last checkpoint, before any log goes on.
+fn fenceNodes(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    if !volume.hasRecovered return .Ok
+    const head = headPiece(&volume)
+    var block = volume.mainAt + head.Word(40) * segmentBlocks + head.Half(70)
+    while isIn(&volume, block) && !isHeld(&volume, block) {
+        const page = blockAt(&disk, block) else error {
+            return .Err(error)
+        }
+        if page.Long(versionAt) != volume.mark { break }
+        fence(&volume, block, warmNodes)
+        const isFile = page.Word(numberAt) == page.Word(ownerAt)
+        const isListed = !isFile || (page.Byte(3) & (keptBytes | keptNames)) == 0
+        const from usize = if isFile { addressesAt } else { 0 }
+        const end usize = if isFile { from + addressesInNode * 4 } else { addressesInBlock * 4 }
+        var at = from
+        while isListed && at < end {
+            // Among them may be other numbers of a file, and to hold a block too many does no harm.
+            fence(&volume, page.Word(at), warmData)
+            at += 4
+        }
+        block = page.Word(nextAt)
+    }
+    .Ok
+}
+
+fn replay(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    volume.WasOpen = false
+    if !volume.hasRecovered return .Ok
+    match forgetUnseen(&disk, &volume) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    // From here on, the volume looks as the last checkpoint left it, and grows to what readers saw.
+    volume.hasRecovered = false
+    const names = volume.newNames
+    volume.newNames = 0
+    volume.HasChanges = true
+    const table = volume.work + recoveredAt
+    for step in none..2 {
+        for slot in none..pairs {
+            const key = longAt(table + slot * 16)
+            const value = longAt(table + slot * 16 + 8)
+            if key == 0 || value == 0 { continue }
+            if disk.IsFull() && !disk.WriteOut(0) return .Err(.Failed)
+            if step == 0 && key >> 32 << 32 == safeKey {
+                match restoreFile(&disk, &volume, key & low) {
+                    Ok: {}
+                    Err(error): { return .Err(error) }
+                }
+            }
+            if step == 1 && (key & placeKey) != 0 && key < safeKey {
+                match restoreNode(&disk, &volume, key & low, (key ^ placeKey) >> 32, blockOf(value)) {
+                    Ok: {}
+                    Err(error): { return .Err(error) }
+                }
+            }
+        }
+    }
+    for index in none..names {
+        match restoreName(&disk, &volume, index) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    save(&disk, &volume, false)
+}
+
+// Takes those nodes off the list that a reader would not see, because the file ended before them.
+fn forgetUnseen(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    const table = volume.work + recoveredAt
+    for slot in none..pairs {
+        const key = longAt(table + slot * 16)
+        if (key & placeKey) == 0 || key >= safeKey { continue }
+        const offset = (key ^ placeKey) >> 32
+        const value = longAt(table + slot * 16 + 8)
+        if offset == 0 || value == 0 { continue }
+        const node = Look(&disk, &volume, key & low) else error {
+            if error == .Failed { return .Err(error) }
+            putLong(table + slot * 16 + 8, 0)
+            continue
+        }
+        const isListed = (node.Layout & (keptBytes | keptNames)) == 0
+        var isSeen = false
+        if isListed && offset != attributesPlace && isDirect(offset) {
+            const listed = addressesOf(&disk, &volume, node, firstOf(node, offset)) else error {
+                return .Err(error)
+            }
+            const page = blockAt(&disk, blockOf(value)) else error {
+                return .Err(error)
+            }
+            isSeen = listed.Node.From == page.From
+        }
+        if !isSeen { putLong(table + slot * 16 + 8, 0) }
+    }
+    .Ok
+}
+
+// The first block of a file that a node lists.
+fn firstOf(node files.Node, offset usize) usize {
+    const each = eachOf(node)
+    const width = each * addressesInBlock
+    const step usize = addressesInBlock + 1
+    if offset < 3 return node.More + (offset - 1) * each
+    if offset < 3 + step return node.More + 2 * each + (offset - 4) * each
+    if offset < 3 + 2 * step return node.More + 2 * each + width + (offset - 4 - step) * each
+    const rest = offset - (4 + 2 * step)
+    node.More + 2 * each + 2 * width + rest / step * width + (rest % step - 1) * each
+}
+
+fn leastSize(&volume Volume, number usize) usize {
+    const list = volume.work + recoveredAt + cutsAt
+    var last = recalled(&volume, cutKey | number)
+    var least = most44
+    while last != 0 {
+        const place = list + (last - 1) * cutSize
+        const size = longAt(place + 8)
+        if size < least { least = size }
+        last = longAt(place + 16)
+    }
+    least
+}
+
+const most44 usize = 1 << 44
+
+// Gives a file the numbers and small contents of its newest node, and takes the blocks that it lost.
+fn restoreFile(&disk store.Store, &volume Volume, number usize) Result<void, files.Problem> {
+    const value = recalled(&volume, number)
+    if value == 0 return .Ok
+    const page = blockAt(&disk, blockOf(value)) else error {
+        return .Err(error)
+    }
+    const kept = restoredAt(&volume, 0)
+    page.CopyTo(kept)
+    const newest = pageOf(kept)
+    const known = entryOf(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const how = newest.Byte(3)
+    const isInside = (how & (keptBytes | keptNames)) != 0
+    if known.Place == 0 {
+        const made = placeNode(&disk, &volume, number, number, 1, known.Version) else error {
+            return .Err(error)
+        }
+        store.Clear(made, numberAt)
+        store.PutLong(made + 24, 1)
+        volume.nodes += 1
+        volume.Files += 1
+    } else {
+        const node = Look(&disk, &volume, number) else error {
+            return .Err(error)
+        }
+        const top = changeNode(&disk, &volume, number) else error {
+            return .Err(error)
+        }
+        if (node.Layout & (keptBytes | keptNames)) != 0 {
+            const inside = insideOf(node)
+            if !isInside { store.Clear(top + node.Head, inside.Size + 4) }
+        } else {
+            const least usize = if isInside { 0 } else { leastSize(&volume, number) }
+            if least < most44 {
+                match dropFrom(&disk, &volume, node, top, (least + blockSize - 1) / blockSize) {
+                    Ok: {}
+                    Err(error): { return .Err(error) }
+                }
+            }
+            // Below another node than before stand other blocks.
+            for which in none..5 {
+                const slot usize = 4052 + which * 4
+                const old = pageOf(top).Word(slot)
+                if old == 0 || old == newest.Word(slot) { continue }
+                const deep usize = if which < 2 { 0 } else if which < 4 { 1 } else { 2 }
+                const isGone = dropBelow(&disk, &volume, number, old, deep, 0, eachOf(node), top) else error {
+                    return .Err(error)
+                }
+                if isGone { store.PutWord(top + slot, 0) }
+            }
+        }
+    }
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const oldMore = pageOf(top).Word(76)
+    newest.Part(0, 24).CopyTo(top)
+    newest.Part(32, addressesAt - 32).CopyTo(top + 32)
+    store.PutWord(top + 76, oldMore)
+    forgetPart(top)
+    if (how & keptExtra) != 0 {
+        const extra = newest.Half(addressesAt)
+        newest.Part(addressesAt, extra).CopyTo(top + addressesAt)
+    }
+    const now = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const inside = insideOf(now)
+    if isInside {
+        newest.Part(inside.From, inside.Size).CopyTo(top + inside.From)
+        store.PutWord(top + now.Head, 0)
+    }
+    const list = insideList(now)
+    newest.Part(list.From, list.Size).CopyTo(top + list.From)
+    restoreList(&disk, &volume, now, top, newest.Word(76))
+}
+
+// The node with the rest of the attributes, if that is a new one.
+fn restoreList(&disk store.Store, &volume Volume, node files.Node, top usize,
+    number usize) Result<void, files.Problem> {
+    const old = pageOf(top).Word(76)
+    if number == 0 {
+        if old == 0 return .Ok
+        store.PutWord(top + 76, 0)
+        takeBlocks(top, 1)
+        return dropNode(&disk, &volume, old)
+    }
+    const value = recalled(&volume, number)
+    if value == 0 return if number == old { .Ok } else { .Err(.Broken) }
+    const page = blockAt(&disk, blockOf(value)) else error {
+        return .Err(error)
+    }
+    const kept = restoredAt(&volume, 1)
+    page.CopyTo(kept)
+    var place usize = 0
+    if old == 0 {
+        var made usize = 0
+        const fresh = newNode(&disk, &volume, node.Number, attributesOffset, false, &made) else error {
+            return .Err(error)
+        }
+        place = fresh
+        store.PutWord(top + 76, made)
+        addBlocks(top, 1)
+    } else {
+        const same = changeOwn(&disk, &volume, old, node.Number) else error {
+            return .Err(error)
+        }
+        place = same
+    }
+    pageOf(kept).Part(0, numberAt).CopyTo(place)
+    .Ok
+}
+
+// Gives a file the blocks that one of its newest nodes lists.
+fn restoreNode(&disk store.Store, &volume Volume, number usize, offset usize, block usize) Result<void, files.Problem> {
+    if offset == attributesPlace return .Ok
+    const node = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    if (node.Layout & (keptBytes | keptNames)) != 0 return .Ok
+    const kind = files.KindOf(node.Mode)
+    if kind != .File && kind != .Folder && kind != .Link return .Ok
+    const page = blockAt(&disk, block) else error {
+        return .Err(error)
+    }
+    const kept = restoredAt(&volume, 1)
+    page.CopyTo(kept)
+    const from usize = if offset == 0 { node.Head } else { 0 }
+    const count = if offset == 0 { node.More } else { eachOf(node) }
+    const first usize = if offset == 0 { 0 } else { firstOf(node, offset) }
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const slot = slotFor(&disk, &volume, node, top, first) else error {
+        return .Err(error)
+    }
+    if slot.Left < count return .Err(.Broken)
+    for step in none..count {
+        const fresh = pageOf(kept).Word(from + step * 4)
+        const old = bytesAt(slot.Address + step * 4, 4).Word(0)
+        if fresh == old { continue }
+        dropAddresses(&disk, &volume, slot.Address, step, step + 1, top)
+        if fresh == 0 { continue }
+        if isPromised(fresh) {
+            volume.Used += 1
+        } else {
+            match adopt(&disk, &volume, fresh, slot, step) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+        }
+        store.PutWord(slot.Address + step * 4, fresh)
+        addBlocks(top, 1)
+    }
+    .Ok
+}
+
+// A block with bytes that were written after the last checkpoint becomes used where it is.
+fn adopt(&disk store.Store, &volume Volume, block usize, slot place, step usize) Result<void, files.Problem> {
+    if !isIn(&volume, block) || isUsed(&volume, block) || !isHeld(&volume, block) return .Err(.Broken)
+    const segment = (block - volume.mainAt) / segmentBlocks
+    const at = (block - volume.mainAt) % segmentBlocks
+    setBit(usedMap(&volume, segment), at, true)
+    volume.Used += 1
+    volume.kept -= 1
+    noteChange(&volume, segment)
+    // SAFETY: bounds: the segment exists.
+    unsafe {
+        const info = infoOf(&volume, segment)
+        (*info).Used += 1
+        (*info).Time = elapsed(&volume)
+        if classOf((*info).Kind) != 0 return .Err(.Broken)
+    }
+    var sums usize = 0
+    for log in none..3 { if volume.logSegment[log] == segment { sums = sumsOf(&volume, log) } }
+    if sums == 0 {
+        const known = disk.Change(volume.sumsOnDisk + segment, tableTag)
+        if known == 0 return .Err(files.Why(disk.Failed))
+        sums = known
+        store.PutByte(sums + blockSize - 5, 0)
+    }
+    const sum = sums + at * sumSize
+    store.PutWord(sum, slot.Number)
+    store.PutByte(sum + 4, slot.Version)
+    store.PutHalf(sum + 5, slot.Index + step)
+    .Ok
+}
+
+// Puts a file into its folder, where another one may have the name.
+fn restoreName(&disk store.Store, &volume Volume, index usize) Result<void, files.Problem> {
+    const number = longAt(volume.work + recoveredAt + namesAt + index * nameSize)
+    const node = Look(&disk, &volume, number) else error {
+        return if error == .Missing { .Ok } else { .Err(error) }
+    }
+    const page = nodeAt(&disk, &volume, number, number) else error {
+        return .Err(error)
+    }
+    const kept = restoredAt(&volume, 1)
+    page.CopyTo(kept)
+    const above = pageOf(kept).Word(84)
+    const name = pageOf(kept).Part(92, pageOf(kept).Word(88))
+    if !isName(name) return .Err(.Broken)
+    const folder = Look(&disk, &volume, above) else error {
+        return if error == .Missing { .Ok } else { .Err(error) }
+    }
+    if files.KindOf(folder.Mode) != .Folder return .Ok
+    const type = typeOf(node.Mode)
+    const isKnown = isThere(&disk, &volume, folder, name) else error {
+        return .Err(error)
+    }
+    if !isKnown return putNewName(&disk, &volume, above, name, number, type)
+    const there = onDisk(&disk, &volume, folder, name) else error {
+        return .Err(error)
+    }
+    if there.Number == number return .Ok
+    const other = Look(&disk, &volume, there.Number) else error {
+        return .Err(error)
+    }
+    match setNumber(&disk, &volume, above, name, number, type) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    loseName(&disk, &volume, other, above, false)
+}

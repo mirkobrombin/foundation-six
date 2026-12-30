@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// New files, and names that come, go and move.
+
+const typesKept usize = 0x200000c8
+const joinsProject usize = 0x20000000
+const hasProjects usize = 0x10
+const hasTimes usize = 0x100
+const extraSize usize = 36
+
+// The name of the folder above. `Allow` put it at the end of the scratch memory.
+fn dots(&volume Volume) store.Piece {
+    store.Piece {
+        From = volume.scratchAt + scratchSize - 8
+        Size = 2
+    }
+}
+
+fn isName(name store.Piece) bool {
+    if name.Size == 0 || name.Size > 255 return false
+    if name.Byte(0) == 46 && (name.Size == 1 || name.Size == 2 && name.Byte(1) == 46) return false
+    for index in none..name.Size {
+        const letter = name.Byte(index)
+        if letter == 0 || letter == 47 return false
+    }
+    true
+}
+
+// The number that a folder keeps for each kind of file.
+fn typeOf(mode usize) usize {
+    match files.KindOf(mode) {
+        File: 1
+        Folder: 2
+        Characters: 3
+        Blocks: 4
+        Pipe: 5
+        Socket: 6
+        Link: 7
+        None: 0
+    }
+}
+
+// The first of so many free slots in a row, or the number of slots.
+fn freeRun(names table, count usize) usize {
+    var run usize = 0
+    for slot in none..names.Slots {
+        run = if isTaken(names, slot) { 0 } else { run + 1 }
+        if run == count return slot + 1 - count
+    }
+    names.Slots
+}
+
+fn putName(names table, slot usize, name store.Piece, number usize, kind usize) void {
+    const bytes = names.Bytes.From
+    const record = bytes + names.Records + slot * recordBytes
+    store.PutWord(record, hashOf(name))
+    store.PutWord(record + 4, number)
+    store.PutHalf(record + 8, name.Size)
+    store.PutByte(record + 10, kind)
+    // SAFETY: bounds: the slots of the name are free and lie in the table.
+    name.CopyTo(bytes + names.Names + slot * slotBytes)
+    for index in slot..slot + slotsOf(name) { markSlot(names, index, true) }
+}
+
+fn slotsOf(name store.Piece) usize { (name.Size + slotBytes - 1) / slotBytes }
+
+fn markSlot(names table, slot usize, isTaken bool) void {
+    const place = names.Bytes.From + slot / 8
+    const bit usize = usize.From(1) << slot % 8
+    const old = names.Bytes.Byte(slot / 8)
+    store.PutByte(place, if isTaken { old | bit } else { old & (255 ^ bit) })
+}
+
+// How many blocks a new name can need.
+fn roomForName(folder files.Node) usize {
+    // Names that move out of the node of a folder go to a block each, when its first level is wide.
+    if (folder.Layout & keptNames) != 0 && folder.Start >> 16 != 0 { 190 } else { 4 }
+}
+
+fn putNewName(&disk store.Store, &volume Volume, number usize, name store.Piece, file usize,
+    kind usize) Result<void, files.Problem> {
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, true)
+    const newFolder = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    var folder = newFolder
+    if (folder.Layout & keptNames) != 0 {
+        const names = tableInside(&disk, &volume, folder) else error {
+            return .Err(error)
+        }
+        const slot = freeRun(names, slotsOf(name))
+        if slot < names.Slots {
+            putName(names, slot, name, file, kind)
+            return .Ok
+        }
+        match moveNames(&disk, &volume, folder, names, top) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+        const newFolder = Look(&disk, &volume, number) else error {
+            return .Err(error)
+        }
+        folder = newFolder
+    }
+    putInBlocks(&disk, &volume, folder, top, name, file, kind)
+}
+
+// Moves the names out of the node of a folder, into blocks.
+fn moveNames(&disk store.Store, &volume Volume, folder files.Node, names table, top usize) Result<void, files.Problem> {
+    const inside = insideOf(folder)
+    const old = table {
+        Bytes = store.Piece {
+            From = volume.scratchAt
+            Size = inside.Size
+        }
+        Missing = 0
+        Slots = names.Slots
+        Records = names.Records
+        Names = names.Names
+    }
+    names.Bytes.CopyTo(volume.scratchAt)
+    store.Clear(top + inside.From, inside.Size)
+    store.PutByte(top + 3, folder.Layout & (255 ^ (keptNames | wasWritten)))
+    store.PutLong(top + 16, 0)
+    store.PutWord(top + 72, 0)
+    forgetPart(top)
+    var slot usize = 0
+    while slot < old.Slots {
+        const name = if isTaken(old, slot) { nameIn(old, slot) } else { store.NoPiece() }
+        if name.Size == 0 {
+            slot += 1
+            continue
+        }
+        const now = Look(&disk, &volume, folder.Number) else error {
+            return .Err(error)
+        }
+        const kind = old.Bytes.Byte(old.Records + slot * recordBytes + 10)
+        match putInBlocks(&disk, &volume, now, top, name, numberIn(old, slot), kind) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+        slot += slotsOf(name)
+    }
+    .Ok
+}
+
+// Puts a name into the first level that has room in the bucket of its hash.
+fn putInBlocks(&disk store.Store, &volume Volume, folder files.Node, top usize, name store.Piece, file usize,
+    kind usize) Result<void, files.Problem> {
+    const hash = hashOf(name)
+    const firstBits = folder.Start >> 16
+    var start usize = 0
+    // Many names in a row skip the levels that were full before.
+    const isSame = volume.fullFolder == folder.Number
+    for level in none..mostLevels {
+        const bits = if level + firstBits < halfLevels { level + firstBits } else { halfLevels - 1 }
+        const blocks usize = if level < halfLevels { 2 } else { 4 }
+        const first = start + (hash & (usize.From(1) << bits) - 1) * blocks
+        start += blocks << bits
+        if isSame && level < volume.fullLevels { continue }
+        for index in first..first + blocks {
+            const names = tableAt(&disk, &volume, folder, index) else error {
+                return .Err(error)
+            }
+            const isNew = names.Slots == 0
+            const chosen usize = if isNew { 0 } else { freeRun(names, slotsOf(name)) }
+            if !isNew && chosen == names.Slots { continue }
+            const slot = slotFor(&disk, &volume, folder, top, index) else error {
+                return .Err(error)
+            }
+            const page = changeBlock(&disk, &volume, slot, 0, hotData, tableTag, top, isNew) else error {
+                return .Err(error)
+            }
+            if isNew { store.Clear(page, blockSize) }
+            putName(tableIn(pageOf(page)), chosen, name, file, kind)
+            forgetPart(top)
+            if level >= pageOf(top).Word(72) { store.PutWord(top + 72, level + 1) }
+            const end = (index + 1) * blockSize
+            if end > pageOf(top).Long(16) { store.PutLong(top + 16, end) }
+            // A level counts as full when the one below it was needed, and it has eight buckets or more.
+            volume.fullFolder = folder.Number
+            volume.fullLevels = if level > 3 { level - 1 } else { 0 }
+            return .Ok
+        }
+    }
+    .Err(.Full)
+}
+
+// The table that holds a name, in memory that may change.
+fn changeNames(&disk store.Store, &volume Volume, folder files.Node, top usize,
+    where found) Result<table, files.Problem> {
+    if (folder.Layout & keptNames) != 0 return tableInside(&disk, &volume, folder)
+    const slot = slotFor(&disk, &volume, folder, top, where.Block) else error {
+        return .Err(error)
+    }
+    const page = changeBlock(&disk, &volume, slot, 0, hotData, tableTag, top, false) else error {
+        return .Err(error)
+    }
+    .Ok(tableIn(pageOf(page)))
+}
+
+// Takes a name away. A block without names goes as well.
+fn eraseName(&disk store.Store, &volume Volume, number usize, name store.Piece) Result<void, files.Problem> {
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, true)
+    const folder = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const where = onDisk(&disk, &volume, folder, name) else error {
+        return .Err(error)
+    }
+    const names = changeNames(&disk, &volume, folder, top, where) else error {
+        return .Err(error)
+    }
+    for index in where.Slot..where.Slot + slotsOf(name) { markSlot(names, index, false) }
+    if volume.fullFolder == number { volume.fullFolder = 0 }
+    if (folder.Layout & keptNames) != 0 return .Ok
+    for index in none..slotsInBlock { if isTaken(names, index) { return .Ok } }
+    const slot = slotFor(&disk, &volume, folder, top, where.Block) else error {
+        return .Err(error)
+    }
+    forgetPart(top)
+    dropAddresses(&disk, &volume, slot.Address, 0, 1, top)
+    .Ok
+}
+
+fn setNumber(&disk store.Store, &volume Volume, number usize, name store.Piece, file usize,
+    kind usize) Result<void, files.Problem> {
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, true)
+    const folder = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const where = onDisk(&disk, &volume, folder, name) else error {
+        return .Err(error)
+    }
+    const names = changeNames(&disk, &volume, folder, top, where) else error {
+        return .Err(error)
+    }
+    const record = names.Bytes.From + names.Records + where.Slot * recordBytes
+    store.PutWord(record + 4, file)
+    store.PutByte(record + 10, kind)
+    .Ok
+}
+
+fn changeLinks(top usize, isMore bool) void {
+    const old = pageOf(top).Word(12)
+    store.PutWord(top + 12, if isMore { old + 1 } else if old != 0 { old - 1 } else { 0 })
+}
+
+// A file knows its last name and folder, for whoever finds it without them.
+fn noteName(&volume Volume, top usize, folder usize, name store.Piece) void {
+    store.PutWord(top + 84, folder)
+    store.PutWord(top + 88, name.Size)
+    store.Clear(top + 92, 255)
+    // SAFETY: bounds: a name has at most 255 letters.
+    name.CopyTo(top + 92)
+    setBit(volume.specialAt, pageOf(top).Word(numberAt), true)
+}
+
+fn openFolder(&disk store.Store, &volume Volume, number usize) Result<files.Node, files.Problem> {
+    const folder = mayChange(&disk, &volume, number, true) else error {
+        return .Err(error)
+    }
+    if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
+    // A folder without a name takes no new ones.
+    if folder.Links == 0 return .Err(.Missing)
+    .Ok(folder)
+}
+
+fn isThere(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<bool, files.Problem> {
+    match onDisk(&disk, &volume, folder, name) {
+        Ok(place): {
+            discard place
+            .Ok(true)
+        }
+        Err(error): if error == .Missing { .Ok(false) } else { .Err(error) }
+    }
+}
+
+/// Makes a file, folder, link or device in a folder and gives its number. A link gets the text of where it leads.
+fn Create(&disk store.Store, &volume Volume, folder usize, name store.Piece, about files.About,
+    target store.Piece) Result<usize, files.Problem> {
+    const kind = files.KindOf(about.Mode)
+    if !isName(name) || kind == .None || kind == .Link && target.Size == 0 return .Err(.Wrong)
+    if target.Size > blockSize - 1 return .Err(.Small)
+    const early = openFolder(&disk, &volume, folder) else error {
+        return .Err(error)
+    }
+    match begin(&disk, &volume, roomForName(early) + 2, 12, roomForName(early) + 2 + 12) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const above = openFolder(&disk, &volume, folder) else error {
+        return .Err(error)
+    }
+    const isKnown = isThere(&disk, &volume, above, name) else error {
+        return .Err(error)
+    }
+    if isKnown return .Err(.Exists)
+    match create(&disk, &volume, above, name, about, target) {
+        Ok(number): .Ok(number)
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+fn create(&disk store.Store, &volume Volume, above files.Node, name store.Piece, about files.About,
+    target store.Piece) Result<usize, files.Problem> {
+    const kind = files.KindOf(about.Mode)
+    const isFolder = kind == .Folder
+    var number usize = 0
+    const top = newNode(&disk, &volume, 0, 0, isFolder, &number) else error {
+        return .Err(error)
+    }
+    volume.Files += 1
+    const parent = nodeAt(&disk, &volume, above.Number, above.Number) else error {
+        return .Err(error)
+    }
+    const flags = parent.Word(80) & typesKept
+    const project usize = if (flags & joinsProject) != 0 && (parent.Byte(3) & keptExtra) != 0 {
+        parent.Word(addressesAt + 4)
+    } else {
+        0
+    }
+    const hasExtra = (volume.features & extraNumbers) != 0
+    var how = keptAttributes
+    if isFolder { how = how | keptNames }
+    if kind == .File || kind == .Link { how = how | keptBytes }
+    if hasExtra { how = how | keptExtra }
+    store.PutHalf(top, about.Mode)
+    store.PutByte(top + 3, how)
+    store.PutWord(top + 4, about.User)
+    store.PutWord(top + 8, about.Group)
+    store.PutWord(top + 12, if isFolder { 2 } else { 1 })
+    store.PutLong(top + 24, 1)
+    putTimes(&volume, top, true)
+    store.PutLong(top + 32, volume.Seconds)
+    store.PutWord(top + 56, volume.Nanoseconds)
+    volume.births += 1
+    store.PutWord(top + 68, volume.Seconds * 1000003 & low ^ volume.births)
+    store.PutWord(top + 80, flags)
+    if hasExtra {
+        store.PutHalf(top + addressesAt, extraSize)
+        if (volume.features & freeAttributes) != 0 { store.PutHalf(top + addressesAt + 2, 50) }
+        if (volume.features & hasProjects) != 0 { store.PutWord(top + addressesAt + 4, project) }
+        if (volume.features & hasTimes) != 0 {
+            store.PutLong(top + addressesAt + 12, volume.Seconds)
+            store.PutWord(top + addressesAt + 20, volume.Nanoseconds)
+        }
+    }
+    noteName(&volume, top, above.Number, name)
+    if isFolder { store.PutWord(top + 72, 1) }
+    const node = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const inside = insideOf(node)
+    if isFolder {
+        const names = tableInside(&disk, &volume, node) else error {
+            return .Err(error)
+        }
+        putName(names, 0, dots(&volume).Part(0, 1), number, 2)
+        putName(names, 1, dots(&volume), above.Number, 2)
+        store.PutLong(top + 16, inside.Size)
+    } else if kind == .Link && target.Size < inside.Size {
+        target.CopyTo(top + inside.From)
+        store.PutLong(top + 16, target.Size)
+        store.PutByte(top + 3, how | wasWritten)
+    } else if kind == .Link {
+        match writeInto(&disk, &volume, node, 0, target.From, target.Size) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    } else if kind == .Characters || kind == .Blocks {
+        store.PutWord(top + node.Head + (if about.Device < 0x10000 { none } else { 4 }), about.Device)
+    }
+    match putNewName(&disk, &volume, above.Number, name, number, typeOf(about.Mode)) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    if isFolder {
+        const over = changeNode(&disk, &volume, above.Number) else error {
+            return .Err(error)
+        }
+        changeLinks(over, true)
+    }
+    .Ok(number)
+}
+
+/// Gives a file another name besides those that it has. Folders have only one.
+fn Link(&disk store.Store, &volume Volume, number usize, folder usize, name store.Piece) Result<void, files.Problem> {
+    if !isName(name) return .Err(.Wrong)
+    const early = openFolder(&disk, &volume, folder) else error {
+        return .Err(error)
+    }
+    match begin(&disk, &volume, roomForName(early) + 1, 12, roomForName(early) + 1 + 12) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const node = mayChange(&disk, &volume, number, false) else error {
+        return .Err(error)
+    }
+    if files.KindOf(node.Mode) == .Folder return .Err(.Wrong)
+    const above = openFolder(&disk, &volume, folder) else error {
+        return .Err(error)
+    }
+    const isKnown = isThere(&disk, &volume, above, name) else error {
+        return .Err(error)
+    }
+    if isKnown return .Err(.Exists)
+    match link(&disk, &volume, node, folder, name) {
+        Ok: .Ok
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+fn link(&disk store.Store, &volume Volume, node files.Node, folder usize, name store.Piece) Result<void, files.Problem> {
+    match putNewName(&disk, &volume, folder, name, node.Number, typeOf(node.Mode)) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const top = changeNode(&disk, &volume, node.Number) else error {
+        return .Err(error)
+    }
+    changeLinks(top, true)
+    putTimes(&volume, top, false)
+    noteName(&volume, top, folder, name)
+    // A file that somebody still used without a name has one again.
+    if node.Links == 0 { forgetOrphan(&volume, node.Number) }
+    .Ok
+}
+
+fn isEmptyFolder(&disk store.Store, &volume Volume, folder files.Node) Result<bool, files.Problem> {
+    var place usize = 0
+    while true {
+        const entry = Next(&disk, &volume, folder, &place) else error {
+            return if error == .Missing { .Ok(true) } else { .Err(error) }
+        }
+        if isName(entry.Name) return .Ok(false)
+    }
+    .Ok(true)
+}
+
+/// Takes a name away, and with the last one the file. A file that somebody still uses stays without a name until
+/// `Drop`. The answer is the number of the file.
+fn Remove(&disk store.Store, &volume Volume, folder usize, name store.Piece, isFolder bool,
+    isUsed bool) Result<usize, files.Problem> {
+    if !isName(name) return .Err(.Wrong)
+    match begin(&disk, &volume, 8, 16, 0) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const above = mayChange(&disk, &volume, folder, false) else error {
+        return .Err(error)
+    }
+    if files.KindOf(above.Mode) != .Folder return .Err(.Wrong)
+    const where = onDisk(&disk, &volume, above, name) else error {
+        return .Err(error)
+    }
+    const node = mayChange(&disk, &volume, where.Number, false) else error {
+        return .Err(error)
+    }
+    if (files.KindOf(node.Mode) == .Folder) != isFolder return .Err(.Wrong)
+    if isFolder {
+        const isEmpty = isEmptyFolder(&disk, &volume, node) else error {
+            return .Err(error)
+        }
+        if !isEmpty return .Err(.Filled)
+    }
+    match eraseName(&disk, &volume, folder, name) {
+        Ok: {}
+        Err(error): { return .Err(failed(&volume, error)) }
+    }
+    match loseName(&disk, &volume, node, folder, isUsed) {
+        Ok: .Ok(node.Number)
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+// A file lost one of its names, and goes with the last one.
+fn loseName(&disk store.Store, &volume Volume, node files.Node, folder usize, isUsed bool) Result<void, files.Problem> {
+    const isFolder = files.KindOf(node.Mode) == .Folder
+    if isFolder {
+        const above = changeNode(&disk, &volume, folder) else error {
+            return .Err(error)
+        }
+        changeLinks(above, false)
+    }
+    setBit(volume.specialAt, node.Number, true)
+    const isLast = isFolder || node.Links <= 1
+    if isLast && (!isUsed || volume.orphans == mostOrphans) return destroy(&disk, &volume, node)
+    const top = changeNode(&disk, &volume, node.Number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, false)
+    if isLast {
+        store.PutWord(top + 12, 0)
+        store.PutWord(volume.orphansAt + volume.orphans * 4, node.Number)
+        volume.orphans += 1
+    } else {
+        changeLinks(top, false)
+    }
+    .Ok
+}
+
+// Gives everything back that a file has.
+fn destroy(&disk store.Store, &volume Volume, node files.Node) Result<void, files.Problem> {
+    const number = node.Number
+    const page = nodeAt(&disk, &volume, number, number) else error {
+        return .Err(error)
+    }
+    const top = volume.scratchAt
+    page.CopyTo(top)
+    const more = pageOf(top).Word(76)
+    const kind = files.KindOf(node.Mode)
+    const hasBlocks = kind == .Folder || kind == .File || kind == .Link
+    if hasBlocks && (node.Layout & (keptBytes | keptNames)) == 0 {
+        match dropFrom(&disk, &volume, node, top, 0) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    if more != 0 {
+        match dropNode(&disk, &volume, more) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    if volume.fullFolder == number { volume.fullFolder = 0 }
+    if volume.Files != 0 { volume.Files -= 1 }
+    dropNode(&disk, &volume, number)
+}
+
+fn orphanAt(&volume Volume, index usize) usize {
+    bytesAt(volume.orphansAt + index * 4, 4).Word(0)
+}
+
+fn forgetOrphan(&volume Volume, number usize) void {
+    var index usize = 0
+    while index < volume.orphans {
+        if orphanAt(&volume, index) == number {
+            volume.orphans -= 1
+            const last = volume.orphans
+            store.PutWord(volume.orphansAt + index * 4, orphanAt(&volume, last))
+        } else {
+            index += 1
+        }
+    }
+}
+
+/// Nobody uses a file any more. If it has no name, it goes.
+fn Drop(&disk store.Store, &volume Volume, number usize) Result<void, files.Problem> {
+    var isOrphan = false
+    for index in none..volume.orphans { if orphanAt(&volume, index) == number { isOrphan = true } }
+    if !isOrphan return .Ok
+    match begin(&disk, &volume, 8, 16, 0) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const node = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    forgetOrphan(&volume, number)
+    match destroy(&disk, &volume, node) {
+        Ok: .Ok
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+// Files that lost their names while somebody used them, before the machine stopped.
+fn dropOrphans(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    while volume.orphans != 0 {
+        const last = volume.orphans - 1
+        const number = orphanAt(&volume, last)
+        match Drop(&disk, &volume, number) {
+            Ok: {}
+            Err(error): {
+                if error != .Missing { return .Err(error) }
+                forgetOrphan(&volume, number)
+            }
+        }
+    }
+    .Ok
+}
+
+/// Moves a file to another name or folder. In every checkpoint it has one of the two names. When another file
+/// goes with this, the answer is its number, and 0 otherwise.
+fn Rename(&disk store.Store, &volume Volume, from usize, name store.Piece, to usize, newName store.Piece,
+    meeting files.Meeting, isUsed bool) Result<usize, files.Problem> {
+    if !isName(name) || !isName(newName) return .Err(.Wrong)
+    const early = openFolder(&disk, &volume, to) else error {
+        return .Err(error)
+    }
+    match begin(&disk, &volume, roomForName(early) + 4, 16, roomForName(early) + 4 + 16) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const source = mayChange(&disk, &volume, from, false) else error {
+        return .Err(error)
+    }
+    const goal = openFolder(&disk, &volume, to) else error {
+        return .Err(error)
+    }
+    if files.KindOf(source.Mode) != .Folder return .Err(.Wrong)
+    const where = onDisk(&disk, &volume, source, name) else error {
+        return .Err(error)
+    }
+    const node = mayChange(&disk, &volume, where.Number, false) else error {
+        return .Err(error)
+    }
+    const isFolder = files.KindOf(node.Mode) == .Folder
+    var other = files.NoNode()
+    const isKnown = isThere(&disk, &volume, goal, newName) else error {
+        return .Err(error)
+    }
+    if isKnown {
+        const there = onDisk(&disk, &volume, goal, newName) else error {
+            return .Err(error)
+        }
+        if meeting == .Stop return .Err(.Exists)
+        // Two names of one file: nothing happens.
+        if there.Number == node.Number return .Ok(0)
+        const newOther = mayChange(&disk, &volume, there.Number, false) else error {
+            return .Err(error)
+        }
+        other = newOther
+        const isOther = files.KindOf(other.Mode) == .Folder
+        if meeting != .Exchange {
+            if isOther != isFolder return .Err(if isOther { .Filled } else { .Wrong })
+            if isOther {
+                const isEmpty = isEmptyFolder(&disk, &volume, other) else error {
+                    return .Err(error)
+                }
+                if !isEmpty return .Err(.Filled)
+            }
+        } else if isOther {
+            const isInside = isBelow(&disk, &volume, from, other.Number) else error {
+                return .Err(error)
+            }
+            if isInside return .Err(.Wrong)
+        }
+    } else if meeting == .Exchange {
+        return .Err(.Missing)
+    }
+    if isFolder {
+        const isInside = isBelow(&disk, &volume, to, node.Number) else error {
+            return .Err(error)
+        }
+        if isInside return .Err(.Wrong)
+    }
+    match rename(&disk, &volume, node, from, name, to, newName, other, meeting, isUsed) {
+        Ok: .Ok(if meeting == .Exchange { none } else { other.Number })
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+// Whether a folder is another one or lies in it.
+fn isBelow(&disk store.Store, &volume Volume, folder usize, other usize) Result<bool, files.Problem> {
+    const up = dots(&volume)
+    var here = folder
+    var steps usize = 0
+    while here != other {
+        if here == volume.Root return .Ok(false)
+        steps += 1
+        if steps > 65536 return .Err(.Broken)
+        const node = Look(&disk, &volume, here) else error {
+            return .Err(error)
+        }
+        const above = onDisk(&disk, &volume, node, up) else error {
+            return .Err(error)
+        }
+        here = above.Number
+    }
+    .Ok(true)
+}
+
+fn rename(&disk store.Store, &volume Volume, node files.Node, from usize, name store.Piece, to usize,
+    newName store.Piece, other files.Node, meeting files.Meeting, isUsed bool) Result<void, files.Problem> {
+    if other.Number != 0 {
+        match setNumber(&disk, &volume, to, newName, node.Number, typeOf(node.Mode)) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    } else {
+        match putNewName(&disk, &volume, to, newName, node.Number, typeOf(node.Mode)) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    if meeting == .Exchange {
+        match setNumber(&disk, &volume, from, name, other.Number, typeOf(other.Mode)) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+        match settle(&disk, &volume, other, to, from, name) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    } else {
+        match eraseName(&disk, &volume, from, name) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    match settle(&disk, &volume, node, from, to, newName) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    if meeting == .Exchange || other.Number == 0 return .Ok
+    loseName(&disk, &volume, other, to, isUsed)
+}
+
+// Tells a file its new name, and a folder which one is above it now.
+fn settle(&disk store.Store, &volume Volume, node files.Node, from usize, to usize,
+    name store.Piece) Result<void, files.Problem> {
+    const top = changeNode(&disk, &volume, node.Number) else error {
+        return .Err(error)
+    }
+    const old = pageOf(top).Long(48)
+    const oldPart = pageOf(top).Word(64)
+    putTimes(&volume, top, false)
+    noteName(&volume, top, to, name)
+    if from == to || files.KindOf(node.Mode) != .Folder return .Ok
+    const up = dots(&volume)
+    match setNumber(&disk, &volume, node.Number, up, to, 2) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    // The names in it did not change.
+    const same = changeNode(&disk, &volume, node.Number) else error {
+        return .Err(error)
+    }
+    store.PutLong(same + 48, old)
+    store.PutWord(same + 64, oldPart)
+    const before = changeNode(&disk, &volume, from) else error {
+        return .Err(error)
+    }
+    changeLinks(before, false)
+    const after = changeNode(&disk, &volume, to) else error {
+        return .Err(error)
+    }
+    changeLinks(after, true)
+    .Ok
+}

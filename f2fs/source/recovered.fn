@@ -36,6 +36,8 @@ const namedKey usize = 1 << 60
 const cutKey usize = 1 << 61
 const nameKey usize = 1 << 62
 const mostPlaces usize = 1 << 24
+// Attributes stand behind all other nodes of a file, so their place gets a number that fits.
+const attributesPlace usize = mostPlaces - 1
 // A name: the number of the file, its folder above the number of the name, and the next name of the same key.
 const nameSize usize = 24
 const mostNames usize = 1 << 16
@@ -130,13 +132,15 @@ fn recover(&disk store.Store, &volume Volume, start usize, version usize) Result
     .Ok
 }
 
+fn placeIn(bits usize) usize { if bits >> 3 == attributesOffset { attributesPlace } else { bits >> 3 } }
+
 fn takeNode(&disk store.Store, &volume Volume, node store.Piece, block usize, turn usize,
     step usize) Result<void, files.Problem> {
     const number = node.Word(numberAt)
     const owner = node.Word(ownerAt)
     const bits = node.Word(bitsAt)
     if step == 0 {
-        if number == 0 || owner == 0 || bits >> 3 >= mostPlaces return .Err(.Broken)
+        if number == 0 || owner == 0 || placeIn(bits) >= mostPlaces return .Err(.Broken)
         if (bits & isSafe) == 0 return .Ok
         return remember(&volume, safeKey | owner, turn)
     }
@@ -159,7 +163,7 @@ fn takeNode(&disk store.Store, &volume Volume, node store.Piece, block usize, tu
         }
     }
     const value = turn << 32 | block
-    match remember(&volume, placeKey | bits >> 3 << 32 | owner, value) {
+    match remember(&volume, placeKey | placeIn(bits) << 32 | owner, value) {
         Ok: {}
         Err(error): { return .Err(error) }
     }

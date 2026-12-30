@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Changing nodes and the table that says where they are.
+
+// Tags of pages that wait to be written. The bytes of a file have its number.
+const tableTag usize = 1
+const nodeTag usize = 0xfffffffd
+const chainTag usize = 0xfffffffe
+const attributesOffset usize = 0x1fffffff
+const firstNumber usize = 4
+const sumAt usize = 368
+const hasNodeSums usize = 0x20
+
+// What the table says about a node. The version changes when the number gets a new meaning.
+@layout(c)
+struct entry {
+    Version usize
+    Owner usize
+    Place usize
+}
+
+fn entryOf(&disk store.Store, &volume Volume, number usize) Result<entry, files.Problem> {
+    const index = number / recordsInBlock
+    if index >= volume.tableBlocks return .Err(.Broken)
+    const known = changeOf(&volume, number)
+    if known != 0 {
+        const more = longAt(known + 16)
+        return .Ok(entry {
+            Version = more >> 32
+            Owner = more & low
+            Place = longAt(known + 8)
+        })
+    }
+    const table = blockAt(&disk, tableBlock(&volume, index)) else error {
+        return .Err(error)
+    }
+    const from = number % recordsInBlock * recordSize
+    .Ok(entry {
+        Version = table.Byte(from)
+        Owner = table.Word(from + 1)
+        Place = table.Word(from + 5)
+    })
+}
+
+fn putEntry(&disk store.Store, &volume Volume, number usize, value entry) Result<void, files.Problem> {
+    volume.HasChanges = true
+    var place = changeOf(&volume, number)
+    if place == 0 {
+        if volume.changedCount == mostChanged {
+            match emptyList(&disk, &volume) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+        }
+        place = volume.work + changedAt + volume.changedCount * changeSize
+        volume.changedCount += 1
+        store.PutLong(place, number)
+    }
+    store.PutLong(place + 8, value.Place)
+    store.PutLong(place + 16, value.Version << 32 | value.Owner)
+    .Ok
+}
+
+// Moves the short list of changes into the blocks of the table.
+fn emptyList(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    for index in none..volume.changedCount {
+        const change = volume.work + changedAt + index * changeSize
+        const number = longAt(change)
+        const table = changeTable(&disk, &volume, number / recordsInBlock) else error {
+            return .Err(error)
+        }
+        const more = longAt(change + 16)
+        const from = table + number % recordsInBlock * recordSize
+        store.PutByte(from, more >> 32)
+        store.PutWord(from + 1, more)
+        store.PutWord(from + 5, longAt(change + 8))
+    }
+    volume.changedCount = 0
+    .Ok
+}
+
+// A block of the table that may change. The copy that the last checkpoint names stays as it is.
+fn changeTable(&disk store.Store, &volume Volume, index usize) Result<usize, files.Problem> {
+    const old = tableBlock(&volume, index)
+    const isSecond = bitAt(volume.work, index)
+    if isSecond != bitAt(volume.savedMapAt, index) {
+        const place = disk.Change(old, tableTag)
+        return if place == 0 { .Err(files.Why(disk.Failed)) } else { .Ok(place) }
+    }
+    setBit(volume.work, index, !isSecond)
+    const fresh = tableBlock(&volume, index)
+    const bytes = blockAt(&disk, old) else error {
+        setBit(volume.work, index, isSecond)
+        return .Err(error)
+    }
+    const place = disk.New(fresh, tableTag)
+    if place == 0 return .Err(files.Why(disk.Failed))
+    // SAFETY: bounds: both are pages.
+    bytes.CopyTo(place)
+    .Ok(place)
+}
+
+// Some disks have a sum in the node of each file. The seed is one more than it is, so it is never 0.
+extern c fn sealNode(place usize, tag usize, seed usize) usize as six_f2fs_seal_node {
+    if tag != nodeTag && tag != chainTag return 0
+    const page = pageOf(place)
+    if page.Word(numberAt) != page.Word(ownerAt) || (page.Byte(3) & keptExtra) == 0 return 0
+    store.PutWord(place + sumAt, 0)
+    const first = store.Sum(page.Part(ownerAt, 4), seed - 1, polynomial)
+    const second = store.Sum(page.Part(68, 4), first, polynomial)
+    store.PutWord(place + sumAt, store.Sum(page, second, polynomial))
+    0
+}
+
+// Whether a node names blocks of a file directly. The number says where it stands among all nodes of the file.
+fn isDirect(offset usize) bool {
+    if offset == attributesOffset || offset == 3 || offset == 4 + addressesInBlock return false
+    const deep usize = 2 * addressesInBlock + 5
+    if offset < deep return true
+    if offset == deep return false
+    (offset - deep - 1) % (addressesInBlock + 1) != 0
+}
+
+fn logOf(bits usize) usize {
+    if !isDirect(bits >> 3 & attributesOffset) return coldNodes
+    if (bits & 1) != 0 { warmNodes } else { hotNodes }
+}
+
+fn tagOf(log usize) usize { if log == warmNodes { chainTag } else { nodeTag } }
+
+// Gives a node a new block. The end of a node names the block after it in its log, so whoever looks for nodes
+// that `fsync` made safe can go from one to the next.
+fn placeNode(&disk store.Store, &volume Volume, number usize, owner usize, bits usize,
+    version usize) Result<usize, files.Problem> {
+    const log = logOf(bits)
+    const block = allocate(&disk, &volume, log, number, 0, 0) else error {
+        return .Err(error)
+    }
+    const place = disk.New(block, tagOf(log))
+    if place == 0 return .Err(files.Why(disk.Failed))
+    const next = volume.mainAt + volume.logSegment[log] * segmentBlocks + volume.logAt[log]
+    match putEntry(&disk, &volume, number, entry {
+        Version = version
+        Owner = owner
+        Place = block
+    }) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    store.PutWord(place + numberAt, number)
+    store.PutWord(place + ownerAt, owner)
+    store.PutWord(place + bitsAt, bits)
+    store.PutLong(place + versionAt, volume.mark)
+    store.PutWord(place + nextAt, next)
+    .Ok(place)
+}
+
+// The address of a node that may change. It stays there until the change is over.
+fn changeNode(&disk store.Store, &volume Volume, number usize) Result<usize, files.Problem> {
+    const known = entryOf(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const old = known.Place
+    if old == 0 return .Err(.Missing)
+    if !isIn(&volume, old) return .Err(.Broken)
+    const page = blockAt(&disk, old) else error {
+        return .Err(error)
+    }
+    const owner = page.Word(ownerAt)
+    if page.Word(numberAt) != number || owner != known.Owner return .Err(.Broken)
+    const bits = page.Word(bitsAt)
+    volume.HasChanges = true
+    if !isHeld(&volume, old) {
+        const place = disk.Change(old, tagOf(logOf(bits)))
+        return if place == 0 { .Err(files.Why(disk.Failed)) } else { .Ok(place) }
+    }
+    const fresh = placeNode(&disk, &volume, number, owner, bits & (low ^ (isSafe | isNamed)),
+        known.Version) else error {
+        return .Err(error)
+    }
+    const again = blockAt(&disk, old) else error {
+        return .Err(error)
+    }
+    // SAFETY: bounds: all but the end of the node is copied from one page to the other.
+    again.Part(0, numberAt).CopyTo(fresh)
+    // The old node still goes to the disk, because the nodes after it are found through it.
+    release(&disk, &volume, old, true)
+    .Ok(fresh)
+}
+
+// A new node of zeros for a file. The number of the file is 0 for the first node of a new file.
+fn newNode(&disk store.Store, &volume Volume, file usize, offset usize, isFolder bool,
+    &number usize) Result<usize, files.Problem> {
+    const chosen = nextNumber(&disk, &volume) else error {
+        return .Err(error)
+    }
+    const old = entryOf(&disk, &volume, chosen) else error {
+        return .Err(error)
+    }
+    const bits = offset << 3 | (if isFolder { none } else { 1 })
+    const owner = if file == 0 { chosen } else { file }
+    const place = placeNode(&disk, &volume, chosen, owner, bits, old.Version) else error {
+        return .Err(error)
+    }
+    store.Clear(place, numberAt)
+    volume.nodes += 1
+    number = chosen
+    .Ok(place)
+}
+
+fn dropNode(&disk store.Store, &volume Volume, number usize) Result<void, files.Problem> {
+    const old = entryOf(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    if old.Place == 0 return .Err(.Missing)
+    if !isIn(&volume, old.Place) return .Err(.Broken)
+    const page = blockAt(&disk, old.Place) else error {
+        return .Err(error)
+    }
+    // A block in the chain of the nodes of files stays, since the ones after it are found through it.
+    const isInChain = logOf(page.Word(bitsAt)) == warmNodes
+    release(&disk, &volume, old.Place, isInChain)
+    // A number that was free has no version to go on from, and one that goes gets the next one.
+    setBit(volume.freedAt, number, true)
+    volume.freed += 1
+    if volume.nodes != 0 { volume.nodes -= 1 }
+    putEntry(&disk, &volume, number, entry {
+        Version = old.Version + 1 & 255
+        Owner = 0
+        Place = 0
+    })
+}
+
+// A number that no node has now, and none had at the last checkpoint.
+fn nextNumber(&disk store.Store, &volume Volume) Result<usize, files.Problem> {
+    const all = volume.tableBlocks * recordsInBlock
+    var number = volume.nextNode
+    var seen usize = 0
+    while seen < all {
+        if number < firstNumber || number >= all { number = firstNumber }
+        const index = number / recordsInBlock
+        const table = blockAt(&disk, tableBlock(&volume, index)) else error {
+            return .Err(error)
+        }
+        while number / recordsInBlock == index && seen < all {
+            const isMaybe = table.Word(number % recordsInBlock * recordSize + 5) == 0
+            if isMaybe && changeOf(&volume, number) == 0 && !bitAt(volume.freedAt, number) {
+                volume.nextNode = number + 1
+                return .Ok(number)
+            }
+            number += 1
+            seen += 1
+        }
+    }
+    .Err(.Full)
+}

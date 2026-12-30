@@ -59,7 +59,7 @@ struct Volume {
     mainAt usize
     changedCount usize
     // Memory for the map of the copies that count, to unpack a file, for what was recovered, and for the newest
-    // changes of the table: the number of a node and its block, in turn.
+    // changes of the table.
     work usize
     mapSize usize
     hasRecovered bool
@@ -67,6 +67,76 @@ struct Volume {
     newNames usize
     pairCount usize
     cuts usize
+    /// The volume may change.
+    CanChange bool
+    /// The disk failed while something was written, so nothing can be made safe any more.
+    IsStopped bool
+    /// A number on the disk was wrong, and the next checkpoint says so.
+    IsDamaged bool
+    /// Something changed after the last checkpoint.
+    HasChanges bool
+    /// How many checkpoints were written.
+    Saves usize
+    /// How often a file was made safe without one.
+    Marks usize
+    /// The time that changed files get. Whoever changes them sets it.
+    Seconds usize
+    Nanoseconds usize
+    // Where the two checkpoints lie, and the last one.
+    firstPack usize
+    packAt usize
+    payload usize
+    // Where the maps stand in a checkpoint.
+    mapFrom usize
+    segmentMapFrom usize
+    // The table of the segments, the blocks of one copy, and the summaries.
+    segmentTableAt usize
+    segmentTableBlocks usize
+    sumsOnDisk usize
+    segments usize
+    // The number of the last checkpoint, and what the nodes after it carry.
+    version usize
+    mark usize
+    nodes usize
+    nextNode usize
+    usable usize
+    elapsedBefore usize
+    openedAt usize
+    // Empty segments, how many stay in reserve, blocks that are free in others for bytes and for nodes, and
+    // blocks that only the last checkpoint needs.
+    clear usize
+    reserve usize
+    holes [2]usize
+    kept usize
+    hand usize
+    // The segment of each log and the next block in it.
+    logSegment [6]usize
+    logAt [6]usize
+    // Files without a name that somebody still uses.
+    orphans usize
+    // Nodes were made safe without a checkpoint.
+    hasSafe bool
+    // Numbers that lost their nodes since the last checkpoint, and how many files were made.
+    freed usize
+    births usize
+    // The folder that got the last name, and how many of its levels were full.
+    fullFolder usize
+    fullLevels usize
+    // Memory that `Allow` got.
+    usedAt usize
+    heldAt usize
+    infoAt usize
+    clearAt usize
+    touchedAt usize
+    unsavedAt usize
+    freedAt usize
+    specialAt usize
+    sumsAt usize
+    segmentMapAt usize
+    savedMapAt usize
+    headAt usize
+    orphansAt usize
+    scratchAt usize
 }
 
 /// A volume that nobody opened.
@@ -88,11 +158,64 @@ fn NoVolume() Volume {
         newNames = 0
         pairCount = 0
         cuts = 0
+        CanChange = false
+        IsStopped = false
+        IsDamaged = false
+        HasChanges = false
+        Saves = 0
+        Marks = 0
+        Seconds = 0
+        Nanoseconds = 0
+        firstPack = 0
+        packAt = 0
+        payload = 0
+        mapFrom = 0
+        segmentMapFrom = 0
+        segmentTableAt = 0
+        segmentTableBlocks = 0
+        sumsOnDisk = 0
+        segments = 0
+        version = 0
+        mark = 0
+        nodes = 0
+        nextNode = 0
+        usable = 0
+        elapsedBefore = 0
+        openedAt = 0
+        clear = 0
+        reserve = 0
+        holes = [0; 2]
+        kept = 0
+        hand = 0
+        logSegment = [0; 6]
+        logAt = [0; 6]
+        orphans = 0
+        hasSafe = false
+        freed = 0
+        births = 0
+        fullFolder = 0
+        fullLevels = 0
+        usedAt = 0
+        heldAt = 0
+        infoAt = 0
+        clearAt = 0
+        touchedAt = 0
+        unsavedAt = 0
+        freedAt = 0
+        specialAt = 0
+        sumsAt = 0
+        segmentMapAt = 0
+        savedMapAt = 0
+        headAt = 0
+        orphansAt = 0
+        scratchAt = 0
     }
 }
 
 /// How much memory a volume needs.
-const WorkSize usize = changedAt + mostChanged * 16
+const WorkSize usize = changedAt + mostChanged * changeSize
+// A change of the table: the number of a node, its block, and its version above the number of its file.
+const changeSize usize = 24
 const changedAt usize = recoveredAt + recoveredRoom
 // Behind the room to unpack, at a place that eight divides.
 const recoveredAt usize = (mapRoom + 2 * mostCluster + blockSize + unpack.WorkSize + 7) / 8 * 8
@@ -155,36 +278,36 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
     const isOrdered = checkpointAt < tableAt && tableAt + 2 * tableBlocks <= mainAt &&
         mainAt < blocks && blocks <= mostSize / blockSize && blocks <= disk.Size / blockSize
     if !isOrdered return .Err(.Broken)
-    var volume = Volume {
-        Root = page.Word(96)
-        Blocks = blocks
-        Used = 0
-        Files = 0
-        WasOpen = false
-        features = features
-        tableAt = tableAt
-        tableBlocks = tableBlocks
-        mainAt = mainAt
-        changedCount = 0
-        work = work
-        mapSize = 0
-        hasRecovered = false
-        newNames = 0
-        pairCount = 0
-        cuts = 0
-    }
-    const payload = page.Word(1664)
+    var volume = NoVolume()
+    volume.Root = page.Word(96)
+    volume.Blocks = blocks
+    volume.features = features
+    volume.tableAt = tableAt
+    volume.tableBlocks = tableBlocks
+    volume.mainAt = mainAt
+    volume.work = work
+    volume.segments = (blocks - mainAt) / segmentBlocks
+    volume.segmentTableAt = page.Word(80)
+    volume.segmentTableBlocks = page.Word(56) / 2 * segmentBlocks
+    volume.sumsOnDisk = page.Word(88)
+    volume.firstPack = checkpointAt
+    volume.payload = page.Word(1664)
+    const isLaidOut = volume.segmentTableAt >= checkpointAt + 2 * segmentBlocks &&
+        volume.segmentTableAt + 2 * volume.segmentTableBlocks <= tableAt &&
+        volume.sumsOnDisk >= tableAt + 2 * tableBlocks && volume.sumsOnDisk + volume.segments <= mainAt
+    if !isLaidOut return .Err(.Broken)
     const one = versionOf(&disk, checkpointAt)
     const two = versionOf(&disk, checkpointAt + segmentBlocks)
     if one == 0 && two == 0 return .Err(files.Why(disk.Failed))
     const at = if two > one { checkpointAt + segmentBlocks } else { checkpointAt }
-    match openCheckpoint(&disk, &volume, at, payload) {
+    volume.packAt = at
+    match openCheckpoint(&disk, &volume, at) {
         Ok: .Ok(volume)
         Err(error): .Err(error)
     }
 }
 
-fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Result<void, files.Problem> {
+fn openCheckpoint(&disk store.Store, &volume Volume, at usize) Result<void, files.Problem> {
     const head = blockAt(&disk, at) else error {
         return .Err(error)
     }
@@ -202,7 +325,7 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
     if mapSize > mapRoom || mapSize * 8 < volume.tableBlocks return .Err(.Broken)
     const mapAt usize = if (how & hasLargeMap) != 0 {
         192 + 4
-    } else if payload > 0 {
+    } else if volume.payload > 0 {
         192
     } else {
         192 + segmentsSize
@@ -212,12 +335,13 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
     // SAFETY: bounds: the working memory begins with room for the map.
     map.CopyTo(volume.work)
     volume.mapSize = mapSize
+    volume.mapFrom = mapAt
     // The changes stand at the start of the short sums, or behind the sums of the first segment.
     const first = head.Word(140)
     var sumsAt = at + first
     var from usize = 0
     if (how & hasShortSums) == 0 {
-        const back usize = if (how & wasClosed) != 0 { 7 } else { 4 }
+        const back usize = if (how & (wasClosed | isQuick)) != 0 { 7 } else { 4 }
         if count < back return .Err(.Broken)
         sumsAt = at + count - back
         from = 3584
@@ -233,12 +357,31 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
     var index usize = 0
     while index < changes {
         const record = from + 2 + index * 13
-        putLong(volume.work + changedAt + index * 16, sums.Word(record))
-        putLong(volume.work + changedAt + index * 16 + 8, sums.Word(record + 9))
+        const change = volume.work + changedAt + index * changeSize
+        putLong(change, sums.Word(record))
+        putLong(change + 8, sums.Word(record + 9))
+        putLong(change + 16, sums.Byte(record + 4) << 32 | sums.Word(record + 5))
         index += 1
     }
     if volume.WasOpen return recover(&disk, &volume, nodesAt, version)
     .Ok
+}
+
+// The place of a number in the list of changes, or 0. The newest one counts.
+fn changeOf(&volume Volume, number usize) usize {
+    var found usize = 0
+    for at in none..volume.changedCount {
+        const change = volume.work + changedAt + at * changeSize
+        if longAt(change) == number { found = change }
+    }
+    found
+}
+
+// The block of the table with a part of the numbers. A map says which of its two copies counts.
+fn tableBlock(&volume Volume, index usize) usize {
+    const segment = index / segmentBlocks
+    const second usize = if bitAt(volume.work, index) { segmentBlocks } else { 0 }
+    volume.tableAt + segment * 2 * segmentBlocks + index % segmentBlocks + second
 }
 
 // The block of a node.
@@ -250,26 +393,11 @@ fn placeOf(&disk store.Store, &volume Volume, number usize) Result<usize, files.
         if value != 0 return .Ok(blockOf(value))
     }
     var place usize = 0
-    var isChanged = false
-    var at usize = 0
-    while at < volume.changedCount {
-        const change = volume.work + changedAt + at * 16
-        if longAt(change) == number {
-            place = longAt(change + 8)
-            isChanged = true
-        }
-        at += 1
-    }
-    if !isChanged {
-        const map = store.Piece {
-            From = volume.work
-            Size = volume.mapSize
-        }
-        const isSecond = (map.Byte(index / 8) >> 7 - index % 8 & 1) != 0
-        const segment = index / segmentBlocks
-        const second usize = if isSecond { segmentBlocks } else { 0 }
-        const block = volume.tableAt + segment * 2 * segmentBlocks + index % segmentBlocks + second
-        const table = blockAt(&disk, block) else error {
+    const known = changeOf(&volume, number)
+    if known != 0 {
+        place = longAt(known + 8)
+    } else {
+        const table = blockAt(&disk, tableBlock(&volume, index)) else error {
             return .Err(error)
         }
         place = table.Word(number % recordsInBlock * recordSize + 5)
@@ -429,7 +557,20 @@ fn addressesOf(&disk store.Store, &volume Volume, node files.Node, index usize) 
             From = 0
             Left = each - rest % each
         }
-        if next == 0 return .Ok(hole)
+        if next == 0 {
+            if volume.hasRecovered return .Ok(hole)
+            // All that a missing node would list is missing, also what the nodes below it would.
+            var span = each + 0
+            for step in none..deep {
+                discard step
+                span *= addressesInBlock
+            }
+            return .Ok(list {
+                Node = store.NoPiece()
+                From = 0
+                Left = span - rest
+            })
+        }
         if deep == 0 && volume.hasRecovered {
             const written = turnOf(recalled(&volume, next))
             if wasCut(&volume, node.Number, nodeStart, written) return .Ok(hole)

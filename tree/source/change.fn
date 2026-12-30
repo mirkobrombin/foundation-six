@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tree
+
+import six.f2fs
+import six.files
+import six.store
+
+// Changing files. An EROFS disk is only for reading, so there every change is refused.
+
+methods Volume {
+    /// How much memory the volume needs so that it can change, or 0 when it never can.
+    fn ChangeSize(self) usize {
+        match self.System {
+            Erofs: 0
+            F2fs: f2fs.ChangeSize(self.f2fs)
+        }
+    }
+
+    /// Whether files can change now.
+    fn CanChange(self) bool { self.f2fs.CanChange }
+
+    /// How many checkpoints were written.
+    fn Saves(self) usize { self.f2fs.Saves }
+
+    /// How often a file was made safe without one.
+    fn Marks(self) usize { self.f2fs.Marks }
+
+    /// Whether something was changed that no checkpoint has yet.
+    fn HasChanges(self) bool { self.f2fs.HasChanges }
+
+    /// Whether a change or the disk failed. The disk then keeps what the last checkpoint has.
+    fn IsStopped(self) bool { self.f2fs.IsStopped }
+
+    /// The time that files get which change from now on, in seconds since 1970 and billionths.
+    fn SetTime(&self, seconds usize, nanoseconds usize) void {
+        self.f2fs.Seconds = seconds
+        self.f2fs.Nanoseconds = nanoseconds
+    }
+}
+
+/// Opens a volume for changes, with `ChangeSize` bytes of memory.
+///
+/// SAFETY: the memory belongs to the volume alone.
+fn Allow(&disk store.Store, &volume Volume, memory usize, seconds usize) Result<void, files.Problem> {
+    match volume.System {
+        Erofs: .Err(.Fixed)
+        F2fs: f2fs.Allow(&disk, &volume.f2fs, memory, seconds)
+    }
+}
+
+/// Makes all changes until now safe.
+fn Save(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    f2fs.Save(&disk, &volume.f2fs)
+}
+
+/// Makes one file safe with everything that was written into it.
+fn SaveFile(&disk store.Store, &volume Volume, number usize) Result<void, files.Problem> {
+    f2fs.SaveFile(&disk, &volume.f2fs, number)
+}
+
+/// Makes all changes safe. After that the volume can only be read.
+fn Close(&disk store.Store, &volume Volume) Result<void, files.Problem> {
+    f2fs.Close(&disk, &volume.f2fs)
+}
+
+/// Makes a file, folder, link or device in a folder and gives its number. A link gets the text of where it leads.
+fn Create(&disk store.Store, &volume Volume, folder usize, name store.Piece, about files.About,
+    target store.Piece) Result<usize, files.Problem> {
+    f2fs.Create(&disk, &volume.f2fs, folder, name, about, target)
+}
+
+/// Writes bytes into a file and gives how many. At most a megabyte goes in one call.
+///
+/// SAFETY: the caller owns the bytes.
+fn Write(&disk store.Store, &volume Volume, number usize, at usize, from usize,
+    size usize) Result<usize, files.Problem> {
+    f2fs.Write(&disk, &volume.f2fs, number, at, from, size)
+}
+
+/// Gives a file another size.
+fn Cut(&disk store.Store, &volume Volume, number usize, size usize) Result<void, files.Problem> {
+    f2fs.Cut(&disk, &volume.f2fs, number, size)
+}
+
+/// Gives a file another name besides those that it has.
+fn Link(&disk store.Store, &volume Volume, number usize, folder usize, name store.Piece) Result<void, files.Problem> {
+    f2fs.Link(&disk, &volume.f2fs, number, folder, name)
+}
+
+/// Takes a name away, and with the last one the file, unless somebody still uses it. Gives its number.
+fn Remove(&disk store.Store, &volume Volume, folder usize, name store.Piece, isFolder bool,
+    isUsed bool) Result<usize, files.Problem> {
+    f2fs.Remove(&disk, &volume.f2fs, folder, name, isFolder, isUsed)
+}
+
+/// Nobody uses a file any more. If it has no name, it goes.
+fn Drop(&disk store.Store, &volume Volume, number usize) Result<void, files.Problem> {
+    f2fs.Drop(&disk, &volume.f2fs, number)
+}
+
+/// Moves a file to another name or folder. When another file goes with this, the answer is its number, and 0
+/// otherwise.
+fn Rename(&disk store.Store, &volume Volume, from usize, name store.Piece, to usize, newName store.Piece,
+    meeting files.Meeting, isUsed bool) Result<usize, files.Problem> {
+    f2fs.Rename(&disk, &volume.f2fs, from, name, to, newName, meeting, isUsed)
+}
+
+/// Gives a file an attribute, or takes it away.
+fn SetAttribute(&disk store.Store, &volume Volume, number usize, space usize, name store.Piece, value store.Piece,
+    meeting files.Meeting, isGone bool) Result<void, files.Problem> {
+    f2fs.SetAttribute(&disk, &volume.f2fs, number, space, name, value, meeting, isGone)
+}
+
+/// Changes who may use a file, whose it is, or when its bytes changed, after the bits in `files`.
+fn ChangeAbout(&disk store.Store, &volume Volume, number usize, which usize, about files.About, seconds usize,
+    nanoseconds usize) Result<void, files.Problem> {
+    f2fs.ChangeAbout(&disk, &volume.f2fs, number, which, about, seconds, nanoseconds)
+}

@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Writing and cutting files. Bytes that fit stay in the node of the file. Others get blocks, and the node lists
+// them, with nodes below it for a file with many.
+
+const isEncrypted usize = 0x04
+const isChecked usize = 0x40
+const cannotChange usize = 0x10
+const onlyGrows usize = 0x20
+const hasFoldedNames usize = 0x40000000
+const wasWritten usize = 0x08
+// So many bytes are written in one go.
+const mostWritten usize = 1 << 20
+const scratchSize usize = 4 * blockSize + 2 * files.AttributeRoom + 8
+
+// The slot for the address of a block, in a node that may change, how many follow, and what a summary says of it.
+@layout(c)
+struct place {
+    Address usize
+    Left usize
+    Number usize
+    Version usize
+    Index usize
+}
+
+// The way from the node of a file to the node that lists a block: where the first number stands, how many nodes
+// lie between, which of all nodes of the file it is, and which address in it.
+@layout(c)
+struct way {
+    From usize
+    Deep usize
+    Offset usize
+    Rest usize
+}
+
+fn wayTo(index usize, each usize) Option<way> {
+    const width = each * addressesInBlock
+    if index < 2 * each {
+        return .Some(way {
+            From = 4052 + index / each * 4
+            Deep = 0
+            Offset = 1 + index / each
+            Rest = index % each
+        })
+    }
+    var rest = index - 2 * each
+    if rest < 2 * width {
+        const which = rest / width
+        return .Some(way {
+            From = 4060 + which * 4
+            Deep = 1
+            Offset = 3 + which * (addressesInBlock + 1)
+            Rest = rest % width
+        })
+    }
+    rest -= 2 * width
+    if rest >= width * addressesInBlock return .None
+    .Some(way {
+        From = 4068
+        Deep = 2
+        Offset = 5 + 2 * addressesInBlock
+        Rest = rest
+    })
+}
+
+fn eachOf(node files.Node) usize {
+    const bits = node.Layout >> 16 & 15
+    addressesInBlock >> bits << bits
+}
+
+fn addBlocks(top usize, count usize) void {
+    store.PutLong(top + 24, pageOf(top).Long(24) + count)
+}
+
+fn takeBlocks(top usize, count usize) void {
+    const old = pageOf(top).Long(24)
+    store.PutLong(top + 24, if old > count { old - count } else { 1 })
+}
+
+// Goes to the slot of a block, and makes the nodes on the way that are missing.
+fn slotFor(&disk store.Store, &volume Volume, node files.Node, top usize, index usize) Result<place, files.Problem> {
+    const isFolder = files.KindOf(node.Mode) == .Folder
+    var number = node.Number
+    var from = node.Head + index * 4
+    var left = node.More - (if index < node.More { index } else { node.More })
+    var address = top
+    var each usize = 0
+    if index >= node.More {
+        each = eachOf(node)
+        const found = wayTo(index - node.More, each) else { return .Err(.Full) }
+        var deep = found.Deep
+        var offset = found.Offset
+        var rest = found.Rest
+        from = found.From
+        while true {
+            var next = pageOf(address).Word(from)
+            if next == 0 {
+                // The node above changes only for this.
+                const above = changeNode(&disk, &volume, number) else error {
+                    return .Err(error)
+                }
+                const made = newNode(&disk, &volume, node.Number, offset, isFolder, &next) else error {
+                    return .Err(error)
+                }
+                store.PutWord(above + from, next)
+                addBlocks(top, 1)
+                address = made
+            } else if deep == 0 {
+                const newAddress = changeOwn(&disk, &volume, next, node.Number) else error {
+                    return .Err(error)
+                }
+                address = newAddress
+            } else {
+                const page = nodeAt(&disk, &volume, next, node.Number) else error {
+                    return .Err(error)
+                }
+                address = page.From
+            }
+            number = next
+            if deep == 0 { break }
+            deep -= 1
+            const below = if deep == 1 { each * addressesInBlock } else { each }
+            const which = rest / below
+            from = which * 4
+            offset += 1 + which * (if deep == 1 { addressesInBlock + 1 } else { 1 })
+            rest = rest % below
+        }
+        from = rest * 4
+        left = each - rest
+    }
+    const known = entryOf(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    .Ok(place {
+        Address = address + from
+        Left = left
+        Number = number
+        Version = known.Version
+        Index = if number == node.Number { index } else { from / 4 }
+    })
+}
+
+fn changeOwn(&disk store.Store, &volume Volume, number usize, owner usize) Result<usize, files.Problem> {
+    const known = nodeAt(&disk, &volume, number, owner) else error {
+        return .Err(error)
+    }
+    discard known
+    changeNode(&disk, &volume, number)
+}
+
+// The bytes of a block that may change, with what it held. A slot without a block gives zeros.
+fn changeBlock(&disk store.Store, &volume Volume, slot place, step usize, log usize, tag usize, top usize,
+    isWhole bool) Result<usize, files.Problem> {
+    const at = slot.Address + step * 4
+    const old = bytesAt(at, 4).Word(0)
+    const isMissing = old == 0 || old == newBlock
+    if !isMissing && !isIn(&volume, old) return .Err(.Broken)
+    if !isMissing && isUsed(&volume, old) && !isHeld(&volume, old) {
+        const same = if isWhole { disk.New(old, tag) } else { disk.Change(old, tag) }
+        return if same == 0 { .Err(files.Why(disk.Failed)) } else { .Ok(same) }
+    }
+    const fresh = allocate(&disk, &volume, log, slot.Number, slot.Version, slot.Index + step) else error {
+        return .Err(error)
+    }
+    const into = disk.New(fresh, tag)
+    if into == 0 return .Err(files.Why(disk.Failed))
+    if isMissing {
+        if !isWhole { store.Clear(into, blockSize) }
+        // A block that waits for its first bytes was counted before.
+        if old == 0 { addBlocks(top, 1) } else { takePromised(&volume, 1) }
+    } else {
+        if !isWhole {
+            const bytes = blockAt(&disk, old) else error {
+                return .Err(error)
+            }
+            // SAFETY: bounds: both are pages.
+            bytes.CopyTo(into)
+        }
+        release(&disk, &volume, old, false)
+    }
+    store.PutWord(at, fresh)
+    .Ok(into)
+}
+
+// Refuses what cannot change as this program would do it.
+fn mayChange(&disk store.Store, &volume Volume, number usize, isGrowing bool) Result<files.Node, files.Problem> {
+    const node = Look(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const page = nodeAt(&disk, &volume, number, number) else error {
+        return .Err(error)
+    }
+    const flags = page.Word(80)
+    if (page.Byte(2) & isChecked) != 0 || (flags & cannotChange) != 0 return .Err(.Fixed)
+    if (flags & onlyGrows) != 0 && !isGrowing return .Err(.Fixed)
+    if files.KindOf(node.Mode) == .Folder && (flags & hasFoldedNames) != 0 return .Err(.Fixed)
+    .Ok(node)
+}
+
+fn putTimes(&volume Volume, top usize, hasNewBytes bool) void {
+    store.PutLong(top + 40, volume.Seconds)
+    store.PutWord(top + 60, volume.Nanoseconds)
+    if hasNewBytes {
+        store.PutLong(top + 48, volume.Seconds)
+        store.PutWord(top + 64, volume.Nanoseconds)
+    }
+}
+
+// The node remembers where one long part of the file lies. It has to forget that when blocks move.
+fn forgetPart(top usize) void { store.PutWord(top + 356, 0) }
+
+// Moves bytes that lie in the node itself into a block.
+fn moveOut(&disk store.Store, &volume Volume, node files.Node, top usize) Result<files.Node, files.Problem> {
+    const inside = insideOf(node)
+    const size = node.Size
+    if size > inside.Size return .Err(.Broken)
+    const kept = store.Piece {
+        From = volume.scratchAt
+        Size = size
+    }
+    pageOf(top).Part(inside.From, size).CopyTo(volume.scratchAt)
+    store.Clear(top + inside.From, inside.Size)
+    store.PutByte(top + 3, node.Layout & (255 ^ (keptBytes | wasWritten)))
+    forgetPart(top)
+    const now = Look(&disk, &volume, node.Number) else error {
+        return .Err(error)
+    }
+    if size == 0 return .Ok(now)
+    const slot = slotFor(&disk, &volume, now, top, 0) else error {
+        return .Err(error)
+    }
+    const into = changeBlock(&disk, &volume, slot, 0, warmData, node.Number, top, false) else error {
+        return .Err(error)
+    }
+    kept.CopyTo(into)
+    .Ok(now)
+}
+
+// Makes the rest of a block zeros, behind the end of a file that grows or was cut.
+fn clearBehind(&disk store.Store, &volume Volume, node files.Node, top usize, size usize) Result<void, files.Problem> {
+    if size % blockSize == 0 return .Ok
+    const index = size / blockSize
+    const found = addressesOf(&disk, &volume, node, index) else error {
+        return .Err(error)
+    }
+    const old = found.Node.Word(found.From)
+    if old == 0 || old == newBlock return .Ok
+    const slot = slotFor(&disk, &volume, node, top, index) else error {
+        return .Err(error)
+    }
+    const into = changeBlock(&disk, &volume, slot, 0, warmData, node.Number, top, false) else error {
+        return .Err(error)
+    }
+    store.Clear(into + size % blockSize, blockSize - size % blockSize)
+    .Ok
+}
+
+// How much larger the volume gets at most when bytes are written. Those that replace others need nothing.
+fn growthOf(&disk store.Store, &volume Volume, node files.Node, at usize, size usize) Result<usize, files.Problem> {
+    const first = at / blockSize
+    const end = (at + size + blockSize - 1) / blockSize
+    const most = end - first + 12
+    if (node.Layout & (keptBytes | isPacked)) != 0 || at + size > node.Size || files.KindOf(node.Mode) != .File {
+        return .Ok(most)
+    }
+    // Only on a disk that is nearly full it is worth to look.
+    if volume.Used + most <= volume.usable return .Ok(most)
+    var index = first
+    while index < end {
+        const listed = addressesOf(&disk, &volume, node, index) else error {
+            return .Err(error)
+        }
+        const last = if end - index < listed.Left { end - index } else { listed.Left }
+        for step in none..last { if listed.Node.Word(listed.From + step * 4) == 0 { return .Ok(most) } }
+        index += last
+    }
+    .Ok(0)
+}
+
+/// Writes bytes into a file and gives how many. A place behind the end leaves zeros before it. At most a megabyte
+/// goes in one call.
+///
+/// SAFETY: the caller owns the bytes.
+fn Write(&disk store.Store, &volume Volume, number usize, at usize, from usize,
+    size usize) Result<usize, files.Problem> {
+    const count = if size > mostWritten { mostWritten } else { size }
+    if at > mostSize || at + count > mostSize return .Err(.Full)
+    const node = mayChange(&disk, &volume, number, true) else error {
+        return .Err(error)
+    }
+    const growth = growthOf(&disk, &volume, node, at, count) else error {
+        return .Err(error)
+    }
+    match begin(&disk, &volume, count / blockSize + 3, 12, growth) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    if files.KindOf(node.Mode) != .File return .Err(.Wrong)
+    if count == 0 return .Ok(0)
+    match writeInto(&disk, &volume, node, at, from, count) {
+        Ok: .Ok(count)
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+// A change that ends in the middle leaves a volume in memory that must not become the next checkpoint.
+fn failed(&volume Volume, problem files.Problem) files.Problem {
+    volume.IsStopped = true
+    problem
+}
+
+fn writeInto(&disk store.Store, &volume Volume, begun files.Node, at usize, from usize,
+    size usize) Result<void, files.Problem> {
+    var node = begun
+    const number = node.Number
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const oldSize = node.Size
+    const newSize = if at + size > oldSize { at + size } else { oldSize }
+    const bytes = store.Piece {
+        From = from
+        Size = size
+    }
+    putTimes(&volume, top, true)
+    if (node.Layout & keptBytes) != 0 {
+        const inside = insideOf(node)
+        if newSize <= inside.Size {
+            if at > oldSize { store.Clear(top + inside.From + oldSize, at - oldSize) }
+            // SAFETY: bounds: the end lies within the room of the node.
+            bytes.CopyTo(top + inside.From + at)
+            store.PutLong(top + 16, newSize)
+            store.PutByte(top + 3, node.Layout | wasWritten)
+            return .Ok
+        }
+        const moved = moveOut(&disk, &volume, node, top) else error {
+            return .Err(error)
+        }
+        node = moved
+    } else if at > oldSize {
+        match clearBehind(&disk, &volume, node, top, oldSize) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    if (node.Layout & isPacked) != 0 {
+        match loosen(&disk, &volume, node, top, at, size) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    forgetPart(top)
+    var done usize = 0
+    while done < size {
+        const first = (at + done) / blockSize
+        const slot = slotFor(&disk, &volume, node, top, first) else error {
+            return .Err(error)
+        }
+        const last = (at + size - 1) / blockSize - first + 1
+        const near = if last < slot.Left { last } else { slot.Left }
+        for step in none..near {
+            const inside = (at + done) % blockSize
+            const room = blockSize - inside
+            const part = if size - done < room { size - done } else { room }
+            // What lies behind the end of the file is not worth reading.
+            const isWhole = part == blockSize || inside == 0 && at + done + part >= oldSize
+            const into = changeBlock(&disk, &volume, slot, step, warmData, number, top, isWhole) else error {
+                return .Err(error)
+            }
+            // SAFETY: bounds: the parts add up to the size.
+            bytes.Part(done, part).CopyTo(into + inside)
+            if isWhole { store.Clear(into + part, blockSize - part) }
+            done += part
+        }
+    }
+    store.PutLong(top + 16, newSize)
+    .Ok
+}
+
+/// Gives a file another size. What is behind the new end goes, and new room is zeros.
+fn Cut(&disk store.Store, &volume Volume, number usize, size usize) Result<void, files.Problem> {
+    // This also works on a full disk, because the reserve has room for it.
+    match begin(&disk, &volume, 8, 16, 0) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const node = mayChange(&disk, &volume, number, false) else error {
+        return .Err(error)
+    }
+    if files.KindOf(node.Mode) != .File return .Err(.Wrong)
+    if size > mostSize return .Err(.Full)
+    match cutTo(&disk, &volume, node, size) {
+        Ok: .Ok
+        Err(error): .Err(failed(&volume, error))
+    }
+}
+
+fn cutTo(&disk store.Store, &volume Volume, node files.Node, size usize) Result<void, files.Problem> {
+    const top = changeNode(&disk, &volume, node.Number) else error {
+        return .Err(error)
+    }
+    putTimes(&volume, top, true)
+    setBit(volume.specialAt, node.Number, true)
+    var now = node
+    if (node.Layout & keptBytes) != 0 {
+        const inside = insideOf(node)
+        if size <= inside.Size {
+            const kept = if size < node.Size { size } else { node.Size }
+            if kept > inside.Size return .Err(.Broken)
+            store.Clear(top + inside.From + kept, inside.Size - kept)
+            store.PutLong(top + 16, size)
+            return .Ok
+        }
+        const newNow = moveOut(&disk, &volume, node, top) else error {
+            return .Err(error)
+        }
+        now = newNow
+    }
+    const shorter = if size < node.Size { size } else { node.Size }
+    if (now.Layout & isPacked) != 0 && shorter % blockSize << (now.Layout >> 16 & 15) != 0 {
+        match loosen(&disk, &volume, now, top, shorter, 1) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    if size < node.Size {
+        match dropFrom(&disk, &volume, now, top, (size + blockSize - 1) / blockSize) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    match clearBehind(&disk, &volume, now, top, shorter) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    store.PutLong(top + 16, size)
+    .Ok
+}
+
+// Takes all blocks of a file from an index on.
+fn dropFrom(&disk store.Store, &volume Volume, node files.Node, top usize, index usize) Result<void, files.Problem> {
+    forgetPart(top)
+    if index < node.More { dropAddresses(&disk, &volume, top + node.Head, index, node.More, top) }
+    const each = eachOf(node)
+    const width = each * addressesInBlock
+    var start = node.More
+    for which in none..5 {
+        const deep usize = if which < 2 { 0 } else if which < 4 { 1 } else { 2 }
+        const size = if deep == 0 { each } else if deep == 1 { width } else { width * addressesInBlock }
+        const from = if index > start { index - start } else { 0 }
+        start += size
+        const slot usize = 4052 + which * 4
+        const number = pageOf(top).Word(slot)
+        if number == 0 || from >= size { continue }
+        const isGone = dropBelow(&disk, &volume, node.Number, number, deep, from, each, top) else error {
+            return .Err(error)
+        }
+        if isGone { store.PutWord(top + slot, 0) }
+    }
+    .Ok
+}
+
+// The marks of a packed group, and blocks that wait for their first bytes, count as used without a place.
+fn isPromised(block usize) bool { block == newBlock || block == packedBlocks }
+
+fn takePromised(&volume Volume, count usize) void {
+    volume.Used = if volume.Used > count { volume.Used - count } else { 0 }
+}
+
+fn dropAddresses(&disk store.Store, &volume Volume, list usize, from usize, end usize, top usize) void {
+    const all = store.Piece {
+        From = list
+        Size = end * 4
+    }
+    var count usize = 0
+    for index in from..end {
+        const block = all.Word(index * 4)
+        if block == 0 { continue }
+        store.PutWord(list + index * 4, 0)
+        count += 1
+        if isPromised(block) {
+            takePromised(&volume, 1)
+        } else {
+            release(&disk, &volume, block, false)
+        }
+    }
+    takeBlocks(top, count)
+}
+
+// Takes what a node lists from an index on. When nothing is left, the node goes as well, and the answer is true.
+fn dropBelow(&disk store.Store, &volume Volume, owner usize, number usize, deep usize, from usize, each usize,
+    top usize) Result<bool, files.Problem> {
+    const page = nodeAt(&disk, &volume, number, owner) else error {
+        return .Err(error)
+    }
+    // While its blocks go, the node stays in memory as it is on the disk.
+    const listed = volume.scratchAt + (1 + deep) * blockSize
+    page.CopyTo(listed)
+    if deep == 0 {
+        if from == 0 {
+            dropAddresses(&disk, &volume, listed, 0, addressesInBlock, top)
+        } else {
+            const place = changeNode(&disk, &volume, number) else error {
+                return .Err(error)
+            }
+            dropAddresses(&disk, &volume, place, from, addressesInBlock, top)
+        }
+    } else {
+        const below = if deep == 2 { each * addressesInBlock } else { each }
+        const first = from / below
+        for which in first..addressesInBlock {
+            const child = pageOf(listed).Word(which * 4)
+            if child == 0 { continue }
+            const rest usize = if which == first { from % below } else { 0 }
+            const isGone = dropBelow(&disk, &volume, owner, child, deep - 1, rest, each, top) else error {
+                return .Err(error)
+            }
+            if isGone && from != 0 {
+                const place = changeNode(&disk, &volume, number) else error {
+                    return .Err(error)
+                }
+                store.PutWord(place + which * 4, 0)
+            }
+        }
+    }
+    if from != 0 return .Ok(false)
+    match dropNode(&disk, &volume, number) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    takeBlocks(top, 1)
+    .Ok(true)
+}
+
+// Unpacks the groups of a packed file that a change touches, so their blocks can change one by one. A group
+// without the mark is not packed, and every reader takes it as it is.
+fn loosen(&disk store.Store, &volume Volume, node files.Node, top usize, at usize, size usize) Result<void, files.Problem> {
+    const bits = node.Layout >> 16 & 15
+    const group = blockSize << bits
+    const room = volume.scratchAt + scratchSize
+    var which = at / group
+    while which * group < at + size {
+        const first = which << bits
+        which += 1
+        const found = addressesOf(&disk, &volume, node, first) else error {
+            return .Err(error)
+        }
+        if found.Node.Word(found.From) != packedBlocks { continue }
+        // SAFETY: bounds: the room is as large as the largest group.
+        const count = Read(&disk, &volume, node, first * blockSize, room, group) else error {
+            return .Err(error)
+        }
+        store.Clear(room + count, group - count)
+        const slot = slotFor(&disk, &volume, node, top, first) else error {
+            return .Err(error)
+        }
+        const all usize = usize.From(1) << bits
+        var less usize = 0
+        for step in none..all {
+            const block = bytesAt(slot.Address + step * 4, 4).Word(0)
+            if isPromised(block) { less += 1 }
+        }
+        dropAddresses(&disk, &volume, slot.Address, 0, all, top)
+        const blocks = (count + blockSize - 1) / blockSize
+        for step in none..blocks {
+            const into = changeBlock(&disk, &volume, slot, step, warmData, node.Number, top, true) else error {
+                return .Err(error)
+            }
+            bytesAt(room + step * blockSize, blockSize).CopyTo(into)
+        }
+        // The node counts what packing saved.
+        const saved = pageOf(top).Long(384)
+        store.PutLong(top + 384, if saved > less { saved - less } else { 0 })
+    }
+    .Ok
+}

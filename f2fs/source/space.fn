@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.f2fs
+
+import six.files
+import six.store
+
+// Where new blocks go. The disk is divided in segments of 512 blocks, and six logs fill them: names, bytes, and
+// moved bytes, then the nodes of folders, the nodes of files, and the nodes that name other nodes.
+//
+// A block is used when the volume of this moment needs it. It is held when the last checkpoint needs it, or a
+// node that `fsync` made safe. Only a block that is neither gets new bytes. So whatever happens, the disk still
+// has all that the last checkpoint names.
+
+const hotData usize = 0
+const warmData usize = 1
+const coldData usize = 2
+const hotNodes usize = 3
+const warmNodes usize = 4
+const coldNodes usize = 5
+const logs usize = 6
+
+const mapBytes usize = 64
+const infoSize usize = 32
+const sumSize usize = 7
+const noBlock usize = 512
+// The least number of empty segments that stay for moving blocks together, and after which many blocks a
+// checkpoint may be needed on the way.
+const leastClear usize = 2
+const movedAtOnce usize = 64
+// Above so many empty segments nothing is done to save them.
+const leastReserve usize = 8
+const recordsInSegments usize = 55
+const segmentRecord usize = 74
+const mostShortSegments usize = 6
+
+// What a segment holds: how many blocks are used, how many are used or held, what it is for, and when it changed.
+@layout(c)
+struct segmentInfo {
+    Used usize
+    Busy usize
+    Kind usize
+    Time usize
+}
+
+fn byteAt(at usize) usize {
+    // SAFETY: bounds: the callers know the size of the map.
+    unsafe { return usize.From(*pointerFromAddress<*const u8>(at)) }
+}
+
+// Bits as the disk has them: the first one of a byte is the highest.
+fn bitAt(map usize, index usize) bool {
+    (byteAt(map + index / 8) >> 7 - index % 8 & 1) != 0
+}
+
+fn setBit(map usize, index usize, value bool) void {
+    const place = map + index / 8
+    const bit usize = usize.From(1) << 7 - index % 8
+    const old = byteAt(place)
+    store.PutByte(place, if value { old | bit } else { old & (255 ^ bit) })
+}
+
+fn twice(value usize) usize { value << 32 | value }
+
+fn countBits(map usize, size usize) usize {
+    var count usize = 0
+    var at usize = 0
+    while at < size {
+        var word = longAt(map + at)
+        word = word - (word >> 1 & twice(0x55555555))
+        word = (word & twice(0x33333333)) + (word >> 2 & twice(0x33333333))
+        word = word + (word >> 4) & twice(0x0f0f0f0f)
+        word += word >> 32
+        word += word >> 16
+        word += word >> 8
+        count += word & 127
+        at += 8
+    }
+    count
+}
+
+fn pageOf(address usize) store.Piece {
+    store.Piece {
+        From = address
+        Size = blockSize
+    }
+}
+
+fn bytesAt(address usize, size usize) store.Piece {
+    store.Piece {
+        From = address
+        Size = size
+    }
+}
+
+fn infoOf(&volume Volume, segment usize) *segmentInfo {
+    // SAFETY: bounds: the callers stay below the count of segments.
+    unsafe { return pointerFromAddress<*segmentInfo>(volume.infoAt + segment * infoSize) }
+}
+
+fn usedMap(&volume Volume, segment usize) usize { volume.usedAt + segment * mapBytes }
+
+fn heldMap(&volume Volume, segment usize) usize { volume.heldAt + segment * mapBytes }
+
+fn isLogged(&volume Volume, segment usize) bool {
+    for log in none..logs { if volume.logSegment[log] == segment { return true } }
+    false
+}
+
+fn classOf(log usize) usize { if log < hotNodes { 0 } else { 1 } }
+
+fn noteChange(&volume Volume, segment usize) void {
+    setBit(volume.touchedAt, segment, true)
+    setBit(volume.unsavedAt, segment, true)
+    volume.HasChanges = true
+}
+
+fn isUsed(&volume Volume, block usize) bool {
+    bitAt(volume.usedAt, block - volume.mainAt)
+}
+
+fn isHeld(&volume Volume, block usize) bool {
+    bitAt(volume.heldAt, block - volume.mainAt)
+}
+
+// Keeps a used block as it is until the next checkpoint.
+fn hold(&volume Volume, block usize) void {
+    setBit(volume.heldAt, block - volume.mainAt, true)
+    setBit(volume.touchedAt, (block - volume.mainAt) / segmentBlocks, true)
+}
+
+// The first block of a segment from a place on that may get new bytes, or `noBlock`.
+fn freeFrom(&volume Volume, segment usize, from usize) usize {
+    const used = usedMap(&volume, segment)
+    const held = heldMap(&volume, segment)
+    var at = from
+    while at < segmentBlocks {
+        const busy = byteAt(used + at / 8) | byteAt(held + at / 8)
+        if busy == 255 {
+            at = (at / 8 + 1) * 8
+        } else if (busy >> 7 - at % 8 & 1) != 0 {
+            at += 1
+        } else {
+            return at
+        }
+    }
+    noBlock
+}
+
+fn sumsOf(&volume Volume, log usize) usize { volume.sumsAt + log * blockSize }
+
+// Takes a segment for a log: an empty one, or while few of them are left, one that has room.
+fn openSegment(&disk store.Store, &volume Volume, log usize) Result<void, files.Problem> {
+    var chosen = volume.segments
+    if volume.clear <= volume.reserve { chosen = mostRoom(&volume, log) }
+    if chosen == volume.segments { chosen = nextClear(&volume) }
+    if chosen == volume.segments { chosen = mostRoom(&volume, log) }
+    volume.logSegment[log] = chosen
+    volume.logAt[log] = noBlock
+    if chosen == volume.segments return .Err(.Full)
+    const class = classOf(log)
+    const sums = sumsOf(&volume, log)
+    if bitAt(volume.clearAt, chosen) {
+        setBit(volume.clearAt, chosen, false)
+        volume.clear -= 1
+        volume.holes[class] += segmentBlocks
+        store.Clear(sums, blockSize)
+    } else {
+        const old = blockAt(&disk, volume.sumsOnDisk + chosen) else error {
+            return .Err(error)
+        }
+        // SAFETY: bounds: each log has a page for its sums.
+        old.CopyTo(sums)
+        store.Clear(sums + segmentBlocks * sumSize, blockSize - segmentBlocks * sumSize)
+    }
+    // SAFETY: bounds: the segment exists.
+    unsafe { (*infoOf(&volume, chosen)).Kind = log }
+    noteChange(&volume, chosen)
+    volume.logAt[log] = freeFrom(&volume, chosen, 0)
+    .Ok
+}
+
+fn nextClear(&volume Volume) usize {
+    if volume.clear == 0 return volume.segments
+    var at = volume.hand
+    var seen usize = 0
+    while seen <= volume.segments + 8 {
+        if at >= volume.segments { at = 0 }
+        if at % 8 == 0 && at + 8 <= volume.segments {
+            if byteAt(volume.clearAt + at / 8) == 0 {
+                at += 8
+                seen += 8
+                continue
+            }
+        }
+        if bitAt(volume.clearAt, at) {
+            volume.hand = at + 1
+            return at
+        }
+        at += 1
+        seen += 1
+    }
+    volume.segments
+}
+
+// The segment with the same kind of blocks that has the most room and belongs to no log.
+fn mostRoom(&volume Volume, log usize) usize {
+    var best = volume.segments
+    var least usize = segmentBlocks
+    for segment in none..volume.segments {
+        // SAFETY: bounds: the segment exists.
+        unsafe {
+            const info = infoOf(&volume, segment)
+            const busy = (*info).Busy
+            if busy != 0 && busy < least && classOf((*info).Kind) == classOf(log) && !isLogged(&volume, segment) {
+                least = busy
+                best = segment
+            }
+        }
+    }
+    best
+}
+
+// The next block of a log becomes used. Its summary says which node names it, and where.
+fn allocate(&disk store.Store, &volume Volume, log usize, number usize, version usize,
+    index usize) Result<usize, files.Problem> {
+    if volume.logAt[log] == noBlock {
+        match openSegment(&disk, &volume, log) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    const segment = volume.logSegment[log]
+    const at = volume.logAt[log]
+    const block = volume.mainAt + segment * segmentBlocks + at
+    setBit(usedMap(&volume, segment), at, true)
+    // SAFETY: bounds: the segment exists.
+    unsafe {
+        const info = infoOf(&volume, segment)
+        (*info).Used += 1
+        (*info).Busy += 1
+        (*info).Time = elapsed(&volume)
+    }
+    const class = classOf(log)
+    volume.holes[class] -= 1
+    volume.Used += 1
+    const sum = sumsOf(&volume, log) + at * sumSize
+    store.PutWord(sum, number)
+    store.PutByte(sum + 4, version)
+    store.PutHalf(sum + 5, index)
+    noteChange(&volume, segment)
+    const next = freeFrom(&volume, segment, at + 1)
+    volume.logAt[log] = next
+    if next == noBlock {
+        match closeSegment(&disk, &volume, log) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    .Ok(block)
+}
+
+// The summary of a full segment goes to its place, and the log goes on in another segment.
+fn closeSegment(&disk store.Store, &volume Volume, log usize) Result<void, files.Problem> {
+    const sums = sumsOf(&volume, log)
+    store.PutByte(sums + blockSize - 5, classOf(log))
+    const place = disk.New(volume.sumsOnDisk + volume.logSegment[log], tableTag)
+    if place == 0 return .Err(files.Why(disk.Failed))
+    // SAFETY: bounds: both are pages.
+    pageOf(sums).CopyTo(place)
+    openSegment(&disk, &volume, log)
+}
+
+// Nobody of this moment needs a block any more.
+fn release(&disk store.Store, &volume Volume, block usize, isKept bool) void {
+    if !isIn(&volume, block) || !isUsed(&volume, block) {
+        volume.IsDamaged = true
+        volume.HasChanges = true
+        return
+    }
+    const segment = (block - volume.mainAt) / segmentBlocks
+    setBit(volume.usedAt, block - volume.mainAt, false)
+    volume.Used -= 1
+    noteChange(&volume, segment)
+    if isKept || volume.hasSafe { hold(&volume, block) }
+    const staysHeld = isHeld(&volume, block)
+    if staysHeld { volume.kept += 1 }
+    // SAFETY: bounds: the segment exists.
+    unsafe {
+        const info = infoOf(&volume, segment)
+        (*info).Used -= 1
+        if !staysHeld {
+            (*info).Busy -= 1
+            const class = classOf((*info).Kind)
+            volume.holes[class] += 1
+            becomeClear(&volume, segment)
+        }
+    }
+    if !isKept { disk.Leave(block) }
+}
+
+// A segment that nobody uses, holds or fills can take anything.
+fn becomeClear(&volume Volume, segment usize) void {
+    // SAFETY: bounds: the segment exists.
+    unsafe {
+        const info = infoOf(&volume, segment)
+        if (*info).Busy != 0 || bitAt(volume.clearAt, segment) || isLogged(&volume, segment) return
+        const class = classOf((*info).Kind)
+        volume.holes[class] -= segmentBlocks
+    }
+    setBit(volume.clearAt, segment, true)
+    volume.clear += 1
+}
+
+// After a checkpoint, exactly the used blocks are held.
+fn holdUsed(&volume Volume) void {
+    var word usize = 0
+    while word < volume.segments {
+        if word % 64 == 0 && word + 64 <= volume.segments && longAt(volume.touchedAt + word / 8) == 0 {
+            word += 64
+            continue
+        }
+        if bitAt(volume.touchedAt, word) {
+            bytesAt(usedMap(&volume, word), mapBytes).CopyTo(heldMap(&volume, word))
+            // SAFETY: bounds: the segment exists.
+            unsafe {
+                const info = infoOf(&volume, word)
+                const class = classOf((*info).Kind)
+                if !bitAt(volume.clearAt, word) { volume.holes[class] += (*info).Busy - (*info).Used }
+                (*info).Busy = (*info).Used
+            }
+            becomeClear(&volume, word)
+            setBit(volume.touchedAt, word, false)
+        }
+        word += 1
+    }
+    volume.kept = 0
+}
+
+fn elapsed(&volume Volume) usize {
+    volume.elapsedBefore + (if volume.Seconds > volume.openedAt { volume.Seconds - volume.openedAt } else { 0 })
+}
+
+fn hasRoom(&volume Volume, blocks usize, nodes usize) bool {
+    const whole = (blocks + nodes) / segmentBlocks + 1
+    // Below the reserve, logs fill the holes of other segments first, and take empty ones only without any.
+    volume.clear >= whole + leastClear
+}
+
+// A number that lost its node waits for the next checkpoint, and some also for the short list to be emptied.
+fn hasNumbers(&volume Volume, nodes usize) bool {
+    volume.nodes + volume.freed + nodes + mostChanged + firstNumber < volume.tableBlocks * recordsInBlock
+}
+
+// Begins a change that writes at most so many blocks, and makes the volume larger by the last number. When the disk is nearly full, this first writes a
+// checkpoint, so held blocks become free, and then moves blocks together.
+fn begin(&disk store.Store, &volume Volume, blocks usize, nodes usize, growth usize) Result<void, files.Problem> {
+    if !volume.CanChange return .Err(.Fixed)
+    if volume.IsStopped return .Err(.Failed)
+    if disk.IsFull() && !disk.WriteOut(0) {
+        volume.IsStopped = true
+        return .Err(.Failed)
+    }
+    if growth != 0 && volume.Used + growth > volume.usable return .Err(.Full)
+    if !hasNumbers(&volume, nodes) {
+        if volume.freed == 0 return .Err(.Full)
+        match Save(&disk, &volume) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+        if !hasNumbers(&volume, nodes) return .Err(.Full)
+    }
+    var turn usize = 0
+    while !hasRoom(&volume, blocks, nodes) {
+        turn += 1
+        if turn > 200 return .Err(.Full)
+        if volume.kept != 0 {
+            match Save(&disk, &volume) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+            if hasRoom(&volume, blocks, nodes) { return .Ok }
+        }
+        match clean(&disk, &volume) {
+            Ok(moved): {
+                if !moved { return .Err(.Full) }
+            }
+            Err(error): { return .Err(error) }
+        }
+    }
+    .Ok
+}
+
+// Moves the blocks out of the segment that has the fewest, so it becomes empty with the next checkpoint. Gives
+// false when there is none.
+fn clean(&disk store.Store, &volume Volume) Result<bool, files.Problem> {
+    var segment = volume.segments
+    var least usize = segmentBlocks
+    for each in none..volume.segments {
+        // SAFETY: bounds: the segment exists.
+        unsafe {
+            const info = infoOf(&volume, each)
+            const used = (*info).Used
+            if used != 0 && used < least && !isLogged(&volume, each) {
+                least = used
+                segment = each
+            }
+        }
+    }
+    if segment == volume.segments return .Ok(false)
+    const first = volume.mainAt + segment * segmentBlocks
+    var isNodes = false
+    // SAFETY: bounds: the segment exists.
+    unsafe { isNodes = classOf((*infoOf(&volume, segment)).Kind) == 1 }
+    for at in none..segmentBlocks {
+        if at % movedAtOnce == 0 && volume.clear < leastClear && volume.kept != 0 {
+            match Save(&disk, &volume) {
+                Ok: {}
+                Err(error): { return .Err(error) }
+            }
+        }
+        if !isUsed(&volume, first + at) { continue }
+        const moved = if isNodes {
+            moveNode(&disk, &volume, first + at)
+        } else {
+            moveBytes(&disk, &volume, segment, at)
+        }
+        match moved {
+            Ok: {}
+            Err(error): {
+                // A block that nobody names is a mistake on the disk, and stays where it is.
+                if error != .Broken && error != .Missing { return .Err(error) }
+                volume.IsDamaged = true
+                return .Err(.Broken)
+            }
+        }
+    }
+    if disk.IsFull() && !disk.WriteOut(0) {
+        volume.IsStopped = true
+        return .Err(.Failed)
+    }
+    .Ok(true)
+}
+
+fn moveNode(&disk store.Store, &volume Volume, block usize) Result<void, files.Problem> {
+    const page = blockAt(&disk, block) else error {
+        return .Err(error)
+    }
+    const number = page.Word(numberAt)
+    const place = placeOf(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    if place != block return .Err(.Broken)
+    // The new place is always another one, also when the block could change where it is.
+    hold(&volume, block)
+    const moved = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    discard moved
+    .Ok
+}
+
+fn moveBytes(&disk store.Store, &volume Volume, segment usize, at usize) Result<void, files.Problem> {
+    const block = volume.mainAt + segment * segmentBlocks + at
+    const sums = blockAt(&disk, volume.sumsOnDisk + segment) else error {
+        return .Err(error)
+    }
+    const number = sums.Word(at * sumSize)
+    const index = sums.Half(at * sumSize + 5)
+    const node = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const page = pageOf(node)
+    const owner = page.Word(ownerAt)
+    var from usize = 0
+    if number == owner {
+        from = addressesAt + (if (page.Byte(3) & keptExtra) != 0 { page.Half(addressesAt) } else { none })
+        // The first of these addresses may be stale now.
+        store.PutWord(node + 356, 0)
+    }
+    const slot = from + index * 4
+    const most usize = if number == owner { addressesAt + addressesInNode * 4 } else { addressesInBlock * 4 }
+    if slot + 4 > most || page.Word(slot) != block return .Err(.Broken)
+    const version = entryOf(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    const fresh = allocate(&disk, &volume, coldData, number, version.Version, index) else error {
+        return .Err(error)
+    }
+    const old = blockAt(&disk, block) else error {
+        return .Err(error)
+    }
+    const place = disk.New(fresh, owner)
+    if place == 0 return .Err(files.Why(disk.Failed))
+    // SAFETY: bounds: both are pages.
+    old.CopyTo(place)
+    store.PutWord(node + slot, fresh)
+    release(&disk, &volume, block, false)
+    if number != owner return dropPlace(&disk, &volume, owner)
+    .Ok
+}
+
+// The node of a file remembers where a long part of it lies. After a move that is no longer true.
+fn dropPlace(&disk store.Store, &volume Volume, number usize) Result<void, files.Problem> {
+    const old = nodeAt(&disk, &volume, number, number) else error {
+        return .Err(error)
+    }
+    if old.Word(356) == 0 return .Ok
+    const top = changeNode(&disk, &volume, number) else error {
+        return .Err(error)
+    }
+    store.PutWord(top + 356, 0)
+    .Ok
+}
