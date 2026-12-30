@@ -60,7 +60,7 @@ image() {
 }
 
 programs='first ask answer many rules stray device'
-services='disk files look sinit linux'
+services='disk files look change sinit frail net wire linux'
 jobs=
 for program in $programs $services; do lock "programs/$program"; done
 lock personality

@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chance
+
+import six.store
+
+// Changes to a folder of files by chance, for tests. The same seed always gives the same changes, as long as they
+// succeed or fail in the same way. So two sides can do them and compare what they have in the end.
+
+const none usize = 0
+/// The most folders at a time. The first one is the one where everything begins.
+const Folders usize = 24
+/// How many bytes `Pool` needs.
+const PoolSize usize = (1 << 20) + 8192
+/// The room for a path of folders and a name.
+const PathRoom usize = 8192
+/// The longest name, with a zero behind it.
+const NameRoom usize = 256
+
+enum Kind {
+    // Writes `Size` bytes of the pool from `From` on at the place `At`, and makes the file when it is missing.
+    Write
+    // Gives a file the size `Size`. With `IsMaking` it makes the file when it is missing.
+    Cut
+    Remove
+    // Moves a name after `Way`: 0 replaces another file, 1 does not, 2 exchanges both.
+    Rename
+    // Gives a file the new name as well.
+    Link
+    // Makes a link that leads to `Size` bytes of the pool.
+    Symlink
+    MakeFolder
+    RemoveFolder
+    MoveFolder
+    // Gives a file the rights `Size`, and then others.
+    Rights
+    // Sets the attribute `NewName` to bytes of the pool, or takes it away with `Way` 1.
+    Attribute
+    // Writes `Count` times and makes the file safe before each time and at the end.
+    Keep
+    // Makes everything safe.
+    KeepAll
+    // Does nothing.
+    Rest
+}
+
+/// One change.
+struct Deed {
+    Kind Kind
+    // The folder of the name and the one of the new name, as places in the list of folders.
+    Folder usize
+    Other usize
+    // The names as numbers, which `NameOf` turns into text.
+    Name usize
+    NewName usize
+    At usize
+    Size usize
+    From usize
+    Way usize
+    Count usize
+    IsMaking bool
+    Ats [4]usize
+    Sizes [4]usize
+    // The place of a new folder in the list.
+    Free usize
+}
+
+/// What the two sides share: chance, and the folders that there are.
+struct State {
+    Now usize
+    // For each folder its number, or 0 when there is none, the folder above, and its name.
+    Numbers [24]usize
+    Above [24]usize
+    Names [24]usize
+}
+
+/// The beginning for a seed.
+fn Start(seed usize) State {
+    State {
+        Now = seed * 7919 + 0x7f4a7c15
+        Numbers = [0; 24]
+        Above = [0; 24]
+        Names = [0; 24]
+    }
+}
+
+/// A number by chance below another one.
+fn Below(&now usize, below usize) usize {
+    now = now ^ (now & (1 << 51) - 1) << 13
+    now = now ^ now >> 7
+    now = now ^ (now & (1 << 47) - 1) << 17
+    (now >> 8) % below
+}
+
+/// Fills the bytes that files get.
+///
+/// SAFETY: the memory has `PoolSize` bytes.
+fn FillPool(pool usize) void {
+    for at in none..PoolSize { store.PutByte(pool + at, 97 + at * 31 % 26 ^ at >> 12 & 31) }
+}
+
+/// Writes a name from its number, with a zero behind it. Some are long, so folders need many blocks.
+///
+/// SAFETY: the place has `NameRoom` bytes.
+fn NameOf(place usize, value usize, isFolder bool) store.Piece {
+    store.PutByte(place, if isFolder { 100 } else { 102 })
+    store.PutByte(place + 1, 97 + value / 100 % 26)
+    store.PutByte(place + 2, 48 + value / 10 % 10)
+    store.PutByte(place + 3, 48 + value % 10)
+    var size usize = 4
+    if value % 7 == 3 {
+        const end usize = 20 + value % 230
+        while size < end {
+            store.PutByte(place + size, 97 + size * value % 26)
+            size += 1
+        }
+    }
+    store.PutByte(place + size, 0)
+    store.Piece {
+        From = place
+        Size = size
+    }
+}
+
+methods State {
+    fn next(&self, below usize) usize { Below(&self.Now, below) }
+
+    /// Writes the path of a name in a folder behind the one where everything begins, with a zero at the end.
+    fn PathOf(self, folder usize, name usize, isFolder bool, into usize) store.Piece {
+        var parts [32]usize = [0; 32]
+        var count usize = 0
+        var at = folder
+        while at != 0 && count < 32 {
+            parts[count] = at
+            count += 1
+            at = self.Above[at]
+        }
+        var size usize = 0
+        while count > 0 {
+            count -= 1
+            store.PutByte(into + size, 47)
+            const part = NameOf(into + size + 1, self.Names[parts[count]], true)
+            size += part.Size + 1
+        }
+        store.PutByte(into + size, 47)
+        const last = NameOf(into + size + 1, name, isFolder)
+        store.Piece {
+            From = into
+            Size = size + 1 + last.Size
+        }
+    }
+
+    // How deep a folder lies.
+    fn depthOf(self, folder usize) usize {
+        var depth usize = 0
+        var at = folder
+        while at != 0 && depth < 32 {
+            depth += 1
+            at = self.Above[at]
+        }
+        depth
+    }
+
+    fn someFolder(&self) usize {
+        var turn usize = 0
+        while turn < 100 {
+            const chosen = self.next(Folders)
+            if chosen == 0 || self.Numbers[chosen] != 0 return chosen
+            turn += 1
+        }
+        0
+    }
+
+    /// The next change.
+    fn Next(&self) Deed {
+        var deed = Deed {
+            Kind = .Rest
+            Folder = self.someFolder()
+            Other = self.someFolder()
+            Name = 0
+            NewName = 0
+            At = 0
+            Size = 0
+            From = 0
+            Way = 0
+            Count = 0
+            IsMaking = false
+            Ats = [0; 4]
+            Sizes = [0; 4]
+            Free = 0
+        }
+        const kind = self.next(21)
+        const few usize = if self.next(3) == 0 { 400 } else { 12 }
+        deed.Name = self.next(few)
+        deed.NewName = self.next(few)
+        if kind < 7 {
+            deed.Kind = .Write
+            deed.IsMaking = true
+            deed.At = self.next(if kind == 0 { 20 << 20 } else if kind < 3 { 300000 } else { 3000 })
+            deed.Size = self.next(if kind == 1 { 900000 } else { 9000 }) + 1
+            deed.From = self.next(4096)
+        } else if kind < 9 {
+            deed.Kind = .Cut
+            deed.IsMaking = kind == 7
+            deed.Size = self.next(if self.next(3) == 0 { 6 << 20 } else { 9000 })
+        } else if kind < 11 {
+            deed.Kind = .Remove
+        } else if kind < 13 {
+            deed.Kind = .Rename
+            deed.Way = self.next(3)
+        } else if kind == 13 {
+            deed.Kind = .Link
+        } else if kind == 14 {
+            deed.Kind = .Symlink
+            deed.From = 5000
+            deed.Size = 1 + self.next(if self.next(4) == 0 { 4000 } else { 60 })
+        } else if kind < 17 {
+            self.chooseFolders(&deed, kind == 15)
+        } else if kind == 17 {
+            deed.Kind = .Rights
+            deed.Size = self.next(512)
+        } else if kind == 18 {
+            deed.Kind = .Attribute
+            deed.NewName = self.next(4) * 7
+            deed.Way = if self.next(3) == 0 { 1 } else { 0 }
+            deed.From = self.next(1000)
+            deed.Size = 1 + self.next(if self.next(3) == 0 { 900 } else { 40 })
+        } else if self.next(4) != 0 {
+            deed.Kind = .Keep
+            deed.Count = 1 + self.next(4)
+            for turn in none..deed.Count {
+                deed.Ats[turn] = self.next(if self.next(2) == 0 { 7 << 20 } else { 5000 })
+                deed.Sizes[turn] = self.next(9000) + 1
+            }
+        } else if self.next(3) == 0 {
+            deed.Kind = .KeepAll
+        }
+        deed
+    }
+
+    fn chooseFolders(&self, &deed Deed, isMaking bool) void {
+        var free usize = 1
+        while free < Folders && self.Numbers[free] != 0 { free += 1 }
+        deed.Free = free
+        if isMaking && free < Folders && self.depthOf(deed.Folder) < 6 {
+            deed.Kind = .MakeFolder
+            deed.Name = self.next(30)
+            return
+        }
+        if deed.Folder == 0 return
+        deed.Kind = if self.next(3) == 0 { .RemoveFolder } else { .MoveFolder }
+        deed.NewName = self.next(30)
+    }
+
+    /// Has to be called after a change of folders that succeeded. The number is that of the new folder, or of the one
+    /// that had to go for another, or 0.
+    fn Follow(&self, deed Deed, number usize) void {
+        match deed.Kind {
+            MakeFolder: {
+                self.Numbers[deed.Free] = number
+                self.Above[deed.Free] = deed.Folder
+                self.Names[deed.Free] = deed.Name
+            }
+            RemoveFolder: { self.Numbers[deed.Folder] = 0 }
+            MoveFolder: {
+                for each in none..Folders {
+                    if number != 0 && self.Numbers[each] == number { self.Numbers[each] = 0 }
+                }
+                self.Above[deed.Folder] = deed.Other
+                self.Names[deed.Folder] = deed.NewName
+            }
+            _: {}
+        }
+    }
+}

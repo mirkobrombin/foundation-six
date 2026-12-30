@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tool
+
+import six.chance
+import six.store
+import six.system
+import six.tree
+
+// Changes files through Linux and says how long that takes. The program `change` in SIX does the same steps.
+
+// A letter and a number behind a folder, with a zero at the end.
+fn paceName(place usize, folder store.Piece, letter usize, index usize) usize {
+    folder.CopyTo(place)
+    const text = place + folder.Size
+    store.PutByte(text, 47)
+    store.PutByte(text + 1, letter)
+    var left = index
+    for at in none..6 {
+        store.PutByte(text + 7 - at, 48 + left % 10)
+        left = left / 10
+    }
+    store.PutByte(text + 8, 0)
+    place
+}
+
+fn paceNeed(answer usize) usize {
+    if system.Failed(answer) { panic("Linux refused a change that is measured") }
+    answer
+}
+
+fn paceSay(what String, start usize, count usize) void {
+    const hundredths = (system.Clock() - start) / 10 / count
+    system.Say("time: ")
+    system.Say(what)
+    system.Say(" ")
+    system.SayNumber(hundredths / 100)
+    system.Say(if hundredths % 100 < 10 { ".0" } else { "." })
+    system.SayNumber(hundredths % 100)
+    system.Say(" us\n")
+}
+
+// tool pace FOLDER COUNT
+fn measureChanges(folder store.Piece, count usize) void {
+    const pool = system.Memory(3 << 20)
+    chance.FillPool(pool)
+    const name = system.Memory(8192)
+    const other = name + 4096
+    var start = system.Clock()
+    for index in none..count {
+        const file = paceNeed(system.Ask(257, here(), paceName(name, folder, 115, index), 0xc1, 0x1a4, 0))
+        discard paceNeed(system.Ask(18, file, pool + index % 4096, 4000, 0, 0))
+        system.CloseFile(file)
+    }
+    paceSay("make a file of 4000 bytes", start, count)
+    start = system.Clock()
+    discard system.Ask(162, 0, 0, 0, 0, 0)
+    paceSay("make all of them safe", start, 1)
+    start = system.Clock()
+    for index in none..count {
+        const from = paceName(name, folder, 115, index)
+        discard paceNeed(system.Ask(82, from, paceName(other, folder, 116, index), 0, 0, 0))
+    }
+    paceSay("rename a file", start, count)
+    const file = paceNeed(system.Ask(257, here(), paceName(name, folder, 116, 0), 2, 0, 0))
+    start = system.Clock()
+    for index in none..count { discard paceNeed(system.Ask(18, file, pool, 4096, index % 16 * 4096, 0)) }
+    paceSay("write 4096 bytes again", start, count)
+    start = system.Clock()
+    for index in none..200 {
+        discard paceNeed(system.Ask(18, file, pool, 4096, index % 16 * 4096, 0))
+        discard paceNeed(system.Ask(74, file, 0, 0, 0, 0))
+    }
+    paceSay("write 4096 bytes and make them safe", start, 200)
+    start = system.Clock()
+    for index in none..256 { discard paceNeed(system.Ask(18, file, pool, 1 << 20, index << 20, 0)) }
+    paceSay("write a megabyte", start, 256)
+    discard system.Ask(162, 0, 0, 0, 0, 0)
+    paceSay("write a megabyte and make all of them safe", start, 256)
+    system.CloseFile(file)
+    start = system.Clock()
+    for index in none..count {
+        discard paceNeed(system.Ask(87, paceName(name, folder, 116, index), 0, 0, 0, 0))
+    }
+    paceSay("remove a file", start, count)
+    discard system.Ask(162, 0, 0, 0, 0, 0)
+}
+
+// tool pacehere IMAGE COUNT MEGABYTES: the first steps with this package itself, to see where the time goes.
+fn measureHere() void {
+    var disk = openForChange(argument(2), number(argument(4)), system.Memory(store.PageSize))
+    const count = number(argument(3))
+    const opened = tree.Open(&disk, system.Memory(tree.WorkSize)) else error {
+        say(error)
+        panic("the image has no file system")
+    }
+    var volume = opened
+    var answer usize = 0
+    const memory = system.Memory(volume.ChangeSize())
+    if !done(tree.Allow(&disk, &volume, memory, timeNow()), &answer) { panic("the image cannot be changed") }
+    tree.Remember(&volume, system.Memory(tree.MemoSize(16384)), 16384)
+    const pool = system.Memory(3 << 20)
+    chance.FillPool(pool)
+    const root = volume.Root
+    const text = system.Memory(4096)
+    const other = system.Memory(4096)
+    var start = system.Clock()
+    for index in none..count {
+        const name = paceName(text, store.NoPiece(), 115, index)
+        const made = tree.Create(&disk, &volume, root, nameBehind(name), rightsOf(0x81a4), store.NoPiece()) else error {
+            say(error)
+            panic("not made")
+        }
+        if !worked(tree.Write(&disk, &volume, made, 0, pool + index % 4096, 4000), &answer) { panic("not written") }
+    }
+    paceSay("make a file of 4000 bytes", start, count)
+    start = system.Clock()
+    if !done(tree.Save(&disk, &volume), &answer) { panic("not safe") }
+    paceSay("make all of them safe", start, 1)
+    start = system.Clock()
+    for index in none..count {
+        const name = nameBehind(paceName(text, store.NoPiece(), 115, index))
+        const newName = nameBehind(paceName(other, store.NoPiece(), 116, index))
+        if !worked(tree.Rename(&disk, &volume, root, name, root, newName, .Replace, false), &answer) {
+            panic("not renamed")
+        }
+    }
+    paceSay("rename a file", start, count)
+    const node = tree.Look(&disk, &volume, root) else { panic("no folder") }
+    const first = tree.Find(&disk, &volume, node, nameBehind(paceName(text, store.NoPiece(), 116, 0))) else {
+        panic("no file")
+    }
+    start = system.Clock()
+    for index in none..256 {
+        if !worked(tree.Write(&disk, &volume, first, index << 20, pool, 1 << 20), &answer) { panic("not written") }
+    }
+    paceSay("write a megabyte", start, 256)
+    if !done(tree.Close(&disk, &volume), &answer) { panic("not closed") }
+}
+
+// The name behind the slash.
+fn nameBehind(place usize) store.Piece {
+    store.Piece {
+        From = place + 1
+        Size = 7
+    }
+}

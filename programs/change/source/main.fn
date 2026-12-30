@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.change
+
+import six.call
+import six.chance
+import six.files
+import six.paths
+import six.store
+
+// Tests changes through the service of files.
+//
+// It begins with a purse and a gate to the service with the right to change. The low 8 bits of its number say what
+// it does, the next 24 are a seed, and the rest is how often.
+//   1: the same changes by chance that the tool for Linux makes, so that both disks can be compared.
+//   2: writes files, makes each safe, and says so. After the service or the machine failed, all that were safe have
+//      to be there. This program checks it itself when only the service failed.
+//   3: measures.
+
+const gate usize = 1
+const none usize = 0
+const page usize = 4096
+const low usize = 0xffffffff
+
+const sharedAt usize = 2 << 40
+// The shared memory: two paths, then bytes.
+const pathAt usize = 0
+const otherAt usize = 2 * page
+const bytesAt usize = 64 << 10
+const sharedSize usize = 3 << 20
+const checkAt usize = bytesAt + (2 << 20)
+
+struct Run {
+    all paths.Tree
+    refused usize
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("change: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn say(what String, number usize) void {
+    call.Say(what)
+    call.SayNumber(number)
+    call.Say("\n")
+}
+
+fn placeOf(at usize, piece store.Piece) paths.Place {
+    paths.Place {
+        At = at
+        Size = piece.Size
+    }
+}
+
+fn pool(from usize, size usize) paths.Place {
+    paths.Place {
+        At = bytesAt + from
+        Size = size
+    }
+}
+
+fn plain(mode usize) files.About {
+    files.About {
+        Mode = mode
+        User = 0
+        Group = 0
+        Device = 0
+    }
+}
+
+fn meetingOf(way usize) files.Meeting {
+    if way == 0 { .Replace } else if way == 1 { .Stop } else { .Exchange }
+}
+
+methods Run {
+    // Some answers mean that a change was refused as it should be, and others that something is broken.
+    fn expect(&self, answer usize) void {
+        const isGood = answer == paths.Missing || answer == paths.Wrong || answer == paths.Exists ||
+            answer == paths.Filled
+        if !isGood {
+            say("change: wrong answer ", answer)
+            panic("the service failed")
+        }
+        self.refused += 1
+    }
+
+    fn number(&self, outcome Result<usize, usize>, &value usize) bool {
+        match outcome {
+            Ok(found): {
+                value = found
+                true
+            }
+            Err(answer): {
+                self.expect(answer)
+                false
+            }
+        }
+    }
+
+    fn done(&self, outcome Result<void, usize>) bool {
+        match outcome {
+            Ok: true
+            Err(answer): {
+                self.expect(answer)
+                false
+            }
+        }
+    }
+
+    fn write(&self, number usize, at usize, from usize, size usize) void {
+        var written usize = 0
+        if !self.number(self.all.Write(number, at, pool(from, size)), &written) return
+        if written != size { panic("a part of the bytes is missing") }
+    }
+
+    fn step(&self, &state chance.State) void {
+        const deed = state.Next()
+        const isGoing = deed.Kind == .RemoveFolder || deed.Kind == .MoveFolder
+        const isFolder = isGoing || deed.Kind == .MakeFolder
+        const folder = if isGoing { state.Above[deed.Folder] } else { deed.Folder }
+        const oldName = if isGoing { state.Names[deed.Folder] } else { deed.Name }
+        // Whole paths, so that the service has to follow them.
+        const path = placeOf(pathAt, state.PathOf(folder, oldName, isFolder, sharedAt + pathAt))
+        const newPath = placeOf(otherAt, state.PathOf(deed.Other, deed.NewName, isFolder, sharedAt + otherAt))
+        const all = self.all
+        const root = paths.Root
+        var number usize = 0
+        var isThere = false
+        var isFile = false
+        match all.Get(root, path.At, path.Size, paths.Stay, 0, 0) {
+            Ok(about): {
+                isThere = true
+                number = about.Number
+                isFile = files.KindOf(about.Mode) == .File
+            }
+            Err(answer): { if answer != paths.Missing { self.expect(answer) } }
+        }
+        var gone usize = 0
+        match deed.Kind {
+            Write: {
+                if self.openForBytes(deed, path, isThere, isFile, &number) {
+                    self.write(number, deed.At, deed.From, deed.Size)
+                }
+            }
+            Cut: {
+                if self.openForBytes(deed, path, isThere, isFile, &number) {
+                    discard self.done(all.Cut(number, deed.Size))
+                }
+            }
+            Remove: { discard self.number(all.Remove(root, path, 0), &gone) }
+            Rename: { discard self.number(all.Rename(root, path, root, newPath, meetingOf(deed.Way)), &gone) }
+            Link: { if isThere { discard self.done(all.Link(number, root, newPath)) } }
+            Symlink: {
+                const target = pool(deed.From, deed.Size)
+                discard self.number(all.Create(root, path, plain(0xa1ff), target, 0), &gone)
+            }
+            MakeFolder: {
+                const made = all.Create(root, path, plain(0x41ed), paths.NoPlace(), 0)
+                if self.number(made, &gone) { state.Follow(deed, gone) }
+            }
+            RemoveFolder: {
+                if self.number(all.Remove(root, path, paths.Folder), &gone) { state.Follow(deed, gone) }
+            }
+            MoveFolder: {
+                if self.number(all.Rename(root, path, root, newPath, .Replace), &gone) { state.Follow(deed, gone) }
+            }
+            Rights: {
+                if isFile {
+                    for mode in [deed.Size, 0x1b4] {
+                        discard self.done(all.Change(number, files.NewMode, plain(mode), 0, 0))
+                    }
+                }
+            }
+            Attribute: { if isFile { self.setAttribute(deed, number) } }
+            Keep: { if isFile { self.keep(deed, number) } }
+            KeepAll: { if !self.done(all.KeepAll()) { panic("not everything was kept") } }
+            Rest: {}
+        }
+    }
+
+    fn openForBytes(&self, deed chance.Deed, path paths.Place, isThere bool, isFile bool, &number usize) bool {
+        if isThere return isFile
+        if !deed.IsMaking return false
+        self.number(self.all.Create(paths.Root, path, plain(0x81a4), paths.NoPlace(), 0), &number)
+    }
+
+    fn setAttribute(&self, deed chance.Deed, number usize) void {
+        // The space `user.` in front of the name.
+        store.PutWord(sharedAt + otherAt, 0x72657375)
+        store.PutByte(sharedAt + otherAt + 4, 46)
+        const rest = chance.NameOf(sharedAt + otherAt + 5, deed.NewName, false)
+        const name = paths.Place {
+            At = otherAt
+            Size = 5 + rest.Size
+        }
+        const how = if deed.Way == 1 { paths.Gone } else { 0 }
+        discard self.done(self.all.Mark(number, name, pool(deed.From, deed.Size), .Replace, how))
+    }
+
+    fn keep(&self, deed chance.Deed, number usize) void {
+        for turn in none..deed.Count {
+            if !self.done(self.all.Keep(number)) { panic("a file was not kept") }
+            self.write(number, deed.Ats[turn], 0, deed.Sizes[turn])
+        }
+        if !self.done(self.all.Keep(number)) { panic("a file was not kept") }
+    }
+}
+
+// The file of a number: its size and where its bytes begin in the pool.
+fn lengthOf(index usize) usize {
+    const kind = index % 8
+    if kind == 0 { 700000 + index % 1000 } else if kind < 3 { 30000 + index * 37 % 9000 } else { 1 + index * 97 % 9000 }
+}
+
+fn beginOf(index usize) usize { index * 61 % 4096 }
+
+fn nameOf(index usize) paths.Place { nameAt(pathAt, 115, index) }
+
+// A letter and a number, at a place in the shared memory.
+fn nameAt(place usize, letter usize, index usize) paths.Place {
+    const text = sharedAt + place
+    var left = index
+    store.PutByte(text, 47)
+    store.PutByte(text + 1, letter)
+    for at in none..6 {
+        store.PutByte(text + 7 - at, 48 + left % 10)
+        left = left / 10
+    }
+    paths.Place {
+        At = place
+        Size = 8
+    }
+}
+
+// Whether a file has all of its bytes.
+fn isWhole(all paths.Tree, index usize) bool {
+    const path = nameOf(index)
+    const about = all.Get(paths.Root, path.At, path.Size, 0, checkAt, 800000) else error {
+        say("change: no file, answer ", error)
+        return false
+    }
+    const size = lengthOf(index)
+    if about.Size != size || about.Read != size return false
+    const got = store.Piece {
+        From = sharedAt + checkAt
+        Size = size
+    }
+    const wanted = store.Piece {
+        From = sharedAt + bytesAt + beginOf(index)
+        Size = size
+    }
+    got.Same(wanted)
+}
+
+// Makes a file with its bytes, and makes it safe. It fails when the service began anew in between.
+fn makeFile(all paths.Tree, index usize) Result<void, usize> {
+    const path = nameOf(index)
+    var number usize = 0
+    match all.Create(paths.Root, path, plain(0x81a4), paths.NoPlace(), 0) {
+        Ok(made): { number = made }
+        Err(error): {
+            if error != paths.Exists return .Err(error)
+            // It was made before the service failed.
+            const about = all.Get(paths.Root, path.At, path.Size, 0, 0, 0) else again {
+                return .Err(again)
+            }
+            number = about.Number
+        }
+    }
+    const written = all.Write(number, 0, pool(beginOf(index), lengthOf(index))) else error {
+        return .Err(error)
+    }
+    if written != lengthOf(index) return .Err(paths.Full)
+    // Every third file becomes safe together with everything else.
+    if index % 3 == 0 { all.KeepAll() } else { all.Keep(number) }
+}
+
+fn writeMany(all paths.Tree, count usize) void {
+    var lost usize = 0
+    var index usize = 0
+    while index < count {
+        match makeFile(all, index) {
+            Ok: {
+                say("kept ", index)
+                index += 1
+            }
+            Err(error): {
+                if error != paths.Lost && error != paths.Missing {
+                    say("change: wrong answer ", error)
+                    panic("a file could not be written")
+                }
+                lost += 1
+                // The service has to have all that was safe before it failed.
+                var at usize = if index > 40 { index - 40 } else { 0 }
+                while at < index {
+                    if !isWhole(all, at) {
+                        // It may have failed again while this program read.
+                        if !isWhole(all, at) {
+                            say("change: WRONG, not whole any more: ", at)
+                            return
+                        }
+                    }
+                    at += 1
+                }
+            }
+        }
+    }
+    for at in none..count { if !isWhole(all, at) && !isWhole(all, at) { say("change: WRONG at the end: ", at) } }
+    say("change: files kept ", count)
+    say("change: the service was lost ", lost)
+}
+
+fn microseconds(ticks usize, count usize) void {
+    const hundredths = ticks * 100 / count * 1000 / call.TicksPerMillisecond()
+    call.SayNumber(hundredths / 100)
+    call.Say(if hundredths % 100 < 10 { ".0" } else { "." })
+    call.SayNumber(hundredths % 100)
+    call.Say(" us\n")
+}
+
+fn finish(what String, start usize, count usize) void {
+    call.Say(what)
+    microseconds(call.Ticks() - start, count)
+}
+
+fn right(isGood bool) void { if !isGood { panic("a measured change failed") } }
+
+fn isNumber(outcome Result<usize, usize>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn isGood(outcome Result<void, usize>) bool {
+    match outcome {
+        Ok: true
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+// The same steps as `tool pace` on Linux.
+fn measure(all paths.Tree, count usize) void {
+    const root = paths.Root
+    var start = call.Ticks()
+    for index in none..count {
+        const made = all.Create(root, nameOf(index), plain(0x81a4), paths.NoPlace(), 0) else { panic("not made") }
+        right(isNumber(all.Write(made, 0, pool(index % 4096, 4000))))
+    }
+    finish("time: make a file of 4000 bytes ", start, count)
+    start = call.Ticks()
+    right(isGood(all.KeepAll()))
+    finish("time: make all of them safe ", start, 1)
+    start = call.Ticks()
+    for index in none..count {
+        right(isNumber(all.Rename(root, nameOf(index), root, nameAt(otherAt, 116, index), .Replace)))
+    }
+    finish("time: rename a file ", start, count)
+    const first = nameAt(pathAt, 116, 0)
+    const about = all.Get(root, first.At, first.Size, 0, 0, 0) else { panic("not there") }
+    start = call.Ticks()
+    for index in none..count { right(isNumber(all.Write(about.Number, index % 16 * 4096, pool(0, 4096)))) }
+    finish("time: write 4096 bytes again ", start, count)
+    start = call.Ticks()
+    for index in none..200 {
+        right(isNumber(all.Write(about.Number, index % 16 * 4096, pool(0, 4096))))
+        right(isGood(all.Keep(about.Number)))
+    }
+    finish("time: write 4096 bytes and make them safe ", start, 200)
+    start = call.Ticks()
+    for index in none..256 { right(isNumber(all.Write(about.Number, index << 20, pool(0, 1 << 20)))) }
+    finish("time: write a megabyte ", start, 256)
+    right(isGood(all.KeepAll()))
+    finish("time: write a megabyte and make all of them safe ", start, 256)
+    start = call.Ticks()
+    for index in none..count { right(isNumber(all.Remove(root, nameAt(pathAt, 116, index), 0))) }
+    finish("time: remove a file ", start, count)
+    right(isGood(all.KeepAll()))
+}
+
+extern c fn begin(given usize) never as _start {
+    const memory = must(call.NewMemory(sharedSize / page), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = sharedAt End = sharedAt + sharedSize Rights = call.Read | call.Write
+        Private = false
+    }), "to show memory")
+    const all = paths.Open(gate, memory, sharedSize, sharedAt) else { panic("the service of files does not answer") }
+    chance.FillPool(sharedAt + bytesAt)
+    const what = given & 255
+    const count = given >> 32
+    if what == 1 {
+        var run = Run {
+            all = all
+            refused = 0
+        }
+        var state = chance.Start(given >> 8 & 0xffffff)
+        for index in none..count {
+            discard index
+            run.step(&state)
+        }
+        call.Say("change: steps ")
+        call.SayNumber(count)
+        say(", refused ", run.refused)
+    } else if what == 2 {
+        writeMany(all, count)
+    } else {
+        measure(all, count)
+    }
+    call.Leave()
+}
