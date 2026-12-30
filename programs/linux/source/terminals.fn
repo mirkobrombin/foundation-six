@@ -4,6 +4,7 @@ package six.linux
 import std.atomic
 import six.call
 import six.session
+import six.tty
 
 // Which terminals exist, who has them open, and which session each belongs to. What is typed and shown goes
 // through memory that the processes share. The first terminal is the console, whose keys and screen are the
@@ -68,7 +69,7 @@ fn lives(number usize) bool {
 fn takeTerminal(at usize) void {
     // SAFETY: the memory of the terminal stays while this program knows it.
     unsafe {
-        const lock = addressOf((*session.SettingsAt(at)).Lock)
+        const lock = addressOf((*tty.SettingsAt(at)).Lock)
         var seen = (*lock).CompareExchange(0, ours, .Acquire)
         while seen != 0 {
             const marked = seen | waited
@@ -86,18 +87,18 @@ fn takeTerminal(at usize) void {
 fn dropTerminal(at usize) void {
     // SAFETY: the memory of the terminal stays while this program knows it.
     unsafe {
-        const lock = addressOf((*session.SettingsAt(at)).Lock)
+        const lock = addressOf((*tty.SettingsAt(at)).Lock)
         if ((*lock).Swap(0, .Release) & waited) != 0 { discard call.Wake(*lock, 1) }
     }
 }
 
 // Tells who waits at both ends.
 fn rouseTerminal(at usize) void {
-    rouse(at + session.PipeForReaders)
-    rouse(at + session.PipeForWriters)
-    const shown = pointerAddress(session.ShownAt(at))
-    rouse(shown + session.PipeForReaders)
-    rouse(shown + session.PipeForWriters)
+    rouse(at + tty.ForReadersAt)
+    rouse(at + tty.ForWritersAt)
+    const shown = pointerAddress(tty.ShownAt(at))
+    rouse(shown + tty.ForReadersAt)
+    rouse(shown + tty.ForWritersAt)
 }
 
 // Makes a terminal. Gives its index, or the most.
@@ -107,15 +108,15 @@ fn newTerminal() usize {
     unsafe {
         while index < mostTerminals && terminals.All[index].Memory != 0 { index += 1 }
         if index == mostTerminals return index
-        const memory = valueOr(call.NewMemory(session.TerminalSize / page), call.None)
+        const memory = valueOr(call.NewMemory(tty.Size / page), call.None)
         if memory == call.None return mostTerminals
-        if !show(memory, terminalAt(index), session.TerminalSize) {
+        if !show(memory, terminalAt(index), tty.Size) {
             discard call.Drop(memory)
             return mostTerminals
         }
         terminals.All[index] = TerminalSlot { Memory = memory + 1 Masters = 0 Slaves = 0 Session = 0 Group = 0 }
     }
-    session.BeginTerminal(terminalAt(index), index)
+    tty.Begin(terminalAt(index), index)
     index
 }
 
@@ -123,7 +124,7 @@ fn endTerminal(index usize) void {
     const slot = slotAt(index)
     // SAFETY: the slot is in use.
     unsafe {
-        discard call.TakeAway(call.None, terminalAt(index), terminalAt(index) + session.TerminalSize)
+        discard call.TakeAway(call.None, terminalAt(index), terminalAt(index) + tty.Size)
         discard call.Drop((*slot).Memory - 1)
         (*slot).Memory = 0
     }
@@ -141,7 +142,7 @@ fn terminalOfSession(number usize) usize {
 
 fn giveSession(index usize, number usize, group usize) void {
     const slot = slotAt(index)
-    const settings = session.SettingsAt(terminalAt(index))
+    const settings = tty.SettingsAt(terminalAt(index))
     // SAFETY: the slot is in use.
     unsafe {
         (*slot).Session = number
@@ -178,8 +179,8 @@ fn openTerminal(slot usize, how usize, which usize, takes bool, &message call.Me
         const end usize = if how == 0 { 0 } else { 1 }
         const gate = valueOr(call.NewGate(state.Door, terminalMark + index * 2 + end), call.None)
         if gate == call.None return session.NoMemory
-        const typed = session.TypedAt(terminalAt(index))
-        const shown = session.ShownAt(terminalAt(index))
+        const typed = tty.TypedAt(terminalAt(index))
+        const shown = tty.ShownAt(terminalAt(index))
         if end == 0 {
             (*terminal).Masters += 1
             namePart(index, true)
@@ -222,8 +223,8 @@ fn lostTerminal(mark usize) void {
     const index = (mark - terminalMark) / 2
     if index >= mostTerminals return
     const terminal = slotAt(index)
-    const typed = session.TypedAt(terminalAt(index))
-    const shown = session.ShownAt(terminalAt(index))
+    const typed = tty.TypedAt(terminalAt(index))
+    const shown = tty.ShownAt(terminalAt(index))
     // SAFETY: the slot is in use as long as somebody has an end.
     unsafe {
         if (*terminal).Memory == 0 return
@@ -361,16 +362,16 @@ fn pumpConsole() usize {
             discard call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 20)
         }
         takeTerminal(at)
-        const shown = session.ShownAt(at)
-        const held = (*session.SettingsAt(at)).Held.Load(.Relaxed) != 0
+        const shown = tty.ShownAt(at)
+        const held = (*tty.SettingsAt(at)).Held.Load(.Relaxed) != 0
         const part usize = if held { 0 } else {
-            session.TakeFrom(shown, pointerAddress(addressOf(bytes[0])), 512)
+            tty.TakeFrom(shown, pointerAddress(addressOf(bytes[0])), 512)
         }
         dropTerminal(at)
         sendSerial(pointerAddress(addressOf(bytes[0])), part)
         (*writing).Store(0, .Release)
         if part != 0 && (*shown).WritersWait.Load(.SequentiallyConsistent) != 0 {
-            rouse(pointerAddress(shown) + session.PipeForWriters)
+            rouse(pointerAddress(shown) + tty.ForWritersAt)
         }
         return part
     }
@@ -380,7 +381,7 @@ extern c fn showConsole(number usize) never as six_linux_show_console {
     discard number
     // SAFETY: the memory of the console stays.
     unsafe {
-        const shown = session.ShownAt(terminalAt(0))
+        const shown = tty.ShownAt(terminalAt(0))
         // This thread always comes back to wait, so whoever writes always wakes it.
         discard (*shown).ReadersWait.Add(1, .SequentiallyConsistent)
         while true {
@@ -428,7 +429,7 @@ fn listenSerial(ports usize, line usize, door usize) void {
             // SAFETY: the memory of the console stays.
             unsafe {
                 takeTerminal(at)
-                const typed = session.Type(at, pointerAddress(addressOf(bytes[0])), count)
+                const typed = tty.Type(at, pointerAddress(addressOf(bytes[0])), count)
                 dropTerminal(at)
                 rouseTerminal(at)
                 if typed.Signals != 0 { discard call.Note(terminals.Notes, typed.Signals) }

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
-package six.session
+package six.tty
 
-import six.bytes
 import std.atomic
+import six.bytes
 
 // Terminals. One lies in memory that everybody who has it open shares: a ring for what is typed and one
 // for what is shown, each like a pipe, and behind them the settings. Whoever types makes lines of it, shows
 // them, and finds the keys that are signals; the reader only takes what is ready. The functions here change
 // that memory for a caller that holds its lock, and trust no number in it.
 
-/// The memory of a pipe begins with this. The first four places are those that the service knows.
+/// A ring of bytes begins with this. The bytes follow a page later.
 @layout(c)
-struct Pipe {
+struct Ring {
     NoReaders atomic.Atomic<u32>
     NoWriters atomic.Atomic<u32>
     ForReaders atomic.Atomic<u32>
@@ -27,12 +27,20 @@ struct Pipe {
     WritersWait atomic.Atomic<u32>
 }
 
+/// How many bytes a ring holds.
+const RingRoom usize = 65536
+/// Where the first four numbers lie.
+const NoReadersAt usize = 0
+const NoWritersAt usize = 4
+const ForReadersAt usize = 8
+const ForWritersAt usize = 12
+
 const zero usize = 0
 const MostMarks usize = 256
 const MostLine usize = 4095
 
 @layout(c)
-struct Terminal {
+struct Settings {
     Lock atomic.Atomic<u32>
     // The group of processes in front, whose session it is, and its number.
     Group atomic.Atomic<usize>
@@ -57,24 +65,24 @@ struct Terminal {
     Line [4096]u8
 }
 
-const ringStep usize = PipeRoom + 4096
+const ringStep usize = RingRoom + 4096
 /// The size of the memory of a terminal: two rings, and two pages for the rest.
-const TerminalSize usize = ringStep * 2 + 8192
+const Size usize = ringStep * 2 + 8192
 
 /// What is typed, and what is shown.
-fn TypedAt(terminal usize) *Pipe {
+fn TypedAt(terminal usize) *Ring {
     // SAFETY: only the address is made here.
-    unsafe { return pointerFromAddress<*Pipe>(terminal) }
+    unsafe { return pointerFromAddress<*Ring>(terminal) }
 }
 
-fn ShownAt(terminal usize) *Pipe {
+fn ShownAt(terminal usize) *Ring {
     // SAFETY: only the address is made here.
-    unsafe { return pointerFromAddress<*Pipe>(terminal + ringStep) }
+    unsafe { return pointerFromAddress<*Ring>(terminal + ringStep) }
 }
 
-fn SettingsAt(terminal usize) *Terminal {
+fn SettingsAt(terminal usize) *Settings {
     // SAFETY: only the address is made here.
-    unsafe { return pointerFromAddress<*Terminal>(terminal + ringStep * 2) }
+    unsafe { return pointerFromAddress<*Settings>(terminal + ringStep * 2) }
 }
 
 const InputStrip usize = 0x20
@@ -111,7 +119,7 @@ const letterEraseWord usize = 14
 const letterEndLine2 usize = 16
 
 /// The settings with which a terminal begins.
-fn BeginTerminal(terminal usize, number usize) void {
+fn Begin(terminal usize, number usize) void {
     const settings = SettingsAt(terminal)
     // SAFETY: bounds: the letters are 32, and nobody else has the memory yet.
     unsafe {
@@ -136,24 +144,29 @@ fn beyond(end usize, from usize) usize {
 }
 
 /// How many bytes lie in a ring. Another process could have written any number there.
-fn HeldIn(pipe *Pipe) usize {
+fn HeldIn(pipe *Ring) usize {
     // SAFETY: the caller has the memory of the pipe.
     unsafe {
         const size = beyond((*pipe).Written.Load(.SequentiallyConsistent),
             (*pipe).Read.Load(.SequentiallyConsistent))
-        return if size < PipeRoom { size } else { PipeRoom }
+        return if size < RingRoom { size } else { RingRoom }
     }
 }
 
-fn putByte(pipe *Pipe, value usize) bool {
-    if HeldIn(pipe) >= PipeRoom return false
+fn putByte(pipe *Ring, value usize) bool {
+    if HeldIn(pipe) >= RingRoom return false
     // SAFETY: bounds: the rest of the position lies in the ring.
     unsafe {
         const position = held((*pipe).Written.Load(.Relaxed))
-        setLetter(pointerAddress(pipe) + 4096 + position % PipeRoom, value)
+        setLetter(pointerAddress(pipe) + 4096 + position % RingRoom, value)
         (*pipe).Written.Store(position + 1, .SequentiallyConsistent)
     }
     true
+}
+
+fn letter(at usize) usize {
+    // SAFETY: the callers hold every address to its limits.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u8>(at))) }
 }
 
 fn setLetter(at usize, value usize) void {
@@ -167,10 +180,10 @@ fn setLetter(at usize, value usize) void {
 }
 
 // Copies between a ring and other memory, in one or two pieces.
-fn ringCopy(pipe *Pipe, position usize, other usize, size usize, writes bool) void {
+fn ringCopy(pipe *Ring, position usize, other usize, size usize, writes bool) void {
     const data = pointerAddress(pipe) + 4096
-    const from = position % PipeRoom
-    const first = if size < PipeRoom - from { size } else { PipeRoom - from }
+    const from = position % RingRoom
+    const first = if size < RingRoom - from { size } else { RingRoom - from }
     if writes {
         copy(data + from, other, first)
         copy(data, other + first, size - first)
@@ -186,7 +199,7 @@ fn copy(to usize, from usize, size usize) void {
 }
 
 /// Takes bytes out of a ring.
-fn TakeFrom(pipe *Pipe, at usize, size usize) usize {
+fn TakeFrom(pipe *Ring, at usize, size usize) usize {
     const there = HeldIn(pipe)
     const part = if size < there { size } else { there }
     // SAFETY: the caller has the memory of the pipe, and room for the bytes.
@@ -207,7 +220,7 @@ fn Show(terminal usize, at usize, size usize) usize {
         const both = outputProcess | outputNewline
         const returns = ((*settings).Output & both) == both
         const begin = held((*pipe).Written.Load(.Relaxed))
-        const end = begin + PipeRoom - HeldIn(pipe)
+        const end = begin + RingRoom - HeldIn(pipe)
         var position = begin
         var done usize = 0
         while done < size && position < end {
@@ -223,8 +236,8 @@ fn Show(terminal usize, at usize, size usize) usize {
             done += run
             if run == most || end - position < 2 break
             const data = pointerAddress(pipe) + 4096
-            setLetter(data + position % PipeRoom, 13)
-            setLetter(data + (position + 1) % PipeRoom, 10)
+            setLetter(data + position % RingRoom, 13)
+            setLetter(data + (position + 1) % RingRoom, 10)
             position += 2
             done += 1
         }
@@ -259,7 +272,7 @@ fn echo(terminal usize, value usize) void {
     }
 }
 
-fn letterIs(settings *Terminal, which usize, value usize) bool {
+fn letterIs(settings *Settings, which usize, value usize) bool {
     // SAFETY: bounds: the callers name one of the letters. 0 names none.
     unsafe {
         const wanted = usize.From((*settings).Letters[which])
@@ -344,7 +357,7 @@ fn Type(terminal usize, at usize, size usize) Typed {
     unsafe {
         while typed.Taken < size {
             const lines = has((*settings).Local, LocalLines)
-            if HeldIn(pipe) + (*settings).LineLength % 4096 + 1 >= PipeRoom return typed
+            if HeldIn(pipe) + (*settings).LineLength % 4096 + 1 >= RingRoom return typed
             if beyond((*settings).MarksWritten, (*settings).MarksRead) >= MostMarks return typed
             const value = letter(at + typed.Taken)
             typed.Taken += 1

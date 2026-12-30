@@ -4,6 +4,7 @@ package six.personality
 import std.atomic
 import six.call
 import six.session
+import six.tty
 
 // Waiting for several open files at once: poll, select, and the sets of epoll. Whether a file is ready
 // is known from memory of this process, so asking costs no request to the core. Only a thread that has
@@ -35,7 +36,7 @@ struct Interest {
 /// The memory of a set of epoll, which begins like a pipe.
 @layout(c)
 struct Set {
-    Head session.Pipe
+    Head tty.Ring
     // One more than the highest number in it.
     High atomic.Atomic<usize>
     // The numbers that are free have no events at all.
@@ -54,7 +55,7 @@ struct Member {
 /// in `Written` and how often it was written in `Read`.
 @layout(c)
 struct Clock {
-    Head session.Pipe
+    Head tty.Ring
     Date atomic.Atomic<usize>
     Every atomic.Atomic<usize>
     // Whether it counts the time of day.
@@ -196,7 +197,7 @@ fn lookAll(count usize) usize {
     ready
 }
 
-fn ageOfRing(ring *session.Pipe) usize {
+fn ageOfRing(ring *tty.Ring) usize {
     // SAFETY: the memory of the opening stays while the number is open.
     unsafe {
         const ends = usize.From((*ring).NoReaders.Load(.Acquire)) + usize.From((*ring).NoWriters.Load(.Acquire))
@@ -207,7 +208,7 @@ fn ageOfRing(ring *session.Pipe) usize {
 
 fn ageOfTerminal(open *Open) usize {
     // SAFETY: the opening is an end of a terminal.
-    unsafe { return ageOfRing(session.TypedAt((*open).At)) + ageOfRing(session.ShownAt((*open).At)) }
+    unsafe { return ageOfRing(tty.TypedAt((*open).At)) + ageOfRing(tty.ShownAt((*open).At)) }
 }
 
 // The number that changes when a file gets ready for reading, or for writing, or 0 when somebody does not
@@ -219,8 +220,8 @@ fn bellOf(open *Open, events usize, writes bool) usize {
         const wanted = if writes { readyOut | readyWrite } else { readyIn | readyRead }
         // Everybody hears of the other end's leaving, whatever they want.
         const wants = (events & wanted) != 0
-        const typed = pointerAddress(session.TypedAt((*open).At))
-        const shown = pointerAddress(session.ShownAt((*open).At))
+        const typed = pointerAddress(tty.TypedAt((*open).At))
+        const shown = pointerAddress(tty.ShownAt((*open).At))
         const slot = if writes { bellForWriters } else { bellForReaders }
         match kind {
             isWriter: { return if writes { (*open).At + slot } else { 0 } }
@@ -237,8 +238,8 @@ fn bellOf(open *Open, events usize, writes bool) usize {
     0
 }
 
-const bellForReaders usize = session.PipeForReaders
-const bellForWriters usize = session.PipeForWriters
+const bellForReaders usize = tty.ForReadersAt
+const bellForWriters usize = tty.ForWritersAt
 // From such a number to the one that says how many wait for it.
 const fromBell usize = 32
 

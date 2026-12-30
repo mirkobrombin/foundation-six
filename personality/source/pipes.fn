@@ -4,13 +4,14 @@ package six.personality
 import std.atomic
 import six.call
 import six.session
+import six.tty
 
 // Pipes, and the memory that processes share after a fork. Both lie at the same addresses in all
 // processes that have them, because a fork copies the addresses.
 
 const sharedFrom usize = 3 << 45
 const sharedEnd usize = filesEnd
-const pipeRoom usize = session.PipeRoom
+const pipeRoom usize = tty.RingRoom
 
 // Shows memory at an address that a fork keeps. The caller holds the lock of the files.
 fn showShared(memory usize, size usize) usize {
@@ -28,9 +29,9 @@ fn showShared(memory usize, size usize) usize {
     }
 }
 
-fn pipeAt(open *Open) *session.Pipe {
+fn pipeAt(open *Open) *tty.Ring {
     // SAFETY: the opening is an end of a pipe.
-    unsafe { return pointerFromAddress<*session.Pipe>((*open).At) }
+    unsafe { return pointerFromAddress<*tty.Ring>((*open).At) }
 }
 
 // An end of a new pipe.
@@ -109,7 +110,7 @@ fn rouse(waiting *const atomic.Atomic<u32>, number *const atomic.Atomic<u32>) vo
 }
 
 // How many bytes lie in a pipe. Another process could have written any number there.
-fn heldIn(pipe *session.Pipe) usize {
+fn heldIn(pipe *tty.Ring) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
         const read = (*pipe).Read.Load(.SequentiallyConsistent)
@@ -120,7 +121,7 @@ fn heldIn(pipe *session.Pipe) usize {
 }
 
 // Takes bytes out, as many as are there and fit.
-fn takeBytes(pipe *session.Pipe, at usize, size usize) usize {
+fn takeBytes(pipe *tty.Ring, at usize, size usize) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
         takeShared(addressOf((*pipe).ReadLock))
@@ -141,7 +142,7 @@ fn takeBytes(pipe *session.Pipe, at usize, size usize) usize {
 }
 
 // Puts bytes in, as many as fit. Up to a page goes in one piece, which others cannot mix with theirs.
-fn putBytes(pipe *session.Pipe, at usize, size usize) usize {
+fn putBytes(pipe *tty.Ring, at usize, size usize) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
         takeShared(addressOf((*pipe).WriteLock))

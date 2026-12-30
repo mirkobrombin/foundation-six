@@ -8,6 +8,7 @@ import six.archive
 import six.call
 import six.load
 import six.session
+import six.tty
 
 // Stands behind programs for Linux. Each of their processes is a program of its own with one gate to
 // here. This knows the processes, the files, and the pipes between them.
@@ -22,7 +23,7 @@ const pipesFrom usize = 3 << 40
 const mostProcesses usize = 1024
 const mostPipes usize = 4096
 const pipeMark usize = 1 << 20
-const pipeStep usize = session.PipeRoom * 2
+const pipeStep usize = tty.RingRoom * 2
 
 const isFree usize = 0
 const isNew usize = 1
@@ -578,10 +579,10 @@ fn lost(mark usize) void {
         const pipe = addressOf(state.Pipes[index])
         (*pipe).Gone = (*pipe).Gone | 1 << end
         const at = pipeOf(index)
-        setFlag(at + if end == 0 { session.PipeNoReaders } else { session.PipeNoWriters })
-        rouse(at + if end == 0 { session.PipeForWriters } else { session.PipeForReaders })
+        setFlag(at + if end == 0 { tty.NoReadersAt } else { tty.NoWritersAt })
+        rouse(at + if end == 0 { tty.ForWritersAt } else { tty.ForReadersAt })
         if (*pipe).Gone == 3 {
-            discard call.TakeAway(call.None, at, at + session.PipeRoom + page)
+            discard call.TakeAway(call.None, at, at + tty.RingRoom + page)
             discard call.Drop((*pipe).Memory - 1)
             (*pipe).Memory = 0
         }
@@ -594,7 +595,7 @@ fn newPipe(&message call.Message) usize {
         var index usize = 0
         while index < mostPipes && state.Pipes[index].Memory != 0 { index += 1 }
         if index == mostPipes return session.TooMany
-        const size = session.PipeRoom + page
+        const size = tty.RingRoom + page
         const memory = valueOr(call.NewMemory(size / page), call.None)
         if memory == call.None return session.NoMemory
         if !show(memory, pipeOf(index), size) {

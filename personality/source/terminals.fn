@@ -4,12 +4,13 @@ package six.personality
 import std.atomic
 import six.call
 import six.session
+import six.tty
 
 // Both ends of terminals: the one that a program for Linux calls its terminal, and the one of whoever
 // draws it, such as a window or a connection from afar.
 
 const isMaster usize = 13
-const terminalShown usize = session.TerminalSize
+const terminalShown usize = tty.Size
 
 const signalHangUp usize = 1
 const signalReads usize = 21
@@ -86,9 +87,9 @@ fn kindOf(open *Open) usize {
     unsafe { return (*open).Kind }
 }
 
-fn settingsOf(open *Open) *session.Terminal {
+fn settingsOf(open *Open) *tty.Settings {
     // SAFETY: the opening is an end of a terminal.
-    unsafe { return session.SettingsAt(placeOf(open)) }
+    unsafe { return tty.SettingsAt(placeOf(open)) }
 }
 
 fn takeSettings(open *Open) void {
@@ -101,12 +102,12 @@ fn dropSettings(open *Open) void {
     unsafe { dropShared(addressOf((*settingsOf(open)).Lock)) }
 }
 
-fn rouseReaders(ring *session.Pipe) void {
+fn rouseReaders(ring *tty.Ring) void {
     // SAFETY: the memory stays while the program keeps its number open.
     unsafe { rouse(addressOf((*ring).ReadersWait), addressOf((*ring).ForReaders)) }
 }
 
-fn rouseWriters(ring *session.Pipe) void {
+fn rouseWriters(ring *tty.Ring) void {
     // SAFETY: the memory stays while the program keeps its number open.
     unsafe { rouse(addressOf((*ring).WritersWait), addressOf((*ring).ForWriters)) }
 }
@@ -135,7 +136,7 @@ fn mayUse(open *Open, number usize) usize {
 
 fn readTerminal(open *Open, at usize, size usize) usize {
     if size == 0 return 0
-    const typed = session.TypedAt(placeOf(open))
+    const typed = tty.TypedAt(placeOf(open))
     const settings = settingsOf(open)
     var part usize = 0
     var last usize = 0
@@ -152,11 +153,11 @@ fn readTerminal(open *Open, at usize, size usize) usize {
             const seen = (*typed).ForReaders.Load(.SequentiallyConsistent)
             const gone = (*typed).NoWriters.Load(.SequentiallyConsistent) != 0
             takeSettings(open)
-            const lines = ((*settings).Local & session.LocalLines) != 0
-            const least = usize.From((*settings).Letters[session.LetterLeast])
-            const tenths = usize.From((*settings).Letters[session.LetterTime])
-            const there = session.HeldIn(typed)
-            const enough = if lines { session.CanRead((*open).At) } else {
+            const lines = ((*settings).Local & tty.LocalLines) != 0
+            const least = usize.From((*settings).Letters[tty.LetterLeast])
+            const tenths = usize.From((*settings).Letters[tty.LetterTime])
+            const there = tty.HeldIn(typed)
+            const enough = if lines { tty.CanRead((*open).At) } else {
                 there != 0 && (there >= least || there >= size)
             }
             var done = enough || gone
@@ -169,7 +170,7 @@ fn readTerminal(open *Open, at usize, size usize) usize {
                 last = there
                 if date != 0 && call.Ticks() >= date { done = true }
             }
-            if done { part = session.TakeTyped((*open).At, at, size) }
+            if done { part = tty.TakeTyped((*open).At, at, size) }
             dropSettings(open)
             if done break
             if !mayWait(open) {
@@ -188,7 +189,7 @@ fn readTerminal(open *Open, at usize, size usize) usize {
 }
 
 fn writeTerminal(open *Open, at usize, size usize) usize {
-    const shown = session.ShownAt(placeOf(open))
+    const shown = tty.ShownAt(placeOf(open))
     const settings = settingsOf(open)
     var done usize = 0
     var why usize = 0
@@ -196,7 +197,7 @@ fn writeTerminal(open *Open, at usize, size usize) usize {
     // SAFETY: the memory stays while the program keeps its number open.
     unsafe {
         while done < size && why == 0 {
-            if ((*settings).Local & session.LocalStopsWriters) != 0 {
+            if ((*settings).Local & tty.LocalStopsWriters) != 0 {
                 why = mayUse(open, signalWrites)
                 if why != 0 break
             }
@@ -208,7 +209,7 @@ fn writeTerminal(open *Open, at usize, size usize) usize {
             var part usize = 0
             if (*settings).Held.Load(.SequentiallyConsistent) == 0 {
                 takeSettings(open)
-                part = session.Show((*open).At, at + done, size - done)
+                part = tty.Show((*open).At, at + done, size - done)
                 dropSettings(open)
             }
             done += part
@@ -238,7 +239,7 @@ fn writeTerminal(open *Open, at usize, size usize) usize {
 // Takes what a terminal shows.
 fn readMaster(open *Open, at usize, size usize) usize {
     if size == 0 return 0
-    const shown = session.ShownAt(placeOf(open))
+    const shown = tty.ShownAt(placeOf(open))
     var part usize = 0
     // SAFETY: the memory stays while the program keeps its number open.
     unsafe {
@@ -247,7 +248,7 @@ fn readMaster(open *Open, at usize, size usize) usize {
             const seen = (*shown).ForReaders.Load(.SequentiallyConsistent)
             const last = (*shown).NoWriters.Load(.SequentiallyConsistent) != 0
             takeSettings(open)
-            part = session.TakeFrom(shown, at, size)
+            part = tty.TakeFrom(shown, at, size)
             dropSettings(open)
             if part != 0 break
             if last || !mayWait(open) {
@@ -266,7 +267,7 @@ fn readMaster(open *Open, at usize, size usize) usize {
 
 // Types into a terminal.
 fn writeMaster(open *Open, at usize, size usize) usize {
-    const typed = session.TypedAt(placeOf(open))
+    const typed = tty.TypedAt(placeOf(open))
     var done usize = 0
     var why usize = 0
     var waits = false
@@ -275,14 +276,14 @@ fn writeMaster(open *Open, at usize, size usize) usize {
         while done < size && why == 0 {
             const seen = (*typed).ForWriters.Load(.SequentiallyConsistent)
             takeSettings(open)
-            const part = session.Type((*open).At, at + done, size - done)
+            const part = tty.Type((*open).At, at + done, size - done)
             dropSettings(open)
             done += part.Taken
             if part.Signals != 0 { signalFront(open, part.Signals) }
             if part.Taken != 0 {
                 rouseReaders(typed)
-                rouseReaders(session.ShownAt(placeOf(open)))
-                rouseWriters(session.ShownAt(placeOf(open)))
+                rouseReaders(tty.ShownAt(placeOf(open)))
+                rouseWriters(tty.ShownAt(placeOf(open)))
                 continue
             }
             if !mayWait(open) {
@@ -317,19 +318,19 @@ fn signalFront(open *Open, signals usize) void {
 
 fn terminalReady(open *Open) usize {
     const at = placeOf(open)
-    const typed = session.TypedAt(at)
-    const shown = session.ShownAt(at)
+    const typed = tty.TypedAt(at)
+    const shown = tty.ShownAt(at)
     // SAFETY: the memory stays while the program keeps its number open.
     unsafe {
         if (*open).Kind == isMaster {
-            const some usize = if session.HeldIn(shown) != 0 { readyIn | readyRead } else { 0 }
-            const room usize = if session.HeldIn(typed) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
+            const some usize = if tty.HeldIn(shown) != 0 { readyIn | readyRead } else { 0 }
+            const room usize = if tty.HeldIn(typed) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
             return some | room | if (*shown).NoWriters.Load(.Acquire) != 0 { readyEnd } else { 0 }
         }
         const gone = (*shown).NoReaders.Load(.Acquire) != 0
-        const some usize = if gone || session.CanRead(at) { readyIn | readyRead } else { 0 }
+        const some usize = if gone || tty.CanRead(at) { readyIn | readyRead } else { 0 }
         const held = (*settingsOf(open)).Held.Load(.Acquire) != 0
-        const room usize = if !held && session.HeldIn(shown) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
+        const room usize = if !held && tty.HeldIn(shown) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
         return some | room | if gone { readyEnd | readyError } else { 0 }
     }
 }
@@ -367,16 +368,16 @@ fn takeNewSettings(open *Open, from usize, forgets bool) usize {
         const at = pointerAddress(addressOf(words[0]))
         copy(at, from, 36)
         takeSettings(open)
-        if forgets { session.ForgetTyped((*open).At) }
+        if forgets { tty.ForgetTyped((*open).At) }
         (*settings).Input = half(at)
         (*settings).Output = half(at + 4)
         (*settings).Control = half(at + 8)
         copy(pointerAddress(addressOf((*settings).Letters[0])), at + 17, 19)
-        session.SetLocal((*open).At, half(at + 12))
-        if (half(at) & session.InputStops) == 0 { (*settings).Held.Store(0, .SequentiallyConsistent) }
+        tty.SetLocal((*open).At, half(at + 12))
+        if (half(at) & tty.InputStops) == 0 { (*settings).Held.Store(0, .SequentiallyConsistent) }
         dropSettings(open)
-        rouseReaders(session.TypedAt(placeOf(open)))
-        rouseWriters(session.ShownAt(placeOf(open)))
+        rouseReaders(tty.TypedAt(placeOf(open)))
+        rouseWriters(tty.ShownAt(placeOf(open)))
     }
     0
 }
@@ -424,8 +425,8 @@ fn waitingIn(open *Open) usize {
     unsafe {
         match (*open).Kind {
             isReader: { return heldIn(pipeAt(open)) }
-            isMaster: { return session.HeldIn(session.ShownAt(placeOf(open))) }
-            isTerminal: { return if session.CanRead((*open).At) { session.HeldIn(session.TypedAt(placeOf(open))) } else { 0 } }
+            isMaster: { return tty.HeldIn(tty.ShownAt(placeOf(open))) }
+            isTerminal: { return if tty.CanRead((*open).At) { tty.HeldIn(tty.TypedAt(placeOf(open))) } else { 0 } }
             isFile: {
                 const size = sizeOfOpen(open)
                 const from = (*positionOf(open)).Load(.Relaxed)
@@ -458,14 +459,14 @@ fn controlTerminal(open *Open, what usize, value usize) usize {
                 if value > 3 return fail(session.Invalid)
                 if value < 2 {
                     (*settings).Held.Store(low(1 - value), .SequentiallyConsistent)
-                    rouseWriters(session.ShownAt(placeOf(open)))
+                    rouseWriters(tty.ShownAt(placeOf(open)))
                 }
                 return 0
             }
             0x540b: {
                 if value > 2 return fail(session.Invalid)
                 takeSettings(open)
-                if value != 1 { session.ForgetTyped((*open).At) }
+                if value != 1 { tty.ForgetTyped((*open).At) }
                 dropSettings(open)
                 return 0
             }
@@ -483,7 +484,7 @@ fn controlTerminal(open *Open, what usize, value usize) usize {
                 return if why != 0 { fail(why) } else { askControl(index, 3, half(value)) }
             }
             0x5411: {
-                setHalf(value, session.HeldIn(session.ShownAt(placeOf(open))))
+                setHalf(value, tty.HeldIn(tty.ShownAt(placeOf(open))))
                 return 0
             }
             0x5413: {
