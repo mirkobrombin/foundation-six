@@ -107,3 +107,13 @@ alone: every port, every model register but six, and every interrupt stops the g
 What a stop means is the business of the program. The package `chips` has what most systems expect around
 a processor: interrupt chips, clocks, model registers, and the instructions that reach for them. `host`
 starts Linux with it.
+
+Programs for Linux find `/dev/kvm`, where the processor can run guests. The part of SIX that lies in each such
+program (`personality/source/machines.fn`) makes the machine from the same two kinds of objects and from
+`chips`, so nothing about it runs with more rights than the program has, and the purse of the program pays. A
+guest gets memory that the program shows with `MAP_SHARED`; what the program has for itself alone becomes
+shared at the same address. Three things differ from Linux:
+
+- A processor in a child after `fork` answers with an error, as on Linux, and so does the machine.
+- The state of the vector registers cannot be read or set, so a guest cannot be saved and moved.
+- The marks of written pages name exactly the pages that the guest wrote. Linux may name more.
