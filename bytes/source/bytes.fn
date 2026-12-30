@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.bytes
+
+// Copying and clearing memory, for the core and for every program. The processor has instructions that
+// move whole lines at once. They need a while to begin, so short stretches go eight bytes at a time.
+
+const longCopy usize = 128
+
+/// Copies bytes from one address to another. The two stretches do not overlap.
+///
+/// SAFETY: the caller may read the one and write the other.
+fn Copy(from usize, to usize, size usize) void {
+    if size == 0 return
+    // SAFETY: bounds: the caller answers for both stretches.
+    unsafe {
+        if size < longCopy {
+            copyMemory(pointerFromAddress<*u8>(to), pointerFromAddress<*const u8>(from), size)
+            return
+        }
+        asm("mov %0, %%rdi; mov %1, %%rsi; mov %2, %%rcx; rep movsb",
+            "r,r,r,~rdi,~rsi,~rcx,~memory", to, from, size)
+    }
+}
+
+/// Writes zeros.
+///
+/// SAFETY: the caller may write the stretch.
+fn Clear(from usize, size usize) void {
+    if size == 0 return
+    // SAFETY: bounds: the caller answers for the stretch.
+    unsafe {
+        if size < longCopy {
+            setMemory(pointerFromAddress<*u8>(from), 0, size)
+            return
+        }
+        asm("mov %0, %%rdi; mov %1, %%rcx; xor %%eax, %%eax; rep stosb",
+            "r,r,~rax,~rdi,~rcx,~memory", from, size)
+    }
+}
