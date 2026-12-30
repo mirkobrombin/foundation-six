@@ -94,6 +94,7 @@ width, height = map(int, until("window: begins").split()[3:])
 steps, wrong, compared = [], 0, 0
 window = Window(view) if sizes else None
 for turn in range(rounds + 1):
+    before = len(steps)
     for _ in range(chance.randrange(1, 12) if turn else 0):
         if not frail and chance.random() < 0.7:
             name = chance.choice(list(keys) + ["backspace"] * 3)
@@ -108,14 +109,23 @@ for turn in range(rounds + 1):
         window.resize(width, height)
     wanted = drawn(steps)
     compared += len(wanted) // 3
-    # The events are on their way for a moment.
     last = time.monotonic() + float(os.environ.get("PATIENCE", "20"))
-    while (now := seen()) != wanted and time.monotonic() < last:
-        if frail and steps:
-            send([{"type": "abs", "data": {"axis": axis, "value": value}} for axis, value in (("x", x), ("y", y))])
-        time.sleep(0.05)
-    time.sleep(0.1)
-    if now != wanted or not frail and seen() != wanted:
+    # The events are on their way for a moment. What they leave can be what was there before, such as after a letter
+    # that is taken away again, and then the right picture goes once more. Only one of those in between may follow it.
+    onTheWay = None
+    while True:
+        while (now := seen()) != wanted and time.monotonic() < last:
+            if frail and steps:
+                send([{"type": "abs", "data": {"axis": axis, "value": value}} for axis, value in (("x", x), ("y", y))])
+            time.sleep(0.05)
+        time.sleep(0.1)
+        if now != wanted or frail or (now := seen()) == wanted:
+            break
+        onTheWay = onTheWay or [drawn(steps[:at]) for at in range(before, len(steps), 3)]
+        if now not in onTheWay:
+            break
+        print(f"watch: round {turn}: a picture from in between")
+    if now != wanted:
         wrong += 1
         bad = [at // 3 for at in range(0, len(wanted), 3) if now[at:at + 3] != wanted[at:at + 3]]
         first = bad[0] if bad else 0
