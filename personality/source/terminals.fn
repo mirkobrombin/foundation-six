@@ -48,7 +48,7 @@ fn openTerminal(how usize, index usize, flags usize, found Found) usize {
         at = number(0, Open {
             Kind = if how == 0 { isMaster } else { isTerminal } Users = 1
             Size = found.Size Mode = found.Mode Identity = found.Identity
-            Flags = flags & (3 | flagNoWait) Position = 0 Shared = 0 At = from End = end ChildEnd = 0
+            Flags = flags & (3 | flagNoWait) Position = 0 Shared = 0 At = from End = end ChildEnd = 0 Owner = 0 ChildOwner = 0
             Copies = 0
         }, (flags & flagClose) != 0)
     }
@@ -160,7 +160,7 @@ fn readTerminal(open *Open, at usize, size usize) usize {
                 there != 0 && (there >= least || there >= size)
             }
             var done = enough || gone
-            if !lines && !done && ((*open).Flags & flagNoWait) == 0 {
+            if !lines && !done && mayWait(open) {
                 // Without lines a time can end the waiting: from the start, or after each byte.
                 if least == 0 && tenths == 0 { done = true }
                 if tenths != 0 && (least == 0 || there != 0) && (date == 0 || there != last) {
@@ -172,7 +172,7 @@ fn readTerminal(open *Open, at usize, size usize) usize {
             if done { part = session.TakeTyped((*open).At, at, size) }
             dropSettings(open)
             if done break
-            if ((*open).Flags & flagNoWait) != 0 {
+            if !mayWait(open) {
                 part = fail(session.Again)
                 break
             }
@@ -216,7 +216,7 @@ fn writeTerminal(open *Open, at usize, size usize) usize {
                 rouseReaders(shown)
                 continue
             }
-            if ((*open).Flags & flagNoWait) != 0 {
+            if !mayWait(open) {
                 why = session.Again
                 break
             }
@@ -250,7 +250,7 @@ fn readMaster(open *Open, at usize, size usize) usize {
             part = session.TakeFrom(shown, at, size)
             dropSettings(open)
             if part != 0 break
-            if last || ((*open).Flags & flagNoWait) != 0 {
+            if last || !mayWait(open) {
                 part = fail(if last { session.InputOutput } else { session.Again })
                 break
             }
@@ -285,7 +285,7 @@ fn writeMaster(open *Open, at usize, size usize) usize {
                 rouseWriters(session.ShownAt(placeOf(open)))
                 continue
             }
-            if ((*open).Flags & flagNoWait) != 0 {
+            if !mayWait(open) {
                 why = session.Again
                 break
             }
@@ -400,7 +400,7 @@ fn controlDevice(number usize, asked usize, value usize) usize {
     unsafe {
         match what {
             0x5421: {
-                (*open).Flags = (*open).Flags & ~flagNoWait | if half(value) != 0 { flagNoWait } else { 0 }
+                setFlags(open, flagsOf(open) & flagAppend | if half(value) != 0 { flagNoWait } else { 0 })
                 return 0
             }
             0x5450: { return control(number, 2, 0) }

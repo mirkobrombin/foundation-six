@@ -37,7 +37,7 @@ struct Open {
     Mode usize
     Identity usize
     Flags usize
-    // Where the position lies: in here, or since a fork in memory that both processes have.
+    // Where the position and the flags that change lie: in here, or since a fork in memory that both processes have.
     Position usize
     Shared usize
     // Where a pipe or a file lies, or 0 as long as the file is not shown. The handle of the end of a
@@ -45,6 +45,9 @@ struct Open {
     At usize
     End usize
     ChildEnd usize
+    // One more than the gate that stands for the opening, once somebody may lock the file with it.
+    Owner usize
+    ChildOwner usize
     // How often a file was read without being shown.
     Copies usize
 }
@@ -170,6 +173,27 @@ fn positionOf(open *Open) *atomic.Atomic<usize> {
         }
         return pointerFromAddress<*atomic.Atomic<usize>>(at)
     }
+}
+
+// The flags of an opening, of which some change later for everybody who has it.
+fn flagsOf(open *Open) usize {
+    // SAFETY: the opening stays while a number names it.
+    unsafe {
+        const changing = flagAppend | flagNoWait
+        return if (*open).Shared == 0 { (*open).Flags } else { (*open).Flags & ~changing | word((*open).Shared + 8) & changing }
+    }
+}
+
+fn setFlags(open *Open, changing usize) void {
+    // SAFETY: the opening stays while a number names it.
+    unsafe {
+        if (*open).Shared != 0 { setWord((*open).Shared + 8, changing) }
+        (*open).Flags = (*open).Flags & ~(flagAppend | flagNoWait) | changing
+    }
+}
+
+fn mayWait(open *Open) bool {
+    (flagsOf(open) & flagNoWait) == 0
 }
 
 /// A name on the desk: its length or an error, and the folder where it begins, 0 for the root.
@@ -352,7 +376,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     const at = number(found.Kept, Open {
         Kind = opened Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
         Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose) Position = 0 Shared = 0 At = 0
-        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Copies = 0
+        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Owner = 0 ChildOwner = 0 Copies = 0
     }, (flags & flagClose) != 0)
     drop(filesLock())
     if failed(at) {
@@ -463,6 +487,7 @@ fn memoryOf(number usize) Shown {
 
 // Forgets a number. The last one of an opening ends it.
 fn closeNumber(at usize) usize {
+    var identity usize = 0
     take(filesLock())
     const open = openAt(at)
     // SAFETY: the lock guards both tables.
@@ -473,16 +498,20 @@ fn closeNumber(at usize) usize {
         }
         files.Numbers[at] = 0
         while files.Top != 0 && files.Numbers[files.Top - 1] == 0 { files.Top -= 1 }
+        identity = (*open).Identity
         (*open).Users -= 1
         if (*open).Users == 0 { endOpen(open) }
     }
     drop(filesLock())
+    endHolds(identity)
     0
 }
 
 fn endOpen(open *Open) void {
     // SAFETY: the caller holds the lock, and no number names the opening.
     unsafe {
+        if (*open).Owner != 0 { discard call.Drop((*open).Owner - 1) }
+        (*open).Owner = 0
         if (*open).Kind == isFile {
             keepFile(open)
             return
@@ -496,6 +525,7 @@ fn endOpen(open *Open) void {
 }
 
 fn copyNumber(from usize, to usize, least usize, closes bool) usize {
+    var identity usize = 0
     if to != ~none && to >= numbersEnd() return fail(session.BadNumber)
     take(filesLock())
     const open = openAt(from)
@@ -521,11 +551,13 @@ fn copyNumber(from usize, to usize, least usize, closes bool) usize {
         files.Numbers[at] = index | if closes { closesAtExec } else { 0 }
         if at >= files.Top { files.Top = at + 1 }
         if !isNull(before) {
+            identity = (*before).Identity
             (*before).Users -= 1
             if (*before).Users == 0 { endOpen(before) }
         }
     }
     drop(filesLock())
+    endHolds(identity)
     at
 }
 
@@ -728,7 +760,7 @@ fn write(number usize, at usize, size usize) usize {
             isFile: {
                 if session.IsInProc((*open).Identity) return changeProc(open, at, size)
                 const position = positionOf(open)
-                const atEnd = ((*open).Flags & flagAppend) != 0
+                const atEnd = (flagsOf(open) & flagAppend) != 0
                 const from = (*position).Load(.Relaxed)
                 const part = writeAt(open, at, size, from, atEnd)
                 if !failed(part) {
@@ -1036,12 +1068,17 @@ fn control(number usize, what usize, value usize) usize {
                 files.Numbers[number] = index | if (value & 1) != 0 { closesAtExec } else { 0 }
                 return 0
             }
-            3: { return (*open).Flags & ~flagClose }
+            3: { return flagsOf(open) & ~flagClose }
             4: {
-                (*open).Flags = (*open).Flags & ~(flagAppend | flagNoWait) |
-                    value & (flagAppend | flagNoWait)
+                setFlags(open, value & (flagAppend | flagNoWait))
                 return 0
             }
+            5: { return lockBytes(open, 0, false, value) }
+            6: { return lockBytes(open, 1, false, value) }
+            7: { return lockBytes(open, 2, false, value) }
+            36: { return lockBytes(open, 0, true, value) }
+            37: { return lockBytes(open, 1, true, value) }
+            38: { return lockBytes(open, 2, true, value) }
             _: { return fail(session.Invalid) }
         }
     }

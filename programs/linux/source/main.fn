@@ -278,6 +278,7 @@ fn ended(slot usize) void {
         discard call.TakeAway(call.None, deskOf(slot), deskOf(slot) + session.DeskSize)
         discard call.Drop((*process).Desk)
         const wasNew = (*process).State == isNew
+        endLocksOf(slot)
         (*process).State = isEnded
         for other in none..state.UsedSlots {
             const child = addressOf(state.Processes[other])
@@ -557,6 +558,10 @@ fn newSession(slot usize, &message call.Message) usize {
 }
 
 fn lost(mark usize) void {
+    if mark >= ownerMark {
+        endOwner(mark)
+        return
+    }
     if mark >= terminalMark {
         lostTerminal(mark)
         return
@@ -989,6 +994,9 @@ fn answer(slot usize, &message call.Message) usize {
                 }
                 return 0
             }
+            session.AskLock: { return lockFile(slot, state.Processes[slot].Number, &message) }
+            session.AskOwner: { return newOwner(&message) }
+            session.AskLocks: { return tellLock(first, &message) }
             session.AskSetGroup: { return setGroup(slot, first, second) }
             session.AskNewSession: { return newSession(slot, &message) }
             session.AskGroup: {
@@ -1102,12 +1110,15 @@ fn serve() never {
             owes = false
             match heard {
                 Ok(mark): {
-                    if mark == 0 || mark > mostProcesses {
+                    if mark >= ownerMark {
+                        if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
+                        message.Words[0] = answerOwner(mark, &message)
+                    } else { if mark == 0 || mark > mostProcesses {
                         message.Words[0] = session.NoRequest
                     } else {
                         if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
                         message.Words[0] = answer(speaker(mark - 1), &message)
-                    }
+                    } }
                     owes = true
                 }
                 Err(error): {

@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import six.call
+import six.session
+
+// Locks of files, which only hold those back who ask for one. A lock belongs to a process, or to an opening that
+// several processes may have. An opening shows itself by a gate that this program made for it, so nobody speaks
+// for the opening of others, and its loss tells that the last user closed it.
+
+const mostLocks usize = 8192
+const mostWaiters usize = 1024
+const lockChains usize = 512
+// Marks of openings. Each number is used once.
+const ownerMark usize = 1 << 40
+
+const isForBytes usize = 1
+const isForFile usize = 2
+
+@layout(c)
+struct Lock {
+    File usize
+    // The number of a process, or the mark of an opening.
+    Owner usize
+    // The process that asked for it.
+    Number usize
+    // The first and the last byte.
+    From usize
+    Last usize
+    Alone usize
+    Space usize
+    // One more than the place of the next one of this chain, or of the next free one.
+    Next usize
+}
+
+// A thread that waits for others to let something of a file go.
+@layout(c)
+struct Waiter {
+    // One more than the slot of its process, or 0.
+    Slot usize
+    Thread usize
+    File usize
+    Owner usize
+    // Whoever it waits for.
+    Holder usize
+}
+
+@layout(c)
+struct Locks {
+    All [8192]Lock
+    Chains [512]usize
+    Free usize
+    // No place from here on was ever used.
+    Used usize
+    Waiters [1024]Waiter
+    WaitersEnd usize
+    Owners usize
+}
+
+export c var locks Locks as six_linux_locks = Locks {}
+
+fn noLock() *Lock {
+    // SAFETY: a null pointer ends a list.
+    unsafe { return null<*Lock>() }
+}
+
+fn chainOf(file usize) *usize {
+    // SAFETY: bounds: the rest is below the count.
+    unsafe { return addressOf(locks.Chains[(file ^ file >> 9) % lockChains]) }
+}
+
+fn lockAt(place usize) *Lock {
+    // SAFETY: bounds: a place comes from a chain, which has one more or 0.
+    unsafe { return if place == 0 { null<*Lock>() } else { addressOf(locks.All[place - 1]) } }
+}
+
+// Whether so many further ones have a place.
+fn hasPlaces(count usize) bool {
+    // SAFETY: bounds: the places in the list are below the most.
+    unsafe {
+        var left = mostLocks - locks.Used
+        var place = locks.Free
+        while left < count && place != 0 {
+            left += 1
+            place = (*lockAt(place)).Next
+        }
+        return left >= count
+    }
+}
+
+// Adds a lock. The caller made sure of a place.
+fn addLock(lock Lock) void {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        var place = locks.Free
+        if place != 0 { locks.Free = (*lockAt(place)).Next } else {
+            locks.Used += 1
+            place = locks.Used
+        }
+        const chain = chainOf(lock.File)
+        *lockAt(place) = lock
+        (*lockAt(place)).Next = *chain
+        *chain = place
+    }
+}
+
+// Takes the lock away to which a link of a chain leads.
+fn dropLock(link *usize) void {
+    // SAFETY: the link leads to a lock in use.
+    unsafe {
+        const place = *link
+        const lock = lockAt(place)
+        *link = (*lock).Next
+        (*lock).Next = locks.Free
+        locks.Free = place
+    }
+}
+
+// The first lock of others that holds one back.
+fn holderOf(wish Lock) *Lock {
+    // SAFETY: a chain leads to locks in use.
+    unsafe {
+        var lock = lockAt(*chainOf(wish.File))
+        while !isNull(lock) {
+            const meets = (*lock).File == wish.File && (*lock).Space == wish.Space && (*lock).From <= wish.Last &&
+                (*lock).Last >= wish.From
+            if meets && (*lock).Owner != wish.Owner && (*lock).Alone + wish.Alone != 0 return lock
+            lock = lockAt((*lock).Next)
+        }
+    }
+    noLock()
+}
+
+// Gives an owner what it wants, or takes a part away. Its other locks of the same kind that touch this part become
+// one with it, and what reaches out of it on one or both sides stays. Says whether others may have less to wait for.
+fn putLock(wish Lock, takes bool) bool {
+    var from = wish.From
+    var last = wish.Last
+    var eased = false
+    var before = noPart()
+    var after = noPart()
+    // SAFETY: a chain leads to locks in use.
+    unsafe {
+        var link = chainOf(wish.File)
+        while *link != 0 {
+            const lock = lockAt(*link)
+            const known = *lock
+            const mine = known.File == wish.File && known.Space == wish.Space && known.Owner == wish.Owner
+            const joins = !takes && known.Alone == wish.Alone
+            const touches = joins && (known.Last != ~none && known.Last + 1 == from || last != ~none && last + 1 == known.From)
+            if !mine || !touches && (known.From > last || known.Last < from) {
+                link = addressOf((*lock).Next)
+                continue
+            }
+            dropLock(link)
+            if joins {
+                if known.From < from { from = known.From }
+                if known.Last > last { last = known.Last }
+                continue
+            }
+            if takes || known.Alone != 0 { eased = true }
+            if known.From < wish.From {
+                before = known
+                before.Last = wish.From - 1
+            }
+            if known.Last > wish.Last {
+                after = known
+                after.From = wish.Last + 1
+            }
+        }
+    }
+    if before.File != 0 { addLock(before) }
+    if after.File != 0 { addLock(after) }
+    if !takes {
+        var whole = wish
+        whole.From = from
+        whole.Last = last
+        addLock(whole)
+    }
+    eased
+}
+
+fn noPart() Lock {
+    Lock { File = 0 Owner = 0 Number = 0 From = 0 Last = 0 Alone = 0 Space = 0 Next = 0 }
+}
+
+// Lets the threads look again that wait for something of a file.
+fn easeFile(file usize) void {
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        for at in none..locks.WaitersEnd {
+            const waiter = addressOf(locks.Waiters[at])
+            if (*waiter).Slot == 0 || (*waiter).File != file continue
+            const slot = (*waiter).Slot - 1
+            (*waiter).Slot = 0
+            if state.Processes[slot].State == isRunning { rouse(deskOf(slot) + session.DeskLocks) }
+        }
+        endWaiters()
+    }
+}
+
+fn endWaiters() void {
+    // SAFETY: bounds: a place is below the end.
+    unsafe { while locks.WaitersEnd != 0 && locks.Waiters[locks.WaitersEnd - 1].Slot == 0 { locks.WaitersEnd -= 1 } }
+}
+
+// The threads of a process that wait, or one of them, wait no more.
+fn dropWaiters(slot usize, every bool, thread usize) void {
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        for at in none..locks.WaitersEnd {
+            const waiter = addressOf(locks.Waiters[at])
+            if (*waiter).Slot == slot + 1 && (every || (*waiter).Thread == thread) { (*waiter).Slot = 0 }
+        }
+        endWaiters()
+    }
+}
+
+fn addWaiter(waiter Waiter) bool {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        var at usize = 0
+        while at < locks.WaitersEnd && locks.Waiters[at].Slot != 0 { at += 1 }
+        if at == mostWaiters return false
+        locks.Waiters[at] = waiter
+        if at == locks.WaitersEnd { locks.WaitersEnd = at + 1 }
+    }
+    true
+}
+
+// Whether a process would wait for itself in the end. Openings are left out, since any process may close them.
+fn meetsItself(owner usize, holder usize) bool {
+    var next = holder
+    // SAFETY: bounds: a place is below the end. A ring without the owner ends with the count.
+    unsafe {
+        for turn in none..mostWaiters {
+            if next == owner return true
+            var at usize = 0
+            while at < locks.WaitersEnd && (locks.Waiters[at].Slot == 0 || locks.Waiters[at].Owner != next) { at += 1 }
+            if at == locks.WaitersEnd return false
+            next = locks.Waiters[at].Holder
+        }
+    }
+    false
+}
+
+// Serves a wish for a lock from a process, or from an opening of its.
+fn lockFile(slot usize, owner usize, &message call.Message) usize {
+    const file = message.Words[1]
+    const what = message.Words[2]
+    const thread = message.Words[5]
+    if (what & session.LockEnds) != 0 {
+        dropWaiters(slot, false, thread)
+        return 0
+    }
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe {
+        const space = if (what & session.LockFile) != 0 { isForFile } else { isForBytes }
+        const wish = Lock {
+            File = file Owner = owner Number = state.Processes[slot].Number From = message.Words[3]
+            Last = message.Words[4] Alone = if (what & session.LockAlone) != 0 { 1 } else { 0 } Space = space Next = 0
+        }
+        if file == 0 || wish.From > wish.Last || (space == isForFile && owner < ownerMark) return session.Invalid
+        const takes = (what & session.LockNone) != 0
+        if (what & session.LockAsks) != 0 {
+            const holder = holderOf(wish)
+            message.Words[1] = if isNull(holder) { session.LockNone } else {
+                if (*holder).Alone != 0 { session.LockAlone } else { 0 }
+            }
+            if !isNull(holder) {
+                message.Words[2] = (*holder).From
+                message.Words[3] = (*holder).Last
+                message.Words[4] = if (*holder).Owner >= ownerMark { ~none } else { (*holder).Number }
+            }
+            return 0
+        }
+        // A part in the middle leaves two, and one of the whole file is another one before it asks anew.
+        if !hasPlaces(3) return session.NoLocks
+        var eased = false
+        if space == isForFile && !takes && putLock(wish, true) { eased = true }
+        const holder = if takes { noLock() } else { holderOf(wish) }
+        if isNull(holder) {
+            if putLock(wish, takes) { eased = true }
+            if eased { easeFile(file) }
+            return 0
+        }
+        if eased { easeFile(file) }
+        if (what & session.LockWaits) == 0 return session.Again
+        const other = (*holder).Owner
+        if owner < ownerMark && other < ownerMark && meetsItself(owner, other) return session.Deadlock
+        const waiter = Waiter { Slot = slot + 1 Thread = thread File = file Owner = owner Holder = other }
+        return if addWaiter(waiter) { session.Again } else { session.NoLocks }
+    }
+}
+
+// Everything that an owner had in all files is free.
+fn endOwner(owner usize) void {
+    // SAFETY: bounds: a chain is below the count and leads to locks in use.
+    unsafe {
+        for index in none..lockChains {
+            var link = addressOf(locks.Chains[index])
+            while *link != 0 {
+                const lock = lockAt(*link)
+                if (*lock).Owner != owner {
+                    link = addressOf((*lock).Next)
+                    continue
+                }
+                const file = (*lock).File
+                dropLock(link)
+                easeFile(file)
+            }
+        }
+    }
+}
+
+// A process is over: what it locked itself is free, and nobody of it waits.
+fn endLocksOf(slot usize) void {
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe {
+        dropWaiters(slot, true, 0)
+        if locks.Used != 0 { endOwner(state.Processes[slot].Number) }
+    }
+}
+
+// Gives a gate that stands for an opening.
+fn newOwner(&message call.Message) usize {
+    // SAFETY: the number is that of this program.
+    unsafe {
+        locks.Owners += 1
+        const gate = valueOr(call.NewGate(state.Door, ownerMark + locks.Owners), call.None)
+        if gate == call.None return session.NoMemory
+        call.Hand(&message, gate, call.All)
+    }
+    0
+}
+
+// A wish that comes through the gate of an opening. It names its process, which only learns when to look again.
+fn answerOwner(mark usize, &message call.Message) usize {
+    if message.Words[0] != session.AskLock return session.NoRequest
+    const slot = slotOf(message.Words[6])
+    if slot == mostProcesses return session.NoProcess
+    lockFile(slot, mark, &message)
+}
+
+// Tells about the lock with a number, for those who list them all.
+fn tellLock(number usize, &message call.Message) usize {
+    var left = number
+    // SAFETY: bounds: a chain is below the count and leads to locks in use.
+    unsafe {
+        for index in none..lockChains {
+            var lock = lockAt(locks.Chains[index])
+            while !isNull(lock) {
+                if left == 0 {
+                    const kind usize = if (*lock).Space == isForFile { session.LockFile } else {
+                        if (*lock).Owner >= ownerMark { session.LockAsks } else { 0 }
+                    }
+                    message.Words[1] = kind | if (*lock).Alone != 0 { session.LockAlone } else { 0 }
+                    message.Words[2] = (*lock).From
+                    message.Words[3] = (*lock).Last
+                    message.Words[4] = if (*lock).Owner >= ownerMark && (*lock).Space == isForBytes { ~none } else { (*lock).Number }
+                    message.Words[5] = (*lock).File
+                    return 0
+                }
+                left -= 1
+                lock = lockAt((*lock).Next)
+            }
+        }
+    }
+    session.NoFile
+}

@@ -449,7 +449,7 @@ fn newShared(kind usize, size usize, flags usize) usize {
     const made = if from == 0 { fail(session.NoMemory) } else {
         number(0, Open {
             Kind = kind Users = 1 Size = 0 Mode = 0x180 Identity = from Flags = flagBoth | flags & flagNoWait
-            Position = 0 Shared = 0 At = from End = 0 ChildEnd = 0 Copies = 0
+            Position = 0 Shared = 0 At = from End = 0 ChildEnd = 0 Owner = 0 ChildOwner = 0 Copies = 0
         }, (flags & flagClose) != 0)
     }
     if failed(made) && from != 0 { discard call.TakeAway(call.None, from, from + pagesUp(size)) }
@@ -586,7 +586,7 @@ fn readCount(open *Open, at usize, size usize) usize {
     unsafe {
         const pipe = pipeAt(open)
         var value = takeCount(open)
-        if value == 0 && ((*open).Flags & flagNoWait) != 0 return fail(session.Again)
+        if value == 0 && !mayWait(open) return fail(session.Again)
         if value == 0 {
             discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
             var why usize = 0
@@ -648,7 +648,7 @@ fn addCount(open *Open, at usize, size usize) usize {
             }
             dropShared(addressOf((*pipe).ReadLock))
             if good break
-            if ((*open).Flags & flagNoWait) != 0 return fail(session.Again)
+            if !mayWait(open) return fail(session.Again)
             discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
             const why = pauseOn(addressOf((*pipe).ForWriters), seen, call.Ticks() + rate() * 5)
             discard (*pipe).WritersWait.Subtract(1, .Relaxed)

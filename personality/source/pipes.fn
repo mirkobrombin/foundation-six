@@ -64,13 +64,13 @@ fn makePipe(at usize, flags usize) usize {
     const mode = session.KindPipe | 0x180
     const reader = number(0, Open {
         Kind = isReader Users = 1 Size = 0 Mode = mode Identity = from Flags = flags & flagNoWait
-        Position = 0 Shared = 0 At = from End = readEnd ChildEnd = 0 Copies = 0
+        Position = 0 Shared = 0 At = from End = readEnd ChildEnd = 0 Owner = 0 ChildOwner = 0 Copies = 0
     }, closes)
     const writer = if failed(reader) { reader } else {
         number(0, Open {
             Kind = isWriter Users = 1 Size = 0 Mode = mode Identity = from
             Flags = flagWrite | flags & flagNoWait Position = 0 Shared = 0 At = from
-            End = writeEnd ChildEnd = 0 Copies = 0
+            End = writeEnd ChildEnd = 0 Owner = 0 ChildOwner = 0 Copies = 0
         }, closes)
     }
     drop(filesLock())
@@ -171,7 +171,7 @@ fn readPipe(open *Open, at usize, size usize) usize {
             const last = (*pipe).NoWriters.Load(.SequentiallyConsistent) != 0
             part = takeBytes(pipe, at, size)
             if part != 0 || last break
-            if ((*open).Flags & flagNoWait) != 0 {
+            if !mayWait(open) {
                 part = fail(session.Again)
                 break
             }
@@ -203,7 +203,7 @@ fn writePipe(open *Open, at usize, size usize) usize {
             const part = putBytes(pipe, at + done, size - done)
             done += part
             if part != 0 continue
-            if ((*open).Flags & flagNoWait) != 0 {
+            if !mayWait(open) {
                 why = session.Again
                 break
             }
@@ -233,15 +233,25 @@ fn shareFiles(program usize, some bool) bool {
             const open = addressOf(files.All[index])
             (*open).ChildEnd = call.None
             const names usize = if some { countNames(index + 1) } else { (*open).Users }
+            (*open).ChildOwner = 0
             if names == 0 continue
-            if needsShared(open, names, some) { wanted += 1 }
+            if needsShared(open, names, some) {
+                wanted += 1
+                // Later nobody could tell the others that somebody locked the file.
+                if hasPosition(open) && ownerOf(open) == 0 return false
+            }
+            if (*open).Owner != 0 {
+                const gate = valueOr(call.GiveTo(program, (*open).Owner - 1, call.All), call.None)
+                if gate == call.None return false
+                (*open).ChildOwner = gate + 1
+            }
             if hasEnd(open) {
                 (*open).ChildEnd = valueOr(call.GiveTo(program, (*open).End, call.All), call.None)
                 if (*open).ChildEnd == call.None return false
             }
         }
         if wanted == 0 return true
-        const size = pagesUp(wanted * 8)
+        const size = pagesUp(wanted * 16)
         const memory = valueOr(call.NewMemory(size / page), call.None)
         if memory == call.None return false
         const from = showShared(memory, size)
@@ -250,10 +260,12 @@ fn shareFiles(program usize, some bool) bool {
         var at = from
         for index in none..files.End {
             const open = addressOf(files.All[index])
-            if needsShared(open, if some { countNames(index + 1) } else { 0 }, some) {
+            const names usize = if some { countNames(index + 1) } else { (*open).Users }
+            if names != 0 && needsShared(open, names, some) {
                 setWord(at, (*open).Position)
+                setWord(at + 8, (*open).Flags)
                 (*open).Shared = at
-                at += 8
+                at += 16
             }
         }
     }
@@ -272,11 +284,11 @@ fn showAll() bool {
     true
 }
 
-// Whether the position of an opening must lie where both processes find it. With `some`, only so many numbers
+// Whether the position and the flags of an opening must lie where both processes find it. With `some`, only so many numbers
 // of the new one name it, and nobody else has it when these are all.
 fn needsShared(open *Open, names usize, some bool) bool {
     // SAFETY: the caller holds the lock of the files.
-    unsafe { return hasPosition(open) && (*open).Shared == 0 && (!some || names != 0 && names != (*open).Users) }
+    unsafe { return (*open).Shared == 0 && (!some || names != 0 && names != (*open).Users) }
 }
 
 fn hasPosition(open *Open) bool {
@@ -291,8 +303,10 @@ fn takeEnds() void {
         for index in none..files.End {
             const open = addressOf(files.All[index])
             if hasEnd(open) { (*open).End = (*open).ChildEnd }
+            (*open).Owner = (*open).ChildOwner
             if (*open).Kind == isFile { (*open).End = 0 }
         }
     }
     takeKeptAlong()
+    forgetHolds()
 }

@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Locks of files. The service keeps them. A lock of bytes belongs to the process, or like one of the whole file to
+// the opening, which the service knows by a gate. Each process that has the opening has that gate.
+
+const mostHolds usize = 32
+const endOfFile usize = ((1 << 62) - 1) * 2 + 1
+
+const locksRead usize = 0
+const locksWrite usize = 1
+const locksNone usize = 2
+
+/// The files in which this process may have locks of its own, for they end when it closes any number of the file.
+@layout(c)
+struct Holds {
+    // More than the most when there was no place for one.
+    Count usize
+    Files [32]usize
+}
+
+export c var held Holds as six_linux_holds = Holds {}
+
+// The gate of an opening, which stands for it from now on. The caller holds the lock of the files.
+fn ownerOf(open *Open) usize {
+    // SAFETY: the lock guards the opening.
+    unsafe {
+        if (*open).Owner == 0 {
+            var message = call.Empty()
+            message.Words[0] = session.AskOwner
+            if ask(&message) == 0 { (*open).Owner = call.Attached(&message) + 1 }
+        }
+        return (*open).Owner
+    }
+}
+
+fn askLock(open *Open, owned bool, what usize, from usize, last usize, &message call.Message) usize {
+    // SAFETY: the program keeps its number open meanwhile, and the area is that of this thread.
+    unsafe {
+        message = call.Empty()
+        message.Words[0] = session.AskLock
+        message.Words[1] = (*open).Identity
+        message.Words[2] = what
+        message.Words[3] = from
+        message.Words[4] = last
+        message.Words[5] = (*area()).Tid
+        message.Words[6] = pid()
+        if !owned return ask(&message)
+        take(filesLock())
+        const gate = ownerOf(open)
+        drop(filesLock())
+        if gate == 0 return session.NoLocks
+        return match call.Call(gate - 1, &message) {
+            Ok(value): {
+                discard value
+                message.Words[0]
+            }
+            Err(error): {
+                discard error
+                session.NoLocks
+            }
+        }
+    }
+}
+
+fn newsOf(news *const atomic.Atomic<u32>) u32 {
+    // SAFETY: the number lies on the desk of this process.
+    unsafe { return (*news).Load(.Acquire) }
+}
+
+// Asks for a lock until it is there, somebody is in the way of one that does not wait, or a signal comes.
+fn lockPart(open *Open, owned bool, what usize, from usize, last usize) usize {
+    const news = counter(session.DeskFrom + session.DeskLocks)
+    var message = call.Empty()
+    while true {
+        const seen = newsOf(news)
+        const why = askLock(open, owned, what, from, last, &message)
+        if why != session.Again || (what & session.LockWaits) == 0 return why
+        if pauseOn(news, seen, 0) == session.Interrupted {
+            discard askLock(open, owned, session.LockEnds, from, last, &message)
+            return session.Interrupted
+        }
+    }
+    0
+}
+
+// The request that locks a whole file.
+fn lockWhole(number usize, wish usize) usize {
+    const open = openAt(number)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if isNull(open) || ((*open).Flags & flagPath) != 0 return fail(session.BadNumber)
+        const kind usize = match wish - (wish & 4) {
+            1: 0
+            2: session.LockAlone
+            8: session.LockNone
+            _: ~none
+        }
+        if kind == ~none || (*open).Identity == 0 return fail(session.Invalid)
+        if kind == session.LockNone && (*open).Owner == 0 && (*open).Shared == 0 return 0
+        const waits = if (wish & 4) == 0 && kind != session.LockNone { session.LockWaits } else { 0 }
+        const why = lockPart(open, true, kind | session.LockFile | waits, 0, ~none)
+        return if why == 0 { 0 } else { fail(why) }
+    }
+}
+
+struct Part {
+    Why usize
+    From usize
+    Last usize
+}
+
+// The bytes that a wish names: from the beginning, from the position, or from the end on.
+fn partOf(open *Open, at usize) Part {
+    var part = Part { Why = session.Invalid From = 0 Last = 0 }
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const base usize = match half(at) >> 16 {
+            0: 0
+            1: (*positionOf(open)).Load(.Relaxed)
+            2: if (*open).Kind == isFile { sizeOfOpen(open) } else { 0 }
+            _: { return part }
+        }
+        const start = word(at + 8)
+        const length = word(at + 16)
+        if start >> 63 != 0 {
+            const back = ~start + 1
+            if back > base return part
+            part.From = base - back
+        } else {
+            if start > endOfFile - base {
+                part.Why = session.TooFar
+                return part
+            }
+            part.From = base + start
+        }
+        if length >> 63 != 0 {
+            const back = ~length + 1
+            if back > part.From return part
+            part.Last = part.From - 1
+            part.From -= back
+        } else {
+            if length != 0 && length - 1 > endOfFile - part.From {
+                part.Why = session.TooFar
+                return part
+            }
+            part.Last = if length == 0 { endOfFile } else { part.From + length - 1 }
+        }
+    }
+    // The last byte that can be is the end of every file.
+    if part.Last == endOfFile { part.Last = ~none }
+    part.Why = 0
+    part
+}
+
+// Locks of bytes: to hear who is in the way (0), to ask (1), and to wait (2), for the process or for the opening.
+fn lockBytes(open *Open, step usize, owned bool, at usize) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if ((*open).Flags & flagPath) != 0 return fail(session.BadNumber)
+        const kind = half(at) & 0xffff
+        if kind > locksNone || (*open).Identity == 0 || (owned && half(at + 24) != 0) return fail(session.Invalid)
+        const part = partOf(open, at)
+        if part.Why != 0 return fail(part.Why)
+        const wish usize = match kind {
+            locksRead: 0
+            locksWrite: session.LockAlone
+            _: session.LockNone
+        }
+        if step == 0 {
+            if kind == locksNone return fail(session.Invalid)
+            var message = call.Empty()
+            const why = askLock(open, owned, wish | session.LockAsks, part.From, part.Last, &message)
+            if why != 0 return fail(why)
+            const found = message.Words[1]
+            if found == session.LockNone {
+                setHalf(at, half(at) & 0xffff0000 | locksNone)
+                return 0
+            }
+            setHalf(at, if found == session.LockAlone { locksWrite } else { locksRead })
+            setWord(at + 8, message.Words[2])
+            setWord(at + 16, if message.Words[3] == ~none { 0 } else { message.Words[3] - message.Words[2] + 1 })
+            setHalf(at + 24, message.Words[4] & 0xffffffff)
+            return 0
+        }
+        if kind == locksRead && !canRead(open) || kind == locksWrite && !canWrite(open) return fail(session.BadNumber)
+        // Before the lock is there: whoever closes the file meanwhile asks once too often, which does no harm.
+        if !owned && kind != locksNone { noteHold((*open).Identity) }
+        const waits = if step == 2 && kind != locksNone { session.LockWaits } else { 0 }
+        const why = lockPart(open, owned, wish | waits, part.From, part.Last)
+        return if why == 0 { 0 } else { fail(why) }
+    }
+}
+
+fn noteHold(identity usize) void {
+    take(filesLock())
+    // SAFETY: bounds: the count is at most the most here.
+    unsafe {
+        if !isHeld(identity) {
+            if held.Count < mostHolds { held.Files[held.Count] = identity }
+            if held.Count <= mostHolds { held.Count += 1 }
+        }
+    }
+    drop(filesLock())
+}
+
+// Whether a file is in the list. The caller holds the lock of the files.
+fn isHeld(identity usize) bool {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        const count = if held.Count > mostHolds { mostHolds } else { held.Count }
+        for index in none..count { if held.Files[index] == identity return true }
+    }
+    false
+}
+
+// A number of a file was closed, and with it all locks that the process had there.
+fn endHolds(identity usize) void {
+    // SAFETY: bounds: an index is below the count.
+    unsafe {
+        if volatileRead(addressOf(held.Count)) == 0 || identity == 0 return
+        take(filesLock())
+        const every = held.Count > mostHolds
+        const known = isHeld(identity)
+        if known && !every {
+            var index usize = 0
+            while held.Files[index] != identity { index += 1 }
+            held.Count -= 1
+            held.Files[index] = held.Files[held.Count]
+        }
+        drop(filesLock())
+        if !known && !every return
+    }
+    var message = call.Empty()
+    message.Words[0] = session.AskLock
+    message.Words[1] = identity
+    message.Words[2] = session.LockNone
+    message.Words[4] = ~none
+    discard ask(&message)
+}
+
+// A new process has no locks of its own.
+fn forgetHolds() void {
+    // SAFETY: only one thread exists.
+    unsafe { held.Count = 0 }
+}
+
+// All locks of files, one in each line.
+fn putLocks(&text Text) void {
+    var at usize = 0
+    while true {
+        var message = call.Empty()
+        message.Words[0] = session.AskLocks
+        message.Words[1] = at
+        if ask(&message) != 0 return
+        const kind = message.Words[1]
+        putNumber(&text, at + 1)
+        put(&text, if (kind & session.LockFile) != 0 { ": FLOCK  ADVISORY  " } else {
+            if (kind & session.LockAsks) != 0 { ": OFDLCK ADVISORY  " } else { ": POSIX  ADVISORY  " }
+        })
+        put(&text, if (kind & session.LockAlone) != 0 { "WRITE " } else { "READ  " })
+        if message.Words[4] == ~none { put(&text, "-1") } else { putNumber(&text, message.Words[4]) }
+        put(&text, " 00:01:")
+        putNumber(&text, message.Words[5])
+        put(&text, " ")
+        putNumber(&text, message.Words[2])
+        put(&text, " ")
+        if message.Words[3] == ~none { put(&text, "EOF\n") } else {
+            putNumber(&text, message.Words[3])
+            put(&text, "\n")
+        }
+        at += 1
+    }
+}
