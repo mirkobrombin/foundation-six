@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.input
+
+import six.call
+import six.events
+import six.inputs
+import six.pci
+import six.store
+import six.virtio
+
+// One device (virtio-input). Its events are collected until a group is complete, and what is held down is kept, so
+// that a client that missed something can be told.
+
+// What a driver can ask in the settings (VIRTIO 1.3, section 5.8.4), and where the answer is.
+const askName usize = 1
+const askIdentity usize = 3
+const askProperties usize = 16
+const askCodes usize = 17
+const askRange usize = 18
+const answerSizeAt usize = 2
+const answerAt usize = 8
+const mostAnswer usize = 128
+
+struct Tool {
+    device virtio.Device
+    from usize
+    line usize
+    incoming virtio.Way
+    lights virtio.Way
+    // How many events the group has, and whether more came than there is room for.
+    count usize
+    isTooLong bool
+    // The client has to hear of everything that is held down.
+    isBehind bool
+    // Which lights there are, and which are on.
+    known usize
+    shown usize
+}
+
+fn newTool(place usize, bus pci.Bus, number usize, gate usize, line usize) Tool {
+    const from = toolsAt + place * toolStep
+    const first = give(from + eventWayAt, virtio.WayPages)
+    const second = give(from + lightWayAt, virtio.WayPages)
+    const shared = give(from + placesAt, 1)
+    discard give(from + seenAt, toolPages - 17)
+    var device = virtio.OpenBeside(place, board, bus, number, virtio.Events, gate, strayed)
+    if device.Vectors == 0 || device.Queues < 2 { panic("a device is too small") }
+    const isShown = virtio.ShowWay(&device, first, from + eventWayAt) &&
+        virtio.ShowWay(&device, second, from + lightWayAt) &&
+        device.Show(shared, 0, 1, call.Read | call.Write, from + seenAt)
+    if !isShown { panic("a device sees no memory") }
+    device.SetVector(0, line)
+    Tool {
+        device = device
+        from = from
+        line = line
+        incoming = virtio.NewWay(0, from + eventWayAt)
+        lights = virtio.NewWay(1, from + lightWayAt)
+        count = 0
+        isTooLong = false
+        isBehind = false
+        known = 0
+        shown = 0
+    }
+}
+
+methods Tool {
+    // Asks a device about itself. The answer goes to a place with room for `mostAnswer` bytes. Gives its size.
+    fn ask(self, what usize, which usize, into usize) usize {
+        self.device.SetSetting(0, 1, what)
+        self.device.SetSetting(1, 1, which)
+        const said = self.device.Setting(answerSizeAt, 1)
+        const size = if said > mostAnswer { mostAnswer } else { said }
+        store.Clear(into, mostAnswer)
+        for at in none..size { store.PutByte(into + at, self.device.Setting(answerAt + at, 1)) }
+        size
+    }
+
+    // Writes down what the device is and can do.
+    fn describe(&self, at usize) void {
+        const from = self.from + groupAt
+        const answer = store.Piece {
+            From = from
+            Size = mostAnswer
+        }
+        discard self.ask(askIdentity, 0, from)
+        const identity = inputs.Identity {
+            Bus = answer.Half(0)
+            Maker = answer.Half(2)
+            Product = answer.Half(4)
+            Version = answer.Half(6)
+        }
+        discard self.ask(askProperties, 0, from)
+        inputs.PutIdentity(at, identity, answer.Long(0))
+        inputs.PutName(at, answer.Part(0, self.ask(askName, 0, from)))
+        for kind in [inputs.Key, inputs.Relative, inputs.Absolute, inputs.Switch, inputs.Light] {
+            if self.ask(askCodes, kind, from) == 0 { continue }
+            inputs.PutCodes(at, kind, answer)
+            if kind == inputs.Light { self.known = answer.Long(0) }
+            if kind != inputs.Absolute { continue }
+            const places = answer.Long(0)
+            for code in none..inputs.MostPlaces {
+                if (places >> code & 1) == 0 || self.ask(askRange, code, from) == 0 { continue }
+                inputs.PutRange(at, code, answer)
+            }
+        }
+    }
+
+    fn begin(&self) void {
+        self.device.Agree(virtio.Events)
+        self.incoming.Begin(self.device, 0)
+        self.lights.Begin(self.device, 0)
+        self.device.Go()
+        const most = self.incoming.Queue.Free()
+        const places = page / 2 / placeSize
+        for place in none..if most < places { most } else { places } { self.lend(place) }
+        self.incoming.Tell()
+    }
+
+    fn lend(&self, place usize) void {
+        self.incoming.Part(get(self.from + seenAt) + place * placeSize, placeSize, false)
+        self.incoming.Offer(place)
+    }
+
+    // Keeps what an event changes for good.
+    fn keep(self, kind usize, code usize, value usize) void {
+        if kind == inputs.Key && code < inputs.MostKeys { setBit(self.from + heldAt, code, value != 0) }
+        if kind == inputs.Switch && code < 64 { setBit(self.from + switchesAt, code, value != 0) }
+        if kind != inputs.Absolute || code >= inputs.MostPlaces return
+        if code == inputs.Finger {
+            put(self.from + fingerAt, value)
+        } else if code >= firstOfFinger && code < firstOfFinger + fingerCodes {
+            const finger = get(self.from + fingerAt)
+            if finger < mostFingers { put(self.fingerPlace(finger, code), value | isKnownBit) }
+        } else {
+            setBit(self.from + knownAt, code, true)
+            put(self.from + valuesAt + code * 8, value)
+        }
+    }
+
+    fn fingerPlace(self, finger usize, code usize) usize {
+        self.from + fingersAt + (finger * fingerCodes + code - firstOfFinger) * 8
+    }
+
+    // Takes what the device told, and gives groups that are complete to the client. Gives whether there was something.
+    fn take(&self, index usize, &guest events.Guest) bool {
+        var isNews = false
+        while true {
+            const used = self.incoming.Queue.Take() else { break }
+            isNews = true
+            const place = self.incoming.NumberOf(used.Token)
+            // The device can change it, so it is read once.
+            const told = get(self.from + placesAt + place * placeSize)
+            self.lend(place)
+            if used.Size < placeSize { continue }
+            const kind = told & 0xffff
+            const code = told >> 16 & 0xffff
+            const value = told >> 32
+            if kind == inputs.End && code == 0 {
+                self.finish(index, &guest)
+                continue
+            }
+            // Nobody knows such kinds, and one of them has a meaning of its own here.
+            if kind > 31 { continue }
+            self.keep(kind, code, value)
+            if self.count == mostGroup {
+                self.isTooLong = true
+                continue
+            }
+            put(self.from + groupAt + self.count * 8, inputs.Pack(index, kind, code, value))
+            self.count += 1
+        }
+        if self.incoming.Queue.IsBroken { panic("a device broke the rules of its queue") }
+        self.incoming.Tell()
+        isNews
+    }
+
+    // The group is complete. The client gets all of it, or later everything that is held then.
+    fn finish(&self, index usize, &guest events.Guest) void {
+        const count = self.count
+        const isTooLong = self.isTooLong
+        self.count = 0
+        self.isTooLong = false
+        if !guest.IsHere || self.isBehind || count == 0 && !isTooLong return
+        if isTooLong || guest.Teller.Room() < count + 1 {
+            self.isBehind = true
+            return
+        }
+        const time = call.Ticks()
+        for at in none..count { discard guest.Teller.Send(time, get(self.from + groupAt + at * 8)) }
+        discard guest.Teller.Send(time, inputs.Pack(index, inputs.End, 0, 0))
+    }
+
+    // Whether everything that is held down can be told as soon as there is room.
+    fn waits(self) bool {
+        self.isBehind && self.count == 0
+    }
+
+    // Tells the client everything that is held down, between two groups. Gives whether it did.
+    fn catchUp(&self, index usize, &guest events.Guest) bool {
+        if !self.waits() || !guest.IsHere || guest.Teller.Room() < mostHeld return false
+        self.isBehind = false
+        const time = call.Ticks()
+        discard guest.Teller.Send(time, inputs.Pack(index, inputs.Anew, 0, 0))
+        for code in none..inputs.MostKeys {
+            // Most of them are up.
+            if get(self.from + heldAt + code / 64 * 8) == 0 || !hasBit(self.from + heldAt, code) { continue }
+            discard guest.Teller.Send(time, inputs.Pack(index, inputs.Key, code, 1))
+        }
+        for code in none..64 {
+            if !hasBit(self.from + switchesAt, code) { continue }
+            discard guest.Teller.Send(time, inputs.Pack(index, inputs.Switch, code, 1))
+        }
+        for code in none..inputs.MostPlaces {
+            if !hasBit(self.from + knownAt, code) { continue }
+            const value = get(self.from + valuesAt + code * 8)
+            discard guest.Teller.Send(time, inputs.Pack(index, inputs.Absolute, code, value))
+        }
+        var isAny = false
+        for finger in none..mostFingers {
+            const name = get(self.fingerPlace(finger, inputs.FingerName))
+            // The name -1 is a finger that left.
+            if (name & isKnownBit) == 0 || (name & 0xffffffff) == 0xffffffff { continue }
+            isAny = true
+            discard guest.Teller.Send(time, inputs.Pack(index, inputs.Absolute, inputs.Finger, finger))
+            for code in firstOfFinger..firstOfFinger + fingerCodes {
+                const value = get(self.fingerPlace(finger, code))
+                if (value & isKnownBit) == 0 { continue }
+                discard guest.Teller.Send(time, inputs.Pack(index, inputs.Absolute, code, value))
+            }
+        }
+        // The next events are about the finger that the device named last.
+        const last = get(self.from + fingerAt)
+        if isAny { discard guest.Teller.Send(time, inputs.Pack(index, inputs.Absolute, inputs.Finger, last)) }
+        discard guest.Teller.Send(time, inputs.Pack(index, inputs.End, 0, 0))
+        true
+    }
+
+    // Turns the lights on that the client wants. Gives whether something changed.
+    fn light(&self, wanted usize) bool {
+        while true {
+            const used = self.lights.Queue.Take() else { break }
+            discard used
+        }
+        if self.lights.Queue.IsBroken { panic("a device broke the rules of its queue") }
+        const changes = (wanted & self.known) ^ self.shown
+        // The places are free only when the device has none of them.
+        if changes == 0 || self.lights.Queue.Pending() != 0 return false
+        var count usize = 0
+        for code in none..64 {
+            if (changes >> code & 1) == 0 || self.lights.Queue.Free() == 0 { continue }
+            self.tellLight(count, inputs.Light | code << 16 | (wanted >> code & 1) << 32)
+            self.shown = self.shown ^ one << code
+            count += 1
+        }
+        self.lights.Tell()
+        true
+    }
+
+    fn tellLight(&self, place usize, what usize) void {
+        put(self.from + lightPlacesAt + place * placeSize, what)
+        self.lights.Part(get(self.from + seenAt) + page / 2 + place * placeSize, placeSize, true)
+        self.lights.Offer(place)
+    }
+
+    // Whether the device has nothing new, so that it rings when that changes.
+    fn rest(&self) bool {
+        const isNew = self.incoming.Queue.AskForNext()
+        const isLit = self.lights.Queue.Pending() != 0 && self.lights.Queue.AskForNext()
+        !isNew && !isLit
+    }
+
+    fn rise(&self) void {
+        self.incoming.Queue.AskForNothing()
+        self.lights.Queue.AskForNothing()
+    }
+}

@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.hear
+
+import six.alone
+import six.call
+import six.inputs
+import six.store
+
+// Tests the devices for input. It says every group of events that comes, and everything that is held down whenever the
+// key F12 is released. After the key F11 it does not listen for some seconds, so that it misses events. Somebody outside
+// of the machine presses the keys and knows what has to come (tests/inputs).
+//
+// It begins with a purse and a gate to the devices. With number 1 it says every group, and with number 2 only what is
+// held down, while the program with the devices may fail at any time. The key F10 ends it.
+
+const gate usize = 1
+const none usize = 0
+const page usize = 4096
+const sharedAt usize = 2 << 40
+const waitingAt usize = 1 << 40
+// What is held on each device: a byte for each key, then for each place its value and whether it is known, then the
+// same for the fingers.
+const heldAt usize = 3 << 40
+const heldStep usize = 4 * page
+const placesAt usize = page
+const fingersAt usize = 2 * page
+const mostFingers usize = 32
+const fingerCodes usize = 16
+const isKnown usize = 1 << 32
+
+const listening usize = 88
+const resting usize = 87
+const ending usize = 68
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("hear: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn get(at usize) usize {
+    const place = store.Piece {
+        From = at
+        Size = 8
+    }
+    place.Long(0)
+}
+
+fn saySigned(value i64) void {
+    call.Say(" ")
+    if value < 0 { call.Say("-") }
+    const size = usize.From(if value < 0 { -value } else { value }) else error {
+        discard error
+        0
+    }
+    call.SayNumber(size)
+}
+
+fn sayAll(values [4]usize, count usize) void {
+    for at in none..count {
+        call.Say(" ")
+        call.SayNumber(values[at])
+    }
+}
+
+struct Ear {
+    inputs inputs.Inputs
+    deaths usize
+    anews usize
+    finger usize
+    isEnding bool
+}
+
+// The number of a value, with a sign, as 32 bits.
+fn bitsOf(value i64) usize {
+    const number = usize.From(if value < 0 { value + 4294967296 } else { value }) else error {
+        discard error
+        0
+    }
+    number
+}
+
+methods Ear {
+    // Lets go everything on a device.
+    fn letGo(&self, device usize) void {
+        store.Clear(heldAt + device * heldStep, heldStep)
+    }
+
+    fn keep(&self, event inputs.Event) void {
+        const at = heldAt + event.Device * heldStep
+        if event.Kind == inputs.Anew {
+            self.letGo(event.Device)
+            self.anews += 1
+        }
+        if event.Kind == inputs.Key && event.Code < inputs.MostKeys {
+            store.PutByte(at + event.Code, if event.Value == 0 { 0 } else { 1 })
+        }
+        if event.Kind != inputs.Absolute || event.Code >= inputs.MostPlaces return
+        if event.Code == inputs.Finger {
+            self.finger = bitsOf(event.Value)
+        } else if event.Code >= 48 {
+            if self.finger < mostFingers {
+                const place = at + fingersAt + (self.finger * fingerCodes + event.Code - 48) * 8
+                store.PutLong(place, bitsOf(event.Value) | isKnown)
+            }
+        } else { store.PutLong(at + placesAt + event.Code * 8, bitsOf(event.Value) | isKnown) }
+    }
+
+    fn sayHeld(self) void {
+        call.Say("hear: held")
+        for device in none..self.inputs.Count {
+            const at = heldAt + device * heldStep
+            const keys = store.Piece {
+                From = at
+                Size = inputs.MostKeys
+            }
+            for code in none..inputs.MostKeys { if keys.Byte(code) != 0 { sayAll([1, code, 1, 0], 3) } }
+            for code in none..inputs.MostPlaces {
+                const value = get(at + placesAt + code * 8)
+                if value != 0 {
+                    sayAll([3, code, 0, 0], 2)
+                    saySigned(inputs.Signed(value))
+                }
+            }
+            for finger in none..mostFingers {
+                const name = get(at + fingersAt + (finger * fingerCodes + inputs.FingerName - 48) * 8)
+                if name == 0 || inputs.Signed(name) < 0 { continue }
+                for code in none..fingerCodes {
+                    const value = get(at + fingersAt + (finger * fingerCodes + code) * 8)
+                    if value == 0 { continue }
+                    sayAll([100 + finger, 48 + code, 0, 0], 2)
+                    saySigned(inputs.Signed(value))
+                }
+            }
+        }
+        call.Say("\n")
+    }
+
+    // Begins anew, and lets go everything, because nobody knows what happened meanwhile.
+    fn begin(&self) void {
+        self.deaths += 1
+        for device in none..inputs.MostDevices { self.letGo(device) }
+        while !self.inputs.Again() { call.Sleep(call.Ticks() + call.TicksPerMillisecond()) }
+        call.Say("hear: begins anew\n")
+    }
+
+    fn sleep(&self) void {
+        const word = self.inputs.Meeting.Rest() else {
+            self.inputs.Meeting.Rise()
+            return
+        }
+        // SAFETY: the page belongs to this program.
+        unsafe { *pointerFromAddress<*call.Expected>(waitingAt) = word }
+        discard call.WaitAny(waitingAt, 1, 0)
+        self.inputs.Meeting.Rise()
+    }
+
+    fn listen(&self, isToSay bool) void {
+        var isWithin = false
+        var released usize = 0
+        while !self.isEnding {
+            const event = self.inputs.Take() else {
+                if self.inputs.Meeting.IsBroken { panic("the devices broke the rules") }
+                if self.inputs.Meeting.IsAlive() { self.sleep() } else {
+                    self.begin()
+                    isWithin = false
+                }
+                continue
+            }
+            self.keep(event)
+            if isToSay {
+                if !isWithin { sayGroup(event) }
+                if event.Kind == inputs.End { call.Say("\n") } else {
+                    sayAll([event.Kind, event.Code, 0, 0], 2)
+                    saySigned(event.Value)
+                }
+            }
+            isWithin = event.Kind != inputs.End
+            if event.Kind == inputs.Key && event.Value == 0 { released = event.Code }
+            if isWithin { continue }
+            const last = released
+            released = 0
+            if last == listening { self.sayHeld() }
+            if last == ending { self.isEnding = true }
+            if last == resting {
+                call.Say("hear: rests\n")
+                call.Sleep(call.Ticks() + 3000 * call.TicksPerMillisecond())
+            }
+        }
+    }
+}
+
+fn sayGroup(event inputs.Event) void {
+    call.Say("hear: group")
+    sayAll([event.Device, 0, 0, 0], 1)
+    call.Say(":")
+}
+
+fn sayDevice(devices inputs.Inputs, device usize) void {
+    // The letters of a name come from the device, so they go out as bytes, in a line of their own.
+    const name = devices.Name(device)
+    const line = waitingAt + page / 2
+    const before = call.PutText(line, "hear: name ")
+    const letters = name.Part(0, if name.Size > 100 { 100 } else { name.Size })
+    letters.CopyTo(line + before)
+    call.Send(line, before + letters.Size + call.PutText(line + before + letters.Size, "\n"))
+    call.Say("hear: device")
+    sayAll([device, 0, 0, 0], 1)
+    var keys usize = 0
+    for code in none..inputs.MostKeys { if devices.Has(device, inputs.Key, code) { keys += 1 } }
+    call.Say(", keys")
+    sayAll([keys, 0, 0, 0], 1)
+    for code in none..inputs.MostPlaces {
+        if !devices.Has(device, inputs.Absolute, code) { continue }
+        const range = devices.Range(device, code)
+        call.Say(", place")
+        sayAll([code, 0, 0, 0], 1)
+        saySigned(range.Least)
+        saySigned(range.Most)
+    }
+    call.Say("\n")
+}
+
+// All lights in turn, on each device that has some.
+fn blink(devices inputs.Inputs) void {
+    for device in none..devices.Count {
+        if !devices.Has(device, inputs.Light, 0) { continue }
+        const patterns [5]usize = [5, 2, 0, 7, 3]
+        for at in none..5 {
+            devices.SetLights(device, patterns[at])
+            call.Sleep(call.Ticks() + 200 * call.TicksPerMillisecond())
+        }
+    }
+}
+
+extern c fn begin(number usize) never as _start {
+    const shared = give(sharedAt, inputs.Pages)
+    discard give(waitingAt, 1)
+    discard give(heldAt, inputs.MostDevices * heldStep / page)
+    const devices = inputs.Open(gate, shared, sharedAt) else { panic("no devices answer") }
+    for device in none..devices.Count { sayDevice(devices, device) }
+    if number == 1 { blink(devices) }
+    var ear = Ear {
+        inputs = devices
+        deaths = 0
+        anews = 0
+        finger = 0
+        isEnding = false
+    }
+    call.Say("hear: ready\n")
+    ear.listen(number == 1)
+    call.Say("hear: heard everything anew")
+    sayAll([ear.anews, 0, 0, 0], 1)
+    call.Say(" times, the devices began anew")
+    sayAll([ear.deaths, 0, 0, 0], 1)
+    call.Say(" times\nhear: ok\n")
+    call.Leave()
+}

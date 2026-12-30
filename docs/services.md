@@ -66,6 +66,7 @@ One line for each service, in the order in which they start. A line that begins 
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
 | `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. The last thing is `keep:641`, memory for the users of its clients. From bit 8 on: megabytes of cache |
 | `screen` | a virtio graphics card, protocol in `screens` | which card, from 0 |
+| `input` | virtio keyboards, mice, and touch screens, protocol in `inputs` | none |
 | `net` | a virtio network card, protocol in `links` | which card, from 0 |
 | `inet` | TCP, UDP and ICMP over that card, protocol in `talks` | the address, or 0 to ask the network for one |
 | `names` | finds the addresses of names with DNS, protocol in `names` | none |
@@ -74,8 +75,8 @@ The number of `inet` holds the address in its lowest 32 bits, with the first par
 it has the size of the network, such as 24, and from bit 40 on the last part of the address of the gateway, or 0
 without one.
 
-`look`, `wire`, `talk`, `paint` and `frail` are tests: they read every file, send packets, talk over TCP and
-UDP, draw pictures, and let another service die at work.
+`look`, `wire`, `talk`, `paint`, `hear` and `frail` are tests: they read every file, send packets, talk over TCP and
+UDP, draw pictures, say every key that is pressed, and let another service die at work.
 
 A disk, the files and a network card may fail at any time. Their clients ask again, share their memory again
 with the new one, and go on. Packets on the way get lost, and `inet` sends them again, so that connections last when the
@@ -161,3 +162,28 @@ times in a second. It uses no functions of the card for drawing.
 
 `system/sizes.services` changes the size of the screens from outside, with SCREENS=2 also of a second one, and in
 `system/frailpaint.services` the service fails every 1.1 seconds.
+
+## Input
+
+`input` drives up to 16 keyboards, mice, tablets, and touch screens for one client, the program that decides which
+window hears what. An event has a time, a device, a kind, a code, and a value. Kinds and codes have the numbers of
+the input layer of Linux, which virtio devices send too.
+
+- Events that belong together, such as both directions of a mouse, end with one of the kind `End`. They arrive all or
+  not at all.
+- A client that joins late or was too slow gets the state of a device: an event of the kind `Anew`, every key that is
+  down, every place, every finger, then `End`. Whatever is missing there is released.
+- `Name`, `Identity`, `Has`, and `Range` tell what a device is, which codes it sends, and between which values.
+- `SetLights` turns the lights of a keyboard on and off.
+- The client waits for one number in shared memory, as with `screen`. After `input` failed, `Again` begins with the new
+  one, and the client releases everything that was down.
+
+Limits: 768 keys, 64 axes, and 32 fingers for each device. Devices that are plugged in later are not found.
+
+`tests/inputs/press.py` starts a system, presses keys and moves mice and fingers by chance, and compares every event
+with what `hear` says:
+
+    system/make.sh hear.cpio KEYS system/hear.services
+    tests/inputs/press.py hear.cpio DISK SEED COUNT
+
+In `system/frailhear.services` the service fails every 0.9 seconds. With FRAIL=1 the test then compares what is down.

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.input
+
+import six.call
+import six.inputs
+import six.store
+
+// What one device needs: a stretch of memory with its queues, and what is held down on it.
+
+const none usize = 0
+const one usize = 1
+const page usize = store.PageSize
+
+// The stretch of each device.
+const toolsAt usize = 2 << 40
+const toolStep usize = 1 << 24
+const eventWayAt usize = 0
+const lightWayAt usize = 8 * page
+// Shared with the device: a place for each event that may come, and behind them the lights that go.
+const placesAt usize = 16 * page
+const lightPlacesAt usize = placesAt + page / 2
+const seenAt usize = 17 * page
+// The events of a group that has no end yet.
+const groupAt usize = 18 * page
+const mostGroup usize = page / 8
+// What is held down: a bit for each key, a bit for each switch, and which places are known.
+const heldAt usize = 19 * page
+const switchesAt usize = heldAt + 96
+const knownAt usize = heldAt + 104
+const fingerAt usize = heldAt + 112
+const valuesAt usize = heldAt + 512
+// For each finger what is known about it, a number of 8 bytes for each of 16 codes, with a bit on top when it is known.
+const fingersAt usize = 20 * page
+const mostFingers usize = 32
+const fingerCodes usize = 16
+const firstOfFinger usize = 48
+// The most events that tell what is held down.
+const mostHeld usize = inputs.MostKeys + 2 * inputs.MostPlaces + mostFingers * (fingerCodes + 1) + 3
+const isKnownBit usize = 1 << 32
+const toolPages usize = 21
+
+const placeSize usize = 8
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("input: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers name a number of their own.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn get(at usize) usize {
+    // SAFETY: the callers name a number that this program can read.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+// The bit of a code in a row of them.
+fn setBit(at usize, code usize, isSet bool) void {
+    const place = at + code / 64 * 8
+    const mark = one << code % 64
+    put(place, if isSet { get(place) | mark } else { get(place) & ~mark })
+}
+
+fn hasBit(at usize, code usize) bool {
+    (get(at + code / 64 * 8) >> code % 64 & 1) != 0
+}

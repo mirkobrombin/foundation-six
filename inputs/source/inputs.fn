@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.inputs
+
+import six.call
+import six.events
+import six.store
+
+// How a program hears of keys, mice, and fingers. Another program drives the devices. Both share a few pages: the
+// events, what each device can do, and the lights that the client wants to see.
+//
+// Every event names its device, a kind, a code, and a value. Kinds and codes are those that virtio devices send
+// (VIRTIO 1.3, section 5.8), which are the numbers of the input layer of Linux. Events that belong together end with
+// one of the kind `End`, and arrive all or not at all.
+//
+// A client that joins late, or that was too slow, gets the state of a device anew: an event of the kind `Anew`, then
+// everything that is held down or has a place now, then `End`. It lets go whatever it does not find there.
+
+/// The most devices.
+const MostDevices usize = 16
+/// The most events that wait.
+const MostEvents usize = 2048
+
+/// Kinds of events that this package names. `End` has the code 0.
+const End usize = 0
+const Key usize = 1
+const Relative usize = 2
+const Absolute usize = 3
+const Switch usize = 5
+const Light usize = 17
+/// Only between both programs. No device sends it.
+const Anew usize = 255
+
+/// The code of `Absolute` that says which finger the next ones are about, and the one that names a finger, or says
+/// with -1 that it left.
+const Finger usize = 47
+const FingerName usize = 57
+
+/// How many codes a kind can have here.
+const MostKeys usize = 768
+const MostPlaces usize = 64
+
+const none usize = 0
+const page usize = store.PageSize
+const eventPages usize = 9
+/// The shared pages: events, lights, and half a page for each device.
+const Pages usize = eventPages + MostDevices / 2
+const lightsAt usize = events.HeadSize + MostEvents * events.EventSize
+/// Where the service says that it sleeps, and that it waits until the client took everything.
+const SleepsAt usize = lightsAt + 256
+const Sleeps usize = 1
+const WaitsForRoom usize = 2
+const devicesAt usize = eventPages * page
+const deviceSize usize = page / 2
+
+const namesAt usize = 32
+const MostName usize = 128
+const keysAt usize = 160
+const othersAt usize = 256
+const rangesAt usize = 320
+const rangeSize usize = 20
+
+/// Something that a device told.
+struct Event {
+    /// When it arrived, in ticks of the processor.
+    Time usize
+    Device usize
+    Kind usize
+    Code usize
+    Value i64
+}
+
+/// The values that a place on a device can have.
+struct Range {
+    Least i64
+    Most i64
+    /// Smaller changes than this mean nothing.
+    Noise i64
+    /// Everything within this around the middle counts as the middle.
+    Flat i64
+    /// How many units a millimetre has, or 0.
+    Resolution i64
+}
+
+/// Which device it is.
+struct Identity {
+    Bus usize
+    Maker usize
+    Product usize
+    Version usize
+}
+
+/// A number of 32 bits with a sign.
+fn Signed(value usize) i64 {
+    const number = i64.From(value & 0xffffffff) else error {
+        discard error
+        0
+    }
+    if number >= 2147483648 { number - 4294967296 } else { number }
+}
+
+/// An event as one number, with a value of 32 bits, and what is in it.
+fn Pack(device usize, kind usize, code usize, value usize) usize {
+    (value & 0xffffffff) << 32 | (code & 0xffff) << 16 | (kind & 255) << 8 | device
+}
+
+fn KindIn(what usize) usize { what >> 8 & 255 }
+fn CodeIn(what usize) usize { what >> 16 & 0xffff }
+fn ValueIn(what usize) usize { what >> 32 }
+
+/// Where the shared memory describes a device.
+fn DeviceAt(memory usize, device usize) usize {
+    memory + devicesAt + device * deviceSize
+}
+
+/// Where the lights are that the client wants on a device, a bit for each code.
+fn LightsAt(memory usize, device usize) usize {
+    memory + lightsAt + device * 8
+}
+
+/// Writes down that a device is there and which one it is.
+fn PutIdentity(at usize, identity Identity, properties usize) void {
+    store.PutLong(at + 8, identity.Bus | identity.Maker << 16 | identity.Product << 32 | identity.Version << 48)
+    store.PutLong(at + 16, properties)
+    store.PutLong(at, 1)
+}
+
+/// Writes down the name of a device.
+fn PutName(at usize, name store.Piece) void {
+    const size = if name.Size > MostName { MostName } else { name.Size }
+    name.Part(0, size).CopyTo(at + namesAt)
+    store.PutLong(at + 24, size)
+}
+
+/// Writes down which codes of a kind a device has, as bits.
+fn PutCodes(at usize, kind usize, codes store.Piece) void {
+    const room usize = if kind == Key { MostKeys / 8 } else { 8 }
+    const place = placeOf(kind) else { return }
+    codes.Part(0, if codes.Size > room { room } else { codes.Size }).CopyTo(at + place)
+}
+
+/// Writes down the values that a place can have, from five numbers of 32 bits.
+fn PutRange(at usize, code usize, numbers store.Piece) void {
+    if code >= MostPlaces return
+    numbers.Part(0, rangeSize).CopyTo(at + rangesAt + code * rangeSize)
+}
+
+// Where the codes of a kind are.
+fn placeOf(kind usize) Option<usize> {
+    if kind == Key return .Some(keysAt)
+    if kind == Relative return .Some(othersAt)
+    if kind == Absolute return .Some(othersAt + 8)
+    if kind == Switch return .Some(othersAt + 16)
+    if kind == Light return .Some(othersAt + 24)
+    .None
+}
+
+/// The devices for input of a machine, for one client.
+struct Inputs {
+    /// How many there are.
+    Count usize
+    /// What it waits for, and whether the service is still there.
+    Meeting events.Meeting
+    memory usize
+}
+
+/// Begins with the devices behind a gate. The memory is shared, zeros, and of `Pages` pages, and this program sees it at
+/// an address.
+fn Open(gate usize, shared usize, memory usize) Option<Inputs> {
+    var inputs = Inputs {
+        Count = 0
+        Meeting = events.NewMeeting(gate, shared, memory, Pages, MostEvents)
+        memory = memory
+    }
+    if !inputs.Again() return .None
+    .Some(inputs)
+}
+
+methods Inputs {
+    /// Begins anew, after the service did. The client lets go everything that was held. What is held now comes as the
+    /// first events.
+    fn Again(&self) bool {
+        var message = call.Empty()
+        const isMet = self.Meeting.Again(&message)
+        self.Count = if message.Words[1] > MostDevices { MostDevices } else { message.Words[1] }
+        isMet
+    }
+
+    /// The next event, if there is one.
+    fn Take(&self) Option<Event> {
+        const event = self.Meeting.Take() else {
+            if events.SleepOf(self.memory + SleepsAt) == WaitsForRoom { self.Meeting.Wake(SleepsAt) }
+            return .None
+        }
+        .Some(Event {
+            Time = event.Time
+            Device = event.What & 255
+            Kind = KindIn(event.What)
+            Code = CodeIn(event.What)
+            Value = Signed(ValueIn(event.What))
+        })
+    }
+
+    fn about(self, device usize) store.Piece {
+        store.Piece {
+            From = DeviceAt(self.memory, device)
+            Size = if device < MostDevices { deviceSize } else { 0 }
+        }
+    }
+
+    /// Which device it is.
+    fn Identity(self, device usize) Identity {
+        const about = self.about(device)
+        Identity {
+            Bus = about.Half(8)
+            Maker = about.Half(10)
+            Product = about.Half(12)
+            Version = about.Half(14)
+        }
+    }
+
+    /// The name that a device gives itself.
+    fn Name(self, device usize) store.Piece {
+        const about = self.about(device)
+        const size = about.Long(24)
+        about.Part(namesAt, if size > MostName { MostName } else { size })
+    }
+
+    /// What kind of thing it is, as bits: whether it points directly at what it shows (2), and others.
+    fn Properties(self, device usize) usize {
+        self.about(device).Long(16)
+    }
+
+    /// Whether a device can send a code of a kind.
+    fn Has(self, device usize, kind usize, code usize) bool {
+        const place = placeOf(kind) else { return false }
+        const most usize = if kind == Key { MostKeys } else { 64 }
+        code < most && (self.about(device).Byte(place + code / 8) >> code % 8 & 1) != 0
+    }
+
+    /// The values that a place on a device can have.
+    fn Range(self, device usize, code usize) Range {
+        const numbers = self.about(device).Part(rangesAt + code * rangeSize, if code < MostPlaces { rangeSize } else { 0 })
+        Range {
+            Least = Signed(numbers.Word(0))
+            Most = Signed(numbers.Word(4))
+            Noise = Signed(numbers.Word(8))
+            Flat = Signed(numbers.Word(12))
+            Resolution = Signed(numbers.Word(16))
+        }
+    }
+
+    /// Turns the lights of a device on whose codes have a bit, and all others off.
+    fn SetLights(self, device usize, lights usize) void {
+        if device >= MostDevices return
+        // SAFETY: bounds: the number lies in the shared memory.
+        unsafe { volatileWrite(pointerFromAddress<*usize>(LightsAt(self.memory, device)), lights) }
+        self.Meeting.Wake(SleepsAt)
+    }
+}

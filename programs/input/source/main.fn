@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.input
+
+import six.alone
+import six.call
+import six.events
+import six.house
+import six.inputs
+import six.pci
+import six.store
+import six.virtio
+
+// The keyboards, mice, and touch screens of a virtual machine (virtio-input), for one client: the program that decides
+// which window hears what. Nobody else gets to know which keys are pressed.
+//
+// It begins with a purse, the board, and a door. One thread does everything: notes of the client and interrupts wake
+// it at the same door.
+
+const board usize = 1
+const door usize = 2
+
+const goesOn usize = 2
+const strayed usize = 4
+const firstRang usize = 16
+
+const clientAt usize = 3 << 40
+// What the devices can do, as the client gets it.
+const aboutAt usize = 4 << 40
+
+// The devices, each in a page of its own.
+const listAt usize = 5 << 40
+
+struct Drive {
+    count usize
+    gate usize
+    guest events.Guest
+}
+
+fn toolAt(index usize) *Tool {
+    // SAFETY: the callers name a device that is there.
+    unsafe { return pointerFromAddress<*Tool>(listAt + index * page) }
+}
+
+fn bitOf(index usize) usize {
+    one << firstRang + index
+}
+
+fn describedAt(index usize) usize {
+    inputs.DeviceAt(aboutAt, index)
+}
+
+methods Drive {
+    // Finds the devices and starts them.
+    fn open(&self, first pci.Bus) void {
+        var bus = first
+        var number = virtio.Find(&bus, virtio.Input, call.Any)
+        while number != call.Any && self.count < inputs.MostDevices {
+            const index = self.count
+            discard give(listAt + index * page, 1)
+            const line = must(call.NewLine(board, number, call.Any, 0, self.gate, bitOf(index)), "a line")
+            // SAFETY: bounds: the page of this device was just made.
+            unsafe {
+                *toolAt(index) = newTool(index, first, number, self.gate, line)
+                (*toolAt(index)).describe(describedAt(index))
+                (*toolAt(index)).begin()
+            }
+            self.count += 1
+            number = virtio.Find(&bus, virtio.Input, number)
+        }
+    }
+
+    fn join(&self, mark usize, memory usize) usize {
+        // The last client counts, because the one before may have failed.
+        self.guest.Leave()
+        if !self.guest.Join(mark, memory) return events.Refused
+        for index in none..self.count {
+            const about = store.Piece {
+                From = describedAt(index)
+                Size = page / 2
+            }
+            about.CopyTo(inputs.DeviceAt(clientAt, index))
+            // SAFETY: bounds: the device is there.
+            unsafe { (*toolAt(index)).isBehind = true }
+        }
+        events.Done
+    }
+
+    fn serve(&self, mark usize, &message call.Message) void {
+        const what = message.Words[0]
+        const attached = call.Attached(&message)
+        message = call.Empty()
+        if what == events.Join {
+            const answer = self.join(mark, attached)
+            if answer != events.Done && attached != call.None { discard call.Drop(attached) }
+            message.Words[0] = answer
+            message.Words[1] = self.count
+            return
+        }
+        if what == events.Token && self.guest.TakeToken(mark, attached) {
+            message.Words[0] = events.Done
+            return
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        message.Words[0] = if !self.guest.Is(mark) { events.Unknown } else if what == events.Look { events.Done } else {
+            events.Refused
+        }
+    }
+
+    // Does everything that can be done. Gives whether there was something.
+    fn pump(&self) bool {
+        var isNews = false
+        for index in none..self.count {
+            const wanted = if self.guest.IsHere { get(inputs.LightsAt(clientAt, index)) } else { 0 }
+            // SAFETY: bounds: the device is there.
+            unsafe {
+                const tool = toolAt(index)
+                if (*tool).take(index, &self.guest) { isNews = true }
+                if (*tool).catchUp(index, &self.guest) { isNews = true }
+                if (*tool).light(wanted) { isNews = true }
+            }
+        }
+        if self.guest.Teller.IsBroken() {
+            self.guest.Leave()
+            return true
+        }
+        self.guest.Teller.Publish()
+        isNews
+    }
+
+    // Whether nothing is left to do, so that this program can sleep until somebody wakes it.
+    fn rest(&self) bool {
+        var isQuiet = true
+        var isWaiting = false
+        for index in none..self.count {
+            // SAFETY: bounds: the device is there.
+            unsafe {
+                if !(*toolAt(index)).rest() { isQuiet = false }
+                if (*toolAt(index)).waits() { isWaiting = true }
+            }
+        }
+        if !isQuiet || !self.guest.IsHere return isQuiet
+        events.SetSleeps(clientAt + inputs.SleepsAt, if isWaiting { inputs.WaitsForRoom } else { inputs.Sleeps })
+        if isWaiting && self.guest.Teller.Room() >= mostHeld return false
+        for index in none..self.count {
+            const wanted = get(inputs.LightsAt(clientAt, index))
+            // SAFETY: bounds: the device is there.
+            unsafe {
+                const tool = toolAt(index)
+                if (wanted & (*tool).known) != (*tool).shown && (*tool).lights.Queue.Pending() == 0 return false
+            }
+        }
+        true
+    }
+
+    fn rise(&self) void {
+        if self.guest.IsHere { events.SetSleeps(clientAt + inputs.SleepsAt, 0) }
+        for index in none..self.count {
+            // SAFETY: bounds: the device is there.
+            unsafe { (*toolAt(index)).rise() }
+        }
+    }
+
+    // What came instead of a call.
+    fn hear(&self, error call.Refusal, what usize) void {
+        if error == .Lost {
+            if what == house.End { call.Leave() }
+            if self.guest.Is(what) { self.guest.Leave() }
+            return
+        }
+        if error != .Noted { call.Leave() }
+        // A client can leave these bits as well, so they only say where to look.
+        for index in none..self.count {
+            // SAFETY: bounds: the device is there.
+            unsafe {
+                const tool = toolAt(index)
+                if (what & strayed) != 0 && (*tool).device.HasStrayed() {
+                    panic("a device reached for memory of others")
+                }
+                if (what & bitOf(index)) != 0 { discard call.Arm((*tool).line) }
+            }
+        }
+    }
+
+    fn run(&self) never {
+        var message = call.Empty()
+        var isAnswer = false
+        while true {
+            // Sleep only when nothing is left. A caller gets its answer at once, and then a note of this
+            // program to itself brings it back.
+            if self.pump() || !self.rest() {
+                self.rise()
+                if !isAnswer { continue }
+                discard call.Note(self.gate, goesOn)
+            }
+            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            isAnswer = false
+            self.rise()
+            match heard {
+                Ok(mark): {
+                    self.serve(mark, &message)
+                    isAnswer = true
+                }
+                Err(error): { self.hear(error, message.Words[0]) }
+            }
+        }
+        call.Leave()
+    }
+}
+
+extern c fn begin(number usize) never as _start {
+    discard number
+    discard give(aboutAt, inputs.Pages)
+    var drive = Drive {
+        count = 0
+        gate = must(call.NewGate(door, 0), "a gate")
+        guest = events.NoGuest(clientAt, inputs.Pages, inputs.MostEvents)
+    }
+    drive.open(pci.Open(board))
+    call.Say("input: ")
+    call.SayNumber(drive.count)
+    call.Say(if drive.count == 1 { " device\n" } else { " devices\n" })
+    drive.run()
+}
