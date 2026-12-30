@@ -193,6 +193,9 @@ It knows `wl_compositor`, `wl_subcompositor`, `wl_shm` with 32 bits for each pix
 `xdg_decoration`, where it leaves the borders to the program. There is one screen, and no clipboard, no touch, and no
 picture from a graphics card.
 
+The second word of the compositor names the keymap, a file in the text format of XKB. Programs get it as memory that they
+can only read. `desktop/keys/us.xkb` is a US keyboard. Without a keymap programs get only the numbers of the keys.
+
 `tests/desktop` runs on any computer. Five programs ask for windows, menus, parts, and nonsense by chance, and after each
 step the screen that was drawn in parts has to be the same as one that is drawn whole. In the end no memory may be left:
 
@@ -203,9 +206,9 @@ step the screen that was drawn in parts has to be the same as one that is drawn 
 
     tests/compositor/build.sh
     system/make.sh panes.cpio KEYS system/panes.services
+    tests/compositor/disk.sh DISK
     tests/compositor/watch.py panes.cpio DISK
 
-DISK is an empty disk from `mkfs.f2fs`.
 In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile.
 
 ## Input

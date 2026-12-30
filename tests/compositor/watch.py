@@ -4,7 +4,7 @@
 
     tests/compositor/watch.py BUNDLE DISK [more arguments for QEMU]
 
-DISK is an empty F2FS, where the compositor makes its socket. Windows begin where the compositor says, come to the front
+DISK is the one of disk.sh, where the compositor finds the keymap and makes its socket. Windows begin where the compositor says, come to the front
 when somebody presses on them, go along with the pointer, and leave nothing behind. With system/frailpanes.services the
 screen fails all the time, and has to show the same afterwards.
 """
@@ -133,6 +133,11 @@ def look(what):
         time.sleep(0.1)
 
 
+with open("desktop/keys/us.xkb", "rb") as file:
+    keymap = file.read() + b"\0"
+total = 0
+for byte in keymap:
+    total = (total * 31 + byte) & 0xFFFFFFFF
 width, height = map(int, until("compositor: begins").split()[3:])
 pointer, order = (0, 0), [0, 1, 2]
 places = {}
@@ -140,6 +145,9 @@ for pane in order:
     # In the middle, each a little lower than the one before.
     places[pane] = tuple(max((size - own) // 2 + pane * 32 - 64, 0)
                          for size, own in ((width, 400 - pane * 60), (height, 300 - pane * 40)))
+said = until("panes: keymap")
+if said.split()[2:] != [str(len(keymap)), str(total)]:
+    sys.exit("watch: the keymap is another one")
 until("panes: keys for 2")
 look("three windows")
 # On the first window, beside the others.

@@ -20,6 +20,7 @@ const none usize = 0
 const page usize = store.PageSize
 const lineAt usize = 30 << 40
 const poolAt usize = 31 << 40
+const mapAt usize = 32 << 40
 const windows usize = 3
 const wide usize = 400
 const high usize = 300
@@ -44,6 +45,8 @@ struct Panes {
     // The surfaces with the pointer and the keys.
     under usize = 0
     active usize = 0
+    // The last memory that came from the desktop.
+    given usize = call.None
 }
 
 fn surfaceOf(pane usize) usize { firstPane + pane * perPane }
@@ -153,6 +156,7 @@ methods Panes {
                 self.ask(self.under + 2, wayland.XdgToplevelMove, words([seat, self.word(at, 0), 0], 2))
             }
         } else if object == keyboard {
+            if head.Code == wayland.OnKeyboardKeymap { self.readMap(self.word(at, 0), self.word(at, 1)) }
             if head.Code == wayland.OnKeyboardEnter {
                 self.active = self.word(at, 1)
                 print(f"panes: keys for ${paneOf(self.active)}")
@@ -174,6 +178,21 @@ methods Panes {
                 }
             }
         }
+    }
+
+    // Says how long the text about the keys is, with a sum of its bytes. Nobody but the desktop may change it.
+    fn readMap(&self, format usize, size usize) void {
+        if format == 0 {
+            print("panes: no keymap")
+            return
+        }
+        const most = (size + page - 1) / page * page
+        const letters = store.Piece { From = mapAt Size = size }
+        if canShow(self.given, most, call.Read | call.Write) { panic("a program can change the keys of all") }
+        if !canShow(self.given, most, call.Read) { panic("the keymap cannot be read") }
+        var sum usize = 0
+        for at in none..size { sum = (sum * 31 + letters.Byte(at)) & 0xffffffff }
+        print(f"panes: keymap ${size} ${sum}")
     }
 
     // Takes a window away, from its highest object to the lowest.
@@ -202,7 +221,10 @@ methods Panes {
             self.line.Go()
             var handles = array.New<usize>()
             const more = self.line.Take(&handles)
-            for at in none..len(handles) { discard call.Drop(handles[at]) }
+            for at in none..len(handles) {
+                if self.given != call.None { discard call.Drop(self.given) }
+                self.given = handles[at]
+            }
             for at in none..len(more) { self.heard.Push(more[at]) }
             var at usize = 0
             while true {
@@ -216,6 +238,21 @@ methods Panes {
             self.heard = $rest
             self.send(array.New<usize>())
             if self.line.State() == .Over { panic("the desktop is gone") }
+        }
+    }
+}
+
+fn canShow(memory usize, size usize, rights usize) bool {
+    match call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = mapAt End = mapAt + size Rights = rights Private = false
+    }) {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
         }
     }
 }
