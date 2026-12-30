@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.call
+
+// Tells a task when a file changes, comes, or goes. One thread looks at all of them, each as often as its task wants.
+
+extern c fn finishOperation(operation *void, status i32) void as six_finish_operation
+extern c fn runThread(work extern c fn(*void) *void, data *void) usize as six_run
+
+const sayStopped i32 = 2
+const sayManyWatches i32 = 4
+const mostWatches usize = 64
+
+const came u32 = 1
+const changed u32 = 2
+const went u32 = 3
+// Whoever wants to wait longer waits for this many milliseconds, about 34 years.
+const longestPause usize = 1 << 40
+
+// What a look at a file tells.
+struct sight {
+    isThere bool
+    size usize
+    seconds usize
+    nanoseconds usize
+}
+
+struct watch {
+    next *watch
+    path usize
+    size usize
+    pause usize
+    // When to look again, or 0 before the first look.
+    due usize
+    before sight
+    kind *u32
+    changedPath *bare.TextValue
+    operation *void
+    isStopped atomic.Atomic<u32>
+}
+
+@layout(c)
+struct Guard {
+    // 1 while somebody changes the list.
+    Lock atomic.Atomic<u32>
+    // Goes up when the list has something new.
+    Bell atomic.Atomic<u32>
+    First usize
+    Count usize
+    HasThread bool
+}
+
+export c var guard Guard as six_library_guard = Guard {}
+
+fn watchAt(at usize) *watch {
+    // SAFETY: the callers name a watch of the list.
+    unsafe { return pointerFromAddress<*watch>(at) }
+}
+
+fn lockGuard() void {
+    // SAFETY: lifetime: the guard stays as long as the program.
+    unsafe { while guard.Lock.Swap(1, .Acquire) != 0 { call.Sleep(call.Ticks() + 1) } }
+}
+
+fn unlockGuard() void {
+    // SAFETY: lifetime: the guard stays as long as the program.
+    unsafe { guard.Lock.Store(0, .Release) }
+}
+
+fn ringGuard() void {
+    // SAFETY: lifetime: the guard stays as long as the program.
+    unsafe {
+        discard guard.Bell.Add(1, .Release)
+        discard call.Wake(guard.Bell, 1)
+    }
+}
+
+extern c fn startWatch(
+    path *const bare.TextValue,
+    milliseconds usize,
+    kind *u32,
+    changedPath *bare.TextValue,
+    operation *void
+) void as foundation_runtime_fs_watch_start {
+    const found = nameOf(path)
+    // SAFETY: ownership: a watch belongs to this file until its operation is finished.
+    unsafe {
+        if found.size == 0 || hasByte(found, 0) || milliseconds == 0 {
+            finishOperation(operation, sayWrong)
+            return
+        }
+        const at = newBlock(sizeOf<watch>())
+        const copy = newBlock(found.size)
+        bytes.Copy(found.from, copy, found.size)
+        lockGuard()
+        const isFull = guard.Count == mostWatches
+        if !isFull {
+            *watchAt(at) = watch {
+                next = watchAt(guard.First)
+                path = copy
+                size = found.size
+                pause = if milliseconds > longestPause { longestPause } else { milliseconds }
+                due = 0
+                before = sight { isThere = false size = 0 seconds = 0 nanoseconds = 0 }
+                kind = kind
+                changedPath = changedPath
+                operation = operation
+                isStopped = atomic.New<u32>(0)
+            }
+            guard.First = at
+            guard.Count += 1
+            if !guard.HasThread { guard.HasThread = runThread(watchAll, null<*void>()) != 0 }
+        }
+        const isServed = isFull || guard.HasThread
+        if !isServed {
+            guard.First = pointerAddress((*watchAt(at)).next)
+            guard.Count -= 1
+        }
+        unlockGuard()
+        if isFull || !isServed {
+            giveBack(copy)
+            giveBack(at)
+            finishOperation(operation, if isFull { sayManyWatches } else { sayMissing })
+            return
+        }
+    }
+    ringGuard()
+}
+
+extern c fn stopWatch(operation *void) void as foundation_runtime_fs_watch_cancel {
+    lockGuard()
+    // SAFETY: the lock keeps the list as it is.
+    unsafe {
+        var at = guard.First
+        while at != 0 {
+            if (*watchAt(at)).operation == operation { (*watchAt(at)).isStopped.Store(1, .Release) }
+            at = pointerAddress((*watchAt(at)).next)
+        }
+    }
+    unlockGuard()
+    ringGuard()
+}
+
+extern c fn watchAll(data *void) *void as six_library_watch_all {
+    while true {
+        var due usize = 0
+        // SAFETY: only this thread takes a watch away, so each one that it meets stays until it does so.
+        unsafe {
+            const seen = guard.Bell.Load(.Acquire)
+            lockGuard()
+            var at = guard.First
+            unlockGuard()
+            while at != 0 {
+                const next = pointerAddress((*watchAt(at)).next)
+                const again = serveWatch(at)
+                if again != 0 && (due == 0 || again < due) { due = again }
+                at = next
+            }
+            discard call.Wait(guard.Bell, seen, due)
+        }
+    }
+    data
+}
+
+// Looks at a file if it is time. Gives when to look again, or 0 when the watch is over.
+fn serveWatch(at usize) usize {
+    // SAFETY: only the thread that calls this takes a watch away.
+    unsafe {
+        const item = watchAt(at)
+        if (*item).isStopped.Load(.Acquire) != 0 {
+            endWatch(at, sayStopped)
+            return 0
+        }
+        if (*item).due > call.Ticks() return (*item).due
+        var why usize = 0
+        const path = name { from = (*item).path size = (*item).size }
+        const facts = lookAt(atHere, path, false, &why)
+        const isThere = why == 0
+        if !isThere && why != missing && why != notFolder {
+            endWatch(at, sayMissing)
+            return 0
+        }
+        const now = sight {
+            isThere = isThere
+            size = if isThere { facts.Size } else { 0 }
+            seconds = if isThere { facts.Written.Seconds } else { 0 }
+            nanoseconds = if isThere { facts.Written.Nanoseconds } else { 0 }
+        }
+        const before = (*item).before
+        const isSame = now.isThere == before.isThere && now.size == before.size && now.seconds == before.seconds &&
+            now.nanoseconds == before.nanoseconds
+        if (*item).due == 0 || isSame {
+            (*item).before = now
+            (*item).due = call.Ticks() + (*item).pause * call.TicksPerMillisecond()
+            return (*item).due
+        }
+        *(*item).kind = if !before.isThere { came } else if !now.isThere { went } else { changed }
+        // The text belongs to the program from now on.
+        *(*item).changedPath = bare.TextValue { Data = letters(path.from) Length = path.size State = 1 }
+        (*item).path = 0
+        endWatch(at, good)
+    }
+    0
+}
+
+fn endWatch(at usize, status i32) void {
+    // SAFETY: the lock guards the list. Nobody else has the watch once it is out of it.
+    unsafe {
+        lockGuard()
+        const operation = (*watchAt(at)).operation
+        const next = (*watchAt(at)).next
+        if guard.First == at { guard.First = pointerAddress(next) } else {
+            var other = guard.First
+            while pointerAddress((*watchAt(other)).next) != at { other = pointerAddress((*watchAt(other)).next) }
+            (*watchAt(other)).next = next
+        }
+        guard.Count -= 1
+        unlockGuard()
+        giveBack((*watchAt(at)).path)
+        giveBack(at)
+        finishOperation(operation, status)
+    }
+}

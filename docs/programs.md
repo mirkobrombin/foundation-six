@@ -96,7 +96,8 @@ A device file on the disk opens the device with its number.
 
 `std.fs`, `std.io` and `std.time` of Foundation call functions of the runtime. For SIX these functions are in the package
 `library`, written in Foundation. They give the same answers as on Linux, also for names that are wrong, too long, or
-lead in a circle. Watching files for changes and `std.net` are not there yet.
+lead in a circle. `WatchNext` looks at a file as often as the program asks for, in one thread for all. `std.net` is not
+there yet.
 
 `tests/library/build.sh` builds a program that does the same random operations on both systems, and
 `tests/library/run.sh KEYS SEED COUNT` runs it on Linux and in a virtual machine, and compares every answer and the

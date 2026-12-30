@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.bytes
+import std.fs
+import std.text
+import std.time
+
+// What a program does with files in tasks: open ones, and those that it watches.
+
+fn whyLate(error fs.Error) String {
+    match error {
+        NotFound: "not found"
+        InvalidPath: "no path"
+        InvalidInterval: "no interval"
+        ResourceLimit: "too many"
+        Cancelled: "cancelled"
+        TooLarge: "too large"
+        _: "another error"
+    }
+}
+
+// Changes something after some milliseconds, while other tasks wait.
+task changeSoon(what usize) void {
+    const began = time.MonotonicNow().Nanoseconds()
+    while time.MonotonicNow().Nanoseconds() - began < 60000000 {}
+    const status = match what {
+        0: outcome(fs.WriteTextAtomic("notes/seen", "one", 100))
+        1: outcome(fs.WriteTextAtomic("notes/seen", "one and two", 100))
+        2: outcome(fs.RemoveFile("notes/seen"))
+        3: outcome(fs.CreateDirectory("notes/more/less"))
+        4: outcome(fs.Rename("notes/more", "notes/seen"))
+        _: outcome(fs.WriteTextAtomic("notes/last", "x", 100))
+    }
+    if status != "done" { print(f"change: ${what} ${status}") }
+}
+
+fn watch() void {
+    const nothing usize = 0
+    for turn in nothing..5 {
+        const path = if turn == 3 { "notes/more/less" } else { "notes/seen" }
+        const watcher = spawn fs.WatchNext(text.Copy(path), 5)
+        const writer = spawn changeSoon(turn)
+        match $watcher.wait() {
+            Ok(event): {
+                const kind = match event.Kind {
+                    Created: "came"
+                    Modified: "changed"
+                    Removed: "went"
+                }
+                print(f"watch: ${event.Path} ${kind}")
+            }
+            Err(error): print(f"watch: ${whyLate(error)}")
+        }
+        $writer.wait()
+    }
+    for path in ["", "a\0b", "notes"] {
+        const interval u64 = if path == "notes" { 0 } else { 5 }
+        const watcher = spawn fs.WatchNext(text.Copy(path), interval)
+        match $watcher.wait() {
+            Ok(event): print(f"watch: ${event.Path} changed")
+            Err(error): print(f"watch: ${whyLate(error)}")
+        }
+    }
+    // Only 64 can be there at once, so those that nobody waits for any more have to end.
+    for turn in nothing..200 {
+        discard turn
+        const watcher = spawn fs.WatchNext(text.Copy("notes/never"), 5)
+        discard watcher
+    }
+    const watcher = spawn fs.WatchNext(text.Copy("notes/last"), 5)
+    const writer = spawn changeSoon(5)
+    match $watcher.wait() {
+        Ok(event): { print(f"watch: ${event.Path} after 200 others") }
+        Err(error): print(f"watch: ${whyLate(error)}")
+    }
+    $writer.wait()
+}
+
+fn open() void {
+    match $(spawn fs.OpenFile("notes/none", .Read)).wait() {
+        Ok(file): { discard file }
+        Err(error): print(f"open: ${why(error)}")
+    }
+    const file = $(spawn fs.OpenFile("notes/a", .Truncate)).wait() else error {
+        print(f"open: ${why(error)}")
+        return
+    }
+    const writing = $(spawn fs.WriteFileChunk($file, $bytes.FromText("0123456789"))).wait()
+    const fs.FileOutcome { File as written Value as isWritten } = writing
+    print(f"open: written ${outcome(isWritten)}")
+    const resizing = $(spawn fs.ResizeFile($written, 7)).wait()
+    const fs.FileOutcome { File as smaller Value as isSmaller } = resizing
+    print(f"open: smaller ${outcome(isSmaller)}")
+    const syncing = $(spawn fs.SyncFile($smaller)).wait()
+    const fs.FileOutcome { File as kept Value as isKept } = syncing
+    print(f"open: kept ${outcome(isKept)}")
+    const size = $(spawn fs.SizeFile($kept)).wait()
+    match size.Value {
+        Ok(value): print(f"open: ${value} bytes")
+        Err(error): print(why(error))
+    }
+    match $(spawn fs.ReadText("notes/a")).wait() {
+        Ok(value): print(f"open: ${value}")
+        Err(error): print(whyLate(error))
+    }
+}
