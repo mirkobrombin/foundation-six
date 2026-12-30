@@ -50,6 +50,8 @@ One line for each service, in the order in which they start. A line that begins 
   - `board`: the right to use devices.
   - `door`: the door where the service listens. It stays when the service fails, so callers wait.
   - `gate:NAME`: a way to the door of another service.
+  - `change:NAME`: the same, and the program may also change things there, for example files.
+  - `clock`: a page with the time of day, for `house.Now`.
   - `file:NAME`: a file of `system`, as memory that can be read.
 
   A `+` behind a thing lets the program pass it on.
@@ -59,13 +61,19 @@ One line for each service, in the order in which they start. A line that begins 
 | Program | What it does | Its number |
 | --- | --- | --- |
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
-| `files` | EROFS and F2FS on a disk, read only, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. From bit 8 on: megabytes of cache |
+| `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. From bit 8 on: megabytes of cache |
 | `net` | a virtio network card, protocol in `links` | which card, from 0 |
 
 `look`, `wire` and `frail` are tests: they read every file, send packets, and let another service die at work.
 
 A disk, the files and a network card may fail at any time. Their clients ask again, share their memory again
 with the new one, and go on. Packets on the way get lost.
+
+When files can change, changes stay in memory until a program asks to keep them, or for at most five seconds. If
+`files` fails before that, they are gone, and every client hears `Lost` once. A file that was kept is never lost.
+
+When all jobs are done, `sinit` ends the services, the last one first. A service that has a door hears that a gate
+with the mark `house.End` is gone. It then finishes its work and leaves. After three seconds `sinit` stops it.
 
 ## Trying it
 
