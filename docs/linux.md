@@ -68,3 +68,14 @@ screen have to fit to it:
     tests/compositor/box.sh ROOT box weston-simple-shm
     system/make.sh client.cpio KEYS system/client.services box
     tests/compositor/circles.py client.cpio DISK PICTURE
+
+`tests/compositor/editor.py` uses the GNOME Text Editor 50 as Ubuntu 26.04 builds it. It types, copies, opens a menu,
+searches, makes the window large and small again, saves, and answers the last question with the pointer. The same steps
+run on Linux under labwc before, and after each one the window on SIX has to look the same, point by point, and in the
+end the saved text has to be the same. The program needs 900 megabytes in the line `linux` of the list of services. ROOT
+has the packages of the editor, and labwc, wlr-randr, wtype, grim, and bwrap have to be there:
+
+    tests/compositor/editor.sh ROOT box TREE
+    tests/compositor/editor.py linux TREE PICTURES
+    system/make.sh client.cpio KEYS client.services box
+    tests/compositor/editor.py six client.cpio DISK PICTURES
