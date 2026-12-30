@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.start
+
+import std.atomic
+import six.bytes
+import six.call
+import six.store
+
+// What a program finds when it begins: the block that whoever starts it wrote. It has the words that the program was
+// called with, its variables, its folder, its open files, and the handles that it may use, each with a name. The
+// program reads the block at the address that is its first number.
+//
+// The block begins with its version and its size. A later version only adds numbers behind the last one of the head,
+// so an old program reads a new block, and a new program asks `Has` before it reads a number of a later version.
+
+/// The first number of every block.
+const Magic usize = 0x4e494745 << 32 | 0x42584953
+const Version usize = 1
+
+const none usize = 0
+const page usize = 4096
+
+/// No handle, and no place in the block.
+const None usize = 0xffffffff
+
+/// Every thread has a stack of this size that begins at a multiple of it, so a program finds what belongs to a
+/// thread from any address on its stack. The last `OwnRoom` bytes are for that and are zeros in the beginning.
+const StackSize usize = 8 << 20
+const OwnRoom usize = 8192
+/// So much at its beginning is never there, so a stack that grows too far is a fault.
+const GuardRoom usize = 65536
+/// Where the stack of the first thread ends.
+const StackEnd usize = 0x7ff8 << 20
+
+/// The head of a block. Places are counted from its beginning.
+@layout(c)
+struct Block {
+    Magic usize
+    Version usize
+    /// How many bytes the head has, and how many everything together.
+    Head usize
+    Size usize
+    /// The words of the call, one after the other, each with a zero behind it. The first is the name of the program.
+    WordCount usize
+    Words usize
+    /// The variables in the same way, each as NAME=VALUE.
+    VariableCount usize
+    Variables usize
+    /// The folder where names without a slash in front begin: its number among the files, and its path.
+    Folder usize
+    FolderPath usize
+    FolderSize usize
+    ThingCount usize
+    Things usize
+    OpenCount usize
+    Opens usize
+    /// Memory with the report of the program, which whoever started it keeps, and the place there.
+    Report usize
+    ReportAt usize
+    /// For whom the program works, and which rights its new files do not get.
+    User usize
+    Group usize
+    Hidden usize
+}
+
+/// A handle with a name, such as `purse`, `files`, `net` or `clock`.
+@layout(c)
+struct Thing {
+    /// Up to 16 letters, and zeros behind them.
+    Name [2]usize
+    Handle usize
+}
+
+/// What an open file is.
+const Nothing usize = 0
+/// Lines go to the core, which shows them on the serial line.
+const Serial usize = 1
+/// A file behind the gate `files`. `File` is its number there.
+const Disk usize = 2
+/// The end of a pipe where bytes come out, and the one where they go in. `Memory` has the pipe.
+const Reader usize = 3
+const Writer usize = 4
+/// Files without any bytes on a disk: nothing, zeros, and numbers that nobody can guess.
+const Null usize = 5
+const Zeros usize = 6
+const Chance usize = 7
+
+/// Among the flags: every write goes behind the last byte.
+const Appends usize = 1
+const MayRead usize = 2
+const MayWrite usize = 4
+
+/// One open file of the new program.
+@layout(c)
+struct Open {
+    /// The number that the program uses for it: 0 is its input, 1 its output, and 2 what it says about errors.
+    Number usize
+    Kind usize
+    Flags usize
+    File usize
+    Memory usize
+    /// Whoever waits for the other end hears when nobody has this any more.
+    Token usize
+    /// Memory with the place where the next read or write begins, which several programs share, and where it lies
+    /// there.
+    Position usize
+    PositionAt usize
+}
+
+/// What a program tells whoever started it. It lies in memory that both see.
+@layout(c)
+struct Report {
+    /// Bits: `Ended` comes from a token when the program is gone, and `Finished` from the program itself.
+    State atomic.Atomic<u32>
+    /// The number with which it finished.
+    Code atomic.Atomic<u32>
+    /// What others ask of the program, and what it listens to. Whoever started it ends a program that does not
+    /// listen.
+    Asked atomic.Atomic<u32>
+    Listens atomic.Atomic<u32>
+}
+
+const Ended usize = 1
+const Finished usize = 2
+
+/// Room for a report.
+const ReportSize usize = 64
+
+/// How a program ended.
+enum Ending {
+    /// It still runs.
+    Running
+    /// It finished with a number.
+    Left(u32)
+    /// It failed, or somebody ended it.
+    Died
+}
+
+/// SAFETY: the address is that of a report which stays.
+fn HowEnded(report *Report) Ending {
+    // SAFETY: the caller has the report.
+    unsafe {
+        const state = usize.From((*report).State.Load(.Acquire))
+        if (state & Ended) == 0 return .Running
+        // A program that is over does not write any more.
+        if (state & Finished) != 0 return .Left((*report).Code.Load(.Relaxed))
+    }
+    .Died
+}
+
+/// The block at the address that a program got.
+///
+/// SAFETY: the address is the first number of a program that somebody started with a block.
+fn At(address usize) *Block {
+    // SAFETY: the caller answers for the address.
+    unsafe {
+        const block = pointerFromAddress<*Block>(address)
+        if (*block).Magic != Magic || (*block).Version == 0 { panic("a program begins without a block") }
+        return block
+    }
+}
+
+/// Finds a handle by its name, or `None`.
+fn Find(block *Block, name String) usize {
+    const wanted = nameOf(name)
+    // SAFETY: bounds: the block says how many things it has.
+    unsafe {
+        const things = pointerFromAddress<*Thing>(pointerAddress(block) + (*block).Things)
+        for index in none..(*block).ThingCount {
+            const thing = *(things + index)
+            if thing.Name[0] == wanted[0] && thing.Name[1] == wanted[1] return thing.Handle
+        }
+    }
+    None
+}
+
+/// The open files of a block.
+fn OpensOf(block *Block) *Open {
+    // SAFETY: the block lies in one piece.
+    unsafe { return pointerFromAddress<*Open>(pointerAddress(block) + (*block).Opens) }
+}
+
+fn nameOf(name String) [2]usize {
+    var room [2]usize = [0, 0]
+    const size usize = len(name)
+    if size > 16 { panic("the name of a thing is too long") }
+    // SAFETY: bounds: the name fits into the room.
+    unsafe { putText(pointerAddress(addressOf(room[0])), name) }
+    room
+}
+
+// SAFETY: the caller has room for the text.
+fn putText(at usize, value String) void { discard call.PutText(at, value) }
+
+/// Writes a block for a new program. Words come first, then variables, things and open files. Nothing is copied when
+/// the room is too small, and `Finish` says so.
+struct BlockWriter {
+    at usize
+    room usize
+    used usize
+}
+
+/// Begins a block in memory that is all zeros.
+///
+/// SAFETY: the caller owns the memory, which lies at the beginning of a page.
+fn Begin(at usize, room usize) BlockWriter {
+    const head = sizeOf<Block>()
+    if room < head { panic("no room for the head of a block") }
+    // SAFETY: bounds: the head fits.
+    unsafe {
+        const block = pointerFromAddress<*Block>(at)
+        (*block).Magic = Magic
+        (*block).Version = Version
+        (*block).Head = head
+        (*block).Report = None
+    }
+    BlockWriter { at = at room = room used = head }
+}
+
+methods BlockWriter {
+    fn block(self) *Block {
+        // SAFETY: the writer owns the memory.
+        unsafe { return pointerFromAddress<*Block>(self.at) }
+    }
+
+    // A place for so many bytes, or 0 when there is none.
+    fn take(&self, size usize) usize {
+        const from = self.used
+        self.used += size
+        if self.used > self.room { 0 } else { self.at + from }
+    }
+
+    fn addText(&self, value store.Piece) void {
+        const to = self.take(value.Size + 1)
+        // SAFETY: bounds: the place has room for the text and a zero, which is there already.
+        if to != 0 { value.CopyTo(to) }
+    }
+
+    fn align(&self) void { self.used = (self.used + 7) / 8 * 8 }
+
+    /// Adds a word of the call.
+    fn AddWord(&self, value store.Piece) void {
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            if (*block).WordCount == 0 { (*block).Words = self.used }
+            (*block).WordCount += 1
+        }
+        self.addText(value)
+    }
+
+    /// Adds a variable as NAME=VALUE.
+    fn AddVariable(&self, value store.Piece) void {
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            if (*block).VariableCount == 0 { (*block).Variables = self.used }
+            (*block).VariableCount += 1
+        }
+        self.addText(value)
+    }
+
+    /// Says in which folder the program begins.
+    fn SetFolder(&self, number usize, path store.Piece) void {
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            (*block).Folder = number
+            (*block).FolderPath = self.used
+            (*block).FolderSize = path.Size
+        }
+        self.addText(path)
+    }
+
+    /// The same for a path that is known when this is compiled.
+    fn SetFolderText(&self, number usize, path String) void {
+        self.SetFolder(number, store.NoPiece())
+        // The zero behind the empty path becomes its first letter.
+        self.used -= 1
+        const size usize = len(path)
+        const to = self.take(size + 1)
+        // SAFETY: bounds: the place has room for the path, and the writer owns the block.
+        unsafe {
+            if to != 0 { putText(to, path) }
+            (*self.block()).FolderSize = size
+        }
+    }
+
+    /// Adds a handle that the new program has, under a name of up to 16 letters.
+    fn AddThing(&self, name String, handle usize) void { self.addThing(nameOf(name), handle) }
+
+    /// The same for a name that is only known now. A longer one is cut.
+    fn AddThingNamed(&self, name store.Piece, handle usize) void {
+        var letters [2]usize = [0, 0]
+        const size = if name.Size < 16 { name.Size } else { 16 }
+        // SAFETY: bounds: the letters fit into 16 bytes.
+        unsafe { name.Part(0, size).CopyTo(pointerAddress(addressOf(letters[0]))) }
+        self.addThing(letters, handle)
+    }
+
+    fn addThing(&self, name [2]usize, handle usize) void {
+        self.align()
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            if (*block).ThingCount == 0 { (*block).Things = self.used }
+            (*block).ThingCount += 1
+            const to = self.take(sizeOf<Thing>())
+            if to != 0 { *pointerFromAddress<*Thing>(to) = Thing { Name = name Handle = handle } }
+        }
+    }
+
+    /// Adds an open file.
+    fn AddOpen(&self, open Open) void {
+        self.align()
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            if (*block).OpenCount == 0 { (*block).Opens = self.used }
+            (*block).OpenCount += 1
+            const to = self.take(sizeOf<Open>())
+            if to != 0 { *pointerFromAddress<*Open>(to) = open }
+        }
+    }
+
+    /// Says where the program puts its report, and for whom it works.
+    fn SetReport(&self, memory usize, at usize) void {
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            (*block).Report = memory
+            (*block).ReportAt = at
+        }
+    }
+
+    fn SetUser(&self, user usize, group usize, hidden usize) void {
+        const block = self.block()
+        // SAFETY: the writer owns the block.
+        unsafe {
+            (*block).User = user
+            (*block).Group = group
+            (*block).Hidden = hidden
+        }
+    }
+
+    /// How many bytes the block has, also when they did not fit.
+    fn Finish(&self) usize {
+        // SAFETY: the writer owns the block.
+        unsafe { (*self.block()).Size = self.used }
+        self.used
+    }
+}

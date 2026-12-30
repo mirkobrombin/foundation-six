@@ -6,7 +6,9 @@ import six.archive
 import six.call
 import six.house
 import six.load
+import six.paths
 import six.release
+import six.start
 import six.store
 
 // The first program of a system. It checks that the rest of the system is the one that somebody signed,
@@ -26,6 +28,8 @@ const page usize = 4096
 const bundleAt usize = 1 << 40
 const fileAt usize = 2 << 40
 const clockAt usize = 3 << 40
+const blockAt usize = 4 << 40
+const blockSize usize = 16 * page
 
 const mostServices usize = 16
 const mostThings usize = 8
@@ -43,6 +47,8 @@ struct Service {
     // What it may use, in bytes.
     Limit usize
     Number usize
+    // It begins with a block, as `start` describes, and not with a number.
+    IsNative bool
     // How often it may fail in a row. A service with 0 is a job that ends by itself.
     Patience usize
     Things [8]store.Piece
@@ -111,9 +117,9 @@ fn pieceOf(bytes archive.Bytes) store.Piece {
 // The next word of a line. A line ends the text that is given.
 fn nextWord(line store.Piece, &at usize) store.Piece {
     while at < line.Size && line.Byte(at) <= 32 { at += 1 }
-    const start = at + 0
+    const first = at + 0
     while at < line.Size && line.Byte(at) > 32 { at += 1 }
-    line.Part(start, at - start)
+    line.Part(first, at - first)
 }
 
 fn numberOf(word store.Piece) usize {
@@ -144,6 +150,7 @@ fn noService() Service {
         Program = store.NoPiece()
         Limit = 0
         Number = 0
+        IsNative = false
         Patience = 0
         Things = [store.NoPiece(); 8]
         ThingCount = 0
@@ -164,9 +171,9 @@ methods System {
     fn read(&self, text store.Piece) void {
         var at usize = 0
         while at < text.Size {
-            const start = at
+            const first = at
             while at < text.Size && text.Byte(at) != 10 { at += 1 }
-            self.readLine(text.Part(start, at - start))
+            self.readLine(text.Part(first, at - first))
             at += 1
         }
     }
@@ -181,13 +188,16 @@ methods System {
         one.Name = name
         one.Program = nextWord(line, &at)
         one.Limit = numberOf(nextWord(line, &at)) << 20
-        one.Number = numberOf(nextWord(line, &at))
+        const number = nextWord(line, &at)
+        one.IsNative = isText(number, "-")
+        if !one.IsNative { one.Number = numberOf(number) }
         one.Patience = numberOf(nextWord(line, &at))
         while true {
             const thing = nextWord(line, &at)
             if thing.Size == 0 { break }
             if one.ThingCount == mostThings { panic("a service needs too many things") }
             one.Things[one.ThingCount] = thing
+            if startsWith(thing, "word:") && !one.IsNative { panic("only a program with a block gets words") }
             one.ThingCount += 1
             if startsWith(thing, "door") {
                 one.Door = must(call.NewDoor(), "a door")
@@ -200,18 +210,19 @@ methods System {
         self.Count += 1
     }
 
-    // Gives a program one of the things that its line names. It can pass on those with a `+` behind.
-    fn hand(&self, system archive.Bytes, program usize, given store.Piece, door usize) bool {
+    // Gives a program one of the things that its line names, and gives the number that it has there, or
+    // `call.None`. It can pass on those with a `+` behind.
+    fn hand(&self, system archive.Bytes, program usize, given store.Piece, door usize) usize {
         const isLoose = given.Byte(given.Size - 1) == 43
         const thing = if isLoose { given.Part(0, given.Size - 1) } else { given }
         const more usize = if isLoose { call.Give } else { 0 }
-        if isText(thing, "board") return isDone(call.GiveTo(program, board, call.Control | more))
-        if isText(thing, "door") return isDone(call.GiveTo(program, door, call.Serve | more))
-        if isText(thing, "clock") return isDone(call.GiveTo(program, self.Clock, call.Read | more))
+        if isText(thing, "board") return valueOr(call.GiveTo(program, board, call.Control | more), call.None)
+        if isText(thing, "door") return valueOr(call.GiveTo(program, door, call.Serve | more), call.None)
+        if isText(thing, "clock") return valueOr(call.GiveTo(program, self.Clock, call.Read | more), call.None)
         const mayChange = startsWith(thing, "change:")
         if startsWith(thing, "gate:") || mayChange {
-            const start usize = if mayChange { 7 } else { 5 }
-            const wanted = thing.Part(start, thing.Size - start)
+            const skipped usize = if mayChange { 7 } else { 5 }
+            const wanted = thing.Part(skipped, thing.Size - skipped)
             for at in none..self.Count {
                 const other = self.Services[at]
                 if !other.Name.Same(wanted) || other.Door == call.None && !other.IsAway { continue }
@@ -221,12 +232,12 @@ methods System {
                 const mark = self.Marks | if mayChange { house.MayChange } else { 0 }
                 const gate = call.NewGate(listened, mark) else error {
                     discard error
-                    return false
+                    return call.None
                 }
                 if other.IsAway { discard call.Drop(listened) }
-                const good = isDone(call.GiveTo(program, gate, more))
+                const number = valueOr(call.GiveTo(program, gate, more), call.None)
                 discard call.Drop(gate)
-                return good
+                return number
             }
             panic("a service needs one that is not there")
         }
@@ -250,17 +261,66 @@ methods System {
         }
         const file = archive.FindNamed(system, bytesOf(one.Program))
         if file.Size == 0 { panic("a program is missing") }
-        const loaded = load.Fill(program, file) else error {
+        const outcome = if one.IsNative { load.FillNative(program, file, call.None) } else { load.Fill(program, file) }
+        const loaded = outcome else error {
             discard error
             panic("a program could not be loaded")
         }
         self.Services[index].Handle = program
-        var isGood = isDone(call.GiveTo(program, from, call.Control))
-        for at in none..one.ThingCount {
-            isGood = isGood && self.hand(system, program, one.Things[at], one.Door)
+        var number = one.Number
+        var isGood = true
+        if one.IsNative {
+            isGood = self.writeBlock(system, program, from, one)
+            number = blockAt
+        } else {
+            isGood = isDone(call.GiveTo(program, from, call.Control))
+            for at in none..one.ThingCount {
+                isGood = isGood && self.hand(system, program, one.Things[at], one.Door) != call.None
+            }
         }
         isGood = isGood && isDone(call.Watch(program, self.Gate, 1 << index))
-        if !isGood || !load.Run(loaded, one.Number) { panic("a program could not be started") }
+        if !isGood || !load.Run(loaded, number) { panic("a program could not be started") }
+    }
+
+    // Tells a program with the runtime what it begins with: its name and its words, and each thing under a name.
+    fn writeBlock(&self, system archive.Bytes, program usize, from usize, one Service) bool {
+        const memory = must(call.NewMemory(blockSize / page), "memory")
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = blockAt End = blockAt + blockSize Rights = call.Read | call.Write
+            Private = false
+        }), "to show memory")
+        // SAFETY: the memory is new.
+        var writer = start.Begin(blockAt, blockSize)
+        writer.AddWord(one.Program)
+        for at in none..one.ThingCount {
+            const thing = one.Things[at]
+            if startsWith(thing, "word:") { writer.AddWord(thing.Part(5, thing.Size - 5)) }
+        }
+        writer.SetFolderText(paths.Root, "/")
+        const purseThere = valueOr(call.GiveTo(program, from, call.Control | call.Give), call.None)
+        var isGood = purseThere != call.None
+        writer.AddThing("purse", purseThere)
+        for at in none..one.ThingCount {
+            const thing = one.Things[at]
+            if startsWith(thing, "word:") { continue }
+            const number = self.hand(system, program, thing, one.Door)
+            isGood = isGood && number != call.None
+            writer.AddThingNamed(nameOf(thing), number)
+        }
+        for number in none..3 {
+            writer.AddOpen(start.Open {
+                Number = number Kind = if number == 0 { start.Null } else { start.Serial }
+                Flags = if number == 0 { start.MayRead } else { start.MayWrite } File = 0
+                Memory = start.None Token = start.None Position = start.None PositionAt = 0
+            })
+        }
+        isGood = isGood && writer.Finish() <= blockSize
+        discard call.TakeAway(call.None, blockAt, blockAt + blockSize)
+        isGood = isGood && isDone(call.Map(program, call.Stretch {
+            Memory = memory Offset = 0 From = blockAt End = blockAt + blockSize Rights = call.Read Private = false
+        }))
+        discard call.Drop(memory)
+        isGood
     }
 
     // Takes back everything that a service had, and everything that it started.
@@ -347,6 +407,24 @@ methods System {
     }
 }
 
+// The name under which a program finds a thing: that of the service or of the file, or the word itself.
+fn nameOf(given store.Piece) store.Piece {
+    const size = if given.Byte(given.Size - 1) == 43 { given.Size - 1 } else { given.Size }
+    var from usize = 0
+    for at in none..size { if given.Byte(at) == 58 { from = at + 1 } }
+    given.Part(from, size - from)
+}
+
+fn valueOr(outcome Result<usize, call.Refusal>, other usize) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            other
+        }
+    }
+}
+
 fn isDone(outcome Result<usize, call.Refusal>) bool {
     match outcome {
         Ok(value): {
@@ -372,25 +450,26 @@ fn clockPage() usize {
 }
 
 // A copy of a file that a service can read.
-fn handFile(program usize, file archive.Bytes, rights usize) bool {
+fn handFile(program usize, file archive.Bytes, rights usize) usize {
     const pages = (file.Size + page - 1) / page
     const memory = call.NewMemory(pages) else error {
         discard error
-        return false
+        return call.None
     }
     const end = fileAt + pages * page
-    var isGood = isDone(call.Map(call.None, call.Stretch {
+    const isGood = isDone(call.Map(call.None, call.Stretch {
         Memory = memory Offset = 0 From = fileAt End = end Rights = call.Read | call.Write
         Private = false
     }))
+    var number = call.None
     if isGood {
         // SAFETY: bounds: the memory has room for the file.
         pieceOf(file).CopyTo(fileAt)
         discard call.TakeAway(call.None, fileAt, end)
-        isGood = isDone(call.GiveTo(program, memory, rights))
+        number = valueOr(call.GiveTo(program, memory, rights), call.None)
     }
     discard call.Drop(memory)
-    isGood
+    number
 }
 
 // The archive with the system, if the right key signed it.

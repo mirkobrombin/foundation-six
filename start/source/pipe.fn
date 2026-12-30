@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.start
+
+import std.atomic
+
+// A pipe is memory that everybody with one of its ends shares: this head in the first page, and a ring of bytes
+// behind it. Readers and writers need the core only to wait and to wake.
+
+/// How many bytes a pipe holds, and how large its memory is.
+const PipeRoom usize = 65536
+const PipeSize usize = page + PipeRoom
+
+/// So many programs can write to a pipe at the same time. Others wait for a place.
+const PipeWriters usize = 64
+
+/// The bits of `ForReaders` and `ForWriters` that tokens set: the last end of the other side is gone, or one program
+/// of the other side is. That one may have changed the count of the bytes without waking anybody, so whoever sees the
+/// second bit clears it and looks again. The numbers go up by `Step`, so nothing else changes these bits.
+const AllGone usize = 1
+const OneGone usize = 2
+const Step u32 = 4
+
+/// A place for a writer: a program has it, and the token of that program says that it is gone. Behind these two bits
+/// stands how often the place was taken, so that a program is never mistaken for the one before it.
+const PlaceTaken usize = 1
+const PlaceLeft usize = 2
+const PlaceTurn usize = 4
+
+/// The lock for writers has the number of a place, from 1, and from `TurnAt` on how often that place was taken. The
+/// upper bits say that others wait, and that a program that had a place is gone. That one may have been woken for
+/// the lock without taking it, so all others look again.
+const OthersWait usize = 1 << 31
+const WriterGone usize = 1 << 30
+const TurnAt usize = 8
+const Turns usize = 1 << 22
+
+/// What stands in a place while its owner has it, from the name of the owner in the lock.
+fn PlaceOf(name usize) usize { (name >> TurnAt) * PlaceTurn | PlaceTaken }
+
+@layout(c)
+struct Pipe {
+    /// Readers wait for this number to change, and writers for the other one.
+    ForReaders atomic.Atomic<u32>
+    ForWriters atomic.Atomic<u32>
+    /// Who writes at the moment.
+    WriteLock atomic.Atomic<u32>
+    /// How many wait. Each says so before it looks for the last time.
+    ReadersWait atomic.Atomic<u32>
+    WritersWait atomic.Atomic<u32>
+    padding [11]u32
+    /// How many bytes were ever written and read. Both only go up, and they lie in lines of their own.
+    Written atomic.Atomic<usize>
+    paddingWritten [7]usize
+    Read atomic.Atomic<usize>
+    paddingRead [7]usize
+    Places [64]atomic.Atomic<u32>
+}
+
+/// Where the numbers lie that tokens change.
+const ForReadersAt usize = 0
+const ForWritersAt usize = 4
+const WriteLockAt usize = 8
+const PlacesAt usize = 192

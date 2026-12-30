@@ -41,7 +41,8 @@ One line for each service, in the order in which they start. A line that begins 
 
 - `PROGRAM` is a file in `system`.
 - `MEGABYTES` limits the memory of the service and of everything that it starts.
-- `NUMBER` is the first number that the program gets. Each program says what it means.
+- `NUMBER` is the first number that the program gets. Each program says what it means. `-` marks a program with the
+  runtime, see [programs.md](programs.md): it gets words and named handles instead of a number.
 - `PATIENCE` is how often the service may fail in a row. It starts again at once after the first time, and
   later and later after each further one, at most 5 seconds. A service that ran for 10 seconds counts as well
   again. After one failure more than that the service stays away, and whoever calls it hears at once that nobody
@@ -53,6 +54,7 @@ One line for each service, in the order in which they start. A line that begins 
   - `change:NAME`: the same, and the program may also change things there, for example files.
   - `clock`: a page with the time of day, for `house.Now`.
   - `file:NAME`: a file of `system`, as memory that can be read.
+  - `word:TEXT`: a word for a program with the runtime, after its name.
 
   A `+` behind a thing lets the program pass it on.
 

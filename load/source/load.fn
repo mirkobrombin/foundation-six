@@ -4,6 +4,7 @@ package six.load
 import six.archive
 import six.bytes
 import six.call
+import six.start
 
 // Starts programs from an archive that this program can read.
 
@@ -19,6 +20,8 @@ enum Problem {
 struct Loaded {
     Program usize
     Entry usize
+    // Where the stack of the first thread ends.
+    stack usize
 }
 
 const none usize = 0
@@ -44,16 +47,31 @@ fn LoadFile(file archive.Bytes, name String, purse usize) Result<Loaded, Problem
 
 /// Gives a new program the bytes of its file and a stack. The program is dropped if that fails.
 fn Fill(program usize, file archive.Bytes) Result<Loaded, Problem> {
-    fillParts(program, file, false)
+    fillParts(program, file, false, call.None, Stack { End = stackEnd Size = stackSize Own = 0 })
 }
 
 /// Like Fill, but the program copies each page when it first writes there. Only such a program can be
 /// cloned into one that shares nothing with it.
 fn FillCopied(program usize, file archive.Bytes) Result<Loaded, Problem> {
-    fillParts(program, file, true)
+    fillParts(program, file, true, call.None, Stack { End = stackEnd Size = stackSize Own = 0 })
 }
 
-fn fillParts(program usize, file archive.Bytes, copied bool) Result<Loaded, Problem> {
+/// Gives a program with the runtime its bytes and the stack that `start` describes. When its file is memory that
+/// this program may pass on, the new one shows that memory itself and copies only what it writes to. Otherwise
+/// `memory` is `call.None`.
+fn FillNative(program usize, file archive.Bytes, memory usize) Result<Loaded, Problem> {
+    fillParts(program, file, false, memory,
+        Stack { End = start.StackEnd Size = start.StackSize - start.GuardRoom Own = start.OwnRoom })
+}
+
+struct Stack {
+    End usize
+    Size usize
+    // How much of its end belongs to the thread, not to the stack.
+    Own usize
+}
+
+fn fillParts(program usize, file archive.Bytes, copied bool, memory usize, place Stack) Result<Loaded, Problem> {
     const count = archive.Parts(file)
     if count == 0 {
         discard call.Drop(program)
@@ -64,13 +82,16 @@ fn fillParts(program usize, file archive.Bytes, copied bool) Result<Loaded, Prob
             discard call.Drop(program)
             return .Err(.Broken)
         }
-        if part.Size != 0 && !fill(program, file, part, copied) {
+        const good = part.Size == 0 || if memory == call.None { fill(program, file, part, copied) } else {
+            show(program, memory, part)
+        }
+        if !good {
             discard call.Drop(program)
             return .Err(.Refused)
         }
     }
     const stack = call.Map(program, call.Stretch {
-        Memory = call.None Offset = 0 From = stackEnd - stackSize End = stackEnd
+        Memory = call.None Offset = 0 From = place.End - place.Size End = place.End
         Rights = call.Read | call.Write Private = false
     })
     match stack {
@@ -81,12 +102,12 @@ fn fillParts(program usize, file archive.Bytes, copied bool) Result<Loaded, Prob
             return .Err(.Refused)
         }
     }
-    .Ok(Loaded { Program = program Entry = archive.Entry(file) })
+    .Ok(Loaded { Program = program Entry = archive.Entry(file) stack = place.End - place.Own })
 }
 
 /// Lets a loaded program run with a first number.
 fn Run(loaded Loaded, number usize) bool {
-    match call.StartIn(loaded.Program, loaded.Entry, stackEnd, number) {
+    match call.StartIn(loaded.Program, loaded.Entry, loaded.stack, number) {
         Ok(done): {
             discard done
             true
@@ -96,6 +117,25 @@ fn Run(loaded Loaded, number usize) bool {
             false
         }
     }
+}
+
+// Shows a part of a file at its addresses. What the file does not hold is empty memory behind it, so what it holds
+// has to be whole pages.
+fn show(program usize, memory usize, part archive.Part) bool {
+    const size = archive.PageSize
+    if part.From % size != 0 return false
+    const held = (part.Held + size - 1) / size * size
+    const end = part.Address + (part.Size + size - 1) / size * size
+    const writes = (part.Rights & archive.Write) != 0
+    if writes && held != part.Held return false
+    if held != 0 && !done(call.Map(program, call.Stretch {
+        Memory = memory Offset = part.From / size From = part.Address End = part.Address + held
+        Rights = part.Rights Private = writes
+    })) return false
+    if part.Address + held == end return true
+    done(call.Map(program, call.Stretch {
+        Memory = call.None Offset = 0 From = part.Address + held End = end Rights = part.Rights Private = false
+    }))
 }
 
 fn fill(program usize, file archive.Bytes, part archive.Part, copied bool) bool {
