@@ -160,9 +160,10 @@ fn show(memory usize, from usize, size usize) bool {
     }))
 }
 
-fn giveDesk(program usize, desk usize) bool {
+// Shows a program its desk up to a place.
+fn giveDesk(program usize, desk usize, size usize) bool {
     fine(call.Map(program, call.Stretch {
-        Memory = desk Offset = 0 From = session.DeskFrom End = session.DeskFrom + session.DeskSize
+        Memory = desk Offset = 0 From = session.DeskFrom End = session.DeskFrom + size
         Rights = call.Read | call.Write Private = false
     }))
 }
@@ -204,7 +205,7 @@ fn giveProgram(slot usize, program usize) bool {
         // The gate is the first thing that the new program has.
         const given = gate != call.None && valueOr(call.GiveTo(program, gate, call.All), 1) == session.Gate
         if gate != call.None { discard call.Drop(gate) }
-        if !given || !giveDesk(program, state.Processes[slot].Desk) return false
+        if !given || !giveDesk(program, state.Processes[slot].Desk, session.DeskSize) return false
         state.Processes[slot].Program = program
     }
     true
@@ -497,7 +498,14 @@ fn endOf(index usize, end usize, &message call.Message) usize {
     0
 }
 
-// Makes a process that is like the one that asks. Gives its slot, or the most.
+// Gives a process the texts that another one began with.
+fn copyWords(to usize, from usize) void {
+    const length = wordsOf(from)
+    copy(deskOf(to) + session.DeskWords, deskOf(from) + session.DeskWords, length)
+    setWord(deskOf(to) + session.DeskWordsLength, length)
+}
+
+// Makes a process that is like the one that asks, but without its texts. Gives its slot, or the most.
 fn likeIt(slot usize) usize {
     // SAFETY: bounds: the slot is that of the caller.
     unsafe {
@@ -509,7 +517,6 @@ fn likeIt(slot usize) usize {
         setWord(deskOf(made) + session.DeskClock, word(deskOf(slot) + session.DeskClock))
         copy(deskOf(made) + session.DeskTitle, deskOf(slot) + session.DeskTitle, 24)
         copy(deskOf(made) + session.DeskLimits, deskOf(slot) + session.DeskLimits, session.LimitsSize)
-        copy(deskOf(made) + session.DeskWords, deskOf(slot) + session.DeskWords, wordsOf(slot))
         return made
     }
 }
@@ -527,6 +534,7 @@ fn fork(slot usize, &message call.Message) usize {
     }
     // SAFETY: bounds: the slot is below the most.
     unsafe {
+        copyWords(made, slot)
         // The caller starts it without asking again.
         state.Processes[made].State = isRunning
         message.Words[1] = state.Processes[made].Number
@@ -535,10 +543,10 @@ fn fork(slot usize, &message call.Message) usize {
     0
 }
 
-// Shows a program another desk in the place of the one that it has.
+// Shows a program another desk in the place of the one that it has. The notes of its threads stay.
 fn changeDesk(program usize, desk usize) bool {
-    discard call.TakeAway(program, session.DeskFrom, session.DeskFrom + session.DeskSize)
-    giveDesk(program, desk)
+    discard call.TakeAway(program, session.DeskFrom, session.DeskFrom + session.DeskNotes)
+    giveDesk(program, desk, session.DeskNotes)
 }
 
 fn lend(slot usize, &message call.Message) usize {
@@ -551,7 +559,7 @@ fn lend(slot usize, &message call.Message) usize {
         if !changeDesk((*host).Program, state.Processes[made].Desk) {
             forget(made)
             // Without a desk it cannot go on.
-            if !giveDesk((*host).Program, (*host).Desk) { discard call.End((*host).Program) }
+            if !giveDesk((*host).Program, (*host).Desk, session.DeskNotes) { discard call.End((*host).Program) }
             return session.Again
         }
         state.Processes[made].State = isRunning
@@ -574,6 +582,7 @@ fn giveBody(slot usize, &message call.Message) usize {
             discard call.Drop(program)
             return session.NoMemory
         }
+        copyWords(slot, (*process).Host - 1)
         call.Attach(&message, program, call.All)
     }
     0
@@ -655,10 +664,13 @@ fn tellProcess(slot usize, which usize, after bool, &message call.Message) usize
         setWord(to, (*process).Title[0])
         setWord(to + 8, (*process).Title[1])
         if (*process).State != isEnded {
-            message.Words[7] = wordsOf(found)
+            // One that uses the memory of another process began with the texts of that one.
+            const apart = (*process).Host == 0 || (*process).Program != call.None
+            const texts = if apart { found } else { (*process).Host - 1 }
+            message.Words[7] = wordsOf(texts)
             copy(to, deskOf(found) + session.DeskTitle, 16)
             copy(deskOf(slot) + session.ProcessLimits, deskOf(found) + session.DeskLimits, session.LimitsSize)
-            copy(to + 16, deskOf(found) + session.DeskWords, message.Words[7])
+            copy(to + 16, deskOf(texts) + session.DeskWords, message.Words[7])
             if (*process).Program != call.None {
                 (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
             }
