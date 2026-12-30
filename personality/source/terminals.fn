@@ -26,7 +26,7 @@ fn hasEnd(open *Open) bool {
 }
 
 // Opens an end: of a new terminal (0), of the one with an index (1), or of the own one (2).
-fn openTerminal(how usize, index usize, flags usize, mode usize, identity usize) usize {
+fn openTerminal(how usize, index usize, flags usize, found Found) usize {
     var message = call.Empty()
     message.Words[0] = session.AskTerminal
     message.Words[1] = how
@@ -35,7 +35,6 @@ fn openTerminal(how usize, index usize, flags usize, mode usize, identity usize)
     take(filesLock())
     var why = ask(&message)
     const memory = call.Attached(&message)
-    const which = message.Words[1]
     if why == 0 {
         message = call.Empty()
         message.Words[0] = session.AskTerminalEnd
@@ -48,7 +47,7 @@ fn openTerminal(how usize, index usize, flags usize, mode usize, identity usize)
     if from != 0 {
         at = number(Open {
             Kind = if how == 0 { isMaster } else { isTerminal } Users = 1
-            Size = if how == 0 { 0x502 } else { 136 << 8 | which } Mode = mode Identity = identity
+            Size = found.Size Mode = found.Mode Identity = found.Identity
             Flags = flags & (3 | flagNoWait) Position = 0 Shared = 0 At = from End = end ChildEnd = 0
             Copies = 0
         }, (flags & flagClose) != 0)
@@ -510,7 +509,14 @@ fn controlTerminal(open *Open, what usize, value usize) usize {
                 setHalf(value, 0)
                 return 0
             }
-            0x5441: { return openTerminal(1, index, value, (*open).Mode, (*open).Identity) }
+            0x5441: {
+                var text = Text { At = linkRoom() + session.LinkRoom / 2 }
+                const name = text.At
+                put(&text, "/dev/pts/")
+                putNumber(&text, index)
+                putLetter(&text, 0)
+                return openFile(here(), name, value | flagNoTerminal, 0)
+            }
             _: { return fail(session.Invalid) }
         }
     }

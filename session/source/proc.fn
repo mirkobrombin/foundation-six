@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.session
+
+import std.text
+
+// The folder /proc, whose files tell about processes. None of its names lies in memory: a node there is a
+// number that says which process, which number of it, and which of the items below. Its texts are made
+// when somebody reads them.
+
+/// Set in the number of every node in /proc.
+const InProc usize = 1 << 62
+/// The answer of the service for a name in /proc, which it leaves to the process.
+const NotHere usize = 4000
+/// A search came to a link in /proc, whose text only the process knows.
+const LinkInProc usize = 4001
+
+const ProcRoot usize = 1
+const ProcSelf usize = 10
+const ProcThread usize = 11
+const ProcMemory usize = 12
+const ProcProcessors usize = 13
+const ProcStat usize = 14
+const ProcUptime usize = 15
+const ProcLoad usize = 16
+const ProcVersion usize = 17
+const ProcMounts usize = 18
+const ProcFileSystems usize = 19
+const ProcSwaps usize = 20
+const ProcStartLine usize = 21
+const ProcSystem usize = 22
+const ProcKernel usize = 40
+const ProcVirtual usize = 41
+const ProcFiles usize = 42
+const ProcType usize = 50
+const ProcRelease usize = 51
+const ProcHost usize = 52
+const ProcMostNumbers usize = 53
+const ProcRandom usize = 54
+const ProcKernelVersion usize = 55
+const ProcMostThreads usize = 56
+const ProcBoot usize = 60
+const ProcUnique usize = 61
+const ProcOverCommit usize = 70
+const ProcMostMaps usize = 71
+const ProcMostFiles usize = 80
+const ProcMostOpen usize = 81
+const ProcMostPipe usize = 82
+const ProcProcess usize = 100
+const ProcOwnStat usize = 101
+const ProcStatus usize = 102
+const ProcSizes usize = 103
+const ProcWords usize = 104
+const ProcVariables usize = 105
+const ProcMaps usize = 106
+const ProcTitle usize = 107
+const ProcOwnMounts usize = 108
+const ProcMountInfo usize = 109
+const ProcNumbers usize = 110
+const ProcLimits usize = 111
+const ProcProgram usize = 112
+const ProcFolder usize = 113
+const ProcOwnRoot usize = 114
+const ProcOpen usize = 115
+const ProcTasks usize = 116
+const ProcAdjust usize = 117
+const ProcTransfer usize = 118
+const ProcGroups usize = 119
+const ProcLogin usize = 120
+const ProcScore usize = 121
+const ProcOpenNumber usize = 130
+const ProcTask usize = 131
+const ProcTaskStat usize = 132
+const ProcTaskStatus usize = 133
+const ProcTaskTitle usize = 134
+const mostItem usize = 134
+
+fn IsInProc(node usize) bool {
+    (node & InProc) != 0
+}
+
+fn ProcNode(process usize, number usize, item usize) usize {
+    InProc | (process & 0xffffff) << 32 | (number & 0xffffff) << 8 | item
+}
+
+fn ProcItem(node usize) usize {
+    node & 0xff
+}
+
+/// Which process a node tells about, 0 for none.
+fn ProcOwner(node usize) usize {
+    node >> 32 & 0xffffff
+}
+
+/// The number of an open file, or that of a thread.
+fn ProcNumber(node usize) usize {
+    node >> 8 & 0xffffff
+}
+
+/// The name of an item. Those that are numbers have none.
+fn ProcName(item usize) String {
+    match item {
+        ProcSelf: "self"
+        ProcThread: "thread-self"
+        ProcMemory: "meminfo"
+        ProcProcessors: "cpuinfo"
+        ProcStat: "stat"
+        ProcUptime: "uptime"
+        ProcLoad: "loadavg"
+        ProcVersion: "version"
+        ProcMounts: "mounts"
+        ProcFileSystems: "filesystems"
+        ProcSwaps: "swaps"
+        ProcStartLine: "cmdline"
+        ProcSystem: "sys"
+        ProcKernel: "kernel"
+        ProcVirtual: "vm"
+        ProcFiles: "fs"
+        ProcType: "ostype"
+        ProcRelease: "osrelease"
+        ProcHost: "hostname"
+        ProcMostNumbers: "pid_max"
+        ProcRandom: "random"
+        ProcKernelVersion: "version"
+        ProcMostThreads: "threads-max"
+        ProcBoot: "boot_id"
+        ProcUnique: "uuid"
+        ProcOverCommit: "overcommit_memory"
+        ProcMostMaps: "max_map_count"
+        ProcMostFiles: "file-max"
+        ProcMostOpen: "nr_open"
+        ProcMostPipe: "pipe-max-size"
+        ProcOwnStat: "stat"
+        ProcStatus: "status"
+        ProcSizes: "statm"
+        ProcWords: "cmdline"
+        ProcVariables: "environ"
+        ProcMaps: "maps"
+        ProcTitle: "comm"
+        ProcOwnMounts: "mounts"
+        ProcMountInfo: "mountinfo"
+        ProcNumbers: "auxv"
+        ProcLimits: "limits"
+        ProcProgram: "exe"
+        ProcFolder: "cwd"
+        ProcOwnRoot: "root"
+        ProcOpen: "fd"
+        ProcTasks: "task"
+        ProcAdjust: "oom_score_adj"
+        ProcTransfer: "io"
+        ProcGroups: "cgroup"
+        ProcLogin: "loginuid"
+        ProcScore: "oom_score"
+        ProcTaskStat: "stat"
+        ProcTaskStatus: "status"
+        ProcTaskTitle: "comm"
+        _: ""
+    }
+}
+
+// The item that holds another one.
+fn above(item usize) usize {
+    if item >= ProcTaskStat return ProcTask
+    match item {
+        ProcTask: ProcTasks
+        ProcOpenNumber: ProcOpen
+        ProcBoot: ProcRandom
+        ProcUnique: ProcRandom
+        ProcKernel: ProcSystem
+        ProcVirtual: ProcSystem
+        ProcFiles: ProcSystem
+        _: {
+            if item > ProcProcess { ProcProcess } else {
+                if item >= ProcMostFiles && item < ProcProcess { ProcFiles } else {
+                    if item >= ProcOverCommit && item < ProcProcess { ProcVirtual } else {
+                        if item >= ProcType && item < ProcProcess { ProcKernel } else { ProcRoot }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The folder around a node.
+fn ProcAbove(node usize) usize {
+    const item = ProcItem(node)
+    if item == ProcRoot return 1
+    const up = above(item)
+    if up == ProcRoot return ProcNode(0, 0, ProcRoot)
+    ProcNode(ProcOwner(node), if up == ProcTask { ProcNumber(node) } else { 0 }, up)
+}
+
+fn ProcKind(item usize) usize {
+    match item {
+        ProcRoot: KindDirectory
+        ProcSystem: KindDirectory
+        ProcKernel: KindDirectory
+        ProcVirtual: KindDirectory
+        ProcFiles: KindDirectory
+        ProcRandom: KindDirectory
+        ProcProcess: KindDirectory
+        ProcOpen: KindDirectory
+        ProcTasks: KindDirectory
+        ProcTask: KindDirectory
+        ProcSelf: KindLink
+        ProcThread: KindLink
+        ProcMounts: KindLink
+        ProcProgram: KindLink
+        ProcFolder: KindLink
+        ProcOwnRoot: KindLink
+        ProcOpenNumber: KindLink
+        _: KindFile
+    }
+}
+
+fn isText(at usize, length usize, wanted String) bool {
+    if len(wanted) != length return false
+    for index in zero..length {
+        const same = match text.ByteAt(wanted, u64.From(index)) {
+            Ok(value): match usize.From(value) {
+                Ok(small): small == letter(at + index)
+                Err(error): {
+                    discard error
+                    false
+                }
+            }
+            Err(error): {
+                discard error
+                false
+            }
+        }
+        if !same return false
+    }
+    true
+}
+
+// A name of digits as a number, or 0 when it is no number.
+fn numberIn(at usize, length usize) usize {
+    if length == 0 || length > 7 return 0
+    var value usize = 0
+    for index in zero..length {
+        const digit = letter(at + index)
+        if digit < 48 || digit > 57 || digit == 48 && length > 1 && index == 0 return 0
+        value = value * 10 + digit - 48
+    }
+    value + 1
+}
+
+/// The item of a folder after another one, or 0 when that was the last. Items that are numbers are left out.
+fn ProcNext(folder usize, item usize) usize {
+    var at = item + 1
+    while at <= mostItem {
+        if at != ProcRoot && at != ProcProcess && at != ProcOpenNumber && at != ProcTask &&
+            len(ProcName(at)) != 0 && above(at) == folder return at
+        at += 1
+    }
+    0
+}
+
+/// The node with a name in a folder of /proc, or 0. Whether a process or a number exists shows later.
+fn ProcChild(node usize, name usize, length usize) usize {
+    const folder = ProcItem(node)
+    const value = numberIn(name, length)
+    if value != 0 {
+        return match folder {
+            ProcRoot: ProcNode(value - 1, 0, ProcProcess)
+            ProcOpen: ProcNode(ProcOwner(node), value - 1, ProcOpenNumber)
+            ProcTasks: ProcNode(ProcOwner(node), value - 1, ProcTask)
+            _: 0
+        }
+    }
+    var item = ProcNext(folder, 0)
+    while item != 0 {
+        if isText(name, length, ProcName(item)) return ProcNode(ProcOwner(node), ProcNumber(node), item)
+        item = ProcNext(folder, item)
+    }
+    0
+}

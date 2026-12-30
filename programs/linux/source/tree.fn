@@ -140,7 +140,7 @@ fn addName(parent usize, name usize, length usize, file usize) usize {
             File = file
         }
         (*tree()).Files[file].Links += 1
-        if ((*tree()).Files[file].Mode & session.KindMask) == session.KindDirectory { (*tree()).Files[file].Node = index }
+        (*tree()).Files[file].Node = index
         join(index, parent)
         return index
     }
@@ -199,6 +199,7 @@ fn endName(index usize, time usize) void {
         (*tree()).FreeNode = index
         (*tree()).Files[file].Links -= 1
         tellHead(file, time)
+        if (*tree()).Files[file].Node == index { (*tree()).Files[file].Node = 0 }
         if (*tree()).Files[file].Links != 0 return
         if (*tree()).Files[file].Memory != 0 {
             discard call.TakeAway(call.None, headsFrom + file * page, headsFrom + file * page + page)
@@ -314,6 +315,8 @@ fn beginDevices() void {
     discard folderIn(folder, laid("pts"), 3)
     discard folderIn(folder, laid("shm"), 3)
     discard folderIn(1, laid("tmp"), 3)
+    // SAFETY: nobody else reads the names yet.
+    unsafe { (*tree()).Proc = folderIn(1, laid("proc"), 4) }
 }
 
 fn addDevice(folder usize, name String, number usize) void {
@@ -335,13 +338,21 @@ fn find(folder usize, name usize, length usize, follow bool) session.Found {
     if length >= mostName return session.NotFound(session.TooLong)
     copy(roomAt(), name, length)
     setByte(roomAt() + length, 0)
-    if byte(name) == 47 || folder == 0 return session.Walk(1, roomAt(), length, follow, roomAt())
+    if byte(name) == 47 || folder == 0 return outside(session.Walk(1, roomAt(), length, follow, roomAt()))
+    if session.IsInProc(folder) return outside(session.Walk(folder, roomAt(), length, follow, roomAt()))
     const known = fileWith(folder)
     // SAFETY: the file is in use.
     unsafe {
         if isNull(known) return session.NotFound(session.NoFile)
         if (*known).Node == 0 return session.NotFound(session.NoDirectory)
-        return session.Walk((*known).Node, roomAt(), length, follow, roomAt())
+        return outside(session.Walk((*known).Node, roomAt(), length, follow, roomAt()))
+    }
+}
+
+// A process looks after names in /proc itself.
+fn outside(found session.Found) session.Found {
+    if session.IsInProc(found.Node) || session.IsInProc(found.Folder) { session.NotFound(session.NotHere) } else {
+        found
     }
 }
 

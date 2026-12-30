@@ -42,6 +42,9 @@ struct Process {
     // on (2).
     Stopped usize
     News usize
+    // The tick at which it began, and its title once it ended.
+    Began usize
+    Title [2]usize
 }
 
 @layout(c)
@@ -178,7 +181,7 @@ fn newProcess(program usize, parent usize) usize {
         setWord(deskOf(slot) + session.DeskStatus, session.NoStatus)
         state.Processes[slot] = Process {
             State = isNew Number = number Parent = parent Program = program Desk = desk Status = 0
-            Group = number Session = number Stopped = 0 News = 0
+            Group = number Session = number Stopped = 0 News = 0 Began = call.Ticks() Title = [0; 2]
         }
         tellGroup(slot)
         return slot
@@ -213,6 +216,8 @@ fn ended(slot usize) void {
         const said = word(deskOf(slot) + session.DeskStatus)
         // Whoever said nothing was ended by the core, for what Linux calls a bad address.
         (*process).Status = if said == session.NoStatus { 11 } else { said & 0xffff }
+        (*process).Title[0] = word(deskOf(slot) + session.DeskTitle)
+        (*process).Title[1] = word(deskOf(slot) + session.DeskTitle + 8)
         discard call.Drop((*process).Program)
         discard call.TakeAway(call.None, deskOf(slot), deskOf(slot) + session.DeskSize)
         discard call.Drop((*process).Desk)
@@ -465,6 +470,8 @@ fn go(slot usize, number usize, entry usize, stack usize, first usize) usize {
             // The copy has the desk of its parent. It gets one of its own.
             discard call.TakeAway((*process).Program, session.DeskFrom, session.DeskFrom + session.DeskSize)
             setWord(deskOf(made) + session.DeskClock, word(deskOf(slot) + session.DeskClock))
+            copy(deskOf(made) + session.DeskTitle, deskOf(slot) + session.DeskTitle, 24)
+            copy(deskOf(made) + session.DeskWords, deskOf(slot) + session.DeskWords, wordsOf(slot))
             good = giveDesk((*process).Program, (*process).Desk)
             (*process).State = isRunning
             good = good && fine(call.StartIn((*process).Program, entry, stack, first))
@@ -473,6 +480,46 @@ fn go(slot usize, number usize, entry usize, stack usize, first usize) usize {
             (*process).State = isNew
             discard call.End((*process).Program)
             return session.NoMemory
+        }
+    }
+    0
+}
+
+// How long the texts are that a process began with. It could have written any number there.
+fn wordsOf(slot usize) usize {
+    const length = word(deskOf(slot) + session.DeskWordsLength)
+    if length < session.MostWords { length } else { session.MostWords }
+}
+
+fn tellProcess(slot usize, which usize, after bool, &message call.Message) usize {
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        var found usize = mostProcesses
+        for other in none..mostProcesses {
+            const number = state.Processes[other].Number
+            if state.Processes[other].State == isFree || state.Processes[other].State == isNew continue
+            const meant = if after { number > which } else { number == which }
+            if meant && (found == mostProcesses || number < state.Processes[found].Number) { found = other }
+        }
+        if found == mostProcesses return session.NoProcess
+        const process = addressOf(state.Processes[found])
+        const terminal = terminalOfSession((*process).Session)
+        message.Words[1] = (*process).Number
+        message.Words[2] = (*process).Parent
+        message.Words[3] = (*process).Group | (*process).Session << 32
+        message.Words[4] = if (*process).State == isEnded { 90 } else {
+            if (*process).Stopped != 0 { 84 } else { if found == slot { 82 } else { 83 } }
+        }
+        message.Words[5] = (*process).Began
+        message.Words[6] = if terminal == mostTerminals { 0 } else { (*slotAt(terminal)).Group | terminalNumber(terminal) << 32 }
+        const to = deskOf(slot) + session.DeskData
+        message.Words[7] = 0
+        setWord(to, (*process).Title[0])
+        setWord(to + 8, (*process).Title[1])
+        if (*process).State != isEnded {
+            message.Words[7] = wordsOf(found)
+            copy(to, deskOf(found) + session.DeskTitle, 16)
+            copy(to + 16, deskOf(found) + session.DeskWords, message.Words[7])
         }
     }
     0
@@ -539,6 +586,7 @@ fn answer(slot usize, &message call.Message) usize {
                 endChange()
                 return said
             }
+            session.AskProcess: { return tellProcess(slot, first, second != 0, &message) }
             session.AskSystem: {
                 var count usize = 0
                 // SAFETY: bounds: a slot is below the most.
@@ -569,7 +617,7 @@ fn answer(slot usize, &message call.Message) usize {
             }
             session.AskList: {
                 const folder = fileWith(first)
-                if isNull(folder) || (*folder).Node == 0 return session.NoDirectory
+                if isNull(folder) || (*folder).Node == 0 || !isFolder((*folder).Node) return session.NoDirectory
                 const room = if third < session.DeskRoom { third } else { session.DeskRoom }
                 const listed = list((*folder).Node, second, data, room)
                 message.Words[1] = listed.Size
@@ -579,7 +627,7 @@ fn answer(slot usize, &message call.Message) usize {
             session.AskLink: {
                 const known = if first == 0 { fileAt(1) } else { fileWith(first) }
                 if isNull(known) return session.NoFile
-                if (*known).Node != 0 {
+                if ((*known).Mode & session.KindMask) == session.KindDirectory {
                     message.Words[1] = writeName((*known).Node, data)
                     return if message.Words[1] == 0 { session.TooLong } else { 0 }
                 }

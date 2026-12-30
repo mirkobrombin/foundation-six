@@ -172,8 +172,11 @@ fn answer(frame *Frame, asked usize) usize {
             127: waiting(first)
             133: make(here(), first, second, third)
             162: 0
-            137: statSystem(second)
-            138: if isNull(openAt(first)) { fail(session.BadNumber) } else { statSystem(second) }
+            137: {
+                const found = look(here(), first, session.WishFollow, 0)
+                if found.Why != 0 { found.Why } else { statSystem(second, found.Identity) }
+            }
+            138: if isNull(openAt(first)) { fail(session.BadNumber) } else { statSystem(second, (*openAt(first)).Identity) }
             157: aboutSelf(first, second, third)
             128: waitSignal(first, second, third)
             130: suspend(first)
@@ -309,11 +312,22 @@ fn putThree(first usize, second usize, third usize) usize {
     0
 }
 
-fn statSystem(at usize) usize {
+fn statSystem(at usize, identity usize) usize {
     clear(at, 120)
     // The number of a file system in memory.
-    setWord(at, 0x01021994)
+    setWord(at, if session.IsInProc(identity) { 0x9fa0 } else { 0x01021994 })
     setWord(at + 8, page)
+    var message = call.Empty()
+    message.Words[0] = session.AskSystem
+    if !session.IsInProc(identity) && ask(&message) == 0 {
+        const whole = message.Words[1]
+        const free = if message.Words[2] < whole { (whole - message.Words[2]) / page } else { 0 }
+        setWord(at + 16, whole / page)
+        setWord(at + 24, free)
+        setWord(at + 32, free)
+        setWord(at + 40, session.MostFiles)
+        setWord(at + 48, session.MostFiles)
+    }
     setWord(at + 64, 255)
     setWord(at + 72, page)
     0
@@ -332,12 +346,9 @@ fn aboutSelf(what usize, first usize, second usize) usize {
             3: { return 1 }
             4: { return 0 }
             15: {
-                clear(name, 16)
-                var at usize = 0
-                while at < 15 && byte(first + at) != 0 {
-                    setByte(name + at, byte(first + at))
-                    at += 1
-                }
+                var length usize = 0
+                while length < 15 && byte(first + length) != 0 { length += 1 }
+                nameThread((*area()).Slot, first, length)
                 return 0
             }
             16: {

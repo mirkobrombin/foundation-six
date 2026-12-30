@@ -54,7 +54,7 @@ struct Record {
     Data usize
     // One more than the handle of its memory, once somebody asked for it.
     Memory usize
-    // The node of a folder.
+    // The node of a folder, or the last name that a file got, or 0 when that one is gone.
     Node usize
     // How often this place was used, so that an old identity names nothing.
     Age usize
@@ -63,6 +63,8 @@ struct Record {
 @layout(c)
 struct Names {
     Change atomic.Atomic<usize>
+    // The node of the folder /proc, behind which other rules hold.
+    Proc usize
     NodeCount usize
     FreeNode usize
     FileCount usize
@@ -169,11 +171,19 @@ fn NotFound(why usize) Found {
 }
 
 fn kindOf(node usize) usize {
+    if IsInProc(node) return ProcKind(ProcItem(node))
     // SAFETY: the record lies in the table.
     unsafe { return number(addressOf((*RecordOf(node)).Mode)) & KindMask }
 }
 
-/// Walks a name from a folder on. When it meets a link, it puts the text of that before what is left, into
+fn childOf(node usize, name usize, length usize) usize {
+    if IsInProc(node) return ProcChild(node, name, length)
+    const next = Child(node, name, length)
+    // SAFETY: the number stays.
+    unsafe { return if next != 0 && next == (*AllNames()).Proc { ProcNode(0, 0, ProcRoot) } else { next } }
+}
+
+/// Walks a name from a folder on. A link in /proc ends the search, which gives that link and what is left. When it meets a link, it puts the text of that before what is left, into
 /// one half of the room and then the other. The name may already lie in the first half.
 fn Walk(folder usize, name usize, length usize, follow bool, room usize) Found {
     var node = folder
@@ -196,12 +206,16 @@ fn Walk(folder usize, name usize, length usize, follow bool, room usize) Found {
             }
             if size == 2 && letter(text + from + 1) == 46 {
                 // SAFETY: bounds: the number is held to the most.
-                unsafe { node = number(addressOf((*AllNames()).Nodes[node % MostNodes].Parent)) }
+                unsafe {
+                    node = if IsInProc(node) { ProcAbove(node) } else {
+                        number(addressOf((*AllNames()).Nodes[node % MostNodes].Parent))
+                    }
+                }
                 from = stop
                 continue
             }
         }
-        const next = Child(node, text + from, size)
+        const next = childOf(node, text + from, size)
         if next == 0 {
             var after = stop
             while after < end && letter(text + after) == 47 { after += 1 }
@@ -215,6 +229,9 @@ fn Walk(folder usize, name usize, length usize, follow bool, room usize) Found {
         }
         links += 1
         if links > MostLinks return NotFound(TooDeep)
+        if IsInProc(next) {
+            return Found { Node = next Why = LinkInProc Folder = node Name = text + stop Length = end - stop }
+        }
         const file = RecordOf(next)
         // SAFETY: bounds: what a link says and what is left are held to half of the room, and the text of a
         // link to the memory of all texts.

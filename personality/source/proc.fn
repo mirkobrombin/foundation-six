@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// What programs read in /proc. A text is made each time when somebody reads it from the beginning, as
+// programs do that watch something.
+
+/// Where the next letter of a text goes.
+struct Text {
+    At usize
+}
+
+fn put(&text Text, value String) void {
+    text.At += call.PutText(text.At, value)
+}
+
+fn putLetter(&text Text, letter usize) void {
+    setByte(text.At, letter)
+    text.At += 1
+}
+
+fn putNumber(&text Text, value usize) void {
+    if value > 9 { putNumber(&text, value / 10) }
+    putLetter(&text, 48 + value % 10)
+}
+
+fn putHex(&text Text, value usize, digits usize) void {
+    if value > 15 || digits > 1 { putHex(&text, value >> 4, if digits > 1 { digits - 1 } else { 1 }) }
+    const digit = value & 15
+    putLetter(&text, digit + if digit < 10 { 48 } else { 87 })
+}
+
+// Copies a text up to its zero, or as many letters as it has at most.
+fn putFrom(&text Text, from usize, most usize) void {
+    for index in none..most {
+        if byte(from + index) == 0 return
+        putLetter(&text, byte(from + index))
+    }
+}
+
+fn putField(&text Text, name String, value usize) void {
+    put(&text, name)
+    putNumber(&text, value)
+    putLetter(&text, 10)
+}
+
+fn putSize(&text Text, name String, bytes usize) void {
+    put(&text, name)
+    putNumber(&text, bytes / 1024)
+    put(&text, " kB\n")
+}
+
+/// What the service tells about a process. Its texts lie at the address, behind 16 bytes for its title.
+struct Known {
+    Why usize
+    Number usize
+    Parent usize
+    Group usize
+    Session usize
+    State usize
+    Began usize
+    Front usize
+    Terminal usize
+    Length usize
+}
+
+// The texts go to an address, or nowhere for 0. There must be room for the longest.
+fn askProcess(number usize, after bool, to usize) Known {
+    var message = call.Empty()
+    message.Words[0] = session.AskProcess
+    message.Words[1] = number
+    message.Words[2] = if after { 1 } else { 0 }
+    take(deskLock())
+    const why = ask(&message)
+    if why == 0 && to != 0 { copy(to, session.DeskFrom + session.DeskData, 16 + message.Words[7]) }
+    drop(deskLock())
+    const small usize = 0xffffffff
+    Known {
+        Why = why Number = message.Words[1] Parent = message.Words[2] Group = message.Words[3] & small
+        Session = message.Words[3] >> 32 State = message.Words[4] Began = message.Words[5]
+        Front = message.Words[6] & small Terminal = message.Words[6] >> 32 Length = message.Words[7]
+    }
+}
+
+// The folder with the names of threads has those of this process alone.
+fn threadWith(number usize) usize {
+    // SAFETY: bounds: a slot is below the most, and the area of a used one has its memory.
+    unsafe {
+        for slot in none..mostThreads {
+            if threads.Used[slot].Load(.Acquire) != 0 &&
+                (*pointerFromAddress<*Area>(areaAt(slot))).Tid == number return slot
+        }
+    }
+    mostThreads
+}
+
+// Whether what a node names exists, and is something that this process may see.
+fn exists(node usize) usize {
+    const owner = session.ProcOwner(node)
+    const item = session.ProcItem(node)
+    if item < session.ProcProcess return 0
+    if owner != pid() {
+        const why = askProcess(owner, false, 0).Why
+        if why != 0 return session.NoFile
+        return match item {
+            session.ProcProcess: 0
+            session.ProcOwnStat: 0
+            session.ProcStatus: 0
+            session.ProcSizes: 0
+            session.ProcWords: 0
+            session.ProcTitle: 0
+            session.ProcOwnMounts: 0
+            session.ProcMountInfo: 0
+            session.ProcAdjust: 0
+            session.ProcScore: 0
+            session.ProcLogin: 0
+            session.ProcGroups: 0
+            session.ProcLimits: 0
+            _: session.Denied
+        }
+    }
+    if item == session.ProcOpenNumber && isNull(openAt(session.ProcNumber(node))) return session.NoFile
+    if item >= session.ProcTask && threadWith(session.ProcNumber(node)) == mostThreads return session.NoFile
+    0
+}
+
+fn aboutProc(node usize) Found {
+    const why = exists(node)
+    if why != 0 return unknownFile(fail(why))
+    var found = unknownFile(0)
+    const item = session.ProcItem(node)
+    const kind = session.ProcKind(item)
+    const rights usize = match kind {
+        session.KindDirectory: 0x16d
+        session.KindLink: 0x1ff
+        _: if isChanged(item) { 0x1a4 } else { 0x124 }
+    }
+    found.Mode = kind | rights
+    found.Identity = node
+    found.Links = 1
+    found.Changed = now(0)
+    found.Altered = found.Changed
+    found
+}
+
+fn isChanged(item usize) bool {
+    item == session.ProcTitle || item == session.ProcAdjust || item == session.ProcTaskTitle
+}
+
+// Writes the name of a file that is not in /proc. Gives its length, or 0 when no name leads to it.
+fn nameOf(identity usize, at usize) usize {
+    const names = session.AllNames()
+    // SAFETY: bounds: the names stay, and each number in them is held to its limit.
+    unsafe {
+        for turn in none..8 {
+            const before = (*names).Change.Load(.Acquire)
+            if before % 2 != 0 {
+                call.Sleep(call.Ticks() + rate() / 20)
+                continue
+            }
+            const said = climb(identity, at)
+            atomic.Fence(.Acquire)
+            if (*names).Change.Load(.Relaxed) == before return said
+        }
+    }
+    0
+}
+
+fn climb(identity usize, at usize) usize {
+    const names = session.AllNames()
+    const record = if identity == 0 { session.RecordOf(1) } else { session.RecordWith(identity) }
+    // SAFETY: bounds: the names stay, and each number in them is held to its limit.
+    unsafe {
+        if isNull(record) return 0
+        var node = volatileRead(addressOf((*record).Node))
+        if node == 1 {
+            setByte(at, 47)
+            return 1
+        }
+        // From the end on, because the way leads up.
+        var from = at + session.MostName
+        while node != 1 {
+            if node == 0 || node >= session.MostNodes return 0
+            const name = volatileRead(addressOf((*names).Nodes[node].Name))
+            const length = volatileRead(addressOf((*names).Nodes[node].Length))
+            if length > session.MostPart || length + 1 > from - at || name < session.TextsFrom ||
+                name > session.TextsEnd - length return 0
+            from -= length
+            copy(from, name, length)
+            from -= 1
+            setByte(from, 47)
+            node = volatileRead(addressOf((*names).Nodes[node].Parent))
+        }
+        const length = at + session.MostName - from
+        for index in none..length { setByte(at + index, byte(from + index)) }
+        return length
+    }
+}
+
+// Writes the name of a node in /proc.
+fn procName(node usize, at usize) usize {
+    const item = session.ProcItem(node)
+    var text = Text { At = at }
+    if item == session.ProcRoot { put(&text, "/proc") } else {
+        text.At += procName(session.ProcAbove(node), at)
+        putLetter(&text, 47)
+        match item {
+            session.ProcProcess: { putNumber(&text, session.ProcOwner(node)) }
+            session.ProcOpenNumber: { putNumber(&text, session.ProcNumber(node)) }
+            session.ProcTask: { putNumber(&text, session.ProcNumber(node)) }
+            _: { put(&text, session.ProcName(item)) }
+        }
+    }
+    text.At - at
+}
+
+fn anyName(identity usize, at usize) usize {
+    if session.IsInProc(identity) return procName(identity, at)
+    const length = nameOf(identity, at)
+    if length != 0 return length
+    call.PutText(at, "/ (deleted)")
+}
+
+// Writes the text of a link. Gives its length, or an error.
+fn procLink(node usize, at usize) usize {
+    const why = exists(node)
+    if why != 0 return fail(why)
+    var text = Text { At = at }
+    match session.ProcItem(node) {
+        session.ProcSelf: { putNumber(&text, pid()) }
+        session.ProcThread: {
+            putNumber(&text, pid())
+            put(&text, "/task/")
+            // SAFETY: the area is that of this thread.
+            unsafe { putNumber(&text, (*area()).Tid) }
+        }
+        session.ProcMounts: { put(&text, "self/mounts") }
+        session.ProcOwnRoot: { put(&text, "/") }
+        session.ProcProgram: {
+            // SAFETY: a number is read at once.
+            unsafe { text.At += anyName(space.Program, at) }
+        }
+        session.ProcFolder: {
+            // SAFETY: a number is read at once.
+            unsafe { text.At += anyName(files.Folder, at) }
+        }
+        session.ProcOpenNumber: { putOpen(&text, openAt(session.ProcNumber(node))) }
+        _: { return fail(session.Invalid) }
+    }
+    text.At - at
+}
+
+// Whether an open file has a name that leads to it.
+fn isNamed(open *Open) bool {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        return match (*open).Kind {
+            isFile: true
+            isDirectory: true
+            isTerminal: true
+            isNothing: true
+            isZeros: true
+            isFull: true
+            isRandom: true
+            _: false
+        }
+    }
+}
+
+fn putOpen(&text Text, open *Open) void {
+    if isNull(open) return
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if isNamed(open) {
+            text.At += anyName((*open).Identity, text.At)
+            return
+        }
+        match (*open).Kind {
+            isMaster: { put(&text, "/dev/ptmx") }
+            isCounter: { put(&text, "anon_inode:[eventfd]") }
+            isClock: { put(&text, "anon_inode:[timerfd]") }
+            isSet: { put(&text, "anon_inode:[eventpoll]") }
+            _: {
+                put(&text, "pipe:[")
+                putNumber(&text, (*open).Identity)
+                put(&text, "]")
+            }
+        }
+    }
+}
+
+// Puts what a link in /proc names before the rest of a name, in the first half of the room. Gives the
+// length, or an error.
+fn followProc(found session.Found, room usize) usize {
+    const half = session.LinkRoom / 2
+    var rest = found.Name
+    if found.Length >= half return fail(session.TooLong)
+    if rest >= room && rest < room + half {
+        copy(room + half, rest, found.Length)
+        rest = room + half
+    }
+    const length = procLink(found.Node, room)
+    if failed(length) return length
+    if length + found.Length >= half return fail(session.TooLong)
+    copy(room + length, rest, found.Length)
+    length + found.Length
+}
+
+// Opens a file in /proc with its text.
+fn openProc(found Found, flags usize) usize {
+    const writes = (flags & 3) != 0
+    const item = session.ProcItem(found.Identity)
+    if writes && !isChanged(item) return fail(session.Denied)
+    const memory = valueOr(call.NewMemory(session.FilePages), call.None)
+    if memory == call.None return fail(session.NoMemory)
+    take(filesLock())
+    const at = number(Open {
+        Kind = isFile Users = 1 Size = 0 Mode = found.Mode Identity = found.Identity Flags = flagBoth
+        Position = 0 Shared = 0 At = 0 End = memory + 1 ChildEnd = 0 Copies = mostCopies
+    }, (flags & flagClose) != 0)
+    if failed(at) { discard call.Drop(memory) }
+    drop(filesLock())
+    if failed(at) return at
+    const open = openAt(at)
+    // Its memory is shown so that this process can write the text, whatever the program may do with it.
+    if isNull(headOf(open)) {
+        discard closeNumber(at)
+        return fail(session.NoMemory)
+    }
+    // SAFETY: the number was given a moment ago.
+    unsafe { (*open).Flags = flags & (3 | flagAppend | flagNoWait) }
+    at
+}
+
+// Writes the present text into the memory of an open file.
+fn fillProc(open *Open) bool {
+    const head = headOf(open)
+    if isNull(head) return false
+    // SAFETY: the file is shown as far as the largest one goes.
+    unsafe {
+        const from = pointerAddress(head) + page
+        var text = Text { At = from }
+        writeProc(&text, (*open).Identity)
+        const size = text.At - from
+        const before = (*head).Size.Load(.Relaxed)
+        if before > size { clear(text.At, before - size) }
+        (*head).Size.Store(size, .Release)
+        (*head).Mode = (*open).Mode & 0xfff
+        (*head).Changed.Store(now(0), .Relaxed)
+        // Whoever asks for its size hears 0, as with Linux, because it may be another one when it is read.
+        (*open).Size = 0
+    }
+    true
+}
+
+// What a program writes to a file in /proc.
+fn changeProc(open *Open, at usize, size usize) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const item = session.ProcItem((*open).Identity)
+        if item == session.ProcTitle || item == session.ProcTaskTitle {
+            var length = if size < 15 { size } else { 15 }
+            if length != 0 && byte(at + length - 1) == 10 { length -= 1 }
+            const slot usize = if item == session.ProcTitle { 0 } else { threadWith(session.ProcNumber((*open).Identity)) }
+            if slot == mostThreads return fail(session.NoProcess)
+            nameThread(slot, at, length)
+        }
+    }
+    size
+}
+
+// Gives a thread its name, which for the first one is that of the process.
+fn nameThread(slot usize, at usize, length usize) void {
+    // SAFETY: bounds: the slot is in use, and a name has 16 bytes.
+    unsafe {
+        const name = pointerAddress(addressOf((*pointerFromAddress<*Area>(areaAt(slot))).Name[0]))
+        clear(name, 16)
+        copy(name, at, length)
+        if slot == 0 { copy(session.DeskFrom + session.DeskTitle, name, 16) }
+    }
+}
+
+// Notes what a process begins with: the last part of the name of its file, and its texts.
+fn tellTexts(name usize, texts usize, count usize) void {
+    var from = name
+    var end = name
+    while byte(end) != 0 {
+        if byte(end) == 47 { from = end + 1 }
+        end += 1
+    }
+    nameThread(0, from, if end - from < 15 { end - from } else { 15 })
+    var length usize = 0
+    for index in none..count {
+        discard index
+        length += textLength(texts + length) + 1
+    }
+    if length > session.MostWords { length = session.MostWords }
+    copy(session.DeskFrom + session.DeskWords, texts, length)
+    setWord(session.DeskFrom + session.DeskWordsLength, length)
+}
+
+// The entries of a folder in /proc, as getdents64 gives them. A position is 0 at the beginning, and 16 more
+// than the last item or number that came.
+fn listProc(open *Open, at usize, size usize) usize {
+    var done usize = 0
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const position = positionOf(open)
+        const node = (*open).Identity
+        const folder = session.ProcItem(node)
+        var from = (*position).Load(.Relaxed)
+        while from < 2 {
+            const other = if from == 0 { node } else { session.ProcAbove(node) }
+            if done + 24 > size break
+            putEntry(at + done, other, from + 1, 24, session.KindDirectory)
+            setByte(at + done + 19, 46)
+            if from == 1 { setByte(at + done + 20, 46) }
+            done += 24
+            from += 1
+        }
+        const numbers usize = 1024
+        while from >= 2 {
+            var next usize = 0
+            var after usize = 0
+            if from < numbers {
+                const item = session.ProcNext(folder, if from < 16 { 0 } else { from - 16 })
+                if item != 0 {
+                    next = session.ProcNode(session.ProcOwner(node), session.ProcNumber(node), item)
+                    after = item + 16
+                } else { from = numbers }
+            }
+            if next == 0 {
+                const other = numberAfter(folder, from - numbers)
+                if other == 0 break
+                after = numbers + other
+                next = match folder {
+                    session.ProcRoot: session.ProcNode(other, 0, session.ProcProcess)
+                    session.ProcOpen: session.ProcNode(session.ProcOwner(node), other - 1, session.ProcOpenNumber)
+                    _: session.ProcNode(session.ProcOwner(node), other, session.ProcTask)
+                }
+            }
+            const length = lastName(next, 0)
+            const whole usize = (19 + length + 1 + 7) / 8 * 8
+            if done + whole > size {
+                if done == 0 return fail(session.Invalid)
+                break
+            }
+            putEntry(at + done, next, after, whole, session.ProcKind(session.ProcItem(next)))
+            discard lastName(next, at + done + 19)
+            done += whole
+            from = after
+        }
+        (*position).Store(from, .Relaxed)
+    }
+    done
+}
+
+fn putEntry(at usize, node usize, position usize, size usize, kind usize) void {
+    clear(at, size)
+    setWord(at, node)
+    setWord(at + 8, position)
+    setByte(at + 16, size & 255)
+    setByte(at + 17, size >> 8)
+    setByte(at + 18, kind >> 12)
+}
+
+// Writes the last part of the name of a node, or only gives its length for 0.
+fn lastName(node usize, at usize) usize {
+    const item = session.ProcItem(node)
+    const value usize = match item {
+        session.ProcProcess: session.ProcOwner(node)
+        session.ProcOpenNumber: session.ProcNumber(node)
+        session.ProcTask: session.ProcNumber(node)
+        _: ~none
+    }
+    if value == ~none {
+        const name = session.ProcName(item)
+        if at != 0 { discard call.PutText(at, name) }
+        return len(name)
+    }
+    if at != 0 {
+        var text = Text { At = at }
+        putNumber(&text, value)
+        return text.At - at
+    }
+    var length usize = 1
+    var rest = value
+    while rest > 9 {
+        rest = rest / 10
+        length += 1
+    }
+    length
+}
+
+// The next number in a folder of numbers after another one, or 0. For open files it is one more.
+fn numberAfter(folder usize, last usize) usize {
+    if folder == session.ProcRoot {
+        const known = askProcess(last, true, 0)
+        return if known.Why == 0 { known.Number } else { 0 }
+    }
+    if folder == session.ProcOpen {
+        for number in last..mostNumbers { if !isNull(openAt(number)) return number + 1 }
+        return 0
+    }
+    if folder != session.ProcTasks return 0
+    var next usize = 0
+    // SAFETY: bounds: a slot is below the most, and the area of a used one has its memory.
+    unsafe {
+        for slot in none..mostThreads {
+            if threads.Used[slot].Load(.Acquire) == 0 continue
+            const its = (*pointerFromAddress<*Area>(areaAt(slot))).Tid
+            if its > last && (next == 0 || its < next) { next = its }
+        }
+    }
+    next
+}
+
+fn putSpaced(&text Text, value usize) void {
+    putNumber(&text, value)
+    putLetter(&text, 32)
+}
+
+// How much the addresses of this process hold.
+fn addressSpace() usize {
+    var size usize = 0
+    var at = lowest
+    while at < highest {
+        const from = valueOr(call.LookStretch(call.None, at, call.StretchFrom), 0)
+        const end = valueOr(call.LookStretch(call.None, at, call.StretchEnd), 0)
+        if from == 0 || end <= at || end > highest break
+        if !isOurs(from, end) { size += end - from }
+        at = end
+    }
+    size
+}
+
+fn threadCount() usize {
+    // SAFETY: the count changes only as a whole.
+    unsafe { return usize.From(threads.Count.Load(.Relaxed)) }
+}
+
+// Writes a process or one of its threads in one line, as Linux orders the fields.
+fn putStatLine(&text Text, node usize) void {
+    const owner = session.ProcOwner(node)
+    const room = text.At + 1024
+    const known = askProcess(owner, false, room)
+    if known.Why != 0 return
+    const ours = owner == pid()
+    putSpaced(&text, if session.ProcItem(node) == session.ProcTaskStat { session.ProcNumber(node) } else { owner })
+    put(&text, "(")
+    putFrom(&text, room, 16)
+    put(&text, ") ")
+    putLetter(&text, known.State)
+    putLetter(&text, 32)
+    putSpaced(&text, known.Parent)
+    putSpaced(&text, known.Group)
+    putSpaced(&text, known.Session)
+    putSpaced(&text, known.Terminal)
+    if known.Terminal == 0 { put(&text, "-1 ") } else { putSpaced(&text, known.Front) }
+    // The flags, four counts of missing pages, and four times that nobody counts for one process yet.
+    put(&text, "4194304 0 0 0 0 0 0 0 0 20 0 ")
+    putSpaced(&text, if ours { threadCount() } else { 1 })
+    put(&text, "0 ")
+    putSpaced(&text, known.Began / rate() / 10)
+    putSpaced(&text, if ours { addressSpace() } else { 0 })
+    put(&text, "0 18446744073709551615 0 0 ")
+    // SAFETY: bounds: the list has the place of the texts of the program.
+    unsafe { putSpaced(&text, if ours { beginning[33] } else { 0 }) }
+    put(&text, "0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 ")
+    put(&text, "0\n")
+}
+
+fn putBits(&text Text, name String, value usize) void {
+    put(&text, name)
+    putHex(&text, value, 16)
+    putLetter(&text, 10)
+}
+
+fn presentMask() usize {
+    // SAFETY: the number stays.
+    unsafe { return newMask.Load(.Relaxed) }
+}
+
+fn putSignals(&text Text) void {
+    // SAFETY: bounds: a signal is at most the count, and the desk and the area stay.
+    unsafe {
+        var ignored usize = 0
+        var caught usize = 0
+        for number in 1..signalCount + 1 {
+            const work = signals.Actions[number * 4]
+            if work == 1 { ignored = ignored | bitOf(number) }
+            if work > 1 { caught = caught | bitOf(number) }
+        }
+        putBits(&text, "SigPnd:\t", (*area()).Pending.Load(.Relaxed))
+        putBits(&text, "ShdPnd:\t", (*processSignals()).Load(.Relaxed))
+        putBits(&text, "SigBlk:\t", (*area()).Mask)
+        putBits(&text, "SigIgn:\t", ignored)
+        putBits(&text, "SigCgt:\t", caught)
+    }
+}
+
+fn putStatus(&text Text, node usize) void {
+    const owner = session.ProcOwner(node)
+    const room = text.At + 4096
+    const known = askProcess(owner, false, room)
+    if known.Why != 0 return
+    const ours = owner == pid()
+    const thread = if session.ProcItem(node) == session.ProcTaskStatus { session.ProcNumber(node) } else { owner }
+    put(&text, "Name:\t")
+    putFrom(&text, room, 16)
+    if ours {
+        const mask = presentMask()
+        put(&text, "\nUmask:\t00")
+        putLetter(&text, 48 + (mask >> 3 & 7))
+        putLetter(&text, 48 + (mask & 7))
+    }
+    put(&text, "\nState:\t")
+    putLetter(&text, known.State)
+    put(&text, match known.State {
+        82: " (running)"
+        84: " (stopped)"
+        90: " (zombie)"
+        _: " (sleeping)"
+    })
+    putField(&text, "\nTgid:\t", owner)
+    put(&text, "Ngid:\t0\n")
+    putField(&text, "Pid:\t", thread)
+    putField(&text, "PPid:\t", known.Parent)
+    put(&text, "TracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t1024\nGroups:\t0 \n")
+    putField(&text, "NStgid:\t", owner)
+    putField(&text, "NSpid:\t", thread)
+    putField(&text, "NSpgid:\t", known.Group)
+    putField(&text, "NSsid:\t", known.Session)
+    if ours { putSize(&text, "VmSize:\t", addressSpace()) }
+    putField(&text, "Threads:\t", if ours { threadCount() } else { 1 })
+    if ours { putSignals(&text) }
+    put(&text, "CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n")
+    put(&text, "CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n")
+    const count = call.Processors()
+    const every usize = if count >= 64 { ~none } else { (1 << count) - 1 }
+    put(&text, "Cpus_allowed:\t")
+    putHex(&text, every, 1)
+    put(&text, "\nCpus_allowed_list:\t0")
+    if count > 1 {
+        putLetter(&text, 45)
+        putNumber(&text, count - 1)
+    }
+    put(&text, "\nMems_allowed_list:\t0\n")
+}
+
+// The address that a name in the list of maps belongs to.
+fn putMaps(&text Text) void {
+    var at = lowest
+    const stack = beginningStack()
+    while at < highest {
+        const from = valueOr(call.LookStretch(call.None, at, call.StretchFrom), 0)
+        const end = valueOr(call.LookStretch(call.None, at, call.StretchEnd), 0)
+        const rights = valueOr(call.LookStretch(call.None, at, call.StretchRights), 0)
+        if from == 0 || end <= at || end > highest return
+        at = end
+        if isOurs(from, end) continue
+        putHex(&text, from, 8)
+        putLetter(&text, 45)
+        putHex(&text, end, 8)
+        putLetter(&text, 32)
+        putLetter(&text, if (rights & call.Read) != 0 { 114 } else { 45 })
+        putLetter(&text, if (rights & call.Write) != 0 { 119 } else { 45 })
+        putLetter(&text, if (rights & call.Run) != 0 { 120 } else { 45 })
+        putLetter(&text, if (rights & 8) != 0 { 112 } else { 115 })
+        const source = sourceOf(from)
+        putLetter(&text, 32)
+        putHex(&text, source.Offset, 8)
+        put(&text, " 00:01 ")
+        putNumber(&text, source.Identity & 0xffffffff)
+        if source.Identity != 0 {
+            put(&text, "                   ")
+            text.At += anyName(source.Identity, text.At)
+        }
+        // SAFETY: only numbers are read.
+        unsafe {
+            if from <= stack && stack < end { put(&text, "                   [stack]") } else {
+                if from >= space.BreakFrom && from < space.Break { put(&text, "                   [heap]") }
+            }
+        }
+        putLetter(&text, 10)
+    }
+}
+
+// An address on the first stack: that of the texts of the program.
+fn beginningStack() usize {
+    // SAFETY: bounds: the list has 36 numbers.
+    unsafe { return beginning[31] }
+}
+
+fn putMounts(&text Text) void {
+    put(&text, "root / tmpfs rw 0 0\nproc /proc proc rw 0 0\ndev /dev devtmpfs rw 0 0\ndevpts /dev/pts devpts rw 0 0\n")
+}
+
+fn putLimits(&text Text) void {
+    put(&text, "Limit                     Soft Limit           Hard Limit           Units     \n")
+    put(&text, "Max stack size            8388608              8388608              bytes     \n")
+    put(&text, "Max core file size        0                    0                    bytes     \n")
+    put(&text, "Max open files            1024                 1024                 files     \n")
+    put(&text, "Max address space         unlimited            unlimited            bytes     \n")
+}
+
+fn putMemory(&text Text) void {
+    var message = call.Empty()
+    message.Words[0] = session.AskSystem
+    if ask(&message) != 0 return
+    const whole = message.Words[1]
+    const free usize = if message.Words[2] < whole { whole - message.Words[2] } else { 0 }
+    putSize(&text, "MemTotal:       ", whole)
+    putSize(&text, "MemFree:        ", free)
+    putSize(&text, "MemAvailable:   ", free)
+    put(&text, "Buffers:        0 kB\nCached:         0 kB\nSwapCached:     0 kB\nActive:         0 kB\n")
+    put(&text, "Inactive:       0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nDirty:          0 kB\n")
+    put(&text, "Shmem:          0 kB\nSlab:           0 kB\nSReclaimable:   0 kB\n")
+    put(&text, "HugePages_Total: 0\nHugePages_Free:  0\nHugepagesize:    2048 kB\n")
+}
+
+fn putTimes(&text Text) void {
+    const count = call.Processors()
+    put(&text, "cpu  0 0 0 0 0 0 0 0 0 0\n")
+    for index in none..count {
+        put(&text, "cpu")
+        putNumber(&text, index)
+        put(&text, " 0 0 0 0 0 0 0 0 0 0\n")
+    }
+    put(&text, "intr 0\nctxt 0\n")
+    putField(&text, "btime ", word(session.DeskFrom + session.DeskClock) / second)
+    var message = call.Empty()
+    message.Words[0] = session.AskSystem
+    if ask(&message) != 0 return
+    putField(&text, "processes ", pid())
+    put(&text, "procs_running 1\nprocs_blocked 0\n")
+}
+
+/// The four numbers that the processor tells about itself.
+struct Leaf {
+    A usize
+    B usize
+    C usize
+    D usize
+}
+
+fn leafOf(what usize, part usize) Leaf {
+    var leaf = Leaf { A = 0 B = 0 C = 0 D = 0 }
+    // SAFETY: the instruction only tells about the processor.
+    unsafe {
+        leaf.A = asm<usize>("cpuid", "={rax},{rax},{rcx},~rbx,~rcx,~rdx", what, part)
+        leaf.B = asm<usize>("cpuid; mov %%rbx, %%rax", "={rax},{rax},{rcx},~rbx,~rcx,~rdx", what, part)
+        leaf.C = asm<usize>("cpuid; mov %%rcx, %%rax", "={rax},{rax},{rcx},~rbx,~rcx,~rdx", what, part)
+        leaf.D = asm<usize>("cpuid; mov %%rdx, %%rax", "={rax},{rax},{rcx},~rbx,~rcx,~rdx", what, part)
+    }
+    leaf
+}
+
+fn putWordLetters(&text Text, value usize) void {
+    for index in none..4 {
+        const letter = value >> index * 8 & 255
+        if letter != 0 { putLetter(&text, letter) }
+    }
+}
+
+fn putFlag(&text Text, has usize, bit usize, name String) void {
+    if (has >> bit & 1) == 0 return
+    putLetter(&text, 32)
+    put(&text, name)
+}
+
+fn putProcessors(&text Text) void {
+    const first = leafOf(0, 0)
+    const about = leafOf(1, 0)
+    const more = leafOf(7, 0)
+    const far = leafOf(0x80000001, 0)
+    const count = call.Processors()
+    const family = (about.A >> 8 & 15) + if (about.A >> 8 & 15) == 15 { about.A >> 20 & 255 } else { 0 }
+    for index in none..count {
+        putField(&text, "processor\t: ", index)
+        put(&text, "vendor_id\t: ")
+        putWordLetters(&text, first.B)
+        putWordLetters(&text, first.D)
+        putWordLetters(&text, first.C)
+        putField(&text, "\ncpu family\t: ", family)
+        putField(&text, "model\t\t: ", about.A >> 4 & 15 | (about.A >> 16 & 15) << 4)
+        put(&text, "model name\t: ")
+        for part in none..3 {
+            const name = leafOf(0x80000002 + part, 0)
+            putWordLetters(&text, name.A)
+            putWordLetters(&text, name.B)
+            putWordLetters(&text, name.C)
+            putWordLetters(&text, name.D)
+        }
+        putField(&text, "\nstepping\t: ", about.A & 15)
+        put(&text, "cpu MHz\t\t: ")
+        putNumber(&text, rate() / 1000)
+        put(&text, ".000\nphysical id\t: 0\n")
+        putField(&text, "siblings\t: ", count)
+        putField(&text, "core id\t\t: ", index)
+        putField(&text, "cpu cores\t: ", count)
+        put(&text, "fpu\t\t: yes\nflags\t\t:")
+        putFlag(&text, about.D, 0, "fpu")
+        putFlag(&text, about.D, 4, "tsc")
+        putFlag(&text, about.D, 8, "cx8")
+        putFlag(&text, about.D, 15, "cmov")
+        putFlag(&text, about.D, 19, "clflush")
+        putFlag(&text, about.D, 23, "mmx")
+        putFlag(&text, about.D, 24, "fxsr")
+        putFlag(&text, about.D, 25, "sse")
+        putFlag(&text, about.D, 26, "sse2")
+        putFlag(&text, about.D, 28, "ht")
+        putFlag(&text, far.D, 11, "syscall")
+        putFlag(&text, far.D, 20, "nx")
+        putFlag(&text, far.D, 27, "rdtscp")
+        putFlag(&text, far.D, 29, "lm")
+        putFlag(&text, about.C, 0, "pni")
+        putFlag(&text, about.C, 1, "pclmulqdq")
+        putFlag(&text, about.C, 9, "ssse3")
+        putFlag(&text, about.C, 12, "fma")
+        putFlag(&text, about.C, 13, "cx16")
+        putFlag(&text, about.C, 19, "sse4_1")
+        putFlag(&text, about.C, 20, "sse4_2")
+        putFlag(&text, about.C, 22, "movbe")
+        putFlag(&text, about.C, 23, "popcnt")
+        putFlag(&text, about.C, 25, "aes")
+        putFlag(&text, about.C, 26, "xsave")
+        putFlag(&text, about.C, 28, "avx")
+        putFlag(&text, about.C, 29, "f16c")
+        putFlag(&text, about.C, 30, "rdrand")
+        putFlag(&text, about.C, 31, "hypervisor")
+        putFlag(&text, far.C, 0, "lahf_lm")
+        putFlag(&text, far.C, 5, "abm")
+        putFlag(&text, more.B, 0, "fsgsbase")
+        putFlag(&text, more.B, 3, "bmi1")
+        putFlag(&text, more.B, 5, "avx2")
+        putFlag(&text, more.B, 8, "bmi2")
+        putFlag(&text, more.B, 9, "erms")
+        putFlag(&text, more.B, 16, "avx512f")
+        putFlag(&text, more.B, 18, "rdseed")
+        putFlag(&text, more.B, 19, "adx")
+        putFlag(&text, more.B, 29, "sha_ni")
+        put(&text, "\naddress sizes\t: ")
+        const wide = leafOf(0x80000008, 0).A
+        putNumber(&text, wide & 255)
+        put(&text, " bits physical, ")
+        putNumber(&text, wide >> 8 & 255)
+        put(&text, " bits virtual\n\n")
+    }
+}
+
+// A number of 128 random bits in the usual form.
+fn putUnique(&text Text, high usize, low usize) void {
+    putHex(&text, high >> 32, 8)
+    putLetter(&text, 45)
+    putHex(&text, high >> 16 & 0xffff, 4)
+    put(&text, "-4")
+    putHex(&text, high & 0xfff, 3)
+    putLetter(&text, 45)
+    putHex(&text, low >> 48 & 0x3fff | 0x8000, 4)
+    putLetter(&text, 45)
+    putHex(&text, low << 16 >> 16, 12)
+    putLetter(&text, 10)
+}
+
+fn writeProc(&text Text, node usize) void {
+    const owner = session.ProcOwner(node)
+    match session.ProcItem(node) {
+        session.ProcMemory: { putMemory(&text) }
+        session.ProcProcessors: { putProcessors(&text) }
+        session.ProcStat: { putTimes(&text) }
+        session.ProcUptime: {
+            const hundredths = now(1) / 10000000
+            putNumber(&text, hundredths / 100)
+            putLetter(&text, 46)
+            putNumber(&text, hundredths / 10 % 10)
+            putNumber(&text, hundredths % 10)
+            put(&text, " 0.00\n")
+        }
+        session.ProcLoad: { putField(&text, "0.00 0.00 0.00 1/1 ", pid()) }
+        session.ProcVersion: { put(&text, "Linux version 6.12.0-six (six) #1 SIX\n") }
+        session.ProcFileSystems: { put(&text, "nodev\ttmpfs\nnodev\tproc\nnodev\tdevpts\n") }
+        session.ProcSwaps: { put(&text, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n") }
+        session.ProcStartLine: { put(&text, "\n") }
+        session.ProcType: { put(&text, "Linux\n") }
+        session.ProcRelease: { put(&text, "6.12.0-six\n") }
+        session.ProcHost: { put(&text, "six\n") }
+        session.ProcMostNumbers: { put(&text, "4194304\n") }
+        session.ProcKernelVersion: { put(&text, "#1 SIX\n") }
+        session.ProcMostThreads: { put(&text, "1024\n") }
+        session.ProcBoot: {
+            // The same for all as long as the machine runs.
+            const began = word(session.DeskFrom + session.DeskClock)
+            putUnique(&text, began ^ 0x5a5a5a5a, began >> 7)
+        }
+        session.ProcUnique: { putUnique(&text, random(), random()) }
+        session.ProcOverCommit: { put(&text, "1\n") }
+        session.ProcMostMaps: { put(&text, "65530\n") }
+        session.ProcMostFiles: { put(&text, "262144\n") }
+        session.ProcMostOpen: { put(&text, "1024\n") }
+        session.ProcMostPipe: { put(&text, "65536\n") }
+        session.ProcOwnStat: { putStatLine(&text, node) }
+        session.ProcTaskStat: { putStatLine(&text, node) }
+        session.ProcStatus: { putStatus(&text, node) }
+        session.ProcTaskStatus: { putStatus(&text, node) }
+        session.ProcSizes: {
+            putSpaced(&text, if owner == pid() { addressSpace() / page } else { 0 })
+            put(&text, "0 0 0 0 0 0\n")
+        }
+        session.ProcWords: {
+            // The title goes away again.
+            const from = text.At
+            const known = askProcess(owner, false, from)
+            if known.Why == 0 {
+                for index in none..known.Length { setByte(from + index, byte(from + index + 16)) }
+                text.At += known.Length
+                clear(text.At, 16)
+            }
+        }
+        session.ProcTitle: {
+            const from = text.At
+            const known = askProcess(owner, false, from + 64)
+            if known.Why == 0 {
+                putFrom(&text, from + 64, 16)
+                clear(from + 64, 16 + known.Length)
+                putLetter(&text, 10)
+            }
+        }
+        session.ProcTaskTitle: {
+            const slot = threadWith(session.ProcNumber(node))
+            if slot != mostThreads {
+                // SAFETY: the slot is in use.
+                unsafe { putFrom(&text, pointerAddress(addressOf((*pointerFromAddress<*Area>(areaAt(slot))).Name[0])), 16) }
+                putLetter(&text, 10)
+            }
+        }
+        session.ProcVariables: { putVariables(&text) }
+        session.ProcMaps: { putMaps(&text) }
+        session.ProcOwnMounts: { putMounts(&text) }
+        session.ProcMountInfo: {
+            put(&text, "1 0 0:1 / / rw - tmpfs root rw\n2 1 0:2 / /proc rw - proc proc rw\n")
+            put(&text, "3 1 0:3 / /dev rw - devtmpfs dev rw\n4 3 0:4 / /dev/pts rw - devpts devpts rw\n")
+        }
+        session.ProcNumbers: {
+            // SAFETY: the numbers stay.
+            unsafe { copy(text.At, pointerAddress(addressOf(beginning[0])), pairs * 16) }
+            text.At += pairs * 16
+        }
+        session.ProcLimits: { putLimits(&text) }
+        session.ProcAdjust: { put(&text, "0\n") }
+        session.ProcScore: { put(&text, "0\n") }
+        session.ProcTransfer: {
+            put(&text, "rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n")
+        }
+        session.ProcGroups: { put(&text, "0::/\n") }
+        session.ProcLogin: { put(&text, "4294967295") }
+        _: {}
+    }
+}
+
+// The variables lie on the stack behind the texts of the program, as long as it leaves them there.
+fn putVariables(&text Text) void {
+    // SAFETY: only a number is read.
+    unsafe {
+        if space.Variables == 0 return
+        copy(text.At, space.Variables, space.VariablesSize)
+        text.At += space.VariablesSize
+    }
+}
+
+/// Which file lies at some addresses, and from which byte on.
+struct Source {
+    Identity usize
+    Offset usize
+}
+
+const mostSources usize = 1024
+
+@layout(c)
+struct Shows {
+    Count usize
+    From [1024]usize
+    End [1024]usize
+    Identity [1024]usize
+    Offset [1024]usize
+}
+
+export c var shows Shows as six_linux_shows = Shows {}
+
+// Notes which file a stretch shows, or that it shows none (0). The caller holds the lock of the space.
+fn noteSource(from usize, end usize, identity usize, offset usize) void {
+    // SAFETY: bounds: an index is below the count, which is at most the most.
+    unsafe {
+        var at usize = 0
+        while at < shows.Count {
+            if shows.From[at] < end && shows.End[at] > from {
+                if shows.From[at] < from {
+                    // What lies behind a hole keeps its file only when there is a place for it.
+                    if shows.End[at] > end && shows.Count < mostSources {
+                        addSource(end, shows.End[at], shows.Identity[at], shows.Offset[at] + end - shows.From[at])
+                    }
+                    shows.End[at] = from
+                } else {
+                    if shows.End[at] > end {
+                        shows.Offset[at] += end - shows.From[at]
+                        shows.From[at] = end
+                    } else {
+                        shows.Count -= 1
+                        shows.From[at] = shows.From[shows.Count]
+                        shows.End[at] = shows.End[shows.Count]
+                        shows.Identity[at] = shows.Identity[shows.Count]
+                        shows.Offset[at] = shows.Offset[shows.Count]
+                        continue
+                    }
+                }
+            }
+            at += 1
+        }
+        if identity != 0 && shows.Count < mostSources { addSource(from, end, identity, offset) }
+    }
+}
+
+fn addSource(from usize, end usize, identity usize, offset usize) void {
+    // SAFETY: bounds: the count is below the most.
+    unsafe {
+        shows.From[shows.Count] = from
+        shows.End[shows.Count] = end
+        shows.Identity[shows.Count] = identity
+        shows.Offset[shows.Count] = offset
+        shows.Count += 1
+    }
+}
+
+fn sourceOf(at usize) Source {
+    // SAFETY: bounds: an index is below the count.
+    unsafe {
+        for index in none..shows.Count {
+            if shows.From[index] <= at && at < shows.End[index] {
+                return Source { Identity = shows.Identity[index] Offset = shows.Offset[index] + at - shows.From[index] }
+            }
+        }
+    }
+    Source { Identity = 0 Offset = 0 }
+}

@@ -146,12 +146,38 @@ fn glance(laid Laid, name usize, follow bool) Glance {
                 const folder = session.RecordWith(laid.Folder)
                 if isNull(folder) { why = session.NoFile } else { node = volatileRead(addressOf((*folder).Node)) }
             }
-            if why == 0 {
-                const found = session.Walk(node, name, laid.Length, follow, linkRoom())
+            if session.IsInProc(laid.Folder) {
+                why = 0
+                node = laid.Folder
+            }
+            var text = name
+            var length = laid.Length
+            var open usize = 0
+            var links usize = 0
+            while why == 0 {
+                const found = session.Walk(node, text, length, follow, linkRoom())
                 why = found.Why
                 node = found.Node
+                if why != session.LinkInProc break
+                why = 0
+                const number = session.ProcNumber(node)
+                if session.ProcItem(node) == session.ProcOpenNumber && found.Length == 0 &&
+                    session.ProcOwner(node) == pid() && !isNull(openAt(number)) && !isNamed(openAt(number)) {
+                    open = number + 1
+                    break
+                }
+                length = followProc(found, linkRoom())
+                links += 1
+                if failed(length) { why = ~length + 1 }
+                if links > session.MostLinks { why = session.TooDeep }
+                text = linkRoom()
+                node = if byte(text) == 47 { 1 } else { found.Folder }
             }
-            if why == 0 {
+            seen.HasMemory = false
+            if why == 0 && open != 0 {
+                seen.Found = knownOf(openAt(open - 1))
+                seen.Found.Open = open
+            } else { if why == 0 && session.IsInProc(node) { seen.Found = aboutProc(node) } else { if why == 0 {
                 const at = session.RecordOf(node)
                 const file = *at
                 const index = (pointerAddress(at) - pointerAddress(addressOf((*names).Files[0]))) /
@@ -159,10 +185,10 @@ fn glance(laid Laid, name usize, follow bool) Glance {
                 seen.Found = Found {
                     Why = 0 Size = file.Size Mode = file.Mode Identity = file.Age << 32 | index
                     Links = file.Links Changed = file.Changed Owners = file.Owners Altered = file.Altered
-                    Memory = call.None
+                    Memory = call.None Open = 0
                 }
                 seen.HasMemory = file.Memory != 0
-            } else { seen.Found = unknownFile(fail(why)) }
+            } else { seen.Found = unknownFile(fail(why)) } } }
             atomic.Fence(.Acquire)
             if (*change).Load(.Relaxed) != before continue
             seen.Good = true

@@ -109,7 +109,7 @@ fn interpreter(image Image) usize {
     0
 }
 
-fn placePart(memory usize, image Image, part usize, base usize) usize {
+fn placePart(memory usize, identity usize, image Image, part usize, base usize) usize {
     const from = word(part + 8)
     const address = word(part + 16)
     const held = word(part + 32)
@@ -148,6 +148,7 @@ fn placePart(memory usize, image Image, part usize, base usize) usize {
         if !good return session.NoMemory
     }
     mark(start, end)
+    if shown != 0 { noteSource(start, start + shown, identity, from / page * page) }
     0
 }
 
@@ -164,7 +165,7 @@ fn place(image Image, wish usize) Placed {
     for index in none..half(image.At + 56) & 0xffff {
         const part = image.At + table + index * 56
         if half(part) != 1 || placed.Why != 0 continue
-        placed.Why = placePart(shown.Memory, image, part, placed.Base)
+        placed.Why = placePart(shown.Memory, shown.Identity, image, part, placed.Base)
         const from = word(part + 8)
         if table >= from && table - from < word(part + 32) {
             placed.Headers = placed.Base + word(part + 16) + table - from
@@ -319,8 +320,10 @@ fn begin(image Image, library Image, texts Texts) never {
     unsafe {
         space.BreakFrom = pagesUp(placed.End) + randomPages(13)
         space.Break = space.BreakFrom
+        space.Program = (*openAt(image.Number)).Identity
     }
     const stack = fillStack(top, image, placed, base, texts)
+    tellTexts(argumentsFrom, argumentsFrom + textLength(argumentsFrom) + 1, texts.Arguments)
     closeForExec()
     freeArguments()
     forgetSignals()
@@ -361,6 +364,11 @@ fn fillStack(top usize, image Image, placed Placed, base usize, texts Texts) usi
         if index == texts.Arguments {
             setWord(at, 0)
             at += 8
+            // SAFETY: only one thread exists.
+            unsafe {
+                space.Variables = text
+                space.VariablesSize = from + size - text
+            }
         }
         setWord(at, text)
         at += 8
@@ -369,6 +377,8 @@ fn fillStack(top usize, image Image, placed Placed, base usize, texts Texts) usi
     if texts.Variables == 0 {
         setWord(at, 0)
         at += 8
+        // SAFETY: only one thread exists.
+        unsafe { space.Variables = 0 }
     }
     setWord(at, 0)
     at += 8

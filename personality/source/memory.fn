@@ -30,6 +30,10 @@ struct Memory {
     All [8192]Taken
     BreakFrom usize
     Break usize
+    // The file of the program, and where its variables lie.
+    Program usize
+    Variables usize
+    VariablesSize usize
 }
 
 export c var space Memory as six_linux_space = Memory {}
@@ -145,6 +149,7 @@ fn beginMemory() void {
     // SAFETY: only one thread exists.
     unsafe {
         space.Count = 0
+        shows.Count = 0
         space.BreakFrom = 0
         space.Break = 0
     }
@@ -211,6 +216,7 @@ fn mark(from usize, end usize) void {
 }
 
 fn unmark(from usize, end usize) void {
+    noteSource(from, end, 0, 0)
     // SAFETY: bounds: each index is below the count.
     unsafe {
         var index = stretchAfter(from)
@@ -281,12 +287,14 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
     if fixed && isOurs(at, at + size) return fail(session.NoMemory)
     var memory = call.None
     var held usize = 0
+    var source usize = 0
     // The bytes of a file begin after its first page.
     var first usize = 0
     if (flags & mapAnonymous) == 0 {
         const file = memoryOf(number)
         if failed(file.Memory) return file.Memory
         memory = file.Memory
+        source = file.Identity
         if offset > session.MostFile - size {
             if memory != call.None { discard call.Drop(memory) }
             return fail(session.Invalid)
@@ -330,7 +338,10 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
                 Rights = rights Private = false
             }))
         }
-        if good { mark(from, from + size) } else { why = session.NoMemory }
+        if good {
+            mark(from, from + size)
+            noteSource(from, from + size, source, offset)
+        } else { why = session.NoMemory }
     }
     drop(spaceLock())
     if memory != call.None { discard call.Drop(memory) }

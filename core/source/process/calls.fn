@@ -57,6 +57,7 @@ const askWaitAny usize = 46
 const askHandleAt usize = 47
 const askReadMemory usize = 48
 const askMove usize = 49
+const askLookStretch usize = 50
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -221,6 +222,7 @@ fn manage(thread *Thread, asked usize) usize {
             askHandleAt: handleAt(program, first, second)
             askReadMemory: readMemory(program, at, first, second)
             askMove: moveStretch(thread)
+            askLookStretch: lookStretch(program, at, first, second)
             _: refused(Wrong)
         }
     }
@@ -323,6 +325,27 @@ fn handleAt(program *Program, address usize, rights usize) usize {
         memory.Drop(addressOf((*program).Lock))
         if isNull(shown) return refused(Wrong)
         return named(program, pointerCast<*void>(shown), rights & most)
+    }
+}
+
+// Tells about the first stretch of a program that ends after an address: where it begins (0) and ends (1),
+// or its rights (2), with one bit more for a private one.
+fn lookStretch(program *Program, at usize, address usize, what usize) usize {
+    const other = programFor(program, at)
+    // SAFETY: the epoch keeps the program, and its lock the region.
+    unsafe {
+        if isNull(other) || address >= memory.UserEnd return refused(Wrong)
+        memory.Take(addressOf((*other).Lock))
+        const region = regionFrom(other, address)
+        const said = if isNull(region) { refused(Gone) } else {
+            match what {
+                0: (*region).From
+                1: (*region).End
+                _: (*region).Rights | if (*region).Private != 0 || isNull((*region).Memory) { 8 } else { 0 }
+            }
+        }
+        memory.Drop(addressOf((*other).Lock))
+        return said
     }
 }
 

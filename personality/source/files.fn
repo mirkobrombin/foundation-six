@@ -190,11 +190,13 @@ struct Found {
     Owners usize
     Altered usize
     Memory usize
+    // One more than the open file of this process that a link in /proc leads to, or 0.
+    Open usize
 }
 
 fn unknownFile(why usize) Found {
     Found {
-        Why = why Size = 0 Mode = 0 Identity = 0 Links = 0 Changed = 0 Owners = 0 Altered = 0 Memory = call.None
+        Why = why Size = 0 Mode = 0 Identity = 0 Links = 0 Changed = 0 Owners = 0 Altered = 0 Memory = call.None Open = 0
     }
 }
 
@@ -217,6 +219,26 @@ fn look(folder usize, name usize, wishes usize, mode usize) Found {
             }
         }
     }
+    var found = askOpen(folder, name, wishes, mode)
+    // The service leaves names in /proc to this process, which only has to wait for the end of a change.
+    while found.Why == fail(session.NotHere) {
+        if (wishes & session.WishOnlyNew) != 0 return unknownFile(fail(session.Exists))
+        const seen = glanceAt(folder, name, (wishes & session.WishFollow) != 0)
+        if seen.Good {
+            if (seen.Found.Mode & session.KindMask) != session.KindFile || session.IsInProc(seen.Found.Identity) ||
+                (wishes & session.WishMemory) == 0 return seen.Found
+            // A link in /proc led to a file, which has another name.
+            const length = nameOf(seen.Found.Identity, linkRoom())
+            if length == 0 return unknownFile(fail(session.NoFile))
+            setByte(linkRoom() + length, 0)
+            return askOpen(here(), linkRoom(), wishes, mode)
+        }
+        found = askOpen(folder, name, wishes, mode)
+    }
+    found
+}
+
+fn askOpen(folder usize, name usize, wishes usize, mode usize) Found {
     var message = call.Empty()
     take(deskLock())
     const laid = layName(folder, name)
@@ -236,7 +258,7 @@ fn look(folder usize, name usize, wishes usize, mode usize) Found {
     Found {
         Why = 0 Size = message.Words[1] Mode = message.Words[2] Identity = message.Words[3]
         Links = message.Words[4] Changed = message.Words[5] Owners = message.Words[6]
-        Altered = message.Words[7] Memory = call.Attached(&message)
+        Altered = message.Words[7] Memory = call.Attached(&message) Open = 0
     }
 }
 
@@ -274,6 +296,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     const write usize = if writes { session.WishWrite } else { 0 }
     const found = look(folder, name, follow | makes | only | write | session.WishMemory, masked(mode))
     if found.Why != 0 return found.Why
+    if found.Open != 0 return copyNumber(found.Open - 1, ~none, 0, (flags & flagClose) != 0)
     const kind = found.Mode & session.KindMask
     const directory = kind == session.KindDirectory
     var why usize = 0
@@ -289,6 +312,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
         if found.Memory != call.None { discard call.Drop(found.Memory) }
         return fail(why)
     }
+    if opened == isFile && session.IsInProc(found.Identity) && (flags & flagPath) == 0 return openProc(found, flags)
     if (opened == isTerminal || opened == isMaster) && (flags & flagPath) == 0 {
         const how usize = match found.Size {
             0x500: 2
@@ -296,7 +320,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
             _: 1
         }
         const index usize = if found.Size == 0x501 { 0 } else { found.Size & 255 }
-        return openTerminal(how, index, flags, found.Mode, found.Identity)
+        return openTerminal(how, index, flags, found)
     }
     take(filesLock())
     const at = number(Open {
@@ -389,24 +413,25 @@ struct Shown {
     Memory usize
     Size usize
     Zeros bool
+    Identity usize
 }
 
 fn memoryOf(number usize) Shown {
     const open = openAt(number)
     // SAFETY: the program keeps its number open meanwhile, or gets what it asked for.
     unsafe {
-        if isNull(open) return Shown { Memory = fail(session.BadNumber) Size = 0 Zeros = false }
-        if (*open).Kind == isZeros return Shown { Memory = call.None Size = 0 Zeros = true }
+        if isNull(open) return Shown { Memory = fail(session.BadNumber) Size = 0 Zeros = false Identity = 0 }
+        if (*open).Kind == isZeros return Shown { Memory = call.None Size = 0 Zeros = true Identity = 0 }
         if (*open).Kind != isFile || !canRead(open) && ((*open).Flags & flagBoth) == 0 {
-            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false }
+            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false Identity = 0 }
         }
         const every = call.Read | call.Write | call.Run
         const said = if (*open).End != 0 { call.Copy((*open).End - 1, every) } else {
             call.HandleAt((*open).At, every)
         }
         const memory = valueOr(said, call.None)
-        if memory == call.None return Shown { Memory = fail(session.NoMemory) Size = 0 Zeros = false }
-        return Shown { Memory = memory Size = sizeOfOpen(open) Zeros = false }
+        if memory == call.None return Shown { Memory = fail(session.NoMemory) Size = 0 Zeros = false Identity = 0 }
+        return Shown { Memory = memory Size = sizeOfOpen(open) Zeros = false Identity = (*open).Identity }
     }
 }
 
@@ -524,6 +549,11 @@ fn readAt(open *Open, at usize, size usize, from usize) usize {
     if !canRead(open) && !isBoth(open) return fail(session.BadNumber)
     // SAFETY: the program keeps its number open while it reads.
     unsafe {
+        // The text is made when somebody reads it from the beginning.
+        if from == 0 && session.IsInProc((*open).Identity) && !fillProc(open) return fail(session.NoMemory)
+    }
+    // SAFETY: the program keeps its number open while it reads.
+    unsafe {
         // No more is copied than the file had when it was opened, and only its present size says how much
         // of that counts. When it is another one, the file is read again below.
         const known = (*open).Size
@@ -627,6 +657,7 @@ fn write(number usize, at usize, size usize) usize {
         if isNull(open) return fail(session.BadNumber)
         match (*open).Kind {
             isFile: {
+                if session.IsInProc((*open).Identity) return changeProc(open, at, size)
                 const position = positionOf(open)
                 const atEnd = ((*open).Flags & flagAppend) != 0
                 const from = (*position).Load(.Relaxed)
@@ -703,6 +734,7 @@ fn knownOf(open *Open) Found {
         found.Mode = (*open).Mode
         found.Identity = (*open).Identity
         found.Links = 1
+        if session.IsInProc((*open).Identity) return aboutProc((*open).Identity)
         if (*open).Kind == isDirectory {
             // The service knows whether it changed.
             var message = call.Empty()
@@ -827,6 +859,7 @@ fn list(number usize, at usize, size usize) usize {
     unsafe {
         if isNull(open) return fail(session.BadNumber)
         if (*open).Kind != isDirectory return fail(session.NoDirectory)
+        if session.IsInProc((*open).Identity) return listProc(open, at, size)
         const position = positionOf(open)
         take(deskLock())
         message.Words[0] = session.AskList
@@ -847,6 +880,14 @@ fn readLink(folder usize, name usize, at usize, size usize) usize {
     const found = look(folder, name, 0, 0)
     if found.Why != 0 return found.Why
     if (found.Mode & session.KindMask) != session.KindLink return fail(session.Invalid)
+    if session.IsInProc(found.Identity) {
+        const room = linkRoom()
+        const length = procLink(found.Identity, room)
+        if failed(length) return length
+        const some = if length < size { length } else { size }
+        copy(at, room, some)
+        return some
+    }
     take(deskLock())
     var message = call.Empty()
     message.Words[0] = session.AskLink
@@ -881,6 +922,16 @@ fn goTo(mode usize, identity usize) usize {
 
 // The service knows the name that the folder has now.
 fn folderName(at usize, size usize) usize {
+    // SAFETY: a number is read at once.
+    unsafe {
+        if session.IsInProc(files.Folder) {
+            const length = procName(files.Folder, linkRoom())
+            if size <= length return fail(session.OutOfRange)
+            copy(at, linkRoom(), length)
+            setByte(at + length, 0)
+            return length + 1
+        }
+    }
     var message = call.Empty()
     message.Words[0] = session.AskLink
     // SAFETY: a number is read at once.
