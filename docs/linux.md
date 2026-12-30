@@ -59,8 +59,10 @@ A line of `outside` has a path for the programs here, a space, and the path of a
     /run/wayland-0 /desktop
 
 Whoever connects to the first one talks to the program that listens at the second one, without anybody in between. Files
-made by `memfd_create` and others in memory go along both ways, and nothing else does. When nobody listens there, a
-caller waits for up to five seconds, because a service that failed begins anew.
+made by `memfd_create` and others in memory go along both ways. Of anything else, such as the end of a pipe, the program
+outside gets a gate. It can only hand that on, and when it comes back to a program here, that one has the same file. So
+the clipboard works between two programs for Linux, but not yet between one of them and a program written for SIX. When
+nobody listens there, a caller waits for up to five seconds, because a service that failed begins anew.
 
 `tests/compositor/circles.py` looks at the window of `weston-simple-shm` from Weston 14 as Debian builds it, with the libraries of a
 system for Linux in the folder ROOT. The picture moves with the time, so one pixel tells the time and all others of the
@@ -71,6 +73,12 @@ screen have to fit to it:
     tests/compositor/box.sh ROOT box weston-simple-shm
     system/make.sh client.cpio KEYS system/client.services box
     tests/compositor/circles.py client.cpio DISK PICTURE
+
+`tests/compositor/clipboard.py` copies words and a file of two megabytes with `wl-copy`, and pastes them with `wl-paste`:
+
+    tests/compositor/clipboard.sh ROOT box WL-COPY WL-PASTE
+    system/make.sh client.cpio KEYS system/client.services box
+    tests/compositor/clipboard.py client.cpio DISK
 
 `tests/compositor/editor.py` uses the GNOME Text Editor 50 as Ubuntu 26.04 builds it. It types, copies, opens a menu,
 searches, makes the window large and small again, saves, and answers the last question with the pointer. The same steps

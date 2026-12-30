@@ -25,6 +25,8 @@ const largestGift usize = 1 << 24
 // A program outside that is not there yet, or failed and begins anew, gets so many milliseconds until its callers hear
 // that nobody is there.
 const patience usize = 5000
+// Whom a parcel is for that stands behind a gate. No socket has this number.
+const toOutside usize = call.None
 
 /// A socket with a name here that stands for another one.
 @layout(c)
@@ -146,14 +148,18 @@ fn reachOutside(index usize, which usize) usize {
     0
 }
 
-// Packs something for a program outside, which only understands memory. It hears where the bytes begin and how many
-// there are.
+// Packs something for a program outside. Of a file with memory it gets that, and hears where the bytes begin and how many
+// there are. Anything else, such as the end of a pipe, stays in a parcel here, and the program outside gets a gate that
+// stands for it. When the gate comes back through a socket, whoever reads there has the same file. The parcel ends when
+// nobody has the gate any more.
 fn packOutside(index usize, handle usize, &message call.Message) usize {
     const key = message.Words[1]
     const kind = message.Words[2]
     // SAFETY: bounds: the socket is in use.
     unsafe {
+        const who = [sockets.All[index].Process, 0, 0]
         if key == 0 {
+            sockets.All[index].Ticket = 0
             dropSome(handle)
             if message.Words[6] == 0 return session.Refused
             const made = machineFiles().NewParcel(sockets.All[index].Memory) else why {
@@ -163,15 +169,39 @@ fn packOutside(index usize, handle usize, &message call.Message) usize {
             message.Words[1] = made
             return 0
         }
-        // What only programs for Linux share.
-        if kind == session.PartPosition || kind == session.PartOwner {
-            dropSome(handle)
+        // The parts behind the first one have higher numbers, and only programs for Linux share what they are about.
+        if kind >= session.PartPosition {
+            const ticket = sockets.All[index].Ticket
+            if ticket == 0 {
+                dropSome(handle)
+                return 0
+            }
+            return if addPart(ticket, wordsIn(&message), handle) { 0 } else { session.TooManyLinks }
+        }
+        sockets.All[index].Ticket = 0
+        if kind != session.PartFile {
+            const ticket = newParcel(toOutside, who)
+            if ticket == 0 {
+                dropSome(handle)
+                return session.TooManyLinks
+            }
+            const gate = valueOr(call.NewGate(state.Door, ticketMark + ticket), call.None)
+            if gate == call.None {
+                dropSome(handle)
+                endParcel(ticket % mostParcels)
+                return session.NoMemory
+            }
+            const isAdded = addPart(ticket, wordsIn(&message), handle)
+            const isPacked = isAdded && isDone(machineFiles().Pack(key, paths.Part {
+                Words = [0, 0, 0, 0] File = paths.Root Rights = 0 Handle = gate
+            }))
+            // The parcel ends with the gate, also when that went nowhere.
+            discard call.Drop(gate)
+            if !isPacked return session.TooManyLinks
+            sockets.All[index].Ticket = ticket
             return 0
         }
-        if kind != session.PartFile || handle == call.None {
-            dropSome(handle)
-            return session.Invalid
-        }
+        if handle == call.None return session.Invalid
         const writes usize = if (message.Words[3] & 3) != 0 { call.Write } else { 0 }
         // What the file says about itself, since others can have changed its size.
         var size usize = 0
@@ -190,6 +220,45 @@ fn packOutside(index usize, handle usize, &message call.Message) usize {
                 discard why
                 return session.TooManyLinks
             }
+        }
+    }
+}
+
+fn isDone(value Result<void, usize>) bool {
+    match value {
+        Ok: { true }
+        Err(why): {
+            discard why
+            false
+        }
+    }
+}
+
+fn wordsIn(&message call.Message) [5]usize {
+    var words [5]usize = [0; 5]
+    for word in none..5 { words[word] = message.Words[2 + word] }
+    words
+}
+
+// Nobody outside has a gate any more that stood for a file.
+fn lostTicket(mark usize) void {
+    const key = mark - ticketMark
+    // SAFETY: bounds: the place is below the most.
+    unsafe { if sockets.Parcels[key % mostParcels].Key == key { endParcel(key % mostParcels) } }
+}
+
+// Puts the file that a gate stands for into a parcel. The gate can come back again.
+fn openTicket(parcel usize, key usize) void {
+    // SAFETY: bounds: the places are below the most, and the parts are in use.
+    unsafe {
+        const kept = addressOf(sockets.Parcels[key % mostParcels])
+        if (*kept).Key != key return
+        var place = (*kept).First
+        while place != 0 {
+            const part = sockets.Parts[place - 1]
+            const handle = if part.Handle == call.None { call.None } else { valueOr(call.Copy(part.Handle, call.All), call.None) }
+            if !addPart(parcel, part.Words, handle) return
+            place = part.Next
         }
     }
 }
@@ -225,6 +294,12 @@ fn parcelFrom(index usize, key usize) usize {
             }
             if part.File != paths.Root { discard machineFiles().LetGo(part.File) }
             if part.Handle == call.None continue
+            const mark = valueOr(call.LookGate(part.Handle, state.Door), 0)
+            if mark >= ticketMark {
+                openTicket(made, mark - ticketMark)
+                discard call.Drop(part.Handle)
+                continue
+            }
             // What makes no file here is missing, and the program finds that out by the count.
             discard takeGift(made, part)
             discard call.Drop(part.Handle)

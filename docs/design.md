@@ -28,9 +28,10 @@ Locks are taken in this order: purse, program, door, waiting place, queue of a p
 
 ## Doors
 
-A door is the only object that threads wait at for other programs. It takes calls, which wait for an
-answer, and notes, which are bits that add up and never wait. Interrupts and timers send notes, so one
-listener can wait for everything. The mark on a gate tells the listener who calls.
+A door is the only object that threads wait at for other programs. It takes calls, which wait for an answer, and
+notes, which are bits that add up and never wait. Interrupts and timers send notes, so one listener can wait for
+everything. The mark on a gate tells the listener who calls. When a gate comes back as a handle, whoever serves its
+door can read the mark, and nobody else can.
 
 A program can leave a note and wait at its own door in one request. When it really has to wait, whoever hears the
 note goes on at once on the same processor, as with a call, unless the processor where it was looks for work already.
