@@ -19,6 +19,8 @@ struct Threads {
     Used [1024]atomic.Atomic<u32>
     // Whether the area of a thread has its memory already.
     Made [1024]u8
+    // No area from here on was ever used.
+    End atomic.Atomic<usize>
 }
 
 export c var threads Threads as six_linux_threads = Threads {}
@@ -87,6 +89,24 @@ fn newNumber() usize {
     }
 }
 
+// No area from here on was ever used.
+fn threadsEnd() usize {
+    // SAFETY: the number only grows.
+    unsafe { return threads.End.Load(.Acquire) }
+}
+
+fn raiseEnd(end usize) void {
+    // SAFETY: the number only grows.
+    unsafe {
+        var before = threads.End.Load(.Relaxed)
+        while before < end {
+            const seen = threads.End.CompareExchange(before, end, .AcquireRelease)
+            if seen == before return
+            before = seen
+        }
+    }
+}
+
 // A free area, or the most.
 fn newArea() usize {
     // SAFETY: bounds: a slot is below the most.
@@ -100,6 +120,7 @@ fn newArea() usize {
                     return mostThreads
                 }
                 threads.Made[slot] = 1
+                raiseEnd(slot + 1)
             }
             return slot
         }
@@ -223,7 +244,7 @@ extern c fn begun() void as six_linux_begun {
         (*spaceLock()).Store(0, .Relaxed)
         (*threadsLock()).Store(0, .Relaxed)
         (*deskLock()).Store(0, .Relaxed)
-        for slot in none..mostThreads {
+        for slot in none..threadsEnd() {
             if threads.Used[slot].Load(.Relaxed) != 0 { threads.Used[slot].Store(0, .Relaxed) }
         }
         threads.Used[(*mine).Slot].Store(1, .Relaxed)

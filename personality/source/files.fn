@@ -56,6 +56,8 @@ struct Files {
     All [1024]Open
     // No opening from here on was ever used.
     End usize
+    // No number from here on is in use.
+    Top usize
     // The folder of the process, by its identity, or 0 for the root.
     Folder usize
     NextShared usize
@@ -153,6 +155,7 @@ fn number(place usize, made Open, closes bool) usize {
         }
         files.All[index].Users = 1
         files.Numbers[at] = index + 1 | if closes { closesAtExec } else { 0 }
+        if at >= files.Top { files.Top = at + 1 }
     }
     at
 }
@@ -468,6 +471,7 @@ fn closeNumber(at usize) usize {
             return fail(session.BadNumber)
         }
         files.Numbers[at] = 0
+        while files.Top != 0 && files.Numbers[files.Top - 1] == 0 { files.Top -= 1 }
         (*open).Users -= 1
         if (*open).Users == 0 { endOpen(open) }
     }
@@ -514,6 +518,7 @@ fn copyNumber(from usize, to usize, least usize, closes bool) usize {
         const index = indexOf(open) + 1
         (*open).Users += 1
         files.Numbers[at] = index | if closes { closesAtExec } else { 0 }
+        if at >= files.Top { files.Top = at + 1 }
         if !isNull(before) {
             (*before).Users -= 1
             if (*before).Users == 0 { endOpen(before) }
@@ -1038,7 +1043,7 @@ fn control(number usize, what usize, value usize) usize {
 fn closeForExec() void {
     // SAFETY: bounds: a number is below the most.
     unsafe {
-        for at in none..mostNumbers {
+        for at in none..files.Top {
             if (files.Numbers[at] & closesAtExec) != 0 { discard closeNumber(at) }
         }
     }
@@ -1046,5 +1051,5 @@ fn closeForExec() void {
 
 fn closeAll() void {
     // SAFETY: bounds: a number is below the most.
-    unsafe { for at in none..mostNumbers { if files.Numbers[at] != 0 { discard closeNumber(at) } } }
+    unsafe { for at in none..files.Top { if files.Numbers[at] != 0 { discard closeNumber(at) } } }
 }

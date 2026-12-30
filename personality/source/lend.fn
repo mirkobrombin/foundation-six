@@ -71,8 +71,7 @@ fn lend(frame *Frame, flags usize, stack usize, parent usize, child usize, tls u
         lent.Folder = files.Folder
         lent.Mask = usize.From(newMask.Load(.Relaxed))
         lent.Moved = 0
-        lent.End = 0
-        for at in none..mostNumbers { if files.Numbers[at] != 0 { lent.End = at + 1 } }
+        lent.End = files.Top
         // Each number of the parent names its opening once more, for the child.
         for at in none..lent.End {
             const names = files.Numbers[at]
@@ -104,15 +103,17 @@ fn giveBack(ended bool, status usize) never {
         const mine = area()
         if ended && (*mine).ClearTid != 0 { setHalf((*mine).ClearTid, 0) }
         take(filesLock())
-        for at in none..mostNumbers {
+        const top = if files.Top > lent.End { files.Top } else { lent.End }
+        for at in none..top {
             if files.Numbers[at] != 0 {
                 const open = openAt(at)
                 (*open).Users -= 1
                 if (*open).Users == 0 { endOpen(open) }
             }
             const before usize = if at < lent.End { lent.Numbers[at] } else { 0 }
-            if files.Numbers[at] != before { files.Numbers[at] = before }
+            files.Numbers[at] = before
         }
+        files.Top = lent.End
         drop(filesLock())
         files.Folder = lent.Folder
         discard setNewMask(lent.Mask)
@@ -245,7 +246,7 @@ fn countNames(names usize) usize {
     var count usize = 0
     // SAFETY: bounds: a number is below the most.
     unsafe {
-        for at in none..mostNumbers { if (files.Numbers[at] & 0xffffffff) == names { count += 1 } }
+        for at in none..files.Top { if (files.Numbers[at] & 0xffffffff) == names { count += 1 } }
     }
     count
 }
