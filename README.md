@@ -81,7 +81,8 @@ differences.
 | Other order of names that the command does not sort | 34 |
 | Files of the system, dates of the test, random order, `/proc`, a missing locale | 22 |
 
-Limits: the cases run as user 0 with the C locale, and those that need a terminal are left out.
+These cases run as user 0 with the C locale. Two smaller sets, `letters.cases` for text in UTF-8 and `rights.cases` for
+another user, are compared in the same way. Cases that need a terminal are left out.
 
 ```sh
 python3 tests/commands/record.py USERLAND/compare/cases LINUX_COMMANDS cases cat ls grep sort
