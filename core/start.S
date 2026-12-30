@@ -10,7 +10,10 @@
 #define FRAME_END 0
 #define STACK 8
 #define SAVED 16
-#define TASK_STACK 36
+#define ENTRY 32
+#define OWN_FROM 40
+#define OWN_END 48
+#define TASK_STACK 60
 
 .section .note.six, "a", @note
     .long 4, 4, 18
@@ -155,6 +158,10 @@ six_call_entry:
     swapgs
     mov %rsp, %gs:SAVED
     mov %gs:FRAME_END, %rsp
+    cmp %gs:OWN_FROM, %rcx
+    jb foreign
+    cmp %gs:OWN_END, %rcx
+    jae foreign
     push $0x1b
     push %gs:SAVED
     push %r11
@@ -213,6 +220,17 @@ leave:
     swapgs
     sysretq
 1:  add $16, %rsp
+    swapgs
+    iretq
+
+// The request is for another system, so the program answers it itself. Its own part finds all registers
+// as they were. The short way back would lose the address in %rcx.
+foreign:
+    push $0x1b
+    push %gs:SAVED
+    push %r11
+    push $0x23
+    push %gs:ENTRY
     swapgs
     iretq
 

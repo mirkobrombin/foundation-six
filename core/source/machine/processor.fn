@@ -38,6 +38,10 @@ struct Processor {
     Stack usize
     Saved usize
     Self *Processor
+    // Where requests go on that come from outside of a stretch of addresses.
+    Entry usize
+    OwnFrom usize
+    OwnEnd usize
     Task [26]u32
     Segments [7]usize
     Index usize
@@ -302,6 +306,20 @@ fn SaveVectors(at usize) void {
     // SAFETY: the caller owns the room there.
     unsafe { asm("xsaveopt64 (%0)", "r,{eax},{edx},~memory", at, -1, -1) }
 }
+
+/// Lets requests from outside of a stretch of addresses go on at an entry of the running program. Without
+/// an entry the core answers them all.
+fn SetEntry(entry usize, from usize, size usize) void {
+    // SAFETY: the place belongs to this processor.
+    unsafe {
+        const here = Here()
+        (*here).Entry = entry
+        (*here).OwnFrom = if entry == 0 { 0 } else { from }
+        (*here).OwnEnd = if entry == 0 { UserLimit } else { from + size }
+    }
+}
+
+const UserLimit usize = 1 << 63
 
 /// Takes the vector registers from memory. A place of zeros gives those of a new program.
 fn LoadVectors(at usize) void {
