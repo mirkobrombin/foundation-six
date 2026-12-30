@@ -20,6 +20,8 @@ const withoutPins usize = 0x400
 
 const partExpress usize = 0x10
 const partMessages usize = 0x11
+const partOlder usize = 5
+const classDisk usize = 1
 const partMaker usize = 9
 const makerVirtio usize = 0x1af4
 
@@ -30,6 +32,10 @@ struct Device {
     // Where the lists of its interrupts lie in the settings, and those for PCI Express, or 0.
     Messages usize
     Express usize
+    // Where the interrupt of the older kind (MSI) lies, or 0. A container gets one of it.
+    Older usize
+    // The device has no list, so this program made one up that leads to the interrupt of the older kind.
+    IsMade usize
     // How many interrupts it has, in which window, and from which byte on.
     Lines usize
     Table usize
@@ -61,7 +67,7 @@ fn setRegister(at usize, value usize) void {
     unsafe { volatileWrite(pointerFromAddress<*u32>(at), number) }
 }
 
-// The device with a number among all that have interrupts by messages and are not bridges, from 0 on.
+// The device with a number among all disks and network cards that have interrupts by messages, from 0 on.
 fn findDevice(wanted usize) void {
     // SAFETY: only one thread exists.
     unsafe {
@@ -71,31 +77,99 @@ fn findDevice(wanted usize) void {
         while true {
             number = device.Bus.NextAny(number)
             if number == call.Any { panic("the device is missing") }
-            if (device.Bus.Read(number, 12) >> 16 & 0x7f) != 0 continue
-            if device.Bus.NextPart(number, partMessages, pci.NoPlace) == pci.NoPlace continue
+            const class = device.Bus.Read(number, 8) >> 24
+            if class != classDisk && class != classNetwork continue
+            if partOf(number, partMessages) == 0 && partOf(number, partOlder) == 0 continue
             if left == 0 break
             left -= 1
         }
         device.Number = number
-        device.Messages = device.Bus.NextPart(number, partMessages, pci.NoPlace)
-        device.Express = device.Bus.NextPart(number, partExpress, pci.NoPlace)
+        device.Messages = partOf(number, partMessages)
+        device.Express = partOf(number, partExpress)
+        device.Older = partOf(number, partOlder)
         // The last driver may have left it running.
         device.Bus.TurnOnDeaf(number)
         for index in none..settingsWords { device.Shadow[index] = device.Bus.Read(number, index * 4) }
-        device.Shadow[1] = device.Shadow[1] & 0xffff0000
         device.Shadow[12] = 0
-        device.Shadow[device.Messages / 4] = device.Shadow[device.Messages / 4] & 0x3fffffff
-        const table = device.Bus.Read(number, device.Messages + 4)
+        measureWindows()
+        if device.Messages == 0 { makeList() }
+        // One interrupt of the older kind, which nobody can silence.
+        if device.Older != 0 { device.Shadow[device.Older / 4] = device.Shadow[device.Older / 4] & 0xfe80ffff }
+        forgetSettings()
+        const table = device.Shadow[device.Messages / 4 + 1]
         device.Lines = (device.Shadow[device.Messages / 4] >> 16 & 0x7ff) + 1
         if device.Lines > cage.MostLines { panic("the device has more interrupts than a container can get") }
         device.Table = table & 7
         device.TableAt = table & 0xfffffff8
-        measureWindows()
         if device.Table >= cage.Windows || device.Size[device.Table] < device.TableAt + device.Lines * 16 {
             panic("the device says that its interrupts lie where nothing is")
         }
         showWindows()
         if (device.Shadow[0] & 0xffff) == makerVirtio { checkVirtio() }
+    }
+}
+
+// Where a part of the settings lies, or 0.
+fn partOf(number usize, kind usize) usize {
+    // SAFETY: only one thread exists.
+    unsafe {
+        const at = device.Bus.NextPart(number, kind, pci.NoPlace)
+        return if at == pci.NoPlace { 0 } else { at }
+    }
+}
+
+// What a driver switched on is off for the next one.
+fn forgetSettings() void {
+    // SAFETY: only the thread for the container comes here.
+    unsafe {
+        device.Shadow[1] = device.Shadow[1] & 0xffff0000
+        device.Shadow[device.Messages / 4] = device.Shadow[device.Messages / 4] & 0x3fffffff
+        if device.Older != 0 { device.Shadow[device.Older / 4] = device.Shadow[device.Older / 4] & 0xff8effff }
+    }
+}
+
+// The container wants a list of interrupts. For a device without one it finds a list with one entry, in settings and in
+// a window that the device does not use.
+fn makeList() void {
+    // SAFETY: bounds: a word is below 64 and a window below 6. Only one thread exists.
+    unsafe {
+        var at usize = 0xf0
+        while at >= 0x40 && !isUnused(at) { at -= 4 }
+        var index usize = 0
+        while index < cage.Windows && !isNoWindow(index) { index += 1 }
+        if at < 0x40 || index == cage.Windows { panic("the settings of the device have no room") }
+        device.IsMade = 1
+        device.Messages = at
+        device.Shadow[at / 4] = partMessages | (device.Shadow[13] & 0xff) << 8
+        device.Shadow[at / 4 + 1] = index
+        device.Shadow[at / 4 + 2] = page / 2 | index
+        device.Shadow[13] = device.Shadow[13] & 0xffffff00 | at
+        device.Size[index] = page
+    }
+}
+
+// Whether the settings are empty at a place, in front of it, and behind it.
+fn isUnused(at usize) bool {
+    // SAFETY: bounds: the place is below 0xf4.
+    unsafe {
+        for word in at / 4 - 1..at / 4 + 3 { if device.Shadow[word] != 0 return false }
+        // The list of parts could have an empty one there.
+        var next = device.Shadow[13] & 0xfc
+        var left usize = 48
+        while next >= 0x40 && left != 0 {
+            if next + 4 >= at && next < at + 12 return false
+            next = device.Shadow[next / 4] >> 8 & 0xfc
+            left -= 1
+        }
+    }
+    true
+}
+
+fn isNoWindow(index usize) bool {
+    // SAFETY: bounds: the index is below 6.
+    unsafe {
+        if device.Size[index] != 0 || device.Bus.Read(device.Number, index * 4 + 16) != 0 return false
+        return index == 0 || device.Size[index - 1] == 0 || (device.Shadow[3 + index] >> 1 & 3) != 2
     }
 }
 
@@ -142,6 +216,10 @@ fn showWindows() void {
         for index in none..cage.Windows {
             const size = device.Size[index]
             if size == 0 continue
+            if device.IsMade != 0 && index == device.Table {
+                device.HiddenEnd[index] = 1
+                continue
+            }
             if size < page || size > windowStep || device.Address[index] == 0 {
                 // Another device could have registers in the same page.
                 if index == device.Table { panic("the window with the interrupts has no page of its own") }
@@ -199,8 +277,37 @@ fn checkVirtio() void {
 fn isShadow(word usize) bool {
     // SAFETY: the places never change.
     unsafe {
+        if device.IsMade != 0 && (word == 13 || word > device.Messages / 4 && word < device.Messages / 4 + 3) return true
+        if isOlder(word) return true
         return word == 1 || word >= 4 && word < 10 || word == 12 || word == 15 || word == device.Messages / 4
     }
+}
+
+// Whether a word belongs to the interrupt of the older kind.
+fn isOlder(word usize) bool {
+    // SAFETY: the places never change.
+    unsafe {
+        const from = device.Older / 4
+        return from != 0 && word >= from && word <= from + olderData() / 4
+    }
+}
+
+// How far behind its beginning the message of that interrupt lies: the address before it can have 64 bits.
+fn olderData() usize {
+    // SAFETY: the places never change.
+    unsafe { return if (device.Shadow[device.Older / 4] >> 23 & 1) != 0 { 12 } else { 8 } }
+}
+
+// Whether the driver uses it.
+fn wantsOlder() bool {
+    // SAFETY: only the thread for the container comes here.
+    unsafe { return device.Older != 0 && (device.Shadow[device.Older / 4] >> 16 & 1) != 0 }
+}
+
+// The number that the driver gave it.
+fn olderNumber() usize {
+    // SAFETY: only the thread for the container comes here.
+    unsafe { return device.Shadow[(device.Older + olderData()) / 4] & 0xffff }
 }
 
 fn readSettings(place usize, size usize) usize {
@@ -238,6 +345,13 @@ fn writeSettings(place usize, size usize, value usize) void {
             const changing usize = 0xc0000000
             device.Shadow[word] = device.Shadow[word] & ~changing | next & changing
         }
+        if isOlder(word) {
+            const isFirst = word == device.Older / 4
+            const changing usize = if isFirst { 0x710000 } else { 0xffffffff }
+            device.Shadow[word] = device.Shadow[word] & ~changing | next & changing
+            if isFirst { leadOlder() }
+            return
+        }
         if device.Express == 0 return
         // The container may set its device back.
         if word == (device.Express + 8) / 4 && (written & 0x8000) != 0 { resetDevice() }
@@ -255,6 +369,7 @@ const lineByte usize = 255
 fn windowBits(index usize, value usize) usize {
     // SAFETY: bounds: the index is below 6.
     unsafe {
+        if device.IsMade != 0 && index == device.Table return value & 0xfffff000
         const isHigh = index > 0 && device.Size[index - 1] != 0 &&
             (device.Bus.Read(device.Number, index * 4 + 12) >> 1 & 3) == 2
         if isHigh return value & ~(device.Size[index - 1] - 1) >> 32 & 0xffffffff
@@ -287,6 +402,7 @@ fn resetDevice() void {
         call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 100)
         for index in none..cage.Windows { device.Bus.Write(number, index * 4 + 16, kept[index]) }
         giveBus(false)
+        leadAll()
     }
 }
 
@@ -298,6 +414,8 @@ fn entryAt(index usize) usize {
 
 // Leads an interrupt of the device to a line, or silences it.
 fn setEntry(index usize, line usize) void {
+    // SAFETY: this never changes.
+    unsafe { if device.IsMade != 0 return }
     const at = entryAt(index)
     setRegister(at + 12, 1)
     if line == call.None return
@@ -308,10 +426,29 @@ fn setEntry(index usize, line usize) void {
     setRegister(at + 12, 0)
 }
 
+// The same for the interrupt of the older kind.
+fn setOlder(line usize) void {
+    // SAFETY: only the thread for the container comes here.
+    unsafe {
+        const at = device.Older
+        if at == 0 return
+        const state = device.Bus.Read(device.Number, at) & 0xff8effff
+        device.Bus.Write(device.Number, at, state)
+        if line == call.None return
+        const address = must(call.LookLine(line, false), "to look at a line")
+        device.Bus.Write(device.Number, at + 4, address & 0xffffffff)
+        if olderData() == 12 { device.Bus.Write(device.Number, at + 8, address >> 32) }
+        device.Bus.Write(device.Number, at + olderData(), must(call.LookLine(line, true), "to look at a line"))
+        if (state >> 24 & 1) != 0 { device.Bus.Write(device.Number, at + olderData() + 4, 0) }
+        device.Bus.Write(device.Number, at, state | 0x10000)
+    }
+}
+
 // Lets the device send messages at all, or not.
 fn sendMessages(sends bool) void {
     // SAFETY: only the thread for the container comes here.
     unsafe {
+        if device.IsMade != 0 return
         const now = device.Bus.Read(device.Number, device.Messages) & 0x3fffffff
         device.Bus.Write(device.Number, device.Messages, now | if sends { 0x80000000 } else { 0 })
     }
@@ -321,6 +458,7 @@ fn sendMessages(sends bool) void {
 fn touch(index usize, place usize, size usize, writes bool, value usize) usize {
     // SAFETY: bounds: the place lies in the pages that are shown here.
     unsafe {
+        if device.IsMade != 0 && place >= 16 return 0
         if index != device.Table || size > 4 || size == 0 || place % size != 0 ||
             place < device.HiddenFrom[index] * page || place >= device.HiddenEnd[index] * page return 0
         const end = device.TableAt + device.Lines * 16

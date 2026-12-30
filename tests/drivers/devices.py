@@ -4,7 +4,7 @@
 
   devices.py LINUX DEVICE [MEGABYTES]
 
-LINUX is the program that container/build.sh made. DEVICE is a disk, virtio (with our own driver as well) or nvme, or a
+LINUX is the program that container/build.sh made. DEVICE is a disk, virtio (with our own driver as well), nvme or ahci, or a
 network card, virtio-net or e1000e. A card is on one wire with a card that our own driver has. Packets of all sizes go
 both ways at once, and each byte is compared. With a disk each round starts a machine, and the bytes in the file of its
 disk are compared with what the system read and wrote:
@@ -32,6 +32,8 @@ CARDS = {
 DISKS = {
     "virtio": "virtio-blk-pci,drive=disk,iommu_platform=on,disable-legacy=on",
     "nvme": "nvme,drive=disk,serial=six",
+    # The controller of this machine has only the older kind of interrupts.
+    "ahci": "ide-hd,drive=disk,bus=ide.0",
 }
 
 
@@ -72,7 +74,7 @@ def make_box(linux):
     (root / "linux").write_bytes(pathlib.Path(linux).read_bytes())
     (root / "linux").chmod(0o755)
     pack(root, folder / "root.cpio")
-    words = ["/linux", "seccomp=on", "mem=64M", "vfio_uml.device=0000:00:01.0", "panic=-1", "quiet", "loglevel=5"]
+    words = ["/linux", "seccomp=on", "mem=64M", "vfio_uml.device=0000:00:01.0", "panic=-1", "loglevel=5", "con=null"]
     (folder / "start").write_text("\n".join(words) + "\n")
     pack(folder, WORK / "box")
 

@@ -54,6 +54,7 @@ const stuck usize = 1 << 33
 const renew usize = 1 << 34
 // The end of a container. The next one has the bit behind this, so that nobody takes the end of the last one for its.
 const ended usize = 1 << 35
+const olderRang usize = 1 << 37
 
 // The number that the container knows its device by: the first slot of the first bus.
 const deviceName usize = 8
@@ -89,6 +90,9 @@ struct Cage {
     Lines [32]usize
     Counters [32]usize
     HasBell usize
+    // The same for the interrupt of the older kind.
+    OlderLine usize
+    HasOlder usize
     // How many pages of its memory were shown, up to the last one.
     Guest usize
     Failures usize
@@ -167,6 +171,7 @@ fn beginContainer() void {
         here.Sight = must(call.NewSight(board, here.Notes, strayed), "a sight")
         discard must(call.PutBehind(board, here.Sight, device.Number), "to put the device behind its sight")
         for index in none..128 { device.Entries[index] = if index % 4 == 3 { 1 } else { 0 } }
+        forgetSettings()
         for index in none..device.Lines { setEntry(index, call.None) }
         sendMessages(true)
         const program = must(call.NewProgram(here.Purse, "linux"), "a program")
@@ -202,6 +207,9 @@ fn endContainer() void {
         }
         discard call.Drop(here.Purse)
         for index in none..cage.MostLines { setLine(index, call.None) }
+        forgetSettings()
+        leadOlder()
+        setOlderCounter(call.None)
         setBell(call.None)
         discard call.Drop(here.Sight)
         resetDevice()
@@ -232,6 +240,11 @@ fn setLine(index usize, counter usize) void {
     // SAFETY: bounds: the callers name one of the lines, and only the thread for the container comes here.
     unsafe {
         const at = countersAt + index * page
+        if here.Counters[index] != 0 {
+            here.Counters[index] = 0
+            leadOlder()
+            discard call.TakeAway(call.None, at, at + page)
+        }
         if here.Lines[index] != 0 {
             setEntry(index, call.None)
             discard call.Drop(here.Lines[index] - 1)
@@ -240,6 +253,11 @@ fn setLine(index usize, counter usize) void {
         }
         if counter == call.None || index >= device.Lines return
         if !show(counter, at, 1, call.Read | call.Write) return
+        if device.IsMade != 0 {
+            here.Counters[index] = 1
+            leadOlder()
+            return
+        }
         const bit = one << index
         const line = must(call.NewLine(board, device.Number, call.Any, 0, here.Notes, bit), "a line")
         here.Lines[index] = line + 1
@@ -247,7 +265,58 @@ fn setLine(index usize, counter usize) void {
     }
 }
 
+// Makes or drops the line for the interrupt of the older kind, as the driver wants it: under its own name, or as the one
+// entry of a list that was made up.
+fn leadOlder() void {
+    // SAFETY: bounds: only the thread for the container comes here.
+    unsafe {
+        if wantsOlder() || here.Counters[0] != 0 {
+            if here.OlderLine == 0 {
+                here.OlderLine = must(call.NewLine(board, device.Number, call.Any, 0, here.Notes, olderRang), "a line") + 1
+            }
+            setOlder(here.OlderLine - 1)
+            return
+        }
+        if here.OlderLine == 0 return
+        setOlder(call.None)
+        discard call.Drop(here.OlderLine - 1)
+        here.OlderLine = 0
+    }
+}
+
+// Tells the device again where its interrupts go, after it forgot everything.
+fn leadAll() void {
+    // SAFETY: bounds: only the thread for the container comes here.
+    unsafe {
+        sendMessages(true)
+        for index in none..cage.MostLines { if here.Lines[index] != 0 { setEntry(index, here.Lines[index] - 1) } }
+        if here.OlderLine != 0 { setOlder(here.OlderLine - 1) }
+    }
+}
+
+fn setOlderCounter(counter usize) void {
+    // SAFETY: only the thread for the container comes here.
+    unsafe {
+        if here.HasOlder != 0 { discard call.TakeAway(call.None, olderAt, olderAt + page) }
+        here.HasOlder = if counter != call.None && show(counter, olderAt, 1, call.Read | call.Write) { 1 } else { 0 }
+    }
+}
+
+fn olderCame() void {
+    // SAFETY: bounds: only the thread for the container comes here, and the desk stays.
+    unsafe {
+        if here.OlderLine == 0 return
+        discard call.Arm(here.OlderLine - 1)
+        if wantsOlder() && here.HasOlder != 0 {
+            (*word(deskAt + cage.DeskOlder)).Store(small(olderNumber()), .SequentiallyConsistent)
+            count(olderAt)
+        }
+        if here.Counters[0] != 0 { count(countersAt) }
+    }
+}
+
 const one usize = 1
+const olderAt usize = countersAt + (1 << 28)
 const bellAt usize = countersAt + (1 << 29)
 
 fn setBell(counter usize) void {
@@ -352,6 +421,10 @@ fn answerContainer(&message call.Message) usize {
                 setBell(attached)
                 return 0
             }
+            cage.SetOlder: {
+                setOlderCounter(attached)
+                return 0
+            }
             cage.GiveDesk: {
                 call.Attach(&message, here.Desk, call.Read | call.Write | call.Give)
                 return 0
@@ -414,6 +487,7 @@ fn watchContainer() never {
                         discard call.Arm(here.Lines[index] - 1)
                         count(countersAt + index * page)
                     }
+                    if (bits & olderRang) != 0 { olderCame() }
                     if (bits & strayed) != 0 { tellStray() }
                     const isEnded = (bits & endOfRound()) != 0
                     if isEnded || (bits & (stuck | renew)) != 0 { beginAgain(isEnded, (bits & renew) != 0) }

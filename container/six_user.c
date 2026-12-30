@@ -11,8 +11,6 @@
 
 #include "six.h"
 
-#define SIX_SET_BELL	0x5301
-
 int six_open(void **desk)
 {
 	int fd = open("/dev/six", O_RDWR | O_CLOEXEC);
@@ -29,14 +27,14 @@ int six_open(void **desk)
 	return fd;
 }
 
-/* The counter that the other side adds to when there is work. */
-int six_bell(int desk)
+/* A counter that the other side adds to when there is work, or for an interrupt. */
+int six_bell(int desk, int what)
 {
 	int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
 	if (fd < 0)
 		return -errno;
-	if (ioctl(desk, SIX_SET_BELL, fd) < 0) {
+	if (ioctl(desk, what, fd) < 0) {
 		int err = -errno;
 
 		close(fd);

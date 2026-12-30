@@ -11,6 +11,8 @@
 #include <linux/if_arp.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
 #include <linux/netdevice.h>
 #include <linux/reboot.h>
 #include <linux/rtnetlink.h>
@@ -23,6 +25,7 @@
 #include "six.h"
 
 static DECLARE_WAIT_QUEUE_HEAD(six_work);
+static int six_desk = -1;
 static struct six_head *six_head;
 static struct six_slot *six_slots;
 static void *six_rooms[SIX_DISK_SLOTS];
@@ -106,18 +109,32 @@ static dev_t six_find_disk(void)
 	return found;
 }
 
-/* Lets the other side ring when there is work. */
-static int __init six_listen(int desk)
+/* Lets the other side ring. */
+static int __init six_listen(int what, irq_handler_t handler)
 {
-	int bell = six_bell(desk), err;
+	int bell = six_bell(six_desk, what), err;
 
 	if (bell < 0)
 		return bell;
-	err = um_request_irq(UM_IRQ_ALLOC, bell, IRQ_READ, six_interrupt, 0, "six", (void *)(long)bell);
+	err = um_request_irq(UM_IRQ_ALLOC, bell, IRQ_READ, handler, 0, "six", (void *)(long)bell);
 	return err < 0 ? err : add_sigio_fd(bell);
 }
 
-static int __init six_serve_disk(int desk, dev_t dev)
+/*
+ * This kernel hears only interrupts from the list of a device (MSI-X). For the older kind (MSI) the other side tells
+ * the number that the driver wrote into the device, which is that of the interrupt here.
+ */
+static irqreturn_t six_older(int irq, void *bell)
+{
+	unsigned int number = READ_ONCE(six_head->older);
+
+	six_quiet((long)bell);
+	if (number)
+		generic_handle_irq(number);
+	return IRQ_HANDLED;
+}
+
+static int __init six_serve_disk(dev_t dev)
 {
 	struct file *file;
 	int i, err;
@@ -140,7 +157,7 @@ static int __init six_serve_disk(int desk, dev_t dev)
 		six_slots[i].room = __pa(six_rooms[i]);
 	}
 
-	err = six_listen(desk);
+	err = six_listen(SIX_SET_BELL, six_interrupt);
 	if (err)
 		return err;
 
@@ -222,7 +239,7 @@ static struct net_device *__init six_find_card(void)
 	return NULL;
 }
 
-static int __init six_serve_net(int desk)
+static int __init six_serve_net(void)
 {
 	const netdev_features_t joined = NETIF_F_GRO | NETIF_F_GRO_HW | NETIF_F_LRO | NETIF_F_HW_VLAN_CTAG_RX;
 	int i, err;
@@ -243,7 +260,7 @@ static int __init six_serve_net(int desk)
 	rtnl_unlock();
 	if (err)
 		return err;
-	err = six_listen(desk);
+	err = six_listen(SIX_SET_BELL, six_interrupt);
 	if (err)
 		return err;
 
@@ -260,31 +277,44 @@ static int __init six_serve_net(int desk)
 }
 
 /* Whatever the driver found. */
-static int __init six_serve(int desk)
+static int __init six_serve(void)
 {
 	dev_t disk;
 
 	wait_for_device_probe();
 	disk = six_find_disk();
 	if (disk)
-		return six_serve_disk(desk, disk);
+		return six_serve_disk(disk);
 	rtnl_lock();
 	six_card = six_find_card();
 	rtnl_unlock();
-	return six_card ? six_serve_net(desk) : -ENODEV;
+	return six_card ? six_serve_net() : -ENODEV;
 }
+
+/* Before any device is found. */
+static int __init six_begin_desk(void)
+{
+	void *memory;
+
+	six_desk = six_open(&memory);
+	/* Without a desk this is an ordinary kernel. */
+	if (six_desk < 0)
+		return 0;
+	/* A counter sends no signal by itself, so this kernel has a thread that watches it. */
+	sigio_broken();
+	six_head = memory;
+	six_slots = memory + PAGE_SIZE;
+	return six_listen(SIX_SET_OLDER, six_older);
+}
+device_initcall_sync(six_begin_desk);
 
 static int __init six_init(void)
 {
-	void *memory;
-	int desk = six_open(&memory), err;
+	int err;
 
-	/* Without a desk this is an ordinary kernel. */
-	if (desk < 0)
+	if (six_desk < 0)
 		return 0;
-	six_head = memory;
-	six_slots = memory + PAGE_SIZE;
-	err = six_serve(desk);
+	err = six_serve();
 	pr_err("six: no device to serve, %d\n", err);
 	six_state(&six_head->state, SIX_FAILED);
 	kernel_halt();
