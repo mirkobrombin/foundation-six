@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tests.reactor
+
+// Operations that another thread finishes, and functions that hold their thread. The other side of both is in
+// tests/language/driver.
+
+extern c fn stops() u32 as six_test_stops
+
+@callback(cancel = six_test_stop)
+extern c fn later(value i32) i32 as six_test_start
+
+@callback
+extern c fn quick(value i32) i32 as six_test_quick
+
+@blocking
+extern c fn finish(status i32) i32 as six_test_finish
+
+@blocking
+extern c fn hold(count u64) u64 as six_test_hold
+
+task waitLater(value i32) i32 {
+    const status = later(value)
+    status
+}
+
+task waitQuick(value i32) i32 {
+    const status = quick(value)
+    status
+}
+
+task finishWith(status i32) i32 {
+    const given = finish(status)
+    given
+}
+
+task holdWith(count u64) u64 {
+    const found = hold(count)
+    found
+}
+
+fn main() i32 {
+    // An end from another thread, many times: the waiting thread sleeps at some of them and is still up at others.
+    var sum i32 = 0
+    for round in 0..500 {
+        const waiter = spawn waitLater(round)
+        const finisher = spawn finishWith(round)
+        sum += $waiter.wait()
+        discard $finisher.wait()
+    }
+    print(f"finished by another thread: ${sum}")
+
+    var quickly i32 = 0
+    for round in 0..500 {
+        const waiter = spawn waitQuick(round)
+        quickly += $waiter.wait()
+    }
+    print(f"finished at once: ${quickly}")
+
+    // Whoever drops a task stops its operation, and waits until somebody finished it.
+    const finisher = spawn finishWith(7)
+    discard spawn waitLater(1)
+    print(f"stopped: ${stops()}, finished with ${$finisher.wait()}")
+
+    // Eight functions that hold their threads until all eight are there.
+    const first = spawn holdWith(8)
+    const second = spawn holdWith(8)
+    const third = spawn holdWith(8)
+    const fourth = spawn holdWith(8)
+    const fifth = spawn holdWith(8)
+    const sixth = spawn holdWith(8)
+    const seventh = spawn holdWith(8)
+    const eighth = spawn holdWith(8)
+    const all = $first.wait() + $second.wait() + $third.wait() + $fourth.wait() +
+        $fifth.wait() + $sixth.wait() + $seventh.wait() + $eighth.wait()
+    print(f"held at once: ${all}")
+    0
+}

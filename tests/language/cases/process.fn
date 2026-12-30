@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tests.process
+
+import std.bytes
+import std.collections
+import std.env
+import std.format
+import std.fs
+import std.io
+import std.process
+import std.text
+import std.time
+
+// The program starts itself with a word that says what to do.
+fn itself(words [String]) own process.Command {
+    const program = process.Executable() else { panic("no path of its own") }
+    const opened = process.Open(program, process.DefaultOptions()) else { panic("no command") }
+    var command = opened
+    for word in words { command.AddArgument(word) else { panic("no word") } }
+    command
+}
+
+fn nameOf(error process.Error) String {
+    match error {
+        NotFound: "not found"
+        Permission: "not allowed"
+        InvalidArgument: "wrong word"
+        InvalidEnvironment: "wrong variable"
+        InvalidWorkingDirectory: "wrong folder"
+        OutputLimit: "too much output"
+        ResourceLimit: "no room"
+        Io: "failed"
+        Closed: "closed"
+        Unavailable: "not there"
+    }
+}
+
+fn show(label String, code Result<i32, process.Error>) void {
+    match code {
+        Ok(number): { print(label + ": " + format.I32(number)) }
+        Err(error): { print(label + ": " + nameOf(error)) }
+    }
+}
+
+fn showCaught(label String, $caught Result<own process.Output, process.Error>) void {
+    match caught {
+        Ok(output): {
+            const out = output.StdoutText() else { "?" }
+            const errors = output.StderrText() else { "?" }
+            print(label + ": " + format.I32(output.ExitCode) + " [" + out + "] [" + errors + "]")
+        }
+        Err(error): { print(label + ": " + nameOf(error)) }
+    }
+}
+
+fn child(words [String]) i32 {
+    const what = text.Copy(words[0])
+    if what == "tell" {
+        const folder = process.WorkingDirectory() else { return 90 }
+        const found = env.Get("COLOR") else { return 91 }
+        const color = match found {
+            Some(value): value
+            None: "none"
+        }
+        print(format.Usize(len(words)) + " " + words[1] + " " + folder + " " + color)
+        io.WriteStderrText("and an error\n") else { return 92 }
+        return 3
+    }
+    if what == "wait" {
+        const start = time.MonotonicNow()
+        while true {
+            const past = time.MonotonicNow().Since(start) else { return 96 }
+            if past.Nanoseconds() > 20000000000 break
+        }
+        return 0
+    }
+    if what == "many" {
+        const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+        for index in 0..4096 {
+            discard index
+            print(line)
+        }
+        return 0
+    }
+    if what == "count" || what == "pass" {
+        const all = io.ReadStdinBytes(16777216) else { return 93 }
+        if what == "pass" {
+            io.WriteStdoutBytes(all) else { return 94 }
+            return 5
+        }
+        const size = all.Len() else { return 95 }
+        print(format.U64(size) + " bytes")
+        return 0
+    }
+    if what == "fail" { panic("on purpose") }
+    9
+}
+
+fn runCaught() void {
+    const plain = itself(["tell", "two words"])
+    var command = plain
+    showCaught("told", $command.Capture())
+
+    const moved = itself(["tell", "é"])
+    command = moved
+    command.SetWorkingDirectory("/") else { return }
+    command.AddEnvironment("COLOR=red") else { return }
+    show("twice", codeOf(command.AddEnvironment("COLOR=blue")))
+    show("no name", codeOf(command.AddEnvironment("=blue")))
+    command.MergeStderr() else { return }
+    showCaught("together", $command.Capture())
+
+    const lost = itself(["tell", "x"])
+    command = lost
+    command.SetWorkingDirectory("/no/such/folder") else { return }
+    showCaught("lost", $command.Capture())
+
+    const late = itself(["wait"])
+    command = late
+    command.SetTimeout(50) else { return }
+    showCaught("late", $command.Capture())
+
+    const failing = itself(["fail"])
+    command = failing
+    match command.Capture() {
+        Ok(output): { print("failed: " + format.I32(output.ExitCode)) }
+        Err(error): { print("failed: " + nameOf(error)) }
+    }
+}
+
+fn codeOf($result Result<void, process.Error>) Result<i32, process.Error> {
+    match result {
+        Ok: { return .Ok(0) }
+        Err(error): { return .Err(error) }
+    }
+}
+
+fn openNamed(name String) void {
+    const opened = process.Open(name, process.DefaultOptions()) else error {
+        print("open " + name + ": " + nameOf(error))
+        return
+    }
+    var command = opened
+    show("run " + name, command.RunForeground())
+}
+
+fn runLimited() void {
+    const program = process.Executable() else { return }
+    const opened = process.Open(program, process.Options {
+        WorkingDirectory = .None InheritEnvironment = false OutputLimit = 100000
+    }) else { return }
+    var command = opened
+    command.AddArgument("many") else { return }
+    showCaught("limited", $command.Capture())
+}
+
+fn runToFiles() void {
+    const first = itself(["tell", "file"])
+    var command = first
+    show("to a file", command.RunRedirected("", "out.txt", "out.txt", false))
+    const second = itself(["tell", "again"])
+    command = second
+    show("behind it", command.RunRedirected("", "out.txt", "", true))
+    const read = fs.ReadTextSync("out.txt", 1000) else { "?" }
+    print("file: " + read)
+    const third = itself(["count"])
+    command = third
+    show("from a file", command.RunRedirected("out.txt", "", "", false))
+    const fourth = itself(["count"])
+    command = fourth
+    show("from nothing", command.RunRedirected("none.txt", "", "", false))
+    match fs.RemoveFile("out.txt") {
+        Ok: {}
+        Err(error): {
+            discard error
+            print("the file stays")
+        }
+    }
+}
+
+fn runRows() void {
+    var row = collections.NewQueue<own process.Command>()
+    row.Enqueue($itself(["many"]))
+    row.Enqueue($itself(["pass"]))
+    row.Enqueue($itself(["count"]))
+    match process.Pipeline($row) {
+        Ok(codes): {
+            var left = codes
+            while left.Len() != 0 {
+                match left.PopFront() {
+                    Some(code): { print("left: " + format.I32(code)) }
+                    None: {}
+                }
+            }
+        }
+        Err(error): { print("row: " + nameOf(error)) }
+    }
+    var broken = collections.NewQueue<own process.Command>()
+    broken.Enqueue($itself(["wait"]))
+    const missing = process.Open("no-such-program", process.DefaultOptions()) else { return }
+    broken.Enqueue($missing)
+    match process.Pipeline($broken) {
+        Ok(codes): {
+            discard codes
+            print("a row without a program")
+        }
+        Err(error): { print("broken row: " + nameOf(error)) }
+    }
+}
+
+fn runBeside() void {
+    const starting = spawn process.Start($itself(["pass"]))
+    const child = $starting.wait() else error {
+        print("beside: " + nameOf(error))
+        return
+    }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    discard Stderr
+    discard Controller
+    var writer = Stdin
+    const writing = spawn process.Write($writer, $bytes.FromText("one\ntwo\n\nfour without an end"))
+    const process.WriteOutcome { Writer as back Value as wrote } = $writing.wait()
+    writer = back
+    show("wrote", codeOf($wrote))
+    discard writer.Close()
+    var reader = Stdout
+    var isMore = true
+    while isMore {
+        const reading = spawn process.ReadLine($reader, 100)
+        const process.ReadLineOutcome { Reader as again Value as line } = $reading.wait()
+        reader = again
+        match line {
+            Ok(found): {
+                match found {
+                    Some(value): { print("line [" + value + "]") }
+                    None: { isMore = false }
+                }
+            }
+            Err(error): {
+                print("line: " + nameOf(error))
+                isMore = false
+            }
+        }
+    }
+    const waiting = spawn process.Wait($Waiter)
+    const code = $waiting.wait()
+    show("beside", code)
+}
+
+fn endBeside() void {
+    const starting = spawn process.Start($itself(["wait"]))
+    const child = $starting.wait() else { return }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    discard Stdin
+    discard Stdout
+    discard Stderr
+    var controller = Controller
+    const waiting = spawn process.Wait($Waiter)
+    print(if controller.Abort() { "ended" } else { "not ended" })
+    const code = $waiting.wait()
+    show("its end", code)
+}
+
+fn main(words [String]) i32 {
+    if len(words) != 0 return child(words)
+    const program = process.Executable() else { return 1 }
+    print("path ends: " + format.Bool(text.EndsWith(program, "/process")))
+    print("same number: " + format.Bool(process.CurrentID() == process.CurrentID()))
+    runCaught()
+    runLimited()
+    openNamed("no-such-program")
+    openNamed("/")
+    openNamed("")
+    runToFiles()
+    runRows()
+    runBeside()
+    endBeside()
+    var last = itself(["count"])
+    show("replace", codeOf(last.Replace()))
+    1
+}

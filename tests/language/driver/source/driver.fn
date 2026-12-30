@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.driver
+
+import std.atomic
+import six.runtime
+
+// The other side of the operations in cases/reactor.fn, which is a driver or a service otherwise. It belongs to
+// the runtime of the test programs, since a program cannot define what it asks for.
+
+// The operation that waits for somebody to finish it, or 0.
+export c var waiting atomic.Atomic<usize> as six_test_waiting = atomic.New<usize>(0)
+export c var stops atomic.Atomic<u32> as six_test_stops_count = atomic.New<u32>(0)
+export c var held atomic.Atomic<usize> as six_test_held = atomic.New<usize>(0)
+
+extern c fn complete(operation *void, status i32) void as six_finish_operation
+extern c fn sleepUntil(date usize) void as six_sleep_until
+extern c fn time(clock i32) usize as six_time
+
+fn rest() void { sleepUntil(time(1) + 1000000) }
+
+extern c fn startHeld(value i32, operation usize) void as six_test_start {
+    discard value
+    runtime.Present()
+    // SAFETY: the number is atomic.
+    unsafe { waiting.Store(operation, .Release) }
+}
+
+// Asked to stop, it still has to finish. Another thread does that as well.
+extern c fn stopHeld(operation usize) void as six_test_stop {
+    discard operation
+    // SAFETY: the number is atomic.
+    unsafe { discard stops.Add(1, .Relaxed) }
+}
+
+extern c fn stopCount() u32 as six_test_stops {
+    // SAFETY: the number is atomic.
+    unsafe { return stops.Load(.Acquire) }
+}
+
+// Finishes at once, in the thread that starts it.
+extern c fn startQuick(value i32, operation usize) void as six_test_quick {
+    // SAFETY: the operation comes from the runtime.
+    unsafe { complete(pointerFromAddress<*void>(operation), value * 2) }
+}
+
+// Finishes the next operation that waits.
+extern c fn finishNext(status i32) i32 as six_test_finish {
+    // SAFETY: the number is atomic.
+    unsafe {
+        while true {
+            const operation = waiting.Swap(0, .AcquireRelease)
+            if operation != 0 {
+                complete(pointerFromAddress<*void>(operation), status)
+                return status
+            }
+            rest()
+        }
+    }
+    status
+}
+
+// Goes on only when so many callers are here at once.
+extern c fn holdTogether(count usize) usize as six_test_hold {
+    // SAFETY: the number is atomic.
+    unsafe {
+        discard held.Add(1, .AcquireRelease)
+        while held.Load(.Acquire) < count { rest() }
+        return held.Load(.Acquire)
+    }
+}

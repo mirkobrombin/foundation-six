@@ -11,10 +11,15 @@ cd "$(dirname "$0")/../.."
 compiler=${FOUNDATIONC:-foundationc}
 [ $# != 0 ] || set -- $(cd "$folder" && for file in *.out; do echo "${file%.out}"; done)
 rm -rf build/commands/bin build/language
-mkdir -p build/commands/bin build/language/log
+mkdir -p build/commands/bin build/language/log build/language/sysroot
+# The runtime with what the cases of this folder ask for.
+"$compiler" package resolve tests/language/driver --target freestanding > /dev/null
+"$compiler" build-image tests/language/driver -o build/language/sysroot/foundation-runtime.bc \
+    --triple x86_64-unknown-none-elf
+cp runtime/program.ld build/language/sysroot/
 export compiler folder
 printf '%s\n' "$@" | xargs -P "${JOBS:-2}" -n 1 sh -c '
-    "$compiler" build "$folder/$1.fn" --target six --sysroot build/sysroot -o "build/commands/bin/$1" \
+    "$compiler" build "$folder/$1.fn" --target six --sysroot build/language/sysroot -o "build/commands/bin/$1" \
         > "build/language/log/$1" 2>&1 || true' build
 python3 tests/language/cases.py "$folder" build/language/cases build/commands/bin
 "$compiler" package resolve tests/commands --target six > /dev/null
