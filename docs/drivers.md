@@ -47,6 +47,16 @@ The container gets a gate to `cage`, and the personality turns the files of VFIO
 An interrupt arrives at the door of `cage`, which adds one to the counter that the container waits for (`eventfd`), and
 arms the line again.
 
+A container gets at most 32 interrupts. If a device has more, `cage` says 32, and the rest of its list stays silent. The
+pages with that list are hidden as a whole.
+
+Some devices only have interrupts of the older kind (MSI), and this Linux cannot pass those on. For them `cage` shows an
+MSI-X list with one entry that the device does not have. A driver that insists on the older kind writes its message into the
+settings of the device. `cage` keeps it, and tells the module which interrupt to call. There is one such interrupt for
+each device.
+
+A counter sends no signal in Linux, so the module starts the helper thread that this Linux has for such files.
+
 The device reaches the memory of the container and nothing else. The container reaches its own memory, the registers
 of its device and the shared pages below. It has no other gate, no file and no memory of a client.
 
@@ -54,9 +64,10 @@ of its device and the shared pages below. It has no other gate, no file and no m
 
 ## What leaves the container
 
-The module waits for work on the desk: two pages that `cage` and the container share, with 32 places. For a disk a
-place says read, write or flush, the first sector, how many bytes, and where they lie in the memory of Linux. The module hands a `bio` to the
-block layer, and writes the result back when the driver is done.
+The module waits for work on the desk: five pages that `cage` and the container share, with 256 places. For a disk a
+place says read, write or flush, the first sector, how many bytes, and where they lie in the memory of Linux. The module
+hands a `bio` to the block layer, and writes the result back when the driver is done. For a network card a place stands
+for one packet, half of them for each direction.
 
 `cage` serves the protocol of our own drivers, `blocks` for disks and `links` for network cards. `files` and `inet`
 cannot tell who is behind the door.
@@ -81,7 +92,7 @@ things: a driver sees no memory of a client, only the blocks of its own disk, an
 ## What this way cannot do
 
 This Linux has no firmware tables (ACPI, DMI), no ports, and reaches registers through functions, never as memory. So
-it can run drivers for PCI devices with MSI-X, and it cannot run:
+it can run drivers for PCI devices with interrupts by messages, and it cannot run:
 
 - drivers of the board: `platform/x86`, batteries, lids, fans, touchpads behind I2C on the chipset;
 - drivers that Linux itself excludes here (`!UML`), such as those of `accel/ivpu`, `crypto/ccp`, `idxd`, `vmd`;
@@ -108,11 +119,11 @@ devices. `tests/drivers/matrix.py` compares them with what this Linux can be bui
 
 | Group | Can be chosen | What it needs besides |
 | --- | --- | --- |
-| Disks: `nvme`, `ahci` and two more for ATA | 4 of 4 | nothing for `nvme`. `ahci` needs interrupts of the older kind (MSI) on many PCs |
-| Network with a cable: Intel, Realtek, Broadcom, Marvell and others | 22 of 23 | nothing for cards with MSI-X |
-| Wi-Fi: Intel, Realtek, MediaTek, Atheros, Broadcom | 42 of 42 | firmware files, the part that joins a network, and MSI for `rtw88`, `rtw89`, `rtlwifi`, `ath9k`, `ath10k` |
+| Disks: `nvme`, `ahci` and two more for ATA | 4 of 4 | nothing |
+| Network with a cable: Intel, Realtek, Broadcom, Marvell and others | 22 of 23 | nothing |
+| Wi-Fi: Intel, Realtek, MediaTek, Atheros, Broadcom | 42 of 42 | firmware files, and the part that joins a network |
 | USB controllers | 4 of 5 | a service that speaks USB with the others |
-| Sound: `snd_hda_intel` | 1 of 1 | MSI, and a service for sound |
+| Sound: `snd_hda_intel` | 1 of 1 | a service for sound |
 | Sound of newer laptops: SOF, AMD ACP | 0 of 23 | tables of the firmware, so the container in a virtual machine |
 | Graphics: `amdgpu`, `nouveau`, `radeon`, `xe` and `bochs` | 5 of 9 | registers as memory, so the container in a virtual machine. `i915` cannot even be chosen |
 | Everything else: thermal sensors, I2C, Thunderbolt, crypto | 16 of 43 | mostly tables of the firmware |
@@ -123,4 +134,17 @@ The other drivers belong to devices behind these (USB, HID, I2C) or to the board
 
 ## What works
 
-Nothing yet.
+Everything here ran in QEMU. No real device has been tried.
+
+| What | Result | Test |
+| --- | --- | --- |
+| Linux 7.3.11 starts on SIX as an ordinary program and sleeps by its timers | works | `devices.py`, `alarms.c` |
+| Filters and closing of ranges, timers while waiting for files | the same lines on Linux and SIX | `same.sh filters`, `same.sh alarms` |
+| Disk with the virtio driver of Linux, 16 and 64 MB | the same bytes as with our own driver, inside and in the file of the disk | `devices.py LINUX virtio` |
+| Containers ended under load, 2 with 16 MB and 10 with 64 MB | no wrong byte. Loss of power was not tried | `devices.py LINUX virtio` |
+| Disk with `ahci` | the driver finds the controller and its ports. Reading and writing not proven yet | `devices.py LINUX ahci` |
+| Disk with `nvme` | not proven yet | `devices.py LINUX nvme` |
+| Network with `virtio-net` | the card opens. Packets not proven yet | `devices.py LINUX virtio-net` |
+| Network with `e1000e` | not proven yet | `devices.py LINUX e1000e` |
+
+A real PC is needed for Wi-Fi, sound, graphics, USB controllers, devices with firmware files, and the loss of power.
