@@ -64,8 +64,8 @@ struct House {
     x i64 = 0
     y i64 = 0
     hasMoved bool = false
-    // Whether a frame is on its way to the screen.
-    isShowing bool = false
+    // The screen wants the frame, also when nothing in it changed: it may have begun anew.
+    isAsked bool = false
 }
 
 fn toNumber(value isize) usize {
@@ -258,7 +258,7 @@ methods House {
         }
         // Programs that wait for the next frame get it with the beat of the screen, also when nothing changed.
         var date usize = 0
-        if self.desk.IsAwaited() && !self.isShowing { date = call.Ticks() + 16 * call.TicksPerMillisecond() }
+        if self.desk.IsAwaited() && !self.screen.IsShowing() { date = call.Ticks() + 16 * call.TicksPerMillisecond() }
         // Whoever wrote before this thread said that it waits woke nobody.
         var isBusy = false
         for at in none..len(self.callers) { if self.callers[at].IsHere && self.callers[at].Line.IsBusy() { isBusy = true } }
@@ -288,13 +288,17 @@ methods House {
     fn draw(&self) void {
         if !self.screen.IsReady() return
         const area = self.desk.TakeChanged()
-        if area.IsEmpty() return
+        if area.IsEmpty() && !self.isAsked return
+        self.isAsked = false
         // SAFETY: bounds: the frame has the size of the screen.
         unsafe {
             const from = pointerAddress(addressOf(self.frame[0]))
             self.desk.Draw(desktop.Target { From = from Line = self.screen.Width * 4 }, area)
-            self.screen.Change(toNumber(area.Left), toNumber(area.Top), toNumber(area.Width()), toNumber(area.Height()))
-            self.isShowing = self.screen.Show(from)
+            if !area.IsEmpty() {
+                self.screen.Change(toNumber(area.Left), toNumber(area.Top), toNumber(area.Width()), toNumber(area.Height()))
+            }
+            // What finds no place on the way is kept, and the next news ask again.
+            discard self.screen.Show(from)
         }
     }
 
@@ -348,7 +352,7 @@ methods House {
                 Shown: {
                     if isFirst { print(f"compositor: begins at ${self.screen.Width} ${self.screen.Height}") }
                     isFirst = false
-                    self.isShowing = false
+                    self.isAsked = true
                     self.desk.Shown(now())
                 }
                 Resized: { self.fit() }

@@ -5,7 +5,8 @@
     tests/compositor/watch.py BUNDLE DISK [more arguments for QEMU]
 
 DISK is an empty F2FS, where the compositor makes its socket. Windows begin where the compositor says, come to the front
-when somebody presses on them, go along with the pointer, and leave nothing behind.
+when somebody presses on them, go along with the pointer, and leave nothing behind. With system/frailpanes.services the
+screen fails all the time, and has to show the same afterwards.
 """
 import os
 import subprocess
@@ -39,16 +40,19 @@ wrong = looks = 0
 
 
 heard = []
+begun = 0
 
 
 def until(word):
     """The next line that begins with a word. Two programs speak at once, so those of the other one stay for later."""
+    global begun
     for at, line in enumerate(heard):
         if line.startswith(word):
             return heard.pop(at)
     for line in machine.stdout:
         line = line.decode(errors="replace").rstrip()
         print(line, flush=True)
+        begun += line.startswith("screen:")
         if "panic" in line:
             sys.exit("watch: a program failed")
         if line.startswith(word):
@@ -170,5 +174,5 @@ look("one window is left")
 press("q")
 until("panes: ok")
 machine.wait()
-print(f"watch: {looks} looks, {wrong} wrong")
+print(f"watch: {looks} looks, {wrong} wrong, the screen began {begun} times")
 sys.exit(1 if wrong else 0)

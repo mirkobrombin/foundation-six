@@ -206,6 +206,7 @@ step the screen that was drawn in parts has to be the same as one that is drawn 
     tests/compositor/watch.py panes.cpio DISK
 
 DISK is an empty disk from `mkfs.f2fs`.
+In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile.
 
 ## Input
 
