@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.store
+
+// Pages that were changed. They stay in memory until somebody writes them out, so a page that changes often
+// goes to the disk once. Each has a tag, a number that is not 0, by which its owner can write some of them.
+
+extern c fn writeNothing(owner usize, first usize, count usize,
+    places usize) usize as six_store_write_nothing {
+    discard owner
+    discard first
+    discard count
+    discard places
+    0
+}
+
+extern c fn keepNothing(owner usize) usize as six_store_keep_nothing {
+    discard owner
+    0
+}
+
+extern c fn sealNothing(place usize, tag usize, seed usize) usize as six_store_seal_nothing {
+    discard place
+    discard tag
+    discard seed
+    0
+}
+
+methods Store {
+    /// Lets pages change. The writer gets the same as the reader. The other function gives 1 when all that
+    /// was written stays there without power. The store needs 8 megabytes or more for this.
+    fn Allow(&self, write extern c fn(usize, usize, usize, usize) usize,
+        keep extern c fn(usize) usize) bool {
+        if self.slots < 1900 return false
+        self.write = write
+        self.keep = keep
+        self.CanChange = true
+        true
+    }
+
+    /// Has a function finish each page before it is written, for example with a sum. The function gets the address
+    /// of the page, its tag, and the seed, which is not 0.
+    fn Seal(&self, seal extern c fn(usize, usize, usize) usize, seed usize) void {
+        self.seal = seal
+        self.seed = seed
+    }
+
+    /// Takes the permission back. No page may wait to be written.
+    fn Close(&self) void {
+        self.write = writeNothing
+        self.keep = keepNothing
+        self.seal = sealNothing
+        self.seed = 0
+        self.CanChange = false
+    }
+
+    fn tagOf(self, slot usize) usize {
+        // SAFETY: bounds: the slot exists.
+        unsafe { return usize.From(*(self.tags + slot)) }
+    }
+
+    fn setTag(&self, slot usize, tag usize) void {
+        const old = self.tagOf(slot)
+        if old == 0 && tag != 0 { self.Waiting += 1 }
+        if old != 0 && tag == 0 { self.Waiting -= 1 }
+        // SAFETY: bounds: the slot exists.
+        unsafe { *(self.tags + slot) = small(tag) }
+    }
+
+    /// The address of a page that is about to change, or 0 when it cannot be read. Until `WriteOut` it stays
+    /// in memory at this address.
+    fn Change(&self, number usize, tag usize) usize {
+        if !self.CanChange return 0
+        const page = self.Page(number)
+        if page.Size != PageSize return 0
+        self.setTag(self.slotOf(number) - 1, tag)
+        page.From
+    }
+
+    /// The address of a page whose old bytes nobody needs. It is not read, and holds anything.
+    fn New(&self, number usize, tag usize) usize {
+        if !self.CanChange || self.sizeOfPage(number) != PageSize return 0
+        var slot = self.slotOf(number)
+        if slot == 0 {
+            slot = self.free() + 1
+            self.enter(slot - 1, number)
+        }
+        self.touch(slot - 1)
+        self.setTag(slot - 1, tag)
+        self.placeOf(slot - 1)
+    }
+
+    /// Nobody needs a page any more, so it is not written.
+    fn Leave(&self, number usize) void {
+        if self.Waiting == 0 return
+        const slot = self.slotOf(number)
+        if slot != 0 { self.setTag(slot - 1, 0) }
+    }
+
+    /// Nobody needs any page that waits, so the disk stays as it is.
+    fn Forget(&self) void {
+        for slot in none..self.slots {
+            if self.tagOf(slot) == 0 { continue }
+            self.setTag(slot, 0)
+            self.forget(slot)
+        }
+    }
+
+    /// Whether so many pages wait that it is time to write them.
+    fn IsFull(self) bool { self.Waiting > self.slots / 4 }
+
+    /// The next page with a tag, from a place on that begins with 0 and goes on by itself.
+    fn NextWaiting(&self, tag usize, &place usize) Piece {
+        while place < self.slots {
+            place += 1
+            if self.tagOf(place - 1) == tag {
+                return Piece {
+                    From = self.placeOf(place - 1)
+                    Size = PageSize
+                }
+            }
+        }
+        NoPiece()
+    }
+
+    /// Writes the pages with a tag, or with 0 all that wait, in the order in which they lie on the disk.
+    fn WriteOut(&self, tag usize) bool {
+        if self.Waiting == 0 return !self.Failed
+        var count usize = 0
+        var at usize = 0
+        // SAFETY: bounds: the list has room for each slot.
+        unsafe {
+            while at < self.slots {
+                const mark = self.tagOf(at)
+                if mark != 0 && (tag == 0 || mark == tag) {
+                    *(self.order + count) = small(at)
+                    count += 1
+                }
+                at += 1
+            }
+        }
+        self.sort(count)
+        var places [32]usize = [0; 32]
+        var done usize = 0
+        while done < count {
+            const first = self.numberAt(done)
+            var run usize = 0
+            while run < batch && done + run < count && self.numberAt(done + run) == first + run {
+                places[run] = self.placeOf(self.orderAt(done + run))
+                run += 1
+            }
+            if self.seed != 0 {
+                const seal = self.seal
+                for index in none..run {
+                    const tag = self.tagOf(self.orderAt(done + index))
+                    // SAFETY: the pages stay where they are.
+                    unsafe { discard seal(places[index], tag, self.seed) }
+                }
+            }
+            const write = self.write
+            var written usize = 0
+            // SAFETY: the pages stay where they are, and the list lives as long as the call.
+            unsafe { written = write(self.owner, first, run, pointerAddress(addressOf(places[0]))) }
+            if written == 0 {
+                self.Failed = true
+                return false
+            }
+            for index in none..run { self.setTag(self.orderAt(done + index), 0) }
+            self.Written += run
+            done += run
+        }
+        true
+    }
+
+    /// Waits until all that was written stays there without power.
+    fn Sync(&self) bool {
+        const keep = self.keep
+        var kept usize = 0
+        // SAFETY: the owner gave the function together with its number.
+        unsafe { kept = keep(self.owner) }
+        if kept == 0 { self.Failed = true }
+        kept != 0
+    }
+
+    fn orderAt(self, index usize) usize {
+        // SAFETY: bounds: the callers stay below the count of the list.
+        unsafe { return usize.From(*(self.order + index)) }
+    }
+
+    fn numberAt(self, index usize) usize {
+        // SAFETY: bounds: the list holds slots.
+        unsafe { return *(self.numbers + self.orderAt(index)) - 1 }
+    }
+
+    // Sorts the list by the numbers of the pages. Often it is in order already.
+    fn sort(&self, count usize) void {
+        var at usize = 1
+        while at < count && self.numberAt(at - 1) < self.numberAt(at) { at += 1 }
+        if at >= count return
+        var start = count / 2
+        while start > 0 {
+            start -= 1
+            self.sink(start, count)
+        }
+        var end = count
+        while end > 1 {
+            end -= 1
+            self.exchange(0, end)
+            self.sink(0, end)
+        }
+    }
+
+    fn exchange(&self, one usize, two usize) void {
+        // SAFETY: bounds: both are in the list.
+        unsafe {
+            const kept = *(self.order + one)
+            *(self.order + one) = *(self.order + two)
+            *(self.order + two) = kept
+        }
+    }
+
+    fn sink(&self, start usize, count usize) void {
+        var at = start
+        while at * 2 + 1 < count {
+            var child = at * 2 + 1
+            if child + 1 < count && self.numberAt(child) < self.numberAt(child + 1) { child += 1 }
+            if self.numberAt(at) >= self.numberAt(child) return
+            self.exchange(at, child)
+            at = child
+        }
+    }
+}

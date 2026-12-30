@@ -52,6 +52,19 @@ struct Store {
     spareAt usize
     // Groups of `batch` pages in which somebody missed a page, each plus one.
     near [64]usize
+    /// Pages may change, and how many of them wait to be written.
+    CanChange bool
+    Waiting usize
+    /// How many pages went to the disk.
+    Written usize
+    write extern c fn(usize, usize, usize, usize) usize
+    keep extern c fn(usize) usize
+    // Finishes a page before it is written, if the seed is not 0.
+    seal extern c fn(usize, usize, usize) usize
+    seed usize
+    // For each slot the tag of a changed page or 0, and room for a list of slots.
+    tags *u32
+    order *u32
 }
 
 extern c fn readNothing(owner usize, first usize, count usize,
@@ -98,6 +111,15 @@ fn Whole(from usize, size usize) Store {
             spare = 0
             spareAt = 0
             near = [0; 64]
+            CanChange = false
+            Waiting = 0
+            Written = 0
+            write = writeNothing
+            keep = keepNothing
+            seal = sealNothing
+            seed = 0
+            tags = null<*u32>()
+            order = null<*u32>()
         }
     }
 }
@@ -114,17 +136,19 @@ const LeastMemory usize = 1 << 20
 fn Cached(read extern c fn(usize, usize, usize, usize) usize, owner usize, size usize, memory usize,
     room usize) Store {
     if room < LeastMemory { panic("a cache has too little memory") }
-    // A page takes at most 32 bytes in the lists.
-    const slots = (room - spares * spareSize) / (PageSize + 32)
+    // A page takes at most 36 bytes in the lists.
+    const slots = (room - spares * spareSize) / (PageSize + 36)
     var chains usize = 1
     while chains < slots { chains *= 2 }
     const lists = memory + slots * PageSize
     const numbersAt = lists + spares * spareSize
     const askedAt = numbersAt + slots * 8
     const nextAt = askedAt + slots * 8
-    const chainsAt = nextAt + slots * 4
-    Clear(numbersAt, slots * 20 + chains * 4)
-    // SAFETY: bounds: the lists lie behind the pages, and 32 bytes for each page hold them.
+    const tagsAt = nextAt + slots * 4
+    const orderAt = tagsAt + slots * 4
+    const chainsAt = orderAt + slots * 4
+    Clear(numbersAt, slots * 28 + chains * 4)
+    // SAFETY: bounds: the lists lie behind the pages, and 36 bytes for each page hold them.
     unsafe {
         return Store {
             Size = size
@@ -145,6 +169,15 @@ fn Cached(read extern c fn(usize, usize, usize, usize) usize, owner usize, size 
             spare = lists
             spareAt = 0
             near = [0; 64]
+            CanChange = false
+            Waiting = 0
+            Written = 0
+            write = writeNothing
+            keep = keepNothing
+            seal = sealNothing
+            seed = 0
+            tags = pointerFromAddress<*u32>(tagsAt)
+            order = pointerFromAddress<*u32>(orderAt)
         }
     }
 }
@@ -188,7 +221,7 @@ methods Store {
     }
 
     // A slot for a page. The hand goes around, and takes the first one that nobody asked for since
-    // it came by the last time, or at the second time any that is not held.
+    // it came by the last time, or at the second time any that is not held. One that waits to be written stays.
     fn free(&self) usize {
         var round usize = 0
         // SAFETY: bounds: the hand stays below the number of slots.
@@ -199,6 +232,7 @@ methods Store {
                 const asked = *(self.asked + slot)
                 const old = self.now - (asked >> 1)
                 round += 1
+                if self.Waiting != 0 && self.tagOf(slot) != 0 { continue }
                 if (asked & 1) != 0 && round <= self.slots {
                     *(self.asked + slot) = asked - 1
                 } else if old >= held || *(self.numbers + slot) == 0 {
