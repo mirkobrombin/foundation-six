@@ -13,7 +13,8 @@ import sys
 import xml.etree.ElementTree as tree
 
 files = ["wayland", "xdg-shell", "viewporter", "fractional-scale-v1", "cursor-shape-v1",
-         "xdg-decoration-unstable-v1", "wlr-layer-shell-unstable-v1"]
+         "xdg-decoration-unstable-v1", "wlr-layer-shell-unstable-v1", "xdg-output-unstable-v1",
+         "wlr-foreign-toplevel-management-unstable-v1"]
 kinds = {"uint": 1, "int": 2, "fixed": 3, "string": 4, "object": 5, "new_id": 6, "array": 7, "fd": 8}
 maybe = {"string": 9, "object": 10}
 # Without a named interface a new object comes with its interface and its version.

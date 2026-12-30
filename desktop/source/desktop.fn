@@ -76,8 +76,11 @@ struct Desktop {
     regions array.Array<Region> = array.New<Region>()
     surfaces array.Array<Surface> = array.New<Surface>()
     windows array.Array<Window> = array.New<Window>()
+    layers array.Array<Layer> = array.New<Layer>()
+    // What the panels leave of the screen.
+    room Area = Area {}
     places array.Array<Placing> = array.New<Placing>()
-    // The surfaces with windows, from the lowest to the highest.
+    // The surfaces with windows and panels, from the lowest to the highest.
     stack array.Array<usize> = array.New<usize>()
     changed Area = Area {}
     serial usize = 0
@@ -100,9 +103,13 @@ const wrongObject usize = 0
 const wrongMethod usize = 1
 const noMemory usize = 2
 
-const globalCount usize = 10
+/// What the screen is called.
+const screenName String = "SIX-1"
+const screenText String = "The screen of SIX"
 
-fn globals() [10]Global {
+const globalCount usize = 13
+
+fn globals() [13]Global {
     [
         Global { Kind = wayland.Compositor Version = 5 },
         Global { Kind = wayland.Subcompositor Version = 1 },
@@ -113,7 +120,10 @@ fn globals() [10]Global {
         Global { Kind = wayland.WpViewporter Version = 1 },
         Global { Kind = wayland.WpCursorShapeManager Version = 1 },
         Global { Kind = wayland.XdgDecorationManager Version = 1 },
-        Global { Kind = wayland.DataDeviceManager Version = 3 }
+        Global { Kind = wayland.DataDeviceManager Version = 3 },
+        Global { Kind = wayland.WlrLayerShell Version = 4 },
+        Global { Kind = wayland.XdgOutputManager Version = 3 },
+        Global { Kind = wayland.WlrForeignToplevelManager Version = 3 }
     ]
 }
 
@@ -121,6 +131,7 @@ fn globals() [10]Global {
 fn New(width usize, height usize) Desktop {
     var made = Desktop { Width = width Height = height }
     made.changed = made.screen()
+    made.room = made.screen()
     made
 }
 
@@ -321,6 +332,14 @@ methods Desktop {
         } else if kind == wayland.Output || kind == wayland.XdgToplevelDecoration ||
             kind == wayland.XdgDecorationManager {
             self.askSimple(client, id, object, request)
+        } else if kind == wayland.WlrLayerShell {
+            self.makeLayer(client, id, object, request)
+        } else if kind == wayland.WlrLayerSurface {
+            self.askLayer(client, id, object, request)
+        } else if kind == wayland.XdgOutputManager || kind == wayland.XdgOutput {
+            self.askScreen(client, id, object, request)
+        } else if kind == wayland.WlrForeignToplevelManager || kind == wayland.WlrForeignToplevelHandle {
+            self.askList(client, id, object, request)
         } else { self.askWindow(client, id, object, request) }
     }
 
@@ -374,6 +393,7 @@ methods Desktop {
             }
         }
         if global.Kind == wayland.Output { self.tellOutput(client, made, version) }
+        if global.Kind == wayland.WlrForeignToplevelManager { self.beginList(client, made, version) }
         if global.Kind == wayland.Seat {
             self.begin(client, made, wayland.OnSeatCapabilities)
             self.word(client, 3)
@@ -402,7 +422,10 @@ methods Desktop {
         self.end(client)
         if version >= 4 {
             self.begin(client, id, wayland.OnOutputName)
-            self.clients[client].Out.Text("SIX-1")
+            self.clients[client].Out.Text(screenName)
+            self.end(client)
+            self.begin(client, id, wayland.OnOutputDescription)
+            self.clients[client].Out.Text(screenText)
             self.end(client)
         }
         if version >= 2 {
@@ -444,9 +467,15 @@ methods Desktop {
         for client in none..len(self.clients) {
             for at in none..len(self.clients[client].Objects) {
                 const object = self.clients[client].Objects[at]
+                if object.Kind == wayland.XdgOutput { self.tellScreen(client, at + 1, object.Version) }
+            }
+            for at in none..len(self.clients[client].Objects) {
+                const object = self.clients[client].Objects[at]
                 if object.Kind == wayland.Output { self.tellOutput(client, at + 1, object.Version) }
             }
         }
+        self.room = Area {}
+        self.arrange()
         self.fitWindows()
     }
 

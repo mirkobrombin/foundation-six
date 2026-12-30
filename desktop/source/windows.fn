@@ -35,8 +35,11 @@ struct Window {
     LeastWidth isize = 0
     LeastHeight isize = 0
     Title array.Array<u8> = array.New<u8>()
+    App array.Array<u8> = array.New<u8>()
     // For a menu: the window below, one more than its place, and where it wants to be.
     Parent usize = 0
+    // Or the panel, in the same way.
+    Layer usize = 0
     Place Placing = Placing {}
     IsGrabbing bool = false
 }
@@ -247,17 +250,21 @@ methods Desktop {
             return false
         }
         const parent = self.find(client, request.Number(1))
-        if parent.Kind != wayland.XdgSurface || parent.At == at {
+        // The menu of a panel gets it later.
+        const hasNone = request.Number(1) == 0
+        if !hasNone && (parent.Kind != wayland.XdgSurface || parent.At == at) {
             self.fail(client, self.windows[at].Shell, 3, "a menu needs a window")
             return false
         }
-        self.windows[at].Parent = parent.At + 1
+        self.windows[at].Parent = if hasNone { 0 } else { parent.At + 1 }
+        self.windows[at].Layer = 0
         self.windows[at].Place = self.places[place.At]
         true
     }
 
     // Before a picture shows, the program has to agree with a size.
     fn maySwitch(&self, client usize, at usize) bool {
+        if self.surfaces[at].Layer != 0 return self.mayShowLayer(client, at)
         const window = self.surfaces[at].Window
         if window == 0 || self.surfaces[at].Next.Buffer == 0 return true
         if self.windows[window - 1].Id != 0 && self.windows[window - 1].IsAgreed return true
@@ -268,6 +275,10 @@ methods Desktop {
 
     // After a commit: tells the first size, or shows or hides the window.
     fn committed(&self, client usize, at usize) void {
+        if self.surfaces[at].Layer != 0 {
+            self.committedLayer(client, at)
+            return
+        }
         if self.surfaces[at].Window == 0 return
         const window = self.surfaces[at].Window - 1
         if self.windows[window].Id == 0 {
@@ -329,6 +340,7 @@ methods Desktop {
         self.clients[client].Out.Words(states)
         self.end(client)
         self.tellSerial(window)
+        self.relist(window, false)
     }
 
     // Whether the keys go to a window or to a menu that belongs to it.
@@ -359,19 +371,35 @@ methods Desktop {
     fn tellAgain(&self, window usize) void {
         if self.windows[window].IsMenu || self.windows[window].Told == 0 return
         const inner = self.innerOf(window)
-        if self.windows[window].IsLarge || self.windows[window].IsWhole {
-            self.tellSize(window, toSigned(self.Width), toSigned(self.Height))
+        if self.isFixed(window) {
+            const room = self.roomOf(window)
+            self.tellSize(window, room.Width(), room.Height())
         } else { self.tellSize(window, inner.Width(), inner.Height()) }
     }
+
+    // The corner of what a menu belongs to.
+    fn originOf(self, window usize) Shown {
+        const layer = self.windows[window].Layer
+        if layer != 0 && self.layers[layer - 1].Surface != 0 {
+            const surface = self.layers[layer - 1].Surface - 1
+            return Shown { IsShown = true X = self.surfaces[surface].X Y = self.surfaces[surface].Y }
+        }
+        const parent = self.windows[window].Parent
+        if parent == 0 || !self.windows[parent - 1].IsUsed return Shown { IsShown = false X = 0 Y = 0 }
+        const inner = self.innerOf(parent - 1)
+        const below = self.windows[parent - 1].Surface
+        Shown { IsShown = true X = self.surfaces[below].X + inner.Left Y = self.surfaces[below].Y + inner.Top }
+    }
+
+    // What a window fills: the whole screen, or what the panels leave.
+    fn roomOf(self, window usize) Area { if self.windows[window].IsWhole { self.screen() } else { self.room.Within(self.room) } }
 
     // Where a menu goes: at its window, and within the screen if it may be moved.
     fn placeMenu(self, window usize) Area {
         const place = self.windows[window].Place
-        const parent = self.windows[window].Parent
-        if parent == 0 || !self.windows[parent - 1].IsUsed return areaAt(0, 0, place.Width, place.Height)
-        const inner = self.innerOf(parent - 1)
-        const below = self.windows[parent - 1].Surface
-        const anchor = place.Anchor.Moved(self.surfaces[below].X + inner.Left, self.surfaces[below].Y + inner.Top)
+        const from = self.originOf(window)
+        if !from.IsShown return areaAt(0, 0, place.Width, place.Height)
+        const anchor = place.Anchor.Moved(from.X, from.Y)
         const x = sideWithin(anchor.Left, anchor.Right, acrossOf(place.Edge), acrossOf(place.Gravity), place.Width,
             place.Across, toSigned(self.Width), (place.Adjusts & 4) != 0, (place.Adjusts & 1) != 0)
         const y = sideWithin(anchor.Top, anchor.Bottom, downOf(place.Edge), downOf(place.Gravity), place.Height,
@@ -382,14 +410,9 @@ methods Desktop {
     fn tellMenu(&self, window usize) void {
         const client = self.windows[window].Client
         const area = self.placeMenu(window)
-        const parent = self.windows[window].Parent
-        var x = area.Left
-        var y = area.Top
-        if parent != 0 {
-            const inner = self.innerOf(parent - 1)
-            x -= self.surfaces[self.windows[parent - 1].Surface].X + inner.Left
-            y -= self.surfaces[self.windows[parent - 1].Surface].Y + inner.Top
-        }
+        const from = self.originOf(window)
+        const x = area.Left - from.X
+        const y = area.Top - from.Y
         self.begin(client, self.windows[window].Id, wayland.OnXdgPopupConfigure)
         for value in [x, y, area.Width(), area.Height()] { self.signed(client, value) }
         self.end(client)
@@ -403,18 +426,26 @@ methods Desktop {
         var area = Area {}
         if self.windows[window].IsMenu { area = self.placeMenu(window) } else if !self.isFixed(window) {
             // The next ones lie a little lower and to the right, so that all can be seen.
-            const step = toSigned(len(self.stack) % 8) * 32
-            area.Left = most((toSigned(self.Width) - inner.Width()) / 2 + step - 64, 0)
-            area.Top = most((toSigned(self.Height) - inner.Height()) / 2 + step - 64, 0)
-        }
+            const step = toSigned(self.countWindows() % 8) * 32
+            area.Left = most(self.room.Left + (self.room.Width() - inner.Width()) / 2 + step - 64, self.room.Left)
+            area.Top = most(self.room.Top + (self.room.Height() - inner.Height()) / 2 + step - 64, self.room.Top)
+        } else { area = self.roomOf(window) }
         self.surfaces[surface].X = area.Left - inner.Left
         self.surfaces[surface].Y = area.Top - inner.Top
         self.windows[window].IsShown = true
-        self.stack.Push(surface)
+        self.enterStack(surface)
         self.change(self.coveredBy(surface))
         self.tellEntered(surface)
-        if !self.windows[window].IsMenu || self.windows[window].IsGrabbing { self.activate(surface) }
+        if !self.windows[window].IsMenu || self.windows[window].IsGrabbing { self.offerKeys(surface) }
+        self.enlistWindow(window)
         self.point()
+    }
+
+    // The surfaces on the screen that are no panels.
+    fn countWindows(self) usize {
+        var count usize = 0
+        for at in none..len(self.stack) { if self.surfaces[self.stack[at]].Layer == 0 { count += 1 } }
+        count
     }
 
     fn isFixed(self, window usize) bool { self.windows[window].IsLarge || self.windows[window].IsWhole }
@@ -437,12 +468,8 @@ methods Desktop {
         self.windows[window].Told = 0
         // The size is 0 already when the program took its picture away.
         self.change(self.screen())
-        for at in none..len(self.stack) {
-            if self.stack[at] == surface {
-                discard self.stack.Remove(at)
-                break
-            }
-        }
+        self.leaveStack(surface)
+        self.unlist(window)
         self.forgetFocus(surface)
         self.activateHighest()
         self.point()
@@ -469,6 +496,8 @@ methods Desktop {
     fn endWindow(&self, window usize) void {
         if self.windows[window].IsShown { self.hideWindow(window) }
         for at in none..len(self.windows) { if self.windows[at].Parent == window + 1 { self.windows[at].Parent = 0 } }
+        self.windows[window].Layer = 0
+        self.windows[window].Parent = 0
         self.windows[window].Id = 0
         self.windows[window].Told = 0
         self.windows[window].IsAgreed = false
@@ -484,6 +513,10 @@ methods Desktop {
             self.remove(client, id)
         } else if code == wayland.XdgToplevelSetTitle {
             self.windows[at].Title = request.Text(self.clients[client].Bytes, 0)
+            self.relist(at, true)
+        } else if code == wayland.XdgToplevelSetAppId {
+            self.windows[at].App = request.Text(self.clients[client].Bytes, 0)
+            self.relist(at, true)
         } else if code == wayland.XdgToplevelMove {
             if self.windows[at].IsShown && !self.isFixed(at) { self.beginMove(self.windows[at].Surface, 0) }
         } else if code == wayland.XdgToplevelResize {
@@ -521,13 +554,30 @@ methods Desktop {
                 self.windows[window].Before = areaAt(self.surfaces[surface].X + inner.Left, self.surfaces[surface].Y + inner.Top,
                     inner.Width(), inner.Height())
             }
-            self.moveTo(surface, 0 - inner.Left, 0 - inner.Top)
-            self.tellSize(window, toSigned(self.Width), toSigned(self.Height))
+            if self.windows[window].IsShown { self.restack(surface) }
+            self.fillRoom(window)
             return
         }
+        if self.windows[window].IsShown { self.restack(surface) }
         const before = self.windows[window].Before
         if was && !before.IsEmpty() { self.moveTo(surface, before.Left - inner.Left, before.Top - inner.Top) }
         self.tellSize(window, most(before.Width(), 0), most(before.Height(), 0))
+    }
+
+    // Puts a window where it fills all that it may.
+    fn fillRoom(&self, window usize) void {
+        const surface = self.windows[window].Surface
+        const inner = self.innerOf(window)
+        const room = self.roomOf(window)
+        self.moveTo(surface, room.Left - inner.Left, room.Top - inner.Top)
+        self.tellSize(window, room.Width(), room.Height())
+    }
+
+    // A window above or below the panels, after that changed.
+    fn restack(&self, surface usize) void {
+        self.leaveStack(surface)
+        self.enterStack(surface)
+        self.change(self.coveredBy(surface))
     }
 
     fn moveTo(&self, surface usize, x isize, y isize) void {
@@ -543,7 +593,7 @@ methods Desktop {
             if !self.windows[at].IsUsed || self.windows[at].IsMenu || !self.windows[at].IsShown continue
             const surface = self.windows[at].Surface
             if self.isFixed(at) {
-                self.tellAgain(at)
+                self.fillRoom(at)
                 continue
             }
             // A part of each window stays in reach.
@@ -589,6 +639,12 @@ methods Desktop {
                 self.endWindow(at)
                 self.surfaces[self.windows[at].Surface].Window = 0
                 self.windows[at] = Window {}
+            }
+        }
+        for at in none..len(self.layers) {
+            if self.layers[at].IsUsed && self.layers[at].Client == client {
+                self.endLayer(at)
+                self.layers[at] = Layer {}
             }
         }
         for at in none..len(self.surfaces) {

@@ -28,6 +28,8 @@ struct Program {
     Kinds array.Array<usize> = array.New<usize>()
     // The offers that the desktop made for it.
     Offers array.Array<usize> = array.New<usize>()
+    // The entries of its list of windows.
+    Entries array.Array<usize> = array.New<usize>()
 }
 
 struct Test {
@@ -45,6 +47,7 @@ struct Test {
     errors usize = 0
     windows usize = 0
     menus usize = 0
+    panels usize = 0
     // What the last step did.
     last String = ""
     drawn usize = 0
@@ -80,9 +83,10 @@ methods Test {
         events.End()
         self.programs[index].Kinds.Push(wayland.Registry)
         const kinds = [wayland.Compositor, wayland.Subcompositor, wayland.Shm, wayland.Seat, wayland.Output, wayland.XdgWmBase,
-            wayland.WpViewporter, wayland.WpCursorShapeManager, wayland.XdgDecorationManager, wayland.DataDeviceManager]
-        const versions = [none + 5, 1, 1, 7, 4, 5, 1, 1, 1, 3]
-        for at in none..10 {
+            wayland.WpViewporter, wayland.WpCursorShapeManager, wayland.XdgDecorationManager, wayland.DataDeviceManager,
+            wayland.WlrLayerShell, wayland.XdgOutputManager, wayland.WlrForeignToplevelManager]
+        const versions = [none + 5, 1, 1, 7, 4, 5, 1, 1, 1, 3, 4, 3, 3]
+        for at in none..13 {
             events.Begin(2, wayland.RegistryBind)
             events.Word(at + 1)
             events.Text(wayland.NameOf(kinds[at]))
@@ -101,7 +105,7 @@ methods Test {
 
     // The next number for an object of a kind.
     fn made(&self, index usize, kind usize) usize {
-        for at in 12..len(self.programs[index].Kinds) {
+        for at in 15..len(self.programs[index].Kinds) {
             if self.programs[index].Kinds[at] == 0 {
                 self.programs[index].Kinds[at] = kind
                 return at + 1
@@ -151,6 +155,10 @@ methods Test {
             if isKnown && head.Code == wayland.OnDataDeviceDataOffer {
                 self.programs[index].Offers.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
                 if len(self.programs[index].Offers) > 8 { discard self.programs[index].Offers.Remove(0) }
+            }
+            if head.Object == 15 && head.Code == wayland.OnWlrForeignToplevelManagerToplevel {
+                self.programs[index].Entries.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
+                if len(self.programs[index].Entries) > 8 { discard self.programs[index].Entries.Remove(0) }
             }
             at += head.Size
         }
@@ -214,7 +222,7 @@ methods Test {
         events.Word(surface)
         events.End()
         // The general part of a window has the number before its own.
-        if parent > 12 && self.programs[index].Kinds[parent - 2] == wayland.XdgSurface {
+        if parent > 15 && self.programs[index].Kinds[parent - 2] == wayland.XdgSurface {
             const place = self.made(index, wayland.XdgPositioner)
             events.Begin(8, wayland.XdgWmBaseCreatePositioner)
             events.Word(place)
@@ -264,8 +272,8 @@ methods Test {
     // What to ask for: something that hardly ever breaks a rule, or anything.
     fn choice(&self) usize {
         if self.chance(40) == 0 return self.chance(34)
-        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39]
-        good[self.chance(31)]
+        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39, 40, 41, 41, 42]
+        good[self.chance(35)]
     }
 
     // A request that is mostly right.
@@ -276,6 +284,10 @@ methods Test {
         self.last = "request " + shown(what)
         if what == 34 {
             self.open(index)
+            return
+        }
+        if what > 39 {
+            self.panel(index, what - 40)
             return
         }
         if what > 34 {
@@ -416,7 +428,7 @@ methods Test {
             events.Word(self.chance(8))
         } else if what == 32 {
             // The first request of most objects takes them away.
-            const id = self.chance(len(self.programs[index].Kinds)) + 12
+            const id = self.chance(len(self.programs[index].Kinds)) + 15
             events.Begin(id, 0)
         } else {
             events.Begin(self.chance(len(self.programs[index].Kinds)) + 1, self.chance(12))
@@ -428,6 +440,181 @@ methods Test {
         events.End()
         if self.chance(400) == 0 { events.Bytes[self.chance(len(events.Bytes))] = 77 }
         self.send(index, &events)
+    }
+
+    // A whole panel, as a program without mistakes makes it, or a wish about one, or something with the list of windows.
+    fn panel(&self, index usize, what usize) void {
+        const known = self.some(index, wayland.WlrLayerSurface)
+        var events = wayland.Events {}
+        if what == 0 || what == 1 && known == 0 {
+            const anchor = self.chance(16)
+            const wide = if (anchor & 12) == 12 { self.chance(2) * 60 } else { self.chance(120) + 1 }
+            const tall = if (anchor & 3) == 3 { self.chance(2) * 40 } else { self.chance(60) + 1 }
+            self.showPanel(index, [wide, tall, anchor, self.chance(40), self.chance(3), self.chance(4)])
+            return
+        }
+        if what == 1 {
+            const code = self.chance(6)
+            if code == 0 { events.Begin(known, wayland.WlrLayerSurfaceSetAnchor) } else if code == 1 {
+                events.Begin(known, wayland.WlrLayerSurfaceSetExclusiveZone)
+            } else if code == 2 { events.Begin(known, wayland.WlrLayerSurfaceSetKeyboardInteractivity) } else if code == 3 {
+                events.Begin(known, wayland.WlrLayerSurfaceSetLayer)
+            } else if code == 4 {
+                events.Begin(known, wayland.WlrLayerSurfaceSetMargin)
+                for value in [self.chance(20), self.chance(20), self.chance(20)] { events.Word(value) }
+            } else { events.Begin(known, wayland.WlrLayerSurfaceDestroy) }
+            if code < 5 { events.Word(self.chance(if code == 0 { 16 } else if code == 2 { 3 } else { 4 })) }
+        } else {
+            const entries = len(self.programs[index].Entries)
+            if entries == 0 return
+            // Not the one that shows where an entry lies.
+            const code = [none, 1, 2, 3, 4, 5, 7, 8, 9][self.chance(9)]
+            const which = self.chance(entries)
+            events.Begin(self.programs[index].Entries[which], code)
+            if code == 4 { events.Word(6) }
+            if code == 8 { events.Word(0) }
+        }
+        events.End()
+        self.send(index, &events)
+    }
+
+    // The words are the size, the edges, what it keeps, how it wants the keys, and the layer.
+    fn showPanel(&self, index usize, words [6]usize) void {
+        var events = wayland.Events {}
+        const surface = self.made(index, wayland.Surface)
+        const panel = self.made(index, wayland.WlrLayerSurface)
+        events.Begin(3, wayland.CompositorCreateSurface)
+        events.Word(surface)
+        events.End()
+        events.Begin(13, wayland.WlrLayerShellGetLayerSurface)
+        for value in [panel, surface, none, words[5]] { events.Word(value) }
+        events.Text("panel")
+        events.End()
+        events.Begin(panel, wayland.WlrLayerSurfaceSetSize)
+        events.Word(words[0])
+        events.Word(words[1])
+        events.End()
+        for at in none..3 {
+            events.Begin(panel, [wayland.WlrLayerSurfaceSetAnchor, wayland.WlrLayerSurfaceSetExclusiveZone,
+                wayland.WlrLayerSurfaceSetKeyboardInteractivity][at])
+            events.Word(words[2 + at])
+            events.End()
+        }
+        events.Begin(surface, wayland.SurfaceCommit)
+        events.End()
+        events.Begin(panel, wayland.WlrLayerSurfaceAckConfigure)
+        events.Word(1)
+        events.End()
+        self.give(index)
+        const pool = self.made(index, wayland.ShmPool)
+        const buffer = self.made(index, wayland.Buffer)
+        events.Begin(5, wayland.ShmCreatePool)
+        events.Word(pool)
+        events.Word(poolSize)
+        events.End()
+        const wide = if words[0] == 0 { width } else { words[0] }
+        const tall usize = if words[1] == 0 { 50 } else { words[1] }
+        events.Begin(pool, wayland.ShmPoolCreateBuffer)
+        for value in [buffer, none, wide, tall, wide * 4, 1] { events.Word(value) }
+        events.End()
+        events.Begin(surface, wayland.SurfaceAttach)
+        for value in [buffer, none, none] { events.Word(value) }
+        events.End()
+        events.Begin(surface, wayland.SurfaceCommit)
+        events.End()
+        self.send(index, &events)
+        self.panels += 1
+    }
+
+    // A bar at the top of the screen: a large window begins below it, one that fills the screen covers it, a menu of the bar
+    // opens at it, and a list knows the window.
+    fn bar(&self) void {
+        self.join(0)
+        self.join(1)
+        discard self.heard(1, [none, none])
+        self.openAs(0, 100, 60, 0)
+        self.compare(0)
+        const window = self.find(0, wayland.XdgToplevel)
+        const entry = self.heard(1, [none + 15, wayland.OnWlrForeignToplevelManagerToplevel])
+        expect(entry == 0xff000001, "the list of windows has no entry for a new one")
+        // Its color is another one than that of the window.
+        self.showPanel(1, [none, 20, 13, 20, 0, 2])
+        const panel = self.find(1, wayland.WlrLayerSurface)
+        const bytes = self.desk.TakeEvents(self.programs[1].Place)
+        expect(sizeIn(bytes, panel, 4) == (width << 32 | 20), "the bar gets a wrong size")
+        self.desk.Point(width - 1, height - 1, 1)
+        self.compare(0)
+        expect(self.firstPoint() == 0, "the bar does not begin in the corner")
+        self.request(0, window, wayland.XdgToplevelSetMaximized, array.New<usize>())
+        const told = self.desk.TakeEvents(self.programs[0].Place)
+        expect(sizeIn(told, window, 0) == (width << 32 | height - 20), "a large window does not leave the bar free")
+        self.compare(0)
+        expect(self.whole[20 * width] == red && self.whole[20 * width + 100] != red, "a large window does not begin below the bar")
+        expect(self.whole[width - 1] == red, "a large window covers the bar")
+        self.request(0, window, wayland.XdgToplevelSetFullscreen, listOf([none]))
+        self.compare(0)
+        expect(self.whole[0] == red && self.whole[width - 1] == red, "the bar goes")
+        self.request(0, window, wayland.XdgToplevelUnsetMaximized, array.New<usize>())
+        const all = self.desk.TakeEvents(self.programs[0].Place)
+        expect(sizeIn(all, window, 0) == (width << 32 | height), "a window does not get the whole screen")
+        self.request(1, 0xff000000, wayland.WlrForeignToplevelHandleUnsetFullscreen, array.New<usize>())
+        self.request(1, 0xff000000, wayland.WlrForeignToplevelHandleClose, array.New<usize>())
+        expect(self.heard(0, [window, wayland.OnXdgToplevelClose]) != 0, "a window does not hear that a list wants to close it")
+        discard self.heard(1, [none, none])
+        self.menuOf(1, panel)
+        self.close(0)
+        expect(self.heard(1, [none + 0xff000000, wayland.OnWlrForeignToplevelHandleClosed]) != 0, "a list keeps a window that is gone")
+        self.compare(0)
+        self.close(1)
+        self.compare(0)
+        for at in none..width * height { expect(self.whole[at] != red, "a bar stays without its program") }
+        expect(self.given == self.returned, "the memory of a bar stays")
+        print("windows leave a bar free, and a list knows them")
+    }
+
+    // A menu that opens below a panel.
+    fn menuOf(&self, index usize, panel usize) void {
+        var events = wayland.Events {}
+        const surface = self.made(index, wayland.Surface)
+        const general = self.made(index, wayland.XdgSurface)
+        const place = self.made(index, wayland.XdgPositioner)
+        const menu = self.made(index, wayland.XdgPopup)
+        events.Begin(3, wayland.CompositorCreateSurface)
+        events.Word(surface)
+        events.End()
+        events.Begin(8, wayland.XdgWmBaseGetXdgSurface)
+        events.Word(general)
+        events.Word(surface)
+        events.End()
+        events.Begin(8, wayland.XdgWmBaseCreatePositioner)
+        events.Word(place)
+        events.End()
+        events.Begin(place, wayland.XdgPositionerSetSize)
+        events.Word(50)
+        events.Word(40)
+        events.End()
+        events.Begin(place, wayland.XdgPositionerSetAnchorRect)
+        for value in [none + 30, 0, 10, 20] { events.Word(value) }
+        events.End()
+        // From the corner at the lower left to the lower right.
+        events.Begin(place, wayland.XdgPositionerSetAnchor)
+        events.Word(6)
+        events.End()
+        events.Begin(place, wayland.XdgPositionerSetGravity)
+        events.Word(8)
+        events.End()
+        events.Begin(general, wayland.XdgSurfaceGetPopup)
+        for value in [menu, none, place] { events.Word(value) }
+        events.End()
+        events.Begin(panel, wayland.WlrLayerSurfaceGetPopup)
+        events.Word(menu)
+        events.End()
+        events.Begin(surface, wayland.SurfaceCommit)
+        events.End()
+        self.send(index, &events)
+        expect(!self.desk.IsOver(self.programs[index].Place), "the menu of a bar is refused")
+        const bytes = self.desk.TakeEvents(self.programs[index].Place)
+        expect(sizeIn(bytes, menu, 0) == (30 << 32 | 20), "the menu of a bar opens at a wrong place")
     }
 
     // A request about what programs give to each other.
@@ -510,7 +697,7 @@ methods Test {
         for index in none..programs { self.leave(index) }
         self.compare(steps)
         expect(self.given == self.returned, "memory stays with the desktop: " + shown(self.given) + " given, " + shown(self.returned) + " back")
-        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus))
+        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels))
     }
 
     // One window from its beginning to its end.
@@ -519,8 +706,8 @@ methods Test {
         self.give(0)
         var events = wayland.Events {}
         const requests = [
-            [none + 3, wayland.CompositorCreateSurface, 13, 0], [5, wayland.ShmCreatePool, 14, poolSize],
-            [8, wayland.XdgWmBaseGetXdgSurface, 15, 13]
+            [none + 3, wayland.CompositorCreateSurface, 16, 0], [5, wayland.ShmCreatePool, 17, poolSize],
+            [8, wayland.XdgWmBaseGetXdgSurface, 18, 16]
         ]
         for at in none..3 {
             events.Begin(requests[at][0], requests[at][1])
@@ -528,26 +715,26 @@ methods Test {
             if requests[at][3] != 0 { events.Word(requests[at][3]) }
             events.End()
         }
-        events.Begin(15, wayland.XdgSurfaceGetToplevel)
-        events.Word(16)
+        events.Begin(18, wayland.XdgSurfaceGetToplevel)
+        events.Word(19)
         events.End()
-        events.Begin(13, wayland.SurfaceCommit)
+        events.Begin(16, wayland.SurfaceCommit)
         events.End()
         self.send(0, &events)
         expect(!self.desk.IsOver(0), "the window is refused")
         const told = self.desk.TakeEvents(0)
         discard self.desk.TakeGifts(0)
         expect(len(told) > 0, "nobody tells a size")
-        events.Begin(15, wayland.XdgSurfaceAckConfigure)
+        events.Begin(18, wayland.XdgSurfaceAckConfigure)
         events.Word(1)
         events.End()
-        events.Begin(14, wayland.ShmPoolCreateBuffer)
-        for value in [none + 17, none, 100, 60, 400, 1] { events.Word(value) }
+        events.Begin(17, wayland.ShmPoolCreateBuffer)
+        for value in [none + 20, none, 100, 60, 400, 1] { events.Word(value) }
         events.End()
-        events.Begin(13, wayland.SurfaceAttach)
-        for value in [none + 17, none, none] { events.Word(value) }
+        events.Begin(16, wayland.SurfaceAttach)
+        for value in [none + 20, none, none] { events.Word(value) }
         events.End()
-        events.Begin(13, wayland.SurfaceCommit)
+        events.Begin(16, wayland.SurfaceCommit)
         events.End()
         self.send(0, &events)
         expect(!self.desk.IsOver(0), "the picture is refused")
@@ -769,6 +956,21 @@ methods Test {
     }
 }
 
+// Two numbers from the last event 0 of an object, which has the size, behind so many bytes.
+fn sizeIn(bytes array.Array<u8>, id usize, skip usize) usize {
+    var at usize = 0
+    var found usize = 0
+    while true {
+        const head = wayland.Peek(bytes, at) else { break }
+        if head.Object == id && head.Code == 0 && head.Size >= 16 {
+            const from = at + 8 + skip
+            found = usize.From(bytes[from]) + (usize.From(bytes[from + 1]) << 8) << 32 | usize.From(bytes[from + 4]) + (usize.From(bytes[from + 5]) << 8)
+        }
+        at += head.Size
+    }
+    found
+}
+
 fn listOf(words [usize]) array.Array<usize> {
     var list = array.New<usize>()
     for at in none..len(words) { list.Push(words[at]) }
@@ -804,6 +1006,7 @@ fn main(arguments [String]) i32 {
     test.window()
     test.shadow()
     test.exchange()
+    test.bar()
     // The pictures of the others have colors that show what is below.
     for at in none..poolSize / 4 {
         const covers = u32.From(at / 61 % 5 * 63) else { 0 }

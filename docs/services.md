@@ -206,7 +206,9 @@ memory later changes nothing on the screen, and only what changed is drawn again
 It knows `wl_compositor`, `wl_subcompositor`, `wl_shm` with 32 bits for each pixel, `wl_seat` with pointer and keyboard,
 `wl_output`, `xdg_wm_base` 5 with windows and menus, `wl_data_device_manager` 3 for the clipboard and for dragging things
 from one window to another, `wp_viewporter`, `wp_cursor_shape_manager_v1` with one shape, and `xdg_decoration`, where it
-leaves the borders to the program. There is one screen, and no touch, and no picture from a graphics card.
+leaves the borders to the program. With `zwlr_layer_shell_v1` 4 programs show panels, docks, and backgrounds, and large
+windows leave free what these keep. `zwlr_foreign_toplevel_manager_v1` 3 lists the windows of all programs, and
+`xdg_output` tells the size of the screen. There is one screen, and no touch, and no picture from a graphics card.
 
 The second word of the compositor names the keymap, a file in the text format of XKB. Programs get it as memory that they
 can only read. `desktop/keys/us.xkb` is a US keyboard. Without a keymap programs get only the numbers of the keys.

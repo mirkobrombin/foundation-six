@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// What the desktop tells about the screen and about the windows of all programs, after xdg-output and
+// wlr-foreign-toplevel-management. A dock shows such a list, and asks for things with the windows in it.
+
+// What stands for the window of an entry once that is gone.
+const noWindow usize = 1 << 32
+
+const listedLarge usize = 0
+const listedActive usize = 2
+const listedWhole usize = 3
+
+methods Desktop {
+    fn askScreen(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.XdgOutput || request.Code != wayland.XdgOutputManagerGetXdgOutput {
+            self.remove(client, id)
+            return
+        }
+        const output = self.find(client, request.Number(1))
+        if output.Kind != wayland.Output {
+            self.fail(client, 1, wrongObject, "this is no screen")
+            return
+        }
+        if !self.add(client, request.Number(0), wayland.XdgOutput, object.Version, 0) return
+        self.tellScreen(client, request.Number(0), object.Version)
+        if object.Version >= 3 && output.Version >= 2 {
+            self.begin(client, request.Number(1), wayland.OnOutputDone)
+            self.end(client)
+        }
+    }
+
+    fn tellScreen(&self, client usize, id usize, version usize) void {
+        self.begin(client, id, wayland.OnXdgOutputLogicalPosition)
+        self.word(client, 0)
+        self.word(client, 0)
+        self.end(client)
+        self.begin(client, id, wayland.OnXdgOutputLogicalSize)
+        self.word(client, self.Width)
+        self.word(client, self.Height)
+        self.end(client)
+        if version >= 2 {
+            self.begin(client, id, wayland.OnXdgOutputName)
+            self.clients[client].Out.Text(screenName)
+            self.end(client)
+            self.begin(client, id, wayland.OnXdgOutputDescription)
+            self.clients[client].Out.Text(screenText)
+            self.end(client)
+        }
+        // From version 3 on the screen itself says that this was all.
+        if version < 3 {
+            self.begin(client, id, wayland.OnXdgOutputDone)
+            self.end(client)
+        }
+    }
+
+    // A new list has an entry for each window.
+    fn beginList(&self, client usize, id usize, version usize) void {
+        for window in none..len(self.windows) {
+            if self.windows[window].IsUsed && self.windows[window].IsShown && !self.windows[window].IsMenu { self.enlist(client, id, version, window) }
+        }
+    }
+
+    fn enlist(&self, client usize, id usize, version usize, window usize) void {
+        const made = self.addOwn(client, wayland.WlrForeignToplevelHandle, version, window)
+        self.begin(client, id, wayland.OnWlrForeignToplevelManagerToplevel)
+        self.word(client, made)
+        self.end(client)
+        self.tellTexts(client, made, window)
+        const outputs = self.all(client, wayland.Output)
+        for at in none..len(outputs) {
+            self.begin(client, made, wayland.OnWlrForeignToplevelHandleOutputEnter)
+            self.word(client, outputs[at])
+            self.end(client)
+        }
+        self.tellState(client, made, version, window)
+    }
+
+    fn tellTexts(&self, client usize, id usize, window usize) void {
+        const title = copyOf(self.windows[window].Title)
+        const app = copyOf(self.windows[window].App)
+        self.begin(client, id, wayland.OnWlrForeignToplevelHandleTitle)
+        self.clients[client].Out.Letters(title)
+        self.end(client)
+        self.begin(client, id, wayland.OnWlrForeignToplevelHandleAppId)
+        self.clients[client].Out.Letters(app)
+        self.end(client)
+    }
+
+    fn tellState(&self, client usize, id usize, version usize, window usize) void {
+        var states = array.New<usize>()
+        if self.windows[window].IsLarge { states.Push(listedLarge) }
+        if self.windows[window].IsActive { states.Push(listedActive) }
+        if self.windows[window].IsWhole && version >= 2 { states.Push(listedWhole) }
+        self.begin(client, id, wayland.OnWlrForeignToplevelHandleState)
+        self.clients[client].Out.Words(states)
+        self.end(client)
+        self.endEntry(client, id)
+    }
+
+    fn endEntry(&self, client usize, id usize) void {
+        self.begin(client, id, wayland.OnWlrForeignToplevelHandleDone)
+        self.end(client)
+    }
+
+    // A window came to the screen.
+    fn enlistWindow(&self, window usize) void {
+        if self.windows[window].IsMenu return
+        for client in none..len(self.clients) {
+            const lists = self.all(client, wayland.WlrForeignToplevelManager)
+            for at in none..len(lists) {
+                const list = self.find(client, lists[at])
+                if list.At == 0 { self.enlist(client, lists[at], list.Version, window) }
+            }
+        }
+    }
+
+    // Something about a window changed: its texts, or what it does.
+    fn relist(&self, window usize, isText bool) void {
+        for client in none..len(self.clients) {
+            for at in none..len(self.clients[client].Own) {
+                const entry = self.clients[client].Own[at]
+                if entry.Kind != wayland.WlrForeignToplevelHandle || entry.At != window continue
+                if isText {
+                    self.tellTexts(client, firstOwn + at, window)
+                    self.endEntry(client, firstOwn + at)
+                } else { self.tellState(client, firstOwn + at, entry.Version, window) }
+            }
+        }
+    }
+
+    // A window is gone, and its entries stay without one until the program drops them.
+    fn unlist(&self, window usize) void {
+        for client in none..len(self.clients) {
+            for at in none..len(self.clients[client].Own) {
+                const entry = self.clients[client].Own[at]
+                if entry.Kind != wayland.WlrForeignToplevelHandle || entry.At != window continue
+                self.clients[client].Own[at].At = noWindow
+                self.begin(client, firstOwn + at, wayland.OnWlrForeignToplevelHandleClosed)
+                self.end(client)
+            }
+        }
+    }
+
+    fn askList(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.WlrForeignToplevelManager {
+            // The program hears of no more windows, and the list is over.
+            self.begin(client, id, wayland.OnWlrForeignToplevelManagerFinished)
+            self.end(client)
+            self.remove(client, id)
+            return
+        }
+        const code = request.Code
+        const window = object.At
+        if code == wayland.WlrForeignToplevelHandleDestroy {
+            self.remove(client, id)
+            return
+        }
+        if window == noWindow return
+        const isLarge = self.windows[window].IsLarge
+        const isWhole = self.windows[window].IsWhole
+        if code == wayland.WlrForeignToplevelHandleMaximize {
+            self.fix(window, true, isWhole)
+        } else if code == wayland.WlrForeignToplevelHandleUnsetMaximize {
+            self.fix(window, false, isWhole)
+        } else if code == wayland.WlrForeignToplevelHandleSetFullscreen {
+            self.fix(window, isLarge, true)
+        } else if code == wayland.WlrForeignToplevelHandleUnsetFullscreen {
+            self.fix(window, isLarge, false)
+        } else if code == wayland.WlrForeignToplevelHandleActivate {
+            self.raise(self.windows[window].Surface)
+            self.offerKeys(self.windows[window].Surface)
+            self.point()
+        } else if code == wayland.WlrForeignToplevelHandleClose {
+            const owner = self.windows[window].Client
+            self.begin(owner, self.windows[window].Id, wayland.OnXdgToplevelClose)
+            self.end(owner)
+        }
+    }
+}
+
+fn copyOf(text array.Array<u8>) array.Array<u8> {
+    var copied = array.New<u8>()
+    for at in none..len(text) { copied.Push(text[at]) }
+    copied
+}

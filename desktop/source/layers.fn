@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Panels, docks, and backgrounds, after wlr-layer-shell. Each lies in one of four layers, two below the windows and two
+// above them, at the edges that it names. It can keep a part of the screen for itself, which windows then leave free.
+
+// What a program asked for, which counts from its next commit on.
+struct Wish {
+    Width isize = 0
+    Height isize = 0
+    Anchor usize = 0
+    // How much of the screen it keeps, or -1 when it takes no notice of what others keep.
+    Zone isize = 0
+    Top isize = 0
+    Right isize = 0
+    Bottom isize = 0
+    Left isize = 0
+    // Whether it wants the keys: never, always, or when somebody presses into it.
+    Keys usize = 0
+    Level usize = 0
+}
+
+struct Layer {
+    IsUsed bool = false
+    Client usize = 0
+    Id usize = 0
+    // One more than its place, or 0 once it is gone.
+    Surface usize = 0
+    Next Wish = Wish {}
+    Now Wish = Wish {}
+    // The last size that was told, and whether the program agreed with one.
+    Told usize = 0
+    Width isize = 0
+    Height isize = 0
+    IsAgreed bool = false
+    IsShown bool = false
+}
+
+const edgeTop usize = 1
+const edgeBottom usize = 2
+const edgeLeft usize = 4
+const edgeRight usize = 8
+
+const keysAlways usize = 1
+const levelTop usize = 2
+
+const layerErrorState usize = 0
+const layerErrorSize usize = 1
+const layerErrorAnchor usize = 2
+const layerErrorKeys usize = 3
+
+// The place of a window between the layers, and of one that fills the screen.
+const rankWindow usize = 2
+const rankWhole usize = 4
+
+methods Desktop {
+    fn makeLayer(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if request.Code == wayland.WlrLayerShellDestroy {
+            self.remove(client, id)
+            return
+        }
+        const surface = self.find(client, request.Number(1))
+        if surface.Kind != wayland.Surface {
+            self.fail(client, 1, wrongObject, "this is no surface")
+            return
+        }
+        if request.Number(3) > 3 {
+            self.fail(client, id, 1, "there are four layers")
+            return
+        }
+        if self.surfaces[surface.At].Layer != 0 || self.surfaces[surface.At].Window != 0 {
+            self.fail(client, id, 0, "the surface is there for something else")
+            return
+        }
+        if self.surfaces[surface.At].Line != 0 || self.surfaces[surface.At].Next.Buffer != 0 {
+            self.fail(client, id, 2, "the surface has a picture already")
+            return
+        }
+        if !self.setRole(client, id, surface.At, roleLayer) return
+        var place = len(self.layers)
+        for at in none..len(self.layers) { if !self.layers[at].IsUsed { place = at } }
+        if !self.add(client, request.Number(0), wayland.WlrLayerSurface, object.Version, place) return
+        const made = Layer {
+            IsUsed = true Client = client Id = request.Number(0) Surface = surface.At + 1
+            Next = Wish { Level = request.Number(3) }
+        }
+        if place == len(self.layers) { self.layers.Push(made) } else { self.layers[place] = made }
+        self.surfaces[surface.At].Layer = place + 1
+    }
+
+    fn askLayer(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const code = request.Code
+        if code == wayland.WlrLayerSurfaceDestroy {
+            self.endLayer(at)
+            self.layers[at] = Layer {}
+            self.remove(client, id)
+            return
+        }
+        // Its surface went first.
+        if self.layers[at].Surface == 0 return
+        if code == wayland.WlrLayerSurfaceSetSize {
+            if request.Number(0) > mostSide || request.Number(1) > mostSide {
+                self.fail(client, id, layerErrorSize, "a panel is not that large")
+                return
+            }
+            self.layers[at].Next.Width = request.Signed(0)
+            self.layers[at].Next.Height = request.Signed(1)
+        } else if code == wayland.WlrLayerSurfaceSetAnchor {
+            if request.Number(0) > 15 {
+                self.fail(client, id, layerErrorAnchor, "a screen has four edges")
+                return
+            }
+            self.layers[at].Next.Anchor = request.Number(0)
+        } else if code == wayland.WlrLayerSurfaceSetExclusiveZone {
+            self.layers[at].Next.Zone = within(request.Signed(0))
+        } else if code == wayland.WlrLayerSurfaceSetMargin {
+            self.layers[at].Next.Top = within(request.Signed(0))
+            self.layers[at].Next.Right = within(request.Signed(1))
+            self.layers[at].Next.Bottom = within(request.Signed(2))
+            self.layers[at].Next.Left = within(request.Signed(3))
+        } else if code == wayland.WlrLayerSurfaceSetKeyboardInteractivity {
+            const most usize = if object.Version >= 4 { 2 } else { 1 }
+            if request.Number(0) > most {
+                self.fail(client, id, layerErrorKeys, "a panel cannot want the keys like that")
+                return
+            }
+            self.layers[at].Next.Keys = request.Number(0)
+        } else if code == wayland.WlrLayerSurfaceSetLayer {
+            if request.Number(0) > 3 {
+                self.fail(client, id, layerErrorState, "there are four layers")
+                return
+            }
+            self.layers[at].Next.Level = request.Number(0)
+        } else if code == wayland.WlrLayerSurfaceAckConfigure {
+            if self.layers[at].Told == 0 {
+                self.fail(client, id, layerErrorState, "nobody told a size")
+                return
+            }
+            self.layers[at].IsAgreed = true
+        } else if code == wayland.WlrLayerSurfaceGetPopup {
+            const menu = self.find(client, request.Number(0))
+            if menu.Kind != wayland.XdgPopup || self.windows[menu.At].Parent != 0 {
+                self.fail(client, id, layerErrorState, "this menu has a window")
+                return
+            }
+            self.windows[menu.At].Layer = at + 1
+        }
+    }
+
+    // Before a picture shows, the program has to agree with a size.
+    fn mayShowLayer(&self, client usize, at usize) bool {
+        const layer = self.surfaces[at].Layer - 1
+        if self.surfaces[at].Next.Buffer == 0 || self.layers[layer].IsAgreed return true
+        self.fail(client, self.layers[layer].Id, layerErrorState, "a picture comes before the program agreed with a size")
+        false
+    }
+
+    // After a commit of its surface.
+    fn committedLayer(&self, client usize, surface usize) void {
+        const at = self.surfaces[surface].Layer - 1
+        const wish = self.layers[at].Next
+        const across = wish.Anchor & (edgeLeft | edgeRight)
+        const down = wish.Anchor & (edgeTop | edgeBottom)
+        if wish.Width == 0 && across != (edgeLeft | edgeRight) || wish.Height == 0 && down != (edgeTop | edgeBottom) {
+            self.fail(client, self.layers[at].Id, layerErrorSize, "a panel without a size lies at both edges")
+            return
+        }
+        const isMoved = !isSame(self.layers[at].Now, wish)
+        const isHigher = self.layers[at].Now.Level != wish.Level
+        self.layers[at].Now = wish
+        const hasPicture = self.surfaces[surface].Width != 0
+        if !hasPicture && self.layers[at].IsShown {
+            self.hideLayer(at)
+            return
+        }
+        const isNew = hasPicture && !self.layers[at].IsShown
+        if isNew {
+            self.layers[at].IsShown = true
+            self.enterStack(surface)
+            self.tellEntered(surface)
+        } else if isHigher && hasPicture {
+            self.leaveStack(surface)
+            self.enterStack(surface)
+            self.change(self.coveredBy(surface))
+        }
+        if isNew || isMoved || self.layers[at].Told == 0 { self.arrange() }
+        if isNew { self.change(self.coveredBy(surface)) }
+        if isNew || isMoved {
+            self.chooseKeys()
+            self.point()
+        }
+    }
+
+    // Finds the places of all panels, and what they leave for windows.
+    fn arrange(&self) void {
+        const before = self.room
+        self.room = self.screen()
+        // Those that keep a part come first, from the highest layer to the lowest.
+        for step in none..8 {
+            const level usize = 3 - step % 4
+            for at in none..len(self.layers) {
+                const isHere = self.layers[at].IsUsed && self.layers[at].Surface != 0 && self.layers[at].Now.Level == level
+                if !isHere || (self.layers[at].Now.Zone > 0) != (step < 4) continue
+                // Before its first commit nobody knows what it wants.
+                if self.layers[at].Now.Width == 0 && self.layers[at].Now.Height == 0 && self.layers[at].Now.Anchor == 0 continue
+                self.placeLayer(at)
+            }
+        }
+        if before.Left != self.room.Left || before.Top != self.room.Top || before.Right != self.room.Right ||
+            before.Bottom != self.room.Bottom { self.fitLarge() }
+    }
+
+    fn placeLayer(&self, at usize) void {
+        const wish = self.layers[at].Now
+        const room = if wish.Zone < 0 { self.screen() } else { self.room }
+        const across = lie(room.Left, room.Right, wish.Width, (wish.Anchor & edgeLeft) != 0, (wish.Anchor & edgeRight) != 0,
+            wish.Left, wish.Right)
+        const down = lie(room.Top, room.Bottom, wish.Height, (wish.Anchor & edgeTop) != 0, (wish.Anchor & edgeBottom) != 0,
+            wish.Top, wish.Bottom)
+        const surface = self.layers[at].Surface - 1
+        if self.surfaces[surface].X != across[0] || self.surfaces[surface].Y != down[0] {
+            self.moveTo(surface, across[0], down[0])
+            self.moveMenus(at)
+        }
+        if self.layers[at].Told == 0 || self.layers[at].Width != across[1] || self.layers[at].Height != down[1] {
+            self.layers[at].Width = across[1]
+            self.layers[at].Height = down[1]
+            const serial = self.nextSerial()
+            const client = self.layers[at].Client
+            self.begin(client, self.layers[at].Id, wayland.OnWlrLayerSurfaceConfigure)
+            self.word(client, serial)
+            self.signed(client, across[1])
+            self.signed(client, down[1])
+            self.end(client)
+            self.layers[at].Told = serial
+        }
+        if wish.Zone <= 0 || !self.layers[at].IsShown return
+        match edgeOf(wish.Anchor) {
+            edgeTop: { self.room.Top = least(self.room.Top + wish.Zone + wish.Top, self.room.Bottom) }
+            edgeBottom: { self.room.Bottom = most(self.room.Bottom - wish.Zone - wish.Bottom, self.room.Top) }
+            edgeLeft: { self.room.Left = least(self.room.Left + wish.Zone + wish.Left, self.room.Right) }
+            edgeRight: { self.room.Right = most(self.room.Right - wish.Zone - wish.Right, self.room.Left) }
+            _: {}
+        }
+    }
+
+    // Where a surface lies between the others: panels in their layers, menus with what they belong to.
+    fn rankOf(self, surface usize) usize {
+        var at = surface
+        while true {
+            if self.surfaces[at].Layer != 0 {
+                const level = self.layers[self.surfaces[at].Layer - 1].Now.Level
+                return if level < 2 { level } else if level == 2 { 3 } else { 5 }
+            }
+            if self.surfaces[at].Window == 0 return rankWindow
+            const window = self.surfaces[at].Window - 1
+            if self.windows[window].IsMenu && self.windows[window].Layer != 0 && self.layers[self.windows[window].Layer - 1].Surface != 0 {
+                at = self.layers[self.windows[window].Layer - 1].Surface - 1
+            } else if self.windows[window].IsMenu && self.windows[window].Parent != 0 {
+                at = self.windows[self.windows[window].Parent - 1].Surface
+            } else { return if self.windows[window].IsWhole { rankWhole } else { rankWindow } }
+        }
+        rankWindow
+    }
+
+    // Puts a surface above all others of its rank and below the higher ones.
+    fn enterStack(&self, surface usize) void {
+        const rank = self.rankOf(surface)
+        var place = len(self.stack)
+        while place > 0 && self.rankOf(self.stack[place - 1]) > rank { place -= 1 }
+        self.stack.Insert(place, surface)
+    }
+
+    fn leaveStack(&self, surface usize) void {
+        for at in none..len(self.stack) {
+            if self.stack[at] == surface {
+                discard self.stack.Remove(at)
+                return
+            }
+        }
+    }
+
+    fn hideLayer(&self, at usize) void {
+        const surface = self.layers[at].Surface - 1
+        for window in none..len(self.windows) {
+            if self.windows[window].IsUsed && self.windows[window].Layer == at + 1 {
+                self.closeMenu(window)
+                self.windows[window].Layer = 0
+            }
+        }
+        self.layers[at].IsShown = false
+        self.layers[at].IsAgreed = false
+        self.layers[at].Told = 0
+        // The size is 0 already when the program took its picture away.
+        self.change(self.screen())
+        self.leaveStack(surface)
+        self.forgetFocus(surface)
+        self.layers[at].Now = Wish {}
+        self.arrange()
+        self.chooseKeys()
+        self.point()
+    }
+
+    // The panel or its surface goes.
+    fn endLayer(&self, at usize) void {
+        if self.layers[at].Surface == 0 return
+        const surface = self.layers[at].Surface - 1
+        if self.layers[at].IsShown { self.hideLayer(at) }
+        for window in none..len(self.windows) { if self.windows[window].Layer == at + 1 { self.windows[window].Layer = 0 } }
+        self.surfaces[surface].Layer = 0
+        self.layers[at].Surface = 0
+    }
+
+    // Menus go with their panel.
+    fn moveMenus(&self, at usize) void {
+        for window in none..len(self.windows) {
+            if !self.windows[window].IsUsed || self.windows[window].Layer != at + 1 || !self.windows[window].IsShown continue
+            const area = self.placeMenu(window)
+            const inner = self.innerOf(window)
+            self.moveTo(self.windows[window].Surface, area.Left - inner.Left, area.Top - inner.Top)
+        }
+    }
+
+    // The highest panel above the windows that wants the keys whatever happens, one more than its surface, or 0.
+    fn keeperOfKeys(self) usize {
+        var at = len(self.stack)
+        while at > 0 {
+            at -= 1
+            const layer = self.surfaces[self.stack[at]].Layer
+            if layer == 0 continue
+            const wish = self.layers[layer - 1].Now
+            if wish.Keys == keysAlways && wish.Level >= levelTop return self.stack[at] + 1
+        }
+        0
+    }
+
+    // Gives the keys to who should have them after a panel changed.
+    fn chooseKeys(&self) void {
+        const keeper = self.keeperOfKeys()
+        if keeper != 0 {
+            if !self.isWithin(self.seat.Active, keeper) { self.activate(keeper - 1) }
+            return
+        }
+        if self.seat.Active != 0 {
+            const layer = self.surfaces[self.seat.Active - 1].Layer
+            if layer != 0 && self.layers[layer - 1].Now.Keys == 0 { self.leaveKeys() }
+        }
+        self.activateHighest()
+    }
+
+    // Whether a surface is another one or a menu that belongs to it. Both are one more than their places.
+    fn isWithin(self, surface usize, whole usize) bool {
+        var at = surface
+        while at != 0 {
+            if at == whole return true
+            const window = self.surfaces[at - 1].Window
+            if window == 0 || !self.windows[window - 1].IsMenu return false
+            if self.windows[window - 1].Layer != 0 { at = self.layers[self.windows[window - 1].Layer - 1].Surface } else {
+                const parent = self.windows[window - 1].Parent
+                at = if parent == 0 { 0 } else { self.windows[parent - 1].Surface + 1 }
+            }
+        }
+        false
+    }
+
+    // Windows as large as the desktop get what the panels leave now.
+    fn fitLarge(&self) void {
+        for at in none..len(self.windows) {
+            if self.windows[at].IsUsed && !self.windows[at].IsMenu && self.windows[at].IsShown && self.windows[at].IsLarge && !self.windows[at].IsWhole {
+                self.fillRoom(at)
+            }
+        }
+    }
+}
+
+// The one edge that a panel keeps a part of, or 0.
+fn edgeOf(anchor usize) usize {
+    match anchor {
+        1: edgeTop
+        13: edgeTop
+        2: edgeBottom
+        14: edgeBottom
+        4: edgeLeft
+        7: edgeLeft
+        8: edgeRight
+        11: edgeRight
+        _: 0
+    }
+}
+
+// The place and the size of a panel along one side: at an edge, between both, or in the middle.
+fn lie(from isize, to isize, size isize, isFirst bool, isLast bool, before isize, after isize) [2]isize {
+    if size == 0 return [from + before, most(to - from - before - after, 1)]
+    if isFirst && !isLast return [from + before, size]
+    if isLast && !isFirst return [to - size - after, size]
+    [from + (to - from) / 2 - size / 2, size]
+}
+
+fn isSame(one Wish, other Wish) bool {
+    one.Width == other.Width && one.Height == other.Height && one.Anchor == other.Anchor && one.Zone == other.Zone &&
+        one.Top == other.Top && one.Right == other.Right && one.Bottom == other.Bottom && one.Left == other.Left &&
+        one.Keys == other.Keys && one.Level == other.Level
+}
+
+// Distances beyond this are nonsense, and would not add up.
+fn within(value isize) isize { most(least(value, 1 << 20), 0 - (1 << 20)) }

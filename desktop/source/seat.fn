@@ -167,6 +167,12 @@ methods Desktop {
 
     fn versionOf(self, client usize, id usize) usize { self.clients[client].Objects[id - 1].Version }
 
+    // Gives the keys to a surface, unless a panel keeps them.
+    fn offerKeys(&self, surface usize) void {
+        const keeper = self.keeperOfKeys()
+        if keeper == 0 || self.isWithin(surface + 1, keeper) { self.activate(surface) }
+    }
+
     // Gives the keys to a window.
     fn activate(&self, surface usize) void {
         if self.seat.Active == surface + 1 return
@@ -196,6 +202,11 @@ methods Desktop {
 
     fn activateHighest(&self) void {
         if self.seat.Active != 0 return
+        const keeper = self.keeperOfKeys()
+        if keeper != 0 {
+            self.activate(keeper - 1)
+            return
+        }
         var at = len(self.stack)
         while at > 0 {
             at -= 1
@@ -423,26 +434,24 @@ methods Desktop {
             if self.windows[at].IsUsed && self.windows[at].IsGrabbing && self.windows[at].Client != client { self.closeMenu(at) }
         }
         if top == 0 {
-            self.leaveKeys()
+            if self.keeperOfKeys() == 0 { self.leaveKeys() }
             self.tellActive()
+            return
+        }
+        const layer = self.surfaces[top - 1].Layer
+        if layer != 0 {
+            if self.layers[layer - 1].Now.Keys != 0 { self.offerKeys(top - 1) }
             return
         }
         const window = self.surfaces[top - 1].Window
         if window == 0 || self.windows[window - 1].IsMenu return
         self.raise(top - 1)
-        self.activate(top - 1)
+        self.offerKeys(top - 1)
     }
 
     fn raise(&self, surface usize) void {
-        if len(self.stack) == 0 || self.stack[len(self.stack) - 1] == surface return
-        for at in none..len(self.stack) {
-            if self.stack[at] == surface {
-                discard self.stack.Remove(at)
-                self.stack.Push(surface)
-                self.change(self.coveredBy(surface))
-                return
-            }
-        }
+        if len(self.stack) == 0 || self.stack[len(self.stack) - 1] == surface || !self.isInStack(surface) return
+        self.restack(surface)
     }
 
     /// The wheel turned by so many steps of 120 parts, down when it is above zero.
