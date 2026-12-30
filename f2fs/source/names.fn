@@ -14,7 +14,8 @@ const slotsInBlock usize = 214
 const halfLevels usize = 31
 const mostLevels usize = 63
 
-// A table of names: how many blocks from it on have no names if it has none, how many slots it has, and where its records and its names begin.
+// A table of names: how many blocks from it on have no names if it has none, how many slots it has, and where
+// its records and its names begin.
 @layout(c)
 struct table {
     Bytes store.Piece
@@ -178,12 +179,27 @@ fn onDisk(&disk store.Store, &volume Volume, folder files.Node, name store.Piece
     .Err(.Missing)
 }
 
+// How many blocks of a folder can have names. Behind its last level there are none, whatever its size says.
+fn endOfNames(folder files.Node) usize {
+    const end = (folder.Size + blockSize - 1) / blockSize
+    const levels = folder.Start & 0xffff
+    const firstBits = folder.Start >> 16
+    var start usize = 0
+    var level usize = 0
+    while level < levels && start < end {
+        const bits = if level + firstBits < halfLevels { level + firstBits } else { halfLevels - 1 }
+        start += (if level < halfLevels { 2 } else { 4 }) << bits
+        level += 1
+    }
+    if start < end { start } else { end }
+}
+
 /// The next name of a folder. The place begins with 0 and goes on by itself. The names have no
 /// order, and those of the folder itself and of the one above it are among them.
 fn Next(&disk store.Store, &volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
     if files.KindOf(folder.Mode) != .Folder return .Err(.Wrong)
     const isInside = (folder.Layout & keptNames) != 0
-    const end usize = if isInside { 1 } else { (folder.Size + blockSize - 1) / blockSize }
+    const end usize = if isInside { 1 } else { endOfNames(folder) }
     while place / slotsInBlock < end {
         const block = place / slotsInBlock
         const names = tableOf(&disk, &volume, folder, block) else error {
