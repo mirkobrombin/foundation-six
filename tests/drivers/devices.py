@@ -4,8 +4,8 @@
 
   devices.py LINUX DEVICE [MEGABYTES]
 
-LINUX is the program that container/build.sh made. DEVICE is a disk, virtio (with our own driver as well), nvme or ahci, or a
-network card, virtio-net or e1000e. A card is on one wire with a card that our own driver has. Packets of all sizes go
+LINUX is the program that container/build.sh made, or `-` for only our own drivers. DEVICE is a disk, virtio or nvme (with our
+own driver as well) or ahci, or a network card, virtio-net or e1000e. A card is on one wire with a card that our own driver has. Packets of all sizes go
 both ways at once, and each byte is compared. With a disk each round starts a machine, and the bytes in the file of its
 disk are compared with what the system read and wrote:
   read   a disk with random bytes, whose sum has to be the same inside and outside, also with our own driver
@@ -35,6 +35,10 @@ DISKS = {
     # The controller of this machine has only the older kind of interrupts.
     "ahci": "ide-hd,drive=disk,bus=ide.0",
 }
+
+
+# Our own drivers.
+OWN = {"virtio": "disk", "nvme": "nvme"}
 
 
 def total(numbers):
@@ -80,10 +84,10 @@ def make_box(linux):
     pack(folder, WORK / "box")
 
 
-def start(name, what, *devices):
+def start(name, what, *devices, driver=""):
     """Starts a system with these devices, and gives what it said."""
     services = WORK / "services"
-    services.write_text((HERE / f"{name}.services").read_text().replace("WHAT", str(what)))
+    services.write_text((HERE / f"{name}.services").read_text().replace("WHAT", str(what)).replace("DRIVER", driver))
     bundle = WORK / "bundle.cpio"
     files = [str(WORK / "box")] if name != "own" else []
     subprocess.run([str(ROOT / "system/make.sh"), str(bundle), str(ROOT / "build/keys"), str(services), *files], check=True)
@@ -101,7 +105,7 @@ def start(name, what, *devices):
 def run(name, what, disk, device):
     """Lets the program bulk use the disk, and gives its numbers."""
     drive = f"file={disk},if=none,id=disk,format=raw,cache=unsafe"
-    output = start(name, what, "-drive", drive, "-device", DISKS[device])
+    output = start(name, what, "-drive", drive, "-device", DISKS[device], driver=OWN.get(device, ""))
     said = dict(re.findall(r"bulk: (\w+) (\d+)", output))
     if "wrong" not in said:
         sys.exit(output[-6000:] + f"\n{name}: no result")
@@ -123,19 +127,18 @@ def test_card(device):
     check("all bytes right" in output, f"{device} sends and receives every byte")
 
 
-def test_disk(device, size):
+def test_disk(device, size, names):
     disk = WORK / "disk"
-    own = ["own"] if device == "virtio" else []
 
     disk.write_bytes(hashlib.shake_256(b"six").digest(size))
     before = hashlib.sha256(disk.read_bytes()).hexdigest()
     expected = total(numbers_of(disk))
-    for name in ["linux", *own]:
+    for name in names:
         said = run(name, 0, disk, device)
         check(said["sum"] == expected and said["pages"] == size // PAGE and said["wrong"] == 0, f"{name} reads every byte")
     check(hashlib.sha256(disk.read_bytes()).hexdigest() == before, "nobody changed the disk")
 
-    for name, what in [("linux", 1), ("linux", 3)] + [(one, 1) for one in own]:
+    for name, what in [(name, 1) for name in names] + [("linux", 3)] * ("linux" in names):
         with open(disk, "wb") as file:
             file.truncate(size)
         said = run(name, what, disk, device)
@@ -148,11 +151,13 @@ def test_disk(device, size):
 def main():
     linux, device = sys.argv[1:3]
     WORK.mkdir(parents=True, exist_ok=True)
-    make_box(linux)
+    names = (["linux"] if linux != "-" else []) + (["own"] if device in OWN else [])
+    if linux != "-":
+        make_box(linux)
     if device in CARDS:
         test_card(device)
     else:
-        test_disk(device, int(sys.argv[3] if len(sys.argv) > 3 else 64) << 20)
+        test_disk(device, int(sys.argv[3] if len(sys.argv) > 3 else 64) << 20, names)
 
 
 main()

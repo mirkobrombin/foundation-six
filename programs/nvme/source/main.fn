@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.nvme
+
+import six.alone
+import six.blocks
+import six.call
+import six.drives
+import six.house
+import six.pci
+
+// The disk of most computers (NVMe), after the NVM Express Base Specification 2.0. It reads and writes straight between
+// the disk and the memory of the programs that use it. Several threads serve, each with a pair of queues and an
+// interrupt of its own.
+//
+// It begins with a purse, the board, and a door. Its first number says which disk it takes.
+
+const board usize = 1
+const door usize = 2
+const none usize = 0
+const page usize = 4096
+const mostWorkers usize = 4
+
+// The kind of a device that speaks this protocol, in the upper bytes of its third number.
+const kindOfDevice usize = 0x010802
+
+// The registers.
+const regCan usize = 0x00
+const regHoldBack usize = 0x0c
+const regHow usize = 0x14
+const regState usize = 0x1c
+const regFirstSizes usize = 0x24
+const regFirstOrders usize = 0x28
+const regFirstEnds usize = 0x30
+const regBells usize = 0x1000
+
+// How it works: turned on, entries of 64 and 16 bytes, pages of 4096.
+const isOn usize = 1
+const howSizes usize = 6 << 16 | 4 << 20
+const endsWell usize = 1 << 14
+const isReady usize = 1
+const isBroken usize = 2
+const hasEnded usize = 2 << 2
+const allGone usize = 0xffffffff
+
+// What the first queue is asked.
+const makeOrders usize = 1
+const makeEnds usize = 5
+const describe usize = 6
+const setFeature usize = 9
+const featureQueues usize = 7
+const describeSpace usize = 0
+const describeAll usize = 1
+const describeSpaces usize = 2
+
+// What the others are asked.
+const doFlush usize = 0
+const doWrite usize = 1
+const doRead usize = 2
+
+// A queue holds so many orders at most. One worker has only one order on its way.
+const mostEntries usize = 64
+const orderSize usize = 64
+const endSize usize = 16
+const mostTries usize = 3
+const patience usize = 30000
+
+// What a worker has in its stretch, page by page: its orders, their ends, a list of pages for the device, the parts of an
+// order for itself, and where the device sees the first ones. The first queue uses the third page for answers.
+const workersAt usize = 2 << 40
+const workerStep usize = 1 << 24
+const endsAt usize = page
+const pagesAt usize = 2 * page
+const partsAt usize = 3 * page
+const seenAt usize = 4 * page
+const workerPages usize = 5
+
+/// What the device says about itself and its disk, before the workers begin.
+@layout(c)
+struct Disk {
+    Card pci.Card
+    Registers usize
+    BellStep usize
+    Entries usize
+    // The disk on the device, the bytes of a block as a power of 2, and the most bytes of one order.
+    Space usize
+    BlockBits usize
+    MostSize usize
+    HasMemory bool
+    Size usize
+    MayWrite bool
+}
+
+export c var disk Disk as six_nvme_disk = Disk {}
+
+/// A pair of queues with one order on its way at most.
+struct Worker {
+    index usize
+    from usize
+    registers usize
+    ordersBell usize
+    endsBell usize
+    entries usize
+    next usize
+    nextEnd usize
+    // The mark that a new end has. It changes with each round.
+    round usize
+    rest drives.Rest
+    hasLine bool
+}
+
+// The entries of an order that are not zero.
+struct Entry {
+    What usize
+    Space usize
+    First usize
+    Second usize
+    Numbers [3]usize
+}
+
+fn emptyEntry(what usize) Entry {
+    Entry { What = what Space = 0 First = 0 Second = 0 Numbers = [0; 3] }
+}
+
+fn newWorker(index usize) Worker {
+    const from = workersAt + index * workerStep
+    // SAFETY: the main thread found all of it before the workers began.
+    unsafe {
+        const bells = disk.Registers + regBells + index * 2 * disk.BellStep
+        return Worker {
+            index = index
+            from = from
+            registers = disk.Registers
+            ordersBell = bells
+            endsBell = bells + disk.BellStep
+            entries = disk.Entries
+            next = 0
+            nextEnd = 0
+            round = 1
+            rest = drives.NewRest()
+            hasLine = false
+        }
+    }
+}
+
+// Memory for the queues of a worker, which the device sees.
+fn prepare(index usize) void {
+    const from = workersAt + index * workerStep
+    const memory = drives.Give(from, workerPages)
+    // SAFETY: only the main thread runs.
+    unsafe {
+        const list = from + seenAt
+        const isShown = disk.Card.Show(memory, 0, 1, call.Read, list) &&
+            disk.Card.Show(memory, 1, 1, call.Read | call.Write, list + 8) &&
+            disk.Card.Show(memory, 2, 1, call.Read | call.Write, list + 16)
+        if !isShown { panic("the device sees no memory") }
+    }
+}
+
+methods Worker {
+    fn seen(self, part usize) usize { drives.Get(self.from + seenAt + part * 8) }
+
+    // Sends one order and waits for its end. Gives the state from the end, 0 when all went well, and its number.
+    fn send(&self, entry Entry, &number usize) usize {
+        const place = self.from + self.next * orderSize
+        drives.Put(place, entry.Space << 32 | self.next << 16 | entry.What)
+        drives.Put(place + 8, 0)
+        drives.Put(place + 16, 0)
+        drives.Put(place + 24, entry.First)
+        drives.Put(place + 32, entry.Second)
+        for at in none..3 { drives.Put(place + 40 + at * 8, entry.Numbers[at]) }
+        const token = self.next
+        self.next = (self.next + 1) % self.entries
+        // The processor writes in order, so the device finds the whole entry.
+        pci.Write32(self.ordersBell, self.next)
+        const end = self.from + endsAt + self.nextEnd * endSize
+        self.wait(end)
+        const last = drives.Get(end + 8)
+        number = drives.Get(end) & 0xffffffff
+        self.nextEnd += 1
+        if self.nextEnd == self.entries {
+            self.nextEnd = 0
+            self.round = 1 - self.round
+        }
+        pci.Write32(self.endsBell, self.nextEnd)
+        if (last >> 32 & 0xffff) != token { panic("the device ended an order that nobody gave") }
+        last >> 49
+    }
+
+    // Looks a short time for the end, because most answers come at once, and then sleeps.
+    fn wait(&self, end usize) void {
+        const start = call.Ticks()
+        const soon = start + house.Pace() / 20
+        while (drives.Get(end + 8) >> 48 & 1) != self.round {
+            if call.Ticks() < soon {
+                call.Pause()
+                continue
+            }
+            const state = pci.Read32(self.registers + regState)
+            if state == allGone || (state & isBroken) != 0 { panic("the device gave up") }
+            if call.Ticks() - start > house.Pace() * patience { panic("the device does not answer") }
+            if self.hasLine { self.rest.Sleep() } else { call.Pause() }
+        }
+    }
+
+    // Sends an order again when the device says that this may help.
+    fn sendOften(&self, entry Entry) usize {
+        var number usize = 0
+        for turn in none..mostTries {
+            discard turn
+            const state = self.send(entry, &number)
+            if state == 0 return blocks.Done
+            if (state >> 14) != 0 { break }
+        }
+        blocks.Failed
+    }
+}
+
+// Does an order of a client, in pieces that the device takes.
+fn move(&worker Worker, order drives.Order) usize {
+    var entry = emptyEntry(doFlush)
+    var bits usize = 0
+    var most usize = 0
+    // SAFETY: nobody changes it after the start.
+    unsafe {
+        entry.Space = disk.Space
+        bits = disk.BlockBits
+        most = disk.MostSize
+        if order.What == blocks.Flush && !disk.HasMemory return blocks.Done
+    }
+    if order.What == blocks.Flush return worker.sendOften(entry)
+    entry.What = if order.What == blocks.Read { doRead } else { doWrite }
+    // Every page of the order but the last is whole, as the device wants it.
+    var pages usize = 0
+    var size usize = 0
+    var first = order.First
+    for part in none..order.Parts {
+        var address = drives.Get(order.List + part * 16)
+        const end = address + drives.Get(order.List + part * 16 + 8)
+        while address < end {
+            const piece = if end - address < page { end - address } else { page }
+            if pages == 0 { entry.First = address } else {
+                drives.Put(worker.from + pagesAt + (pages - 1) * 8, address)
+            }
+            pages += 1
+            size += piece
+            address += piece
+            if size + page > most || first + size == order.First + order.Size {
+                entry.Second = if pages < 2 { 0 } else if pages == 2 { drives.Get(worker.from + pagesAt) } else {
+                    worker.seen(2)
+                }
+                entry.Numbers = [first >> bits, (size >> bits) - 1, 0]
+                if worker.sendOften(entry) != blocks.Done return blocks.Failed
+                first += size
+                size = 0
+                pages = 0
+            }
+        }
+    }
+    blocks.Done
+}
+
+extern c fn work(index usize) never as six_nvme_work {
+    serve(newWorker(index))
+}
+
+fn serve(worker Worker) never {
+    var mine = worker
+    // SAFETY: the lines are made by the thread that uses them, and the table of the device has a place for each.
+    unsafe {
+        disk.Card.SetVector(mine.index, mine.rest.Listen(board, disk.Card.Number))
+        mine.hasLine = true
+    }
+    const parts = mine.from + partsAt
+    drives.Serve(&mine, move, door, parts)
+    stop(mine.registers)
+    call.Leave()
+}
+
+// Tells the device that the power may go, so that it keeps what it has only in its memory.
+fn stop(registers usize) void {
+    pci.Write32(registers + regHow, pci.Read32(registers + regHow) & 0xffff3fff | endsWell)
+    const until = call.Ticks() + house.Pace() * patience
+    while (pci.Read32(registers + regState) & 12) != hasEnded && call.Ticks() < until { call.Pause() }
+}
+
+// Waits until the device is ready or not. It says itself how long that may take.
+fn await(registers usize, wanted usize, limit usize) void {
+    const until = call.Ticks() + house.Pace() * limit
+    while (pci.Read32(registers + regState) & isReady) != wanted {
+        if call.Ticks() > until { panic("the device does not start") }
+        call.Pause()
+    }
+}
+
+fn find(&bus pci.Bus, wanted usize) usize {
+    var left = wanted
+    var device = bus.NextAny(call.Any)
+    while device != call.Any {
+        if (bus.Read(device, 8) >> 8) == kindOfDevice {
+            if left == 0 return device
+            left -= 1
+        }
+        device = bus.NextAny(device)
+    }
+    panic("the disk is missing")
+}
+
+// Asks the first queue, or ends when the device refuses.
+fn order(&first Worker, entry Entry, what String) usize {
+    var number usize = 0
+    const state = first.send(entry, &number)
+    if state != 0 {
+        call.Say("nvme: state ")
+        call.SayNumber(state)
+        call.Say(", ")
+        panic(what)
+    }
+    number
+}
+
+fn describeInto(&first Worker, kind usize, space usize) void {
+    var entry = emptyEntry(describe)
+    entry.Space = space
+    entry.First = first.seen(2)
+    entry.Numbers = [kind, 0, 0]
+    discard order(&first, entry, "the device does not describe itself")
+}
+
+// Finds the disk of the device, and what it takes.
+fn learn(&first Worker) void {
+    const answers = first.from + pagesAt
+    describeInto(&first, describeAll, 0)
+    const limit = drives.Get(answers + 72) >> 40 & 255
+    const hasMemory = (drives.Get(answers + 520) >> 40 & 1) != 0
+    var most = blocks.MostPages * page
+    if limit != 0 && limit < 20 && page << limit < most { most = page << limit }
+    describeInto(&first, describeSpaces, 0)
+    const space = drives.Get(answers) & 0xffffffff
+    if space == 0 { panic("the device has no disk") }
+    describeInto(&first, describeSpace, space)
+    const size = drives.Get(answers)
+    const facts = drives.Get(answers + 24)
+    const which = facts >> 16 & 15 | (facts >> 21 & 3) << 4
+    const protected = facts >> 40 & 7
+    const format = drives.Get(answers + 128 + which / 2 * 8) >> which % 2 * 32 & 0xffffffff
+    const bits = format >> 16 & 255
+    if (format & 0xffff) != 0 || protected != 0 { panic("the disk keeps more than bytes in its blocks") }
+    if bits < 9 || bits > 12 { panic("the disk has blocks of another size") }
+    const isLocked = (drives.Get(answers + 96) >> 24 & 1) != 0
+    // SAFETY: only the main thread runs.
+    unsafe {
+        disk.Space = space
+        disk.BlockBits = bits
+        disk.MostSize = most
+        disk.HasMemory = hasMemory
+        disk.Size = size << bits
+        disk.MayWrite = !isLocked
+    }
+}
+
+// Makes the queues of the workers, as many as the device gives, and gives their number.
+fn makeQueues(&first Worker, wanted usize) usize {
+    var entry = emptyEntry(setFeature)
+    entry.Numbers = [(wanted - 1) << 48 | (wanted - 1) << 32 | featureQueues, 0, 0]
+    const given = order(&first, entry, "the device gives no queues")
+    var workers = wanted
+    for has in [(given & 0xffff) + 1, (given >> 16) + 1] {
+        if workers > has { workers = has }
+    }
+    var last usize = 0
+    // SAFETY: nobody changes it any more.
+    unsafe { last = disk.Entries - 1 }
+    for index in 1..workers + 1 {
+        prepare(index)
+        const list = workersAt + index * workerStep + seenAt
+        const sizes = last << 16 | index
+        var ends = emptyEntry(makeEnds)
+        ends.First = drives.Get(list + 8)
+        ends.Numbers = [index << 48 | 3 << 32 | sizes, 0, 0]
+        discard order(&first, ends, "the device takes no queue")
+        var orders = emptyEntry(makeOrders)
+        orders.First = drives.Get(list)
+        orders.Numbers = [index << 48 | 1 << 32 | sizes, 0, 0]
+        discard order(&first, orders, "the device takes no queue")
+    }
+    workers
+}
+
+fn start(wanted usize) never {
+    var bus = pci.Open(board)
+    const number = find(&bus, wanted)
+    const strays = drives.Must(call.NewGate(door, 1), "a gate")
+    // SAFETY: the other threads begin after this.
+    unsafe {
+        disk.Card = pci.OpenCard(0, board, bus, number, strays, drives.Strayed)
+        const heads = disk.Card.Window(0, 0, regBells)
+        if heads == 0 { panic("the device has no registers") }
+        const can = pci.Read64(heads + regCan)
+        if (can >> 37 & 1) == 0 || (can >> 48 & 15) != 0 { panic("the device does not work with pages of 4 KB") }
+        disk.BellStep = 4 << (can >> 32 & 15)
+        disk.Registers = disk.Card.Window(0, 0, regBells + (mostWorkers + 1) * 2 * disk.BellStep)
+        disk.Entries = if (can & 0xffff) + 1 < mostEntries { (can & 0xffff) + 1 } else { mostEntries }
+        const registers = disk.Registers
+        const limit = ((can >> 24 & 255) + 1) * 500
+        // The driver before this one may have left it running, or on its way there.
+        const how = pci.Read32(registers + regHow)
+        if (how & isOn) != 0 {
+            await(registers, isReady, limit)
+            pci.Write32(registers + regHow, how & 0xfffffffe)
+        }
+        await(registers, 0, limit)
+        disk.Card.Attach()
+        prepare(0)
+        var first = newWorker(0)
+        const sizes = disk.Entries - 1
+        pci.Write32(registers + regFirstSizes, sizes << 16 | sizes)
+        pci.Write64(registers + regFirstOrders, first.seen(0))
+        pci.Write64(registers + regFirstEnds, first.seen(1))
+        pci.Write32(registers + regHow, howSizes | isOn)
+        await(registers, isReady, limit)
+        learn(&first)
+        // The interrupt of the first queue stays without a line.
+        if disk.Card.Vectors < 2 { panic("the device has too few interrupts") }
+        var workers = mostWorkers
+        for most in [disk.Card.Vectors - 1, call.Processors()] {
+            if workers > most { workers = most }
+        }
+        workers = makeQueues(&first, workers)
+        drives.Open(disk.Card, disk.Size, disk.MayWrite)
+        call.Say("nvme: ")
+        call.SayNumber(disk.Size >> 20)
+        call.Say(" MB, ")
+        call.SayNumber(workers)
+        call.Say(if disk.MayWrite { " queues\n" } else { " queues, only to read\n" })
+        for index in 2..workers + 1 { drives.StartThread(work, workersAt + index * workerStep + (1 << 20), index) }
+    }
+    work(1)
+}
+
+extern c fn begin(wanted usize) never as _start {
+    start(wanted)
+}

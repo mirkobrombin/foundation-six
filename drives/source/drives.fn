@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.drives
+
+import std.atomic
+import six.blocks
+import six.call
+import six.house
+import six.pci
+
+// The side of `blocks` that has the disk, for a device that reads and writes the memory of the clients itself. It
+// knows the clients and shows their memory to the device. A driver brings one worker for each queue, and a function
+// that does one order with it.
+
+const none usize = 0
+const page usize = 4096
+const mostClients usize = 16
+const mostShared usize = 1 << 18
+
+/// The bits that a door gets for an interrupt, and for memory that the device was not shown.
+const Rang usize = 1
+const Strayed usize = 2
+const late usize = 4
+
+// Each client gets a stretch, with the addresses of its pages for the device and its lists.
+const clientsAt usize = 3 << 40
+const clientStep usize = 1 << 32
+const listsAt usize = 1 << 31
+
+/// What a device shall do. Its parts are pairs of an address for the device and a number of bytes.
+struct Order {
+    /// `blocks.Read`, `blocks.Write`, or `blocks.Flush`.
+    What usize
+    /// The first byte on the disk.
+    First usize
+    /// How many bytes it moves.
+    Size usize
+    /// Where the parts lie, and how many there are.
+    List usize
+    Parts usize
+}
+
+@layout(c)
+struct Client {
+    Mark usize
+    IsUsed usize
+    Busy usize
+    Pages usize
+    Memory usize
+    Table usize
+}
+
+@layout(c)
+struct Place {
+    Lock atomic.Atomic<u32>
+    Clients [16]Client
+    Card pci.Card
+    Size usize
+    MayWrite bool
+    // How many workers do an order.
+    Working usize
+}
+
+export c var here Place as six_drives_here = Place {}
+
+/// The number that a call to the core gives, or the end of the program with what was wanted.
+fn Must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("disk: refused, ")
+            panic(what)
+        }
+    }
+}
+
+/// Shows new memory to this program, and gives its handle.
+fn Give(from usize, pages usize) usize {
+    const memory = Must(call.NewMemory(pages), "memory")
+    discard Must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+/// Writes a number of 8 bytes to memory that the device sees.
+fn Put(at usize, value usize) void {
+    // SAFETY: the callers name a number of their own.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+/// Reads one.
+fn Get(at usize) usize {
+    // SAFETY: the callers name a number that this program can read.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+/// Starts a thread with its own stack, which ends at a place.
+fn StartThread(first extern c fn(usize) never, stackEnd usize, index usize) void {
+    const stackSize usize = 65536
+    discard Give(stackEnd - stackSize, stackSize / page)
+    discard Must(call.Start(first, stackEnd, index), "a thread")
+}
+
+/// Says what the disk is, before any worker serves. From now on only this package shows memory to the device.
+fn Open(card pci.Card, size usize, mayWrite bool) void {
+    // SAFETY: the other threads begin after this.
+    unsafe {
+        here.Card = card
+        here.Size = size
+        here.MayWrite = mayWrite
+    }
+}
+
+fn lock() void {
+    // SAFETY: the lock is atomic.
+    unsafe { house.Lock(here.Lock) }
+}
+
+fn unlock() void {
+    // SAFETY: the lock is atomic.
+    unsafe { house.Unlock(here.Lock) }
+}
+
+// A client whose memory is in use until `leave`, as its place in the table plus one, or 0.
+fn enter(mark usize) usize {
+    var found usize = 0
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe {
+        for at in none..mostClients {
+            if here.Clients[at].IsUsed != 0 && here.Clients[at].Mark == mark {
+                here.Clients[at].Busy += 1
+                found = at + 1
+            }
+        }
+    }
+    unlock()
+    found
+}
+
+fn leave(index usize) void {
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe { here.Clients[index].Busy -= 1 }
+    unlock()
+}
+
+// A free place in the table, which nobody else gets before its number of users is 0 again.
+fn freePlace() usize {
+    var index = mostClients
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe {
+        for at in none..mostClients {
+            if here.Clients[at].IsUsed == 0 && here.Clients[at].Busy == 0 {
+                index = at
+                here.Clients[at].Busy = 1
+                break
+            }
+        }
+    }
+    unlock()
+    index
+}
+
+fn join(mark usize, memory usize, pages usize) usize {
+    if memory == call.None return blocks.Refused
+    const has = call.Look(memory) else error {
+        discard error
+        return blocks.Refused
+    }
+    if pages <= blocks.Lists || pages > mostShared || has < pages return blocks.Refused
+    forget(mark)
+    const index = freePlace()
+    if index == mostClients return blocks.Refused
+    const from = clientsAt + index * clientStep
+    const table = Give(from, (pages * 8 + page - 1) / page)
+    const lists = call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from + listsAt End = from + listsAt + blocks.Lists * page
+        Rights = call.Read Private = false
+    })
+    var isShown = match lists {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+    lock()
+    // SAFETY: the lock guards the table and the device.
+    unsafe {
+        if isShown { isShown = here.Card.Show(memory, 0, pages, call.Read | call.Write, from) }
+        here.Clients[index] = Client {
+            Mark = mark
+            IsUsed = if isShown { 1 } else { 0 }
+            Busy = 0
+            Pages = pages
+            Memory = memory
+            Table = table
+        }
+    }
+    unlock()
+    if isShown { blocks.Done } else { blocks.Refused }
+}
+
+// Takes the memory of a client away from the device, after the last request that uses it.
+fn forget(mark usize) void {
+    while true {
+        const found = enter(mark)
+        if found == 0 return
+        const index = found - 1
+        // SAFETY: the lock guards the table, and nobody enters a client that is not used.
+        unsafe {
+            lock()
+            here.Clients[index].IsUsed = 0
+            while here.Clients[index].Busy != 1 {
+                unlock()
+                call.Pause()
+                lock()
+            }
+            const from = clientsAt + index * clientStep
+            const client = here.Clients[index]
+            here.Card.Hide(client.Pages, from)
+            unlock()
+            discard call.TakeAway(call.None, from + listsAt, from + listsAt + blocks.Lists * page)
+            discard call.TakeAway(call.None, from, from + (client.Pages * 8 + page - 1) / page * page)
+            discard call.Drop(client.Memory)
+            discard call.Drop(client.Table)
+        }
+        leave(index)
+    }
+}
+
+// Writes the parts of a request into a list, and gives the order. It has no part when the request is wrong. Pages that
+// follow each other for the device become one part.
+fn gather(index usize, &message call.Message, list usize) Order {
+    var order = Order { What = message.Words[0] First = message.Words[1] * page Size = 0 List = list Parts = 0 }
+    const first = message.Words[1]
+    const count = message.Words[2]
+    const wantedList = message.Words[3]
+    if count == 0 || count > blocks.MostPages || wantedList >= blocks.Lists return order
+    var pages usize = 0
+    // SAFETY: the size never changes, and a client that is busy stays as it is.
+    unsafe {
+        const end = (here.Size + page - 1) / page
+        if first >= end || count > end - first return order
+        // A program that writes a page writes all of it, so the last one of a disk has to be whole.
+        if order.What == blocks.Write && (!here.MayWrite || first + count > here.Size / page) return order
+        const left = here.Size - order.First
+        order.Size = if left < count * page { left } else { count * page }
+        pages = here.Clients[index].Pages
+    }
+    const from = clientsAt + index * clientStep
+    var parts usize = 0
+    for at in none..count {
+        const wanted = Get(from + listsAt + wantedList * page + at * 8)
+        if wanted < blocks.Lists || wanted >= pages return order
+        const address = Get(from + wanted * 8)
+        const size = if order.Size - at * page < page { order.Size - at * page } else { page }
+        const last = list + parts * 16 - 16
+        if parts != 0 && Get(last) + Get(last + 8) == address {
+            Put(last + 8, Get(last + 8) + size)
+        } else {
+            Put(list + parts * 16, address)
+            Put(list + parts * 16 + 8, size)
+            parts += 1
+        }
+    }
+    order.Parts = parts
+    order
+}
+
+// Counts the workers that do an order.
+fn count(more bool) void {
+    lock()
+    // SAFETY: the lock guards the number.
+    unsafe { if more { here.Working += 1 } else { here.Working -= 1 } }
+    unlock()
+}
+
+fn answer<Worker>(&worker Worker, does fn(&Worker, Order) usize, list usize, mark usize, &message call.Message) void {
+    const what = message.Words[0]
+    const attached = call.Attached(&message)
+    if what == blocks.Join {
+        message.Words[0] = join(mark, attached, message.Words[1])
+        // SAFETY: the size never changes.
+        unsafe { message.Words[1] = here.Size }
+        return
+    }
+    if attached != call.None { discard call.Drop(attached) }
+    if what == blocks.Flush {
+        message.Words[0] = does(&worker, Order { What = what First = 0 Size = 0 List = list Parts = 0 })
+        return
+    }
+    const found = enter(mark)
+    if found == 0 {
+        message.Words[0] = blocks.Unknown
+        return
+    }
+    var said = blocks.Refused
+    if what == blocks.Read || what == blocks.Write {
+        const order = gather(found - 1, &message, list)
+        if order.Parts != 0 { said = does(&worker, order) }
+    }
+    message.Words[0] = said
+    leave(found - 1)
+}
+
+/// Serves with one worker until the system ends, and then waits for the orders of the others. The list has room for
+/// `blocks.MostPages` parts. The function gives `blocks.Done` or `blocks.Failed`.
+fn Serve<Worker>(&worker Worker, does fn(&Worker, Order) usize, door usize, list usize) void {
+    var message = call.Empty()
+    var isAnswer = false
+    while true {
+        const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+        isAnswer = false
+        match heard {
+            Ok(mark): {
+                count(true)
+                answer(&worker, does, list, mark, &message)
+                count(false)
+                isAnswer = true
+            }
+            Err(error): match error {
+                Lost: {
+                    if message.Words[0] == house.End {
+                        awaitOthers()
+                        return
+                    }
+                    forget(message.Words[0])
+                }
+                // Every client can leave a note here, so the device itself is asked.
+                Noted: { checkCard() }
+                _: { return }
+            }
+        }
+    }
+}
+
+// Afterwards no other worker begins an order.
+fn awaitOthers() void {
+    while true {
+        lock()
+        // SAFETY: the lock guards the number, and stays taken.
+        unsafe { if here.Working == 0 return }
+        unlock()
+        call.Pause()
+    }
+}
+
+fn checkCard() void {
+    // SAFETY: the card never changes its place on the bus.
+    unsafe { if here.Card.HasStrayed() { panic("the device reached for memory of others") } }
+}
+
+/// How a worker waits for an interrupt of its queue.
+struct Rest {
+    door usize
+    gate usize
+    timer usize
+    line usize
+    isTimed bool
+}
+
+/// A door for the interrupts of a worker, and a timer.
+fn NewRest() Rest {
+    const door = Must(call.NewDoor(), "a door")
+    const gate = Must(call.NewGate(door, 1), "a gate")
+    Rest { door = door gate = gate timer = Must(call.NewTimer(gate, late), "a timer") line = call.None isTimed = false }
+}
+
+methods Rest {
+    /// Asks for the interrupts of a device, and gives the line for them.
+    fn Listen(&self, board usize, number usize) usize {
+        self.line = Must(call.NewLine(board, number, call.Any, 0, self.gate, Rang), "a line")
+        self.line
+    }
+
+    /// Sleeps until an interrupt, while the caller of the worker waits for his answer. A device that lost an interrupt
+    /// is looked at again after a second. The timer rings at most once in that time, also with many interrupts.
+    fn Sleep(&self) void {
+        if !self.isTimed {
+            discard Must(call.SetTimer(self.timer, call.Ticks() + house.Pace() * 1000, 0), "to set a timer")
+            self.isTimed = true
+        }
+        var message = call.Empty()
+        const mark = call.Listen(self.door, &message) else error {
+            if error != .Noted { panic("the interrupts of the disk are gone") }
+            if (message.Words[0] & late) != 0 { self.isTimed = false }
+            if (message.Words[0] & Rang) != 0 { discard call.Arm(self.line) }
+            return
+        }
+        discard mark
+    }
+}
