@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Both ends of terminals: the one that a program for Linux calls its terminal, and the one of whoever
+// draws it, such as a window or a connection from afar.
+
+const isMaster usize = 13
+const terminalShown usize = session.TerminalSize
+
+const signalHangUp usize = 1
+const signalReads usize = 21
+const signalWrites usize = 22
+const signalSize usize = 28
+
+// Whether others know that this process has an opening, by a handle that they lose with it.
+fn hasEnd(open *Open) bool {
+    // SAFETY: the opening lies in the table.
+    unsafe {
+        const kind = (*open).Kind
+        return kind == isReader || kind == isWriter || kind == isTerminal || kind == isMaster
+    }
+}
+
+// Opens an end: of a new terminal (0), of the one with an index (1), or of the own one (2).
+fn openTerminal(how usize, index usize, flags usize, mode usize, identity usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskTerminal
+    message.Words[1] = how
+    message.Words[2] = index
+    message.Words[3] = if (flags & flagNoTerminal) == 0 { 1 } else { 0 }
+    take(filesLock())
+    var why = ask(&message)
+    const memory = call.Attached(&message)
+    const which = message.Words[1]
+    if why == 0 {
+        message = call.Empty()
+        message.Words[0] = session.AskTerminalEnd
+        why = ask(&message)
+    }
+    const end = if why == 0 { call.Attached(&message) } else { call.None }
+    const from = if why == 0 { showShared(memory, terminalShown) } else { 0 }
+    if memory != call.None { discard call.Drop(memory) }
+    var at = fail(if why != 0 { why } else { session.NoMemory })
+    if from != 0 {
+        at = number(Open {
+            Kind = if how == 0 { isMaster } else { isTerminal } Users = 1
+            Size = if how == 0 { 0x502 } else { 136 << 8 | which } Mode = mode Identity = identity
+            Flags = flags & (3 | flagNoWait) Position = 0 Shared = 0 At = from End = end ChildEnd = 0
+            Copies = 0
+        }, (flags & flagClose) != 0)
+    }
+    if failed(at) {
+        if from != 0 { discard call.TakeAway(call.None, from, from + terminalShown) }
+        if end != call.None { discard call.Drop(end) }
+    }
+    drop(filesLock())
+    at
+}
+
+// Ends an opening whose end others know. The caller holds the lock of the files.
+fn leaveEnd(open *Open) void {
+    // SAFETY: the opening is an end of a pipe or of a terminal.
+    unsafe {
+        const kind = (*open).Kind
+        const size = if kind == isTerminal || kind == isMaster { terminalShown } else { pipeRoom + page }
+        discard call.Drop((*open).End)
+        for index in none..mostOpen {
+            const other = addressOf(files.All[index])
+            if other != open && (*other).Kind != isNone && (*other).At == (*open).At return
+        }
+        discard call.TakeAway(call.None, (*open).At, (*open).At + size)
+    }
+}
+
+// Where the memory of an opening lies.
+fn placeOf(open *Open) usize {
+    // SAFETY: a number of the program names the opening.
+    unsafe { return (*open).At }
+}
+
+fn kindOf(open *Open) usize {
+    // SAFETY: a number of the program names the opening.
+    unsafe { return (*open).Kind }
+}
+
+fn settingsOf(open *Open) *session.Terminal {
+    // SAFETY: the opening is an end of a terminal.
+    unsafe { return session.SettingsAt(placeOf(open)) }
+}
+
+fn takeSettings(open *Open) void {
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe { takeShared(addressOf((*settingsOf(open)).Lock)) }
+}
+
+fn dropSettings(open *Open) void {
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe { dropShared(addressOf((*settingsOf(open)).Lock)) }
+}
+
+fn rouseReaders(ring *session.Pipe) void {
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe { rouse(addressOf((*ring).ReadersWait), addressOf((*ring).ForReaders)) }
+}
+
+fn rouseWriters(ring *session.Pipe) void {
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe { rouse(addressOf((*ring).WritersWait), addressOf((*ring).ForWriters)) }
+}
+
+// Asks whether this process may use its terminal now. A process that is not in front gets a signal, and
+// tries again when it is there. Gives 0 or an error.
+fn mayUse(open *Open, number usize) usize {
+    const settings = settingsOf(open)
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        const front = (*settings).Group.Load(.Acquire)
+        const mine = word(session.DeskFrom + session.DeskGroup)
+        if front == 0 || front == mine ||
+            (*settings).Session.Load(.Acquire) != word(session.DeskFrom + session.DeskSession) return 0
+        if isIgnored(number) || (bitOf(number) & (*area()).Mask) != 0 {
+            return if number == signalReads { session.InputOutput } else { 0 }
+        }
+        const why = send(0, number)
+        return if failed(why) { ~why + 1 } else { session.Interrupted }
+    }
+}
+
+fn readTerminal(open *Open, at usize, size usize) usize {
+    if size == 0 return 0
+    const typed = session.TypedAt(placeOf(open))
+    const settings = settingsOf(open)
+    var part usize = 0
+    var last usize = 0
+    var date usize = 0
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        discard (*typed).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const refused = mayUse(open, signalReads)
+            if refused != 0 {
+                part = fail(refused)
+                break
+            }
+            const seen = (*typed).ForReaders.Load(.SequentiallyConsistent)
+            const gone = (*typed).NoWriters.Load(.SequentiallyConsistent) != 0
+            takeSettings(open)
+            const lines = ((*settings).Local & session.LocalLines) != 0
+            const least = usize.From((*settings).Letters[session.LetterLeast])
+            const tenths = usize.From((*settings).Letters[session.LetterTime])
+            const there = session.HeldIn(typed)
+            const enough = if lines { session.CanRead((*open).At) } else {
+                there != 0 && (there >= least || there >= size)
+            }
+            var done = enough || gone
+            if !lines && !done && ((*open).Flags & flagNoWait) == 0 {
+                // Without lines a time can end the waiting: from the start, or after each byte.
+                if least == 0 && tenths == 0 { done = true }
+                if tenths != 0 && (least == 0 || there != 0) && (date == 0 || there != last) {
+                    date = call.Ticks() + rate() * 100 * tenths
+                }
+                last = there
+                if date != 0 && call.Ticks() >= date { done = true }
+            }
+            if done { part = session.TakeTyped((*open).At, at, size) }
+            dropSettings(open)
+            if done break
+            if ((*open).Flags & flagNoWait) != 0 {
+                part = fail(session.Again)
+                break
+            }
+            if pauseOn(addressOf((*typed).ForReaders), seen, date) == session.Interrupted {
+                part = fail(session.Interrupted)
+                break
+            }
+        }
+        discard (*typed).ReadersWait.Subtract(1, .Relaxed)
+        if !failed(part) && part != 0 { rouseWriters(typed) }
+    }
+    part
+}
+
+fn writeTerminal(open *Open, at usize, size usize) usize {
+    const shown = session.ShownAt(placeOf(open))
+    const settings = settingsOf(open)
+    var done usize = 0
+    var why usize = 0
+    var waits = false
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        while done < size && why == 0 {
+            if ((*settings).Local & session.LocalStopsWriters) != 0 {
+                why = mayUse(open, signalWrites)
+                if why != 0 break
+            }
+            const seen = (*shown).ForWriters.Load(.SequentiallyConsistent)
+            if (*shown).NoReaders.Load(.SequentiallyConsistent) != 0 {
+                why = session.InputOutput
+                break
+            }
+            var part usize = 0
+            if (*settings).Held.Load(.SequentiallyConsistent) == 0 {
+                takeSettings(open)
+                part = session.Show((*open).At, at + done, size - done)
+                dropSettings(open)
+            }
+            done += part
+            if part != 0 {
+                rouseReaders(shown)
+                continue
+            }
+            if ((*open).Flags & flagNoWait) != 0 {
+                why = session.Again
+                break
+            }
+            if !waits {
+                // Look once more after saying so.
+                waits = true
+                discard (*shown).WritersWait.Add(1, .SequentiallyConsistent)
+                continue
+            }
+            if pauseOn(addressOf((*shown).ForWriters), seen, 0) == session.Interrupted {
+                why = session.Interrupted
+            }
+        }
+        if waits { discard (*shown).WritersWait.Subtract(1, .Relaxed) }
+    }
+    if done != 0 || why == 0 { done } else { fail(why) }
+}
+
+// Takes what a terminal shows.
+fn readMaster(open *Open, at usize, size usize) usize {
+    if size == 0 return 0
+    const shown = session.ShownAt(placeOf(open))
+    var part usize = 0
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        discard (*shown).ReadersWait.Add(1, .SequentiallyConsistent)
+        while part == 0 {
+            const seen = (*shown).ForReaders.Load(.SequentiallyConsistent)
+            const last = (*shown).NoWriters.Load(.SequentiallyConsistent) != 0
+            takeSettings(open)
+            part = session.TakeFrom(shown, at, size)
+            dropSettings(open)
+            if part != 0 break
+            if last || ((*open).Flags & flagNoWait) != 0 {
+                part = fail(if last { session.InputOutput } else { session.Again })
+                break
+            }
+            if pauseOn(addressOf((*shown).ForReaders), seen, 0) == session.Interrupted {
+                part = fail(session.Interrupted)
+            }
+        }
+        discard (*shown).ReadersWait.Subtract(1, .Relaxed)
+        if !failed(part) { rouseWriters(shown) }
+    }
+    part
+}
+
+// Types into a terminal.
+fn writeMaster(open *Open, at usize, size usize) usize {
+    const typed = session.TypedAt(placeOf(open))
+    var done usize = 0
+    var why usize = 0
+    var waits = false
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        while done < size && why == 0 {
+            const seen = (*typed).ForWriters.Load(.SequentiallyConsistent)
+            takeSettings(open)
+            const part = session.Type((*open).At, at + done, size - done)
+            dropSettings(open)
+            done += part.Taken
+            if part.Signals != 0 { signalFront(open, part.Signals) }
+            if part.Taken != 0 {
+                rouseReaders(typed)
+                rouseReaders(session.ShownAt(placeOf(open)))
+                rouseWriters(session.ShownAt(placeOf(open)))
+                continue
+            }
+            if ((*open).Flags & flagNoWait) != 0 {
+                why = session.Again
+                break
+            }
+            if !waits {
+                waits = true
+                discard (*typed).WritersWait.Add(1, .SequentiallyConsistent)
+                continue
+            }
+            if pauseOn(addressOf((*typed).ForWriters), seen, 0) == session.Interrupted {
+                why = session.Interrupted
+            }
+        }
+        if waits { discard (*typed).WritersWait.Subtract(1, .Relaxed) }
+    }
+    if done != 0 || why == 0 { done } else { fail(why) }
+}
+
+// Sends signals, one bit each, to the processes in front.
+fn signalFront(open *Open, signals usize) void {
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        const front = (*settingsOf(open)).Group.Load(.Acquire)
+        if front == 0 return
+        for number in 1..signalCount + 1 {
+            if (signals & bitOf(number)) != 0 { discard send(~front + 1, number) }
+        }
+    }
+}
+
+fn terminalReady(open *Open) usize {
+    const at = placeOf(open)
+    const typed = session.TypedAt(at)
+    const shown = session.ShownAt(at)
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        if (*open).Kind == isMaster {
+            const some usize = if session.HeldIn(shown) != 0 { readyIn | readyRead } else { 0 }
+            const room usize = if session.HeldIn(typed) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
+            return some | room | if (*shown).NoWriters.Load(.Acquire) != 0 { readyEnd } else { 0 }
+        }
+        const gone = (*shown).NoReaders.Load(.Acquire) != 0
+        const some usize = if gone || session.CanRead(at) { readyIn | readyRead } else { 0 }
+        const held = (*settingsOf(open)).Held.Load(.Acquire) != 0
+        const room usize = if !held && session.HeldIn(shown) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
+        return some | room | if gone { readyEnd | readyError } else { 0 }
+    }
+}
+
+// The settings as Linux lays them: four numbers of 32 bits, a byte, the letters, and two speeds.
+fn putSettings(open *Open, to usize, speeds bool) usize {
+    const settings = settingsOf(open)
+    var words [6]usize = [0; 6]
+    // SAFETY: bounds: 44 bytes fit into the words, and a program names its own memory.
+    unsafe {
+        const at = pointerAddress(addressOf(words[0]))
+        takeSettings(open)
+        setHalf(at, (*settings).Input)
+        setHalf(at + 4, (*settings).Output)
+        setHalf(at + 8, (*settings).Control)
+        setHalf(at + 12, (*settings).Local)
+        copy(at + 17, pointerAddress(addressOf((*settings).Letters[0])), 19)
+        dropSettings(open)
+        setHalf(at + 36, 38400)
+        setHalf(at + 40, 38400)
+        copy(to, at, if speeds { 44 } else { 36 })
+    }
+    0
+}
+
+fn takeNewSettings(open *Open, from usize, forgets bool) usize {
+    const settings = settingsOf(open)
+    var words [6]usize = [0; 6]
+    if kindOf(open) == isTerminal {
+        const why = mayUse(open, signalWrites)
+        if why != 0 return fail(why)
+    }
+    // SAFETY: bounds: 36 bytes fit into the words, and a program names its own memory.
+    unsafe {
+        const at = pointerAddress(addressOf(words[0]))
+        copy(at, from, 36)
+        takeSettings(open)
+        if forgets { session.ForgetTyped((*open).At) }
+        (*settings).Input = half(at)
+        (*settings).Output = half(at + 4)
+        (*settings).Control = half(at + 8)
+        copy(pointerAddress(addressOf((*settings).Letters[0])), at + 17, 19)
+        session.SetLocal((*open).At, half(at + 12))
+        if (half(at) & session.InputStops) == 0 { (*settings).Held.Store(0, .SequentiallyConsistent) }
+        dropSettings(open)
+        rouseReaders(session.TypedAt(placeOf(open)))
+        rouseWriters(session.ShownAt(placeOf(open)))
+    }
+    0
+}
+
+fn askControl(index usize, what usize, value usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskControl
+    message.Words[1] = index
+    message.Words[2] = what
+    message.Words[3] = value
+    const why = ask(&message)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+// What a program can ask of any open file, and of a terminal.
+fn controlDevice(number usize, asked usize, value usize) usize {
+    const open = openAt(number)
+    if isNull(open) return fail(session.BadNumber)
+    const what = asked & 0xffffffff
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        match what {
+            0x5421: {
+                (*open).Flags = (*open).Flags & ~flagNoWait | if half(value) != 0 { flagNoWait } else { 0 }
+                return 0
+            }
+            0x5450: { return control(number, 2, 0) }
+            0x5451: { return control(number, 2, 1) }
+            0x541b: {
+                const there = waitingIn(open)
+                if failed(there) return there
+                setHalf(value, there)
+                return 0
+            }
+            _: {}
+        }
+        if (*open).Kind != isTerminal && (*open).Kind != isMaster return fail(session.NotTerminal)
+        return controlTerminal(open, what, value)
+    }
+}
+
+// How many bytes can be read now.
+fn waitingIn(open *Open) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        match (*open).Kind {
+            isReader: { return heldIn(pipeAt(open)) }
+            isMaster: { return session.HeldIn(session.ShownAt(placeOf(open))) }
+            isTerminal: { return if session.CanRead((*open).At) { session.HeldIn(session.TypedAt(placeOf(open))) } else { 0 } }
+            isFile: {
+                const size = sizeOfOpen(open)
+                const from = (*positionOf(open)).Load(.Relaxed)
+                return if from < size { size - from } else { 0 }
+            }
+            _: { return fail(session.NotTerminal) }
+        }
+    }
+}
+
+fn controlTerminal(open *Open, what usize, value usize) usize {
+    const settings = settingsOf(open)
+    // SAFETY: the memory stays while the program keeps its number open.
+    unsafe {
+        const index = (*settings).Number
+        const mine = word(session.DeskFrom + session.DeskSession)
+        match what {
+            0x5401: { return putSettings(open, value, false) }
+            0x802c542a: { return putSettings(open, value, true) }
+            0x5402: { return takeNewSettings(open, value, false) }
+            0x5403: { return takeNewSettings(open, value, false) }
+            0x5404: { return takeNewSettings(open, value, true) }
+            0x402c542b: { return takeNewSettings(open, value, false) }
+            0x402c542c: { return takeNewSettings(open, value, false) }
+            0x402c542d: { return takeNewSettings(open, value, true) }
+            // What was written is where the reader finds it, so there is nothing to wait for.
+            0x5409: { return 0 }
+            0x5425: { return 0 }
+            0x540a: {
+                if value > 3 return fail(session.Invalid)
+                if value < 2 {
+                    (*settings).Held.Store(low(1 - value), .SequentiallyConsistent)
+                    rouseWriters(session.ShownAt(placeOf(open)))
+                }
+                return 0
+            }
+            0x540b: {
+                if value > 2 return fail(session.Invalid)
+                takeSettings(open)
+                if value != 1 { session.ForgetTyped((*open).At) }
+                dropSettings(open)
+                return 0
+            }
+            0x540e: { return askControl(index, 1, 0) }
+            0x5422: { return askControl(index, 2, 0) }
+            0x540f: {
+                if (*open).Kind == isTerminal && (*settings).Session.Load(.Acquire) != mine {
+                    return fail(session.NotTerminal)
+                }
+                setHalf(value, (*settings).Group.Load(.Acquire))
+                return 0
+            }
+            0x5410: {
+                const why = mayUse(open, signalWrites)
+                return if why != 0 { fail(why) } else { askControl(index, 3, half(value)) }
+            }
+            0x5411: {
+                setHalf(value, session.HeldIn(session.ShownAt(placeOf(open))))
+                return 0
+            }
+            0x5413: {
+                setWord(value, (*settings).Size.Load(.Acquire))
+                return 0
+            }
+            0x5414: {
+                const size = word(value)
+                if (*settings).Size.Swap(size, .AcquireRelease) != size { signalFront(open, bitOf(signalSize)) }
+                return 0
+            }
+            0x5429: {
+                if (*settings).Session.Load(.Acquire) == 0 return fail(session.NotTerminal)
+                setHalf(value, (*settings).Session.Load(.Acquire))
+                return 0
+            }
+            _: {}
+        }
+        if (*open).Kind != isMaster return fail(session.Invalid)
+        match what {
+            0x80045430: {
+                setHalf(value, index)
+                return 0
+            }
+            0x40045431: { return 0 }
+            0x80045439: {
+                setHalf(value, 0)
+                return 0
+            }
+            0x5441: { return openTerminal(1, index, value, (*open).Mode, (*open).Identity) }
+            _: { return fail(session.Invalid) }
+        }
+    }
+}

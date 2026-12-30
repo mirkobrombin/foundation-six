@@ -14,7 +14,7 @@ const mostOpen usize = 1024
 const showStep usize = 1 << 36
 
 const isNone usize = 0
-const isConsole usize = 1
+const isTerminal usize = 1
 const isFile usize = 2
 const isDirectory usize = 3
 const isReader usize = 4
@@ -69,6 +69,7 @@ const flagCreate usize = 0x40
 const flagOnlyNew usize = 0x80
 const flagTruncate usize = 0x200
 const flagAppend usize = 0x400
+const flagNoTerminal usize = 0x100
 const flagNoWait usize = 0x800
 const flagDirectory usize = 0x10000
 const flagNoFollow usize = 0x20000
@@ -84,11 +85,6 @@ fn filesLock() *const atomic.Atomic<u32> {
 fn beginFiles() void {
     // SAFETY: only one thread exists.
     unsafe {
-        files.All[0] = Open {
-            Kind = isConsole Users = 3 Size = 0 Mode = session.KindDevice | 0x190 Identity = 1
-            Flags = flagBoth Position = 0 Shared = 0 At = 0 End = 0 ChildEnd = 0 Copies = 0
-        }
-        for number in none..3 { files.Numbers[number] = 1 }
         files.Folder = 0
         files.NextShared = sharedFrom
     }
@@ -262,9 +258,10 @@ fn deviceKind(number usize) usize {
         0x107: isFull
         0x108: isRandom
         0x109: isRandom
-        0x500: isConsole
-        0x501: isConsole
-        _: isNone
+        0x500: isTerminal
+        0x501: isTerminal
+        0x502: isMaster
+        _: if number >> 8 == 136 { isTerminal } else { isNone }
     }
 }
 
@@ -291,6 +288,15 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     if why != 0 {
         if found.Memory != call.None { discard call.Drop(found.Memory) }
         return fail(why)
+    }
+    if (opened == isTerminal || opened == isMaster) && (flags & flagPath) == 0 {
+        const how usize = match found.Size {
+            0x500: 2
+            0x502: 0
+            _: 1
+        }
+        const index usize = if found.Size == 0x501 { 0 } else { found.Size & 255 }
+        return openTerminal(how, index, flags, found.Mode, found.Identity)
     }
     take(filesLock())
     const at = number(Open {
@@ -434,7 +440,7 @@ fn endOpen(open *Open) void {
             }
             keepFile(open)
         }
-        if (*open).Kind == isReader || (*open).Kind == isWriter { leavePipe(open) }
+        if hasEnd(open) { leaveEnd(open) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
             discard call.TakeAway(call.None, (*open).At, (*open).At + sizeOfShared((*open).Kind))
         }
@@ -507,7 +513,8 @@ fn read(number usize, at usize, size usize) usize {
                 return size
             }
             isNothing: { return 0 }
-            isConsole: { return 0 }
+            isTerminal: { return readTerminal(open, at, size) }
+            isMaster: { return readMaster(open, at, size) }
             _: { return fail(session.BadNumber) }
         }
     }
@@ -629,7 +636,8 @@ fn write(number usize, at usize, size usize) usize {
                 }
                 return part
             }
-            isConsole: { return writeConsole(at, size) }
+            isTerminal: { return writeTerminal(open, at, size) }
+            isMaster: { return writeMaster(open, at, size) }
             isWriter: { return writePipe(open, at, size) }
             isCounter: { return addCount(open, at, size) }
             isNothing: { return size }
@@ -639,23 +647,6 @@ fn write(number usize, at usize, size usize) usize {
             _: { return fail(session.BadNumber) }
         }
     }
-}
-
-fn writeConsole(at usize, size usize) usize {
-    var done usize = 0
-    while done < size {
-        const part = if size - done < session.DeskRoom { size - done } else { session.DeskRoom }
-        var message = call.Empty()
-        take(deskLock())
-        copy(session.DeskFrom + session.DeskData, at + done, part)
-        message.Words[0] = session.AskWrite
-        message.Words[1] = part
-        const why = ask(&message)
-        drop(deskLock())
-        if why != 0 return if done != 0 { done } else { fail(why) }
-        done += part
-    }
-    done
 }
 
 // Several pieces in one request, each an address and a size. They go to the position of the file, or with

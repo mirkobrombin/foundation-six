@@ -12,24 +12,6 @@ const sharedFrom usize = 3 << 45
 const sharedEnd usize = filesEnd
 const pipeRoom usize = session.PipeRoom
 
-// The first four places are those that the service knows.
-@layout(c)
-struct Pipe {
-    NoReaders atomic.Atomic<u32>
-    NoWriters atomic.Atomic<u32>
-    ForReaders atomic.Atomic<u32>
-    ForWriters atomic.Atomic<u32>
-    ReadLock atomic.Atomic<u32>
-    WriteLock atomic.Atomic<u32>
-    // How many bytes were ever written and read. Both only go up.
-    Written atomic.Atomic<usize>
-    Read atomic.Atomic<usize>
-    // How many wait. Each says so before it looks for the last time, so the other side either sees
-    // that or has done its part before.
-    ReadersWait atomic.Atomic<u32>
-    WritersWait atomic.Atomic<u32>
-}
-
 // Shows memory at an address that a fork keeps. The caller holds the lock of the files.
 fn showShared(memory usize, size usize) usize {
     // SAFETY: the lock guards the next address.
@@ -46,9 +28,9 @@ fn showShared(memory usize, size usize) usize {
     }
 }
 
-fn pipeAt(open *Open) *Pipe {
+fn pipeAt(open *Open) *session.Pipe {
     // SAFETY: the opening is an end of a pipe.
-    unsafe { return pointerFromAddress<*Pipe>((*open).At) }
+    unsafe { return pointerFromAddress<*session.Pipe>((*open).At) }
 }
 
 // An end of a new pipe.
@@ -102,19 +84,6 @@ fn makePipe(at usize, flags usize) usize {
     0
 }
 
-// The core tells the service when the last process with this end is done with it.
-fn leavePipe(open *Open) void {
-    // SAFETY: the caller holds the lock of the files.
-    unsafe {
-        discard call.Drop((*open).End)
-        for index in none..mostOpen {
-            const other = addressOf(files.All[index])
-            if other != open && (*other).Kind != isNone && (*other).At == (*open).At return
-        }
-        discard call.TakeAway(call.None, (*open).At, (*open).At + pipeRoom + page)
-    }
-}
-
 // Copies between the ring and the program, in one or two pieces.
 fn ring(at usize, position usize, other usize, size usize, writes bool) void {
     const from = position % pipeRoom
@@ -140,7 +109,7 @@ fn rouse(waiting *const atomic.Atomic<u32>, number *const atomic.Atomic<u32>) vo
 }
 
 // How many bytes lie in a pipe. Another process could have written any number there.
-fn heldIn(pipe *Pipe) usize {
+fn heldIn(pipe *session.Pipe) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
         const read = (*pipe).Read.Load(.SequentiallyConsistent)
@@ -151,7 +120,7 @@ fn heldIn(pipe *Pipe) usize {
 }
 
 // Takes bytes out, as many as are there and fit.
-fn takeBytes(pipe *Pipe, at usize, size usize) usize {
+fn takeBytes(pipe *session.Pipe, at usize, size usize) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
         takeShared(addressOf((*pipe).ReadLock))
@@ -172,7 +141,7 @@ fn takeBytes(pipe *Pipe, at usize, size usize) usize {
 }
 
 // Puts bytes in, as many as fit. Up to a page goes in one piece, which others cannot mix with theirs.
-fn putBytes(pipe *Pipe, at usize, size usize) usize {
+fn putBytes(pipe *session.Pipe, at usize, size usize) usize {
     // SAFETY: the pipe stays while this process has an end of it.
     unsafe {
         takeShared(addressOf((*pipe).WriteLock))
@@ -263,7 +232,7 @@ fn shareFiles(program usize) bool {
         for index in none..mostOpen {
             const open = addressOf(files.All[index])
             if hasPosition(open) && (*open).Shared == 0 { wanted += 1 }
-            if (*open).Kind == isReader || (*open).Kind == isWriter {
+            if hasEnd(open) {
                 (*open).ChildEnd = valueOr(call.GiveTo(program, (*open).End, call.All), call.None)
                 if (*open).ChildEnd == call.None return false
             }
@@ -311,7 +280,7 @@ fn takeEnds() void {
     unsafe {
         for index in none..mostOpen {
             const open = addressOf(files.All[index])
-            if (*open).Kind == isReader || (*open).Kind == isWriter { (*open).End = (*open).ChildEnd }
+            if hasEnd(open) { (*open).End = (*open).ChildEnd }
             if (*open).Kind == isFile { (*open).End = 0 }
         }
     }

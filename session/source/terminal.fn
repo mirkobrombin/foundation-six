@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.session
+
+import std.atomic
+
+// Terminals. One lies in memory that everybody who has it open shares: a ring for what is typed and one
+// for what is shown, each like a pipe, and behind them the settings. Whoever types makes lines of it, shows
+// them, and finds the keys that are signals; the reader only takes what is ready. The functions here change
+// that memory for a caller that holds its lock, and trust no number in it.
+
+/// The memory of a pipe begins with this. The first four places are those that the service knows.
+@layout(c)
+struct Pipe {
+    NoReaders atomic.Atomic<u32>
+    NoWriters atomic.Atomic<u32>
+    ForReaders atomic.Atomic<u32>
+    ForWriters atomic.Atomic<u32>
+    ReadLock atomic.Atomic<u32>
+    WriteLock atomic.Atomic<u32>
+    // How many bytes were ever written and read. Both only go up.
+    Written atomic.Atomic<usize>
+    Read atomic.Atomic<usize>
+    // How many wait. Each says so before it looks for the last time, so the other side either sees
+    // that or has done its part before.
+    ReadersWait atomic.Atomic<u32>
+    WritersWait atomic.Atomic<u32>
+}
+
+const zero usize = 0
+const MostMarks usize = 256
+const MostLine usize = 4095
+
+@layout(c)
+struct Terminal {
+    Lock atomic.Atomic<u32>
+    // The group of processes in front, whose session it is, and its number.
+    Group atomic.Atomic<usize>
+    Session atomic.Atomic<usize>
+    Number usize
+    // Rows, columns, and both sizes in points, 16 bits each.
+    Size atomic.Atomic<usize>
+    // The settings of Linux.
+    Input usize
+    Output usize
+    Control usize
+    Local usize
+    Letters [32]u8
+    // Not 0 while the output is held back.
+    Held atomic.Atomic<u32>
+    // Where each finished line ends in the ring, in the order of the lines.
+    MarksWritten usize
+    MarksRead usize
+    Marks [256]usize
+    // The line that is being typed.
+    LineLength usize
+    Line [4096]u8
+}
+
+const ringStep usize = PipeRoom + 4096
+/// The size of the memory of a terminal: two rings, and two pages for the rest.
+const TerminalSize usize = ringStep * 2 + 8192
+
+/// What is typed, and what is shown.
+fn TypedAt(terminal usize) *Pipe {
+    // SAFETY: only the address is made here.
+    unsafe { return pointerFromAddress<*Pipe>(terminal) }
+}
+
+fn ShownAt(terminal usize) *Pipe {
+    // SAFETY: only the address is made here.
+    unsafe { return pointerFromAddress<*Pipe>(terminal + ringStep) }
+}
+
+fn SettingsAt(terminal usize) *Terminal {
+    // SAFETY: only the address is made here.
+    unsafe { return pointerFromAddress<*Terminal>(terminal + ringStep * 2) }
+}
+
+const InputStrip usize = 0x20
+const InputNewlineToReturn usize = 0x40
+const InputDropReturn usize = 0x80
+const InputReturnToNewline usize = 0x100
+const InputStops usize = 0x400
+const inputUtf8 usize = 0x4000
+const outputProcess usize = 1
+const outputNewline usize = 4
+const localSignals usize = 1
+const LocalLines usize = 2
+const localEcho usize = 8
+const localErase usize = 0x10
+const localEraseLine usize = 0x20
+const localNewline usize = 0x40
+const localKeep usize = 0x80
+const LocalStopsWriters usize = 0x100
+const localEchoControl usize = 0x200
+const localExtra usize = 0x8000
+
+const letterInterrupt usize = 0
+const letterQuit usize = 1
+const letterErase usize = 2
+const letterEraseLine usize = 3
+const letterEnd usize = 4
+const LetterTime usize = 5
+const LetterLeast usize = 6
+const letterGo usize = 8
+const letterStop usize = 9
+const letterSuspend usize = 10
+const letterEndLine usize = 11
+const letterEraseWord usize = 14
+const letterEndLine2 usize = 16
+
+/// The settings with which a terminal begins.
+fn BeginTerminal(terminal usize, number usize) void {
+    const settings = SettingsAt(terminal)
+    // SAFETY: bounds: the letters are 32, and nobody else has the memory yet.
+    unsafe {
+        (*settings).Number = number
+        (*settings).Size.Store(24 | 80 << 16, .Relaxed)
+        (*settings).Input = 0x4500
+        (*settings).Output = 5
+        (*settings).Control = 0xbf
+        (*settings).Local = 0x8a3b
+        const letters [17]u8 = [3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0]
+        for index in zero..17 { (*settings).Letters[index] = letters[index] }
+    }
+}
+
+// A number that others could have written, small enough that adding to it stays within a number.
+fn held(value usize) usize {
+    value & (~zero >> 2)
+}
+
+fn beyond(end usize, from usize) usize {
+    if held(end) > held(from) { held(end) - held(from) } else { 0 }
+}
+
+/// How many bytes lie in a ring. Another process could have written any number there.
+fn HeldIn(pipe *Pipe) usize {
+    // SAFETY: the caller has the memory of the pipe.
+    unsafe {
+        const size = beyond((*pipe).Written.Load(.SequentiallyConsistent),
+            (*pipe).Read.Load(.SequentiallyConsistent))
+        return if size < PipeRoom { size } else { PipeRoom }
+    }
+}
+
+fn putByte(pipe *Pipe, value usize) bool {
+    if HeldIn(pipe) >= PipeRoom return false
+    // SAFETY: bounds: the rest of the position lies in the ring.
+    unsafe {
+        const position = held((*pipe).Written.Load(.Relaxed))
+        setLetter(pointerAddress(pipe) + 4096 + position % PipeRoom, value)
+        (*pipe).Written.Store(position + 1, .SequentiallyConsistent)
+    }
+    true
+}
+
+fn setLetter(at usize, value usize) void {
+    // SAFETY: the callers hold every address to its limits.
+    unsafe {
+        match u8.From(value & 255) {
+            Ok(small): { volatileWrite(pointerFromAddress<*u8>(at), small) }
+            Err(error): { discard error }
+        }
+    }
+}
+
+// Copies between a ring and other memory, in one or two pieces.
+fn ringCopy(pipe *Pipe, position usize, other usize, size usize, writes bool) void {
+    const data = pointerAddress(pipe) + 4096
+    const from = position % PipeRoom
+    const first = if size < PipeRoom - from { size } else { PipeRoom - from }
+    if writes {
+        copy(data + from, other, first)
+        copy(data, other + first, size - first)
+    } else {
+        copy(other, data + from, first)
+        copy(other + first, data, size - first)
+    }
+}
+
+fn copy(to usize, from usize, size usize) void {
+    // SAFETY: the callers hold both places to their limits.
+    unsafe { copyMemory(pointerFromAddress<*u8>(to), pointerFromAddress<*const u8>(from), size) }
+}
+
+/// Takes bytes out of a ring.
+fn TakeFrom(pipe *Pipe, at usize, size usize) usize {
+    const there = HeldIn(pipe)
+    const part = if size < there { size } else { there }
+    // SAFETY: the caller has the memory of the pipe, and room for the bytes.
+    unsafe {
+        const position = held((*pipe).Read.Load(.Relaxed))
+        ringCopy(pipe, position, at, part, false)
+        (*pipe).Read.Store(position + part, .SequentiallyConsistent)
+    }
+    part
+}
+
+/// Shows bytes that a program writes. Gives how many of them fitted.
+fn Show(terminal usize, at usize, size usize) usize {
+    const settings = SettingsAt(terminal)
+    const pipe = ShownAt(terminal)
+    // SAFETY: the caller has the memory of the terminal.
+    unsafe {
+        const both = outputProcess | outputNewline
+        const returns = ((*settings).Output & both) == both
+        const begin = held((*pipe).Written.Load(.Relaxed))
+        const end = begin + PipeRoom - HeldIn(pipe)
+        var position = begin
+        var done usize = 0
+        while done < size && position < end {
+            // All up to the end of a line goes in one piece.
+            const most = if size - done < end - position { size - done } else { end - position }
+            var run = most
+            if returns {
+                run = 0
+                while run < most && letter(at + done + run) != 10 { run += 1 }
+            }
+            ringCopy(pipe, position, at + done, run, true)
+            position += run
+            done += run
+            if run == most || end - position < 2 break
+            const data = pointerAddress(pipe) + 4096
+            setLetter(data + position % PipeRoom, 13)
+            setLetter(data + (position + 1) % PipeRoom, 10)
+            position += 2
+            done += 1
+        }
+        (*pipe).Written.Store(position, .SequentiallyConsistent)
+        return done
+    }
+}
+
+fn has(value usize, bit usize) bool {
+    (value & bit) != 0
+}
+
+// Shows what was typed. A key without a letter looks like ^C.
+fn echo(terminal usize, value usize) void {
+    const settings = SettingsAt(terminal)
+    const pipe = ShownAt(terminal)
+    // SAFETY: the caller has the memory of the terminal.
+    unsafe {
+        if value == 10 {
+            if has((*settings).Output, outputProcess) { discard putByte(pipe, 13) }
+            discard putByte(pipe, 10)
+            return
+        }
+        if value < 32 && value != 9 || value == 127 {
+            if has((*settings).Local, localEchoControl) {
+                discard putByte(pipe, 94)
+                discard putByte(pipe, value ^ 64)
+                return
+            }
+        }
+        discard putByte(pipe, value)
+    }
+}
+
+fn letterIs(settings *Terminal, which usize, value usize) bool {
+    // SAFETY: bounds: the callers name one of the letters. 0 names none.
+    unsafe {
+        const wanted = usize.From((*settings).Letters[which])
+        return wanted != 0 && wanted == value
+    }
+}
+
+// Takes the last letter of the line away, with all bytes of it.
+fn eraseOne(terminal usize) void {
+    const settings = SettingsAt(terminal)
+    const pipe = ShownAt(terminal)
+    // SAFETY: bounds: the length is held to that of the line.
+    unsafe {
+        var length = (*settings).LineLength % 4096
+        if length == 0 return
+        var value usize = 0
+        while length != 0 {
+            length -= 1
+            value = usize.From((*settings).Line[length])
+            // The bytes of a letter after the first one begin with the bits 10.
+            if !has((*settings).Input, inputUtf8) || (value & 0xc0) != 0x80 break
+        }
+        (*settings).LineLength = length
+        if !has((*settings).Local, localEcho) || !has((*settings).Local, localErase) return
+        const wide usize = if value < 32 && value != 9 && has((*settings).Local, localEchoControl) { 2 } else { 1 }
+        for index in zero..wide {
+            discard index
+            discard putByte(pipe, 8)
+            discard putByte(pipe, 32)
+            discard putByte(pipe, 8)
+        }
+    }
+}
+
+fn eraseWord(terminal usize) void {
+    const settings = SettingsAt(terminal)
+    var some = false
+    // SAFETY: bounds: the length is held to that of the line.
+    unsafe {
+        while (*settings).LineLength % 4096 != 0 {
+            const value = usize.From((*settings).Line[(*settings).LineLength % 4096 - 1])
+            const blank = value == 32 || value == 9
+            if blank && some return
+            if !blank { some = true }
+            eraseOne(terminal)
+        }
+    }
+}
+
+// Gives the line to the reader, with a mark at its end.
+fn endLine(terminal usize) void {
+    const settings = SettingsAt(terminal)
+    const pipe = TypedAt(terminal)
+    // SAFETY: bounds: the length and the place of the mark are held to their limits.
+    unsafe {
+        for index in zero..(*settings).LineLength % 4096 {
+            discard putByte(pipe, usize.From((*settings).Line[index]))
+        }
+        (*settings).LineLength = 0
+        const at = held((*settings).MarksWritten)
+        (*settings).Marks[at % MostMarks] = (*pipe).Written.Load(.Relaxed)
+        (*settings).MarksWritten = at + 1
+    }
+}
+
+/// What typing did: how many bytes were taken, and a bit for each signal, counted from 1.
+struct Typed {
+    Taken usize
+    Signals usize
+}
+
+const signalInterrupt usize = 2
+const signalQuit usize = 3
+const signalSuspend usize = 20
+
+/// Types bytes, as many as the reader has room for.
+fn Type(terminal usize, at usize, size usize) Typed {
+    const settings = SettingsAt(terminal)
+    const pipe = TypedAt(terminal)
+    var typed = Typed { Taken = 0 Signals = 0 }
+    // SAFETY: bounds: every length and place in the settings is held to its limit.
+    unsafe {
+        while typed.Taken < size {
+            const lines = has((*settings).Local, LocalLines)
+            if HeldIn(pipe) + (*settings).LineLength % 4096 + 1 >= PipeRoom return typed
+            if beyond((*settings).MarksWritten, (*settings).MarksRead) >= MostMarks return typed
+            const value = letter(at + typed.Taken)
+            typed.Taken += 1
+            const signal = typeOne(terminal, value, lines)
+            if signal != 0 {
+                const one usize = 1
+                typed.Signals = typed.Signals | one << signal - 1
+            }
+        }
+    }
+    typed
+}
+
+// Types one byte. Gives the signal that it means, or 0.
+fn typeOne(terminal usize, typed usize, lines bool) usize {
+    const settings = SettingsAt(terminal)
+    const pipe = TypedAt(terminal)
+    // SAFETY: bounds: the length is held to that of the line.
+    unsafe {
+        const input = (*settings).Input
+        const local = (*settings).Local
+        var value = if has(input, InputStrip) { typed & 127 } else { typed }
+        if value == 13 {
+            if has(input, InputDropReturn) return 0
+            if has(input, InputReturnToNewline) { value = 10 }
+        } else { if value == 10 && has(input, InputNewlineToReturn) { value = 13 } }
+        if has(input, InputStops) {
+            if letterIs(settings, letterStop, value) {
+                (*settings).Held.Store(1, .SequentiallyConsistent)
+                return 0
+            }
+            if letterIs(settings, letterGo, value) {
+                (*settings).Held.Store(0, .SequentiallyConsistent)
+                return 0
+            }
+        }
+        if has(local, localSignals) {
+            const signal usize = if letterIs(settings, letterInterrupt, value) { signalInterrupt } else {
+                if letterIs(settings, letterQuit, value) { signalQuit } else {
+                    if letterIs(settings, letterSuspend, value) { signalSuspend } else { 0 }
+                }
+            }
+            if signal != 0 {
+                if !has(local, localKeep) { ForgetTyped(terminal) }
+                if has(local, localEcho) { echo(terminal, value) }
+                return signal
+            }
+        }
+        if !lines {
+            if has(local, localEcho) { echo(terminal, value) }
+            discard putByte(pipe, value)
+            return 0
+        }
+        if letterIs(settings, letterErase, value) {
+            eraseOne(terminal)
+            return 0
+        }
+        if letterIs(settings, letterEraseLine, value) {
+            while (*settings).LineLength % 4096 != 0 { eraseOne(terminal) }
+            return 0
+        }
+        if has(local, localExtra) && letterIs(settings, letterEraseWord, value) {
+            eraseWord(terminal)
+            return 0
+        }
+        if letterIs(settings, letterEnd, value) {
+            endLine(terminal)
+            return 0
+        }
+        const ends = value == 10 || letterIs(settings, letterEndLine, value) ||
+            letterIs(settings, letterEndLine2, value)
+        const length = (*settings).LineLength % 4096
+        if !ends && length >= MostLine - 1 return 0
+        if has(local, localEcho) || value == 10 && has(local, localNewline) { echo(terminal, value) }
+        setLetter(pointerAddress(addressOf((*settings).Line[length])), value)
+        (*settings).LineLength = length + 1
+        if ends { endLine(terminal) }
+    }
+    0
+}
+
+/// Whether something typed can be read: a whole line, or any byte when there are no lines.
+fn CanRead(terminal usize) bool {
+    const settings = SettingsAt(terminal)
+    // SAFETY: the caller has the memory of the terminal.
+    unsafe {
+        if has((*settings).Local, LocalLines) return (*settings).MarksWritten != (*settings).MarksRead
+    }
+    HeldIn(TypedAt(terminal)) != 0
+}
+
+/// Takes what was typed: at most one line, or what is there. An empty line is an end.
+fn TakeTyped(terminal usize, at usize, size usize) usize {
+    const settings = SettingsAt(terminal)
+    const pipe = TypedAt(terminal)
+    // SAFETY: bounds: a place of a mark is held to its limit, and what a mark says to what is there.
+    unsafe {
+        var most = HeldIn(pipe)
+        const position = held((*pipe).Read.Load(.Relaxed))
+        const lines = has((*settings).Local, LocalLines) && (*settings).MarksWritten != (*settings).MarksRead
+        if lines {
+            const mark = (*settings).Marks[(*settings).MarksRead % MostMarks]
+            if beyond(mark, position) < most { most = beyond(mark, position) }
+        }
+        const taken = TakeFrom(pipe, at, if size < most { size } else { most })
+        // Marks behind the reader are done, whoever read past them.
+        while (*settings).MarksWritten != (*settings).MarksRead {
+            const mark = (*settings).Marks[(*settings).MarksRead % MostMarks]
+            if beyond(mark, position) > taken break
+            (*settings).MarksRead = held((*settings).MarksRead) + 1
+            if beyond(mark, position) == taken break
+        }
+        return taken
+    }
+}
+
+/// Forgets what was typed and not read yet.
+fn ForgetTyped(terminal usize) void {
+    const settings = SettingsAt(terminal)
+    const pipe = TypedAt(terminal)
+    // SAFETY: the caller has the memory of the terminal.
+    unsafe {
+        (*settings).LineLength = 0
+        (*settings).MarksRead = (*settings).MarksWritten
+        (*pipe).Read.Store((*pipe).Written.Load(.Relaxed), .SequentiallyConsistent)
+    }
+}
+
+/// Changes the settings. What was typed without lines can be read as one line afterwards.
+fn SetLocal(terminal usize, local usize) void {
+    const settings = SettingsAt(terminal)
+    // SAFETY: the caller has the memory of the terminal.
+    unsafe {
+        const before = has((*settings).Local, LocalLines)
+        if before && !has(local, LocalLines) {
+            // A half line is there for whoever reads single bytes.
+            for index in zero..(*settings).LineLength % 4096 {
+                discard putByte(TypedAt(terminal), usize.From((*settings).Line[index]))
+            }
+            (*settings).LineLength = 0
+            (*settings).MarksRead = (*settings).MarksWritten
+        }
+        if !before && has(local, LocalLines) && HeldIn(TypedAt(terminal)) != 0 { endLine(terminal) }
+        (*settings).Local = local
+    }
+}

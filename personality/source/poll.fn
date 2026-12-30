@@ -35,7 +35,7 @@ struct Interest {
 /// The memory of a set of epoll, which begins like a pipe.
 @layout(c)
 struct Set {
-    Head Pipe
+    Head session.Pipe
     // One more than the highest number in it.
     High atomic.Atomic<usize>
     // The numbers that are free have no events at all.
@@ -54,7 +54,7 @@ struct Member {
 /// in `Written` and how often it was written in `Read`.
 @layout(c)
 struct Clock {
-    Head Pipe
+    Head session.Pipe
     Date atomic.Atomic<usize>
     Every atomic.Atomic<usize>
     // Whether it counts the time of day.
@@ -117,6 +117,8 @@ fn readiness(open *Open) usize {
                 return some | if held < ~none - 1 { readyOut | readyWrite } else { 0 }
             }
             isClock: { return if rings(clockAt(open)) != 0 { readyIn | readyRead } else { 0 } }
+            isTerminal: { return terminalReady(open) }
+            isMaster: { return terminalReady(open) }
             isSet: { return if anyReady(open) { readyIn | readyRead } else { 0 } }
             _: { return readyIn | readyOut | readyRead | readyWrite }
         }
@@ -135,6 +137,8 @@ fn ageOf(open *Open) usize {
             isReader: {}
             isWriter: {}
             isCounter: {}
+            isTerminal: { return ageOfTerminal(open) }
+            isMaster: { return ageOfTerminal(open) }
             _: { return 1 }
         }
         const pipe = pipeAt(open)
@@ -190,14 +194,41 @@ fn lookAll(count usize) usize {
     ready
 }
 
-// The number that changes when a file gets ready for what somebody wants, or 0 when it always is.
-fn bellOf(open *Open, events usize) usize {
+fn ageOfRing(ring *session.Pipe) usize {
+    // SAFETY: the memory of the opening stays while the number is open.
+    unsafe {
+        const ends = usize.From((*ring).NoReaders.Load(.Acquire)) + usize.From((*ring).NoWriters.Load(.Acquire))
+        const wide usize = 0xffffffff
+        return ((*ring).Written.Load(.Acquire) & wide) + ((*ring).Read.Load(.Acquire) & wide) + (ends & 255) + 1
+    }
+}
+
+fn ageOfTerminal(open *Open) usize {
+    // SAFETY: the opening is an end of a terminal.
+    unsafe { return ageOfRing(session.TypedAt((*open).At)) + ageOfRing(session.ShownAt((*open).At)) }
+}
+
+// The number that changes when a file gets ready for reading, or for writing, or 0 when somebody does not
+// want that, or it always is.
+fn bellOf(open *Open, events usize, writes bool) usize {
     // SAFETY: the memory of the opening stays while the number is open.
     unsafe {
         const kind = (*open).Kind
-        if kind == isWriter || (kind == isCounter && (events & readyIn) == 0) return (*open).At + bellForWriters
-        if kind == isReader || kind == isCounter || kind == isClock || kind == isSet {
-            return (*open).At + bellForReaders
+        const wanted = if writes { readyOut | readyWrite } else { readyIn | readyRead }
+        // Everybody hears of the other end's leaving, whatever they want.
+        const wants = (events & wanted) != 0
+        const typed = pointerAddress(session.TypedAt((*open).At))
+        const shown = pointerAddress(session.ShownAt((*open).At))
+        const slot = if writes { bellForWriters } else { bellForReaders }
+        match kind {
+            isWriter: { return if writes { (*open).At + slot } else { 0 } }
+            isReader: { return if writes { 0 } else { (*open).At + slot } }
+            isClock: { return if writes { 0 } else { (*open).At + slot } }
+            isSet: { return if writes { 0 } else { (*open).At + slot } }
+            isCounter: { return if wants { (*open).At + slot } else { 0 } }
+            isTerminal: { return if wants || !writes { slot + if writes { shown } else { typed } } else { 0 } }
+            isMaster: { return if wants || !writes { slot + if writes { typed } else { shown } } else { 0 } }
+            _: {}
         }
     }
     0
@@ -226,11 +257,17 @@ fn waitReady(count usize, until usize, bell usize, heard usize) usize {
             const interest = interestAt(index)
             const open = openAt((*interest).Number)
             if ((*interest).Number >> 31 & 1) != 0 || isNull(open) continue
-            const at = bellOf(open, (*interest).Events)
-            if (*open).Kind == isSet || waits == mostWaits { others = true }
-            if at == 0 || waits == mostWaits continue
-            setWord(list + waits * 16, at)
-            waits += 1
+            if (*open).Kind == isSet { others = true }
+            for side in none..2 {
+                const at = bellOf(open, (*interest).Events, side == 1)
+                if at == 0 continue
+                if waits == mostWaits {
+                    others = true
+                    continue
+                }
+                setWord(list + waits * 16, at)
+                waits += 1
+            }
         }
         for index in none..waits {
             discard (*counter(word(list + index * 16) + fromBell)).Add(1, .SequentiallyConsistent)

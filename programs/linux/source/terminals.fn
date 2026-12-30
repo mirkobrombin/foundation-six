@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import std.atomic
+import six.call
+import six.session
+
+// Which terminals exist, who has them open, and which session each belongs to. What is typed and shown goes
+// through memory that the processes share. The first terminal is the console, whose keys and screen are the
+// serial line of the machine: two threads of this program stand at that end.
+
+const mostTerminals usize = 64
+const terminalMark usize = 1 << 21
+const terminalsFrom usize = 7 << 40
+const terminalStep usize = 1 << 20
+const board usize = 2
+const consoleStacks usize = 8 << 40
+
+@layout(c)
+struct TerminalSlot {
+    // One more than the handle of the memory, or 0.
+    Memory usize
+    // How many have the end where one types open, and how many the other one.
+    Masters usize
+    Slaves usize
+    Session usize
+    Group usize
+}
+
+@layout(c)
+struct Terminals {
+    All [64]TerminalSlot
+    // One thread at a time writes to the serial line.
+    Writing atomic.Atomic<u32>
+    Notes usize
+    // One more than the end that each process opened and did not fetch yet, or 0.
+    Opened [1024]usize
+}
+
+export c var terminals Terminals as six_linux_terminals = Terminals {}
+
+fn terminalAt(index usize) usize {
+    terminalsFrom + index * terminalStep
+}
+
+fn slotAt(index usize) *TerminalSlot {
+    // SAFETY: bounds: the callers hold an index below the most.
+    unsafe { return addressOf(terminals.All[index % mostTerminals]) }
+}
+
+const waited u32 = 1 << 31
+const one usize = 1
+const ours u32 = 1 << 30
+
+fn lives(number usize) bool {
+    const slot = slotOf(number)
+    // SAFETY: bounds: the slot is looked at first.
+    unsafe { return slot != mostProcesses && state.Processes[slot].State == isRunning }
+}
+
+// The lock of a terminal, as processes take it. One that ended while it had the lock loses it.
+fn takeTerminal(at usize) void {
+    // SAFETY: the memory of the terminal stays while this program knows it.
+    unsafe {
+        const lock = addressOf((*session.SettingsAt(at)).Lock)
+        var seen = (*lock).CompareExchange(0, ours, .Acquire)
+        while seen != 0 {
+            const marked = seen | waited
+            if seen != marked { discard (*lock).CompareExchange(seen, marked, .Relaxed) }
+            const step = call.TicksPerMillisecond() * 20
+            const said = call.Wait(*lock, marked, call.Ticks() + step)
+            const owner = usize.From(marked & ~waited)
+            if !fine(said) && owner != usize.From(ours) && !lives(owner) &&
+                (*lock).CompareExchange(marked, ours | waited, .Acquire) == marked return
+            seen = (*lock).CompareExchange(0, ours | waited, .Acquire)
+        }
+    }
+}
+
+fn dropTerminal(at usize) void {
+    // SAFETY: the memory of the terminal stays while this program knows it.
+    unsafe {
+        const lock = addressOf((*session.SettingsAt(at)).Lock)
+        if ((*lock).Swap(0, .Release) & waited) != 0 { discard call.Wake(*lock, 1) }
+    }
+}
+
+// Tells who waits at both ends.
+fn rouseTerminal(at usize) void {
+    rouse(at + session.PipeForReaders)
+    rouse(at + session.PipeForWriters)
+    const shown = pointerAddress(session.ShownAt(at))
+    rouse(shown + session.PipeForReaders)
+    rouse(shown + session.PipeForWriters)
+}
+
+// Makes a terminal. Gives its index, or the most.
+fn newTerminal() usize {
+    var index usize = 0
+    // SAFETY: bounds: the index is below the most.
+    unsafe {
+        while index < mostTerminals && terminals.All[index].Memory != 0 { index += 1 }
+        if index == mostTerminals return index
+        const memory = valueOr(call.NewMemory(session.TerminalSize / page), call.None)
+        if memory == call.None return mostTerminals
+        if !show(memory, terminalAt(index), session.TerminalSize) {
+            discard call.Drop(memory)
+            return mostTerminals
+        }
+        terminals.All[index] = TerminalSlot { Memory = memory + 1 Masters = 0 Slaves = 0 Session = 0 Group = 0 }
+    }
+    session.BeginTerminal(terminalAt(index), index)
+    index
+}
+
+fn endTerminal(index usize) void {
+    const slot = slotAt(index)
+    // SAFETY: the slot is in use.
+    unsafe {
+        discard call.TakeAway(call.None, terminalAt(index), terminalAt(index) + session.TerminalSize)
+        discard call.Drop((*slot).Memory - 1)
+        (*slot).Memory = 0
+    }
+    if index != 0 { namePart(index, false) }
+}
+
+fn terminalOfSession(number usize) usize {
+    for index in none..mostTerminals {
+        const slot = slotAt(index)
+        // SAFETY: the slot lies in the table.
+        unsafe { if (*slot).Memory != 0 && (*slot).Session == number return index }
+    }
+    mostTerminals
+}
+
+fn giveSession(index usize, number usize, group usize) void {
+    const slot = slotAt(index)
+    const settings = session.SettingsAt(terminalAt(index))
+    // SAFETY: the slot is in use.
+    unsafe {
+        (*slot).Session = number
+        (*slot).Group = group
+        (*settings).Session.Store(number, .Release)
+        (*settings).Group.Store(group, .Release)
+    }
+}
+
+// Lets a session leader without a terminal have one that belongs to nobody.
+fn wantSession(slot usize, index usize) usize {
+    const terminal = slotAt(index)
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        if (*terminal).Session == (*process).Session return 0
+        if (*process).Session != (*process).Number || (*terminal).Session != 0 return session.NotAllowed
+        if terminalOfSession((*process).Session) != mostTerminals return session.NotAllowed
+        giveSession(index, (*process).Session, (*process).Group)
+    }
+    0
+}
+
+// Opens one end: a new terminal (0), the one with an index (1), or that of the own session (2).
+fn openTerminal(slot usize, how usize, which usize, takes bool, &message call.Message) usize {
+    // SAFETY: bounds: the slot is that of the caller, and the index is held to the most.
+    unsafe {
+        var index = which
+        if how == 0 { index = newTerminal() }
+        if how == 2 { index = terminalOfSession(state.Processes[slot].Session) }
+        if index >= mostTerminals return if how == 2 { session.NoDevice } else { session.TooMany }
+        const terminal = slotAt(index)
+        if (*terminal).Memory == 0 return session.NoDevice
+        const end usize = if how == 0 { 0 } else { 1 }
+        const gate = valueOr(call.NewGate(state.Door, terminalMark + index * 2 + end), call.None)
+        if gate == call.None return session.NoMemory
+        const typed = session.TypedAt(terminalAt(index))
+        const shown = session.ShownAt(terminalAt(index))
+        if end == 0 {
+            (*terminal).Masters += 1
+            namePart(index, true)
+        } else {
+            (*terminal).Slaves += 1
+            (*typed).NoReaders.Store(0, .SequentiallyConsistent)
+            (*shown).NoWriters.Store(0, .SequentiallyConsistent)
+            if takes { discard wantSession(slot, index) }
+        }
+        message.Words[1] = index
+        // The gate comes with the next request, because a message takes one handle along.
+        dropPending(slot)
+        terminals.Opened[slot] = gate + 1
+        call.Attach(&message, (*terminal).Memory - 1, call.Read | call.Write)
+    }
+    0
+}
+
+// The end that the last request opened.
+fn endOfTerminal(slot usize, &message call.Message) usize {
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe {
+        const gate = terminals.Opened[slot]
+        if gate == 0 return session.Invalid
+        terminals.Opened[slot] = 0
+        call.Hand(&message, gate - 1, call.All)
+    }
+    0
+}
+
+fn dropPending(slot usize) void {
+    // SAFETY: bounds: the slot is below the most.
+    unsafe {
+        if terminals.Opened[slot] != 0 { discard call.Drop(terminals.Opened[slot] - 1) }
+        terminals.Opened[slot] = 0
+    }
+}
+
+fn lostTerminal(mark usize) void {
+    const index = (mark - terminalMark) / 2
+    if index >= mostTerminals return
+    const terminal = slotAt(index)
+    const typed = session.TypedAt(terminalAt(index))
+    const shown = session.ShownAt(terminalAt(index))
+    // SAFETY: the slot is in use as long as somebody has an end.
+    unsafe {
+        if (*terminal).Memory == 0 return
+        if mark % 2 == 0 {
+            (*terminal).Masters -= 1
+            if (*terminal).Masters == 0 {
+                (*typed).NoWriters.Store(1, .SequentiallyConsistent)
+                (*shown).NoReaders.Store(1, .SequentiallyConsistent)
+                hangUp(index)
+            }
+        } else {
+            (*terminal).Slaves -= 1
+            if (*terminal).Slaves == 0 {
+                (*typed).NoReaders.Store(1, .SequentiallyConsistent)
+                (*shown).NoWriters.Store(1, .SequentiallyConsistent)
+            }
+        }
+        rouseTerminal(terminalAt(index))
+        if (*terminal).Masters == 0 && (*terminal).Slaves == 0 && index != 0 { endTerminal(index) }
+    }
+}
+
+// Nobody stands at the other end any more, or the leader of the session ended.
+fn hangUp(index usize) void {
+    const terminal = slotAt(index)
+    // SAFETY: the slot is in use.
+    unsafe {
+        const leader = slotOf((*terminal).Session)
+        if leader != mostProcesses && state.Processes[leader].State == isRunning {
+            signal(leader, 1)
+            signal(leader, 18)
+        }
+        signalGroup((*terminal).Group, 1)
+        signalGroup((*terminal).Group, 18)
+        giveSession(index, 0, 0)
+    }
+}
+
+fn signalGroup(group usize, number usize) void {
+    if group == 0 return
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        for slot in none..mostProcesses {
+            const process = addressOf(state.Processes[slot])
+            if (*process).State == isRunning && (*process).Group == group { signal(slot, number) }
+        }
+    }
+}
+
+// The leader of a session ended, and its terminal is free again.
+fn leaveSession(number usize) void {
+    const index = terminalOfSession(number)
+    if index == mostTerminals return
+    // SAFETY: the slot is in use.
+    unsafe { signalGroup((*slotAt(index)).Group, 1) }
+    giveSession(index, 0, 0)
+}
+
+// Settings that concern processes: whose terminal it is (1 to take it, 2 to leave it), and the group in
+// front (3).
+fn controlTerminal(slot usize, index usize, what usize, value usize) usize {
+    if index >= mostTerminals return session.Invalid
+    const terminal = slotAt(index)
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        if (*terminal).Memory == 0 return session.Invalid
+        if what == 1 return wantSession(slot, index)
+        if (*terminal).Session != (*process).Session return session.NotTerminal
+        if what == 2 {
+            if (*process).Session == (*process).Number { leaveSession((*process).Session) }
+            return 0
+        }
+        if what != 3 return session.Invalid
+        for other in none..mostProcesses {
+            const member = addressOf(state.Processes[other])
+            if (*member).State == isFree || (*member).Group != value continue
+            if (*member).Session != (*process).Session return session.NotAllowed
+            giveSession(index, (*terminal).Session, value)
+            return 0
+        }
+        return session.NoProcess
+    }
+}
+
+// The name of a terminal, /dev/pts and its number, which exists as long as the terminal.
+fn namePart(index usize, exists bool) void {
+    const devices = session.Child(1, laid("dev"), 3)
+    const folder = session.Child(devices, laid("pts"), 3)
+    // SAFETY: bounds: an index has at most two digits.
+    unsafe {
+        const at = pointerAddress(addressOf(short.Letters[0]))
+        var length usize = 1
+        if index >= 10 {
+            setByte(at, 48 + index / 10)
+            length = 2
+        }
+        setByte(at + length - 1, 48 + index % 10)
+        beginChange()
+        const there = session.Child(folder, at, length)
+        if exists && there == 0 {
+            const file = newFile(session.KindDevice | 0x190, 0, 136 << 8 | index, 0)
+            if file != 0 && addName(folder, at, length, file) == 0 { endFile(file) }
+        }
+        if !exists && there != 0 { endName(there, 0) }
+        endChange()
+    }
+}
+
+// Writes what waits on the console to the serial line. Gives how much that was.
+fn pumpConsole() usize {
+    var bytes [512]u8 = [0; 512]
+    const at = terminalAt(0)
+    // SAFETY: bounds: the bytes are as many as are taken.
+    unsafe {
+        const writing = addressOf(terminals.Writing)
+        while (*writing).CompareExchange(0, 1, .Acquire) != 0 {
+            discard call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 20)
+        }
+        takeTerminal(at)
+        const shown = session.ShownAt(at)
+        const held = (*session.SettingsAt(at)).Held.Load(.Relaxed) != 0
+        const part usize = if held { 0 } else {
+            session.TakeFrom(shown, pointerAddress(addressOf(bytes[0])), 512)
+        }
+        dropTerminal(at)
+        if part != 0 { writeBytes(addressOf(bytes[0]), part) }
+        (*writing).Store(0, .Release)
+        if part != 0 && (*shown).WritersWait.Load(.SequentiallyConsistent) != 0 {
+            rouse(pointerAddress(shown) + session.PipeForWriters)
+        }
+        return part
+    }
+}
+
+extern c fn showConsole(number usize) never as six_linux_show_console {
+    discard number
+    // SAFETY: the memory of the console stays.
+    unsafe {
+        const shown = session.ShownAt(terminalAt(0))
+        // This thread always comes back to wait, so whoever writes always wakes it.
+        discard (*shown).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const seen = (*shown).ForReaders.Load(.SequentiallyConsistent)
+            if pumpConsole() != 0 continue
+            discard call.Wait((*shown).ForReaders, seen, 0)
+        }
+    }
+    call.LeaveThread()
+}
+
+const serialPorts usize = 0x3f8
+
+// Reads the serial line, whose interrupt has the pin 4.
+extern c fn readConsole(number usize) never as six_linux_read_console {
+    discard number
+    const at = terminalAt(0)
+    const door = valueOr(call.NewDoor(), call.None)
+    const gate = valueOr(call.NewGate(door, 1), call.None)
+    const ports = valueOr(call.NewPorts(board, serialPorts, 8), call.None)
+    const line = valueOr(call.NewLine(board, call.Any, 4, 0, gate, 1), call.None)
+    if ports == call.None || line == call.None { call.LeaveThread() }
+    discard call.WritePort(ports, 1, 1, 1)
+    discard call.WritePort(ports, 4, 1, 11)
+    var bytes [64]u8 = [0; 64]
+    var message = call.Empty()
+    while true {
+        discard call.Arm(line)
+        var count usize = 1
+        while count != 0 {
+            count = 0
+            while count < 64 && valueOr(call.ReadPort(ports, 5, 1), 0) % 2 == 1 {
+                // SAFETY: bounds: the count is below the length.
+                unsafe {
+                    setByte(pointerAddress(addressOf(bytes[count])), valueOr(call.ReadPort(ports, 0, 1), 0))
+                }
+                count += 1
+            }
+            if count == 0 break
+            // SAFETY: the memory of the console stays.
+            unsafe {
+                takeTerminal(at)
+                const typed = session.Type(at, pointerAddress(addressOf(bytes[0])), count)
+                dropTerminal(at)
+                rouseTerminal(at)
+                if typed.Signals != 0 { discard call.Note(terminals.Notes, typed.Signals) }
+            }
+        }
+        discard call.Listen(door, &message)
+    }
+    call.LeaveThread()
+}
+
+fn beginConsole() void {
+    if newTerminal() != 0 { panic("the console could not be made") }
+    const stack usize = 0x10000
+    // SAFETY: only one thread exists.
+    unsafe {
+        terminals.All[0].Masters = 1
+        giveSession(0, 1, 1)
+        terminals.Notes = valueOr(call.NewGate(state.Door, 0), call.None)
+        for index in none..2 {
+            const from = consoleStacks + index * stack * 2
+            if !fine(call.Map(call.None, call.Stretch {
+                Memory = call.None Offset = 0 From = from End = from + stack Rights = call.Read | call.Write
+                Private = false
+            })) || !fine(call.Start(if index == 0 { showConsole } else { readConsole }, from + stack, 0)) {
+                panic("the console could not be started")
+            }
+        }
+    }
+}
+
+// Signals that were typed at the console.
+fn typedSignals(bits usize) void {
+    // SAFETY: the console is in use.
+    unsafe {
+        const group = (*slotAt(0)).Group
+        for number in one..32 { if (bits >> number - 1 & 1) != 0 { signalGroup(group, number) } }
+    }
+}

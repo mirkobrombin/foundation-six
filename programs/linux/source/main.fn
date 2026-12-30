@@ -59,8 +59,6 @@ struct State {
     Processes [1024]Process
     Pipes [4096]Pipe
     NextNumber usize
-    // One more than a gate that the last answer gave away.
-    Leaving usize
     // Where the texts for the first program lie in its process.
     Name usize
     List usize
@@ -182,7 +180,17 @@ fn newProcess(program usize, parent usize) usize {
             State = isNew Number = number Parent = parent Program = program Desk = desk Status = 0
             Group = number Session = number Stopped = 0 News = 0
         }
+        tellGroup(slot)
         return slot
+    }
+}
+
+// Lets a process read its group and its session itself.
+fn tellGroup(slot usize) void {
+    // SAFETY: bounds: the slot is that of a process with a desk.
+    unsafe {
+        setWord(deskOf(slot) + session.DeskGroup, state.Processes[slot].Group)
+        setWord(deskOf(slot) + session.DeskSession, state.Processes[slot].Session)
     }
 }
 
@@ -217,7 +225,10 @@ fn ended(slot usize) void {
             if (*child).State == isRunning { setWord(deskOf(other) + session.DeskParent, 1) }
             if (*child).State == isEnded { childChanged(child) }
         }
+        dropPending(slot)
+        if (*process).Session == (*process).Number { leaveSession((*process).Number) }
         if (*process).Number == 1 {
+            while pumpConsole() != 0 {}
             call.Say("linux: the first process ended with ")
             call.SayNumber((*process).Status)
             call.Say("\n")
@@ -342,6 +353,7 @@ fn setGroup(slot usize, number usize, group usize) usize {
             if isNull(leader) || (*leader).Session != (*process).Session return session.NotAllowed
         }
         (*process).Group = wanted
+        if (*process).State != isEnded { tellGroup((pointerAddress(process) - pointerAddress(addressOf(state.Processes[0]))) / sizeOf<Process>()) }
     }
     0
 }
@@ -353,12 +365,17 @@ fn newSession(slot usize, &message call.Message) usize {
         if (*process).Group == (*process).Number return session.NotAllowed
         (*process).Group = (*process).Number
         (*process).Session = (*process).Number
+        tellGroup(slot)
         message.Words[1] = (*process).Number
     }
     0
 }
 
 fn lost(mark usize) void {
+    if mark >= terminalMark {
+        lostTerminal(mark)
+        return
+    }
     if mark < pipeMark {
         if mark != 0 && mark <= mostProcesses { ended(mark - 1) }
         return
@@ -410,8 +427,7 @@ fn endOf(index usize, end usize, &message call.Message) usize {
         const gate = valueOr(call.NewGate(state.Door, pipeMark + index * 2 + end), call.None)
         if gate == call.None return session.NoMemory
         (*pipe).Given = (*pipe).Given | 1 << end
-        call.Attach(&message, gate, call.All)
-        state.Leaving = gate + 1
+        call.Hand(&message, gate, call.All)
     }
     0
 }
@@ -428,6 +444,7 @@ fn fork(slot usize, &message call.Message) usize {
         }
         state.Processes[made].Group = state.Processes[slot].Group
         state.Processes[made].Session = state.Processes[slot].Session
+        tellGroup(made)
         message.Words[1] = state.Processes[made].Number
         call.Attach(&message, program, call.All)
     }
@@ -575,7 +592,7 @@ fn answer(slot usize, &message call.Message) usize {
             }
             session.AskLives: {
                 const other = slotOf(first)
-                message.Words[1] = if other != mostProcesses && state.Processes[other].State == isRunning {
+                message.Words[1] = if first == usize.From(ours) || other != mostProcesses && state.Processes[other].State == isRunning {
                     1
                 } else { 0 }
                 return 0
@@ -600,6 +617,9 @@ fn answer(slot usize, &message call.Message) usize {
                 return 0
             }
             session.AskPipe: { return newPipe(&message) }
+            session.AskTerminal: { return openTerminal(slot, first, second, third != 0, &message) }
+            session.AskTerminalEnd: { return endOfTerminal(slot, &message) }
+            session.AskControl: { return controlTerminal(slot, first, second, third) }
             session.AskEnd: { return endOf(first, second, &message) }
             session.AskNumbers: {
                 message.Words[1] = state.NextNumber
@@ -667,6 +687,7 @@ extern c fn start(size usize) never as _start {
         state.Door = valueOr(call.NewDoor(), call.None)
         state.NextNumber = 1
     }
+    beginConsole()
     const program = valueOr(call.NewProgram(purse, "linux"), call.None)
     const loaded = load.FillCopied(program, archive.Find(all, "personality")) else error {
         discard error
@@ -694,10 +715,6 @@ fn serve() never {
             const heard = if owes { call.Answer(state.Door, &message) } else {
                 call.Listen(state.Door, &message)
             }
-            if state.Leaving != 0 {
-                discard call.Drop(state.Leaving - 1)
-                state.Leaving = 0
-            }
             owes = false
             match heard {
                 Ok(mark): {
@@ -712,6 +729,7 @@ fn serve() never {
                 Err(error): {
                     match error {
                         Lost: { lost(message.Words[0]) }
+                        Noted: { typedSignals(message.Words[0]) }
                         _: { }
                     }
                 }
