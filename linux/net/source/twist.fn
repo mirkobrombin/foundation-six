@@ -50,6 +50,8 @@ fn noTalker() Talker {
 }
 
 struct World {
+    // One end heard nothing for so long that it gave up. The other one may wait for it for good.
+    gaveUp bool
     // Packets with nonsense in them and right sums: nothing arrives as it should, and nobody may fail.
     isEvil bool
     now usize
@@ -318,6 +320,7 @@ fn act(&world World, &stack inet.Stack, &one Talker, which usize, side usize) vo
             // With a very bad line the other side may be gone before the last answer arrives.
             const isLate = world.loss >= 200 && one.taken == one.peerTotal && one.given == one.total
             if !world.isEvil && !isLate { fail("a connection ended too early", which, side, state.Reason) }
+            if state.Reason == inet.Silent { world.gaveUp = true }
         }
         one.isDone = true
         discard stack.Release(one.index - 1, none, world.now)
@@ -403,6 +406,7 @@ fn newStack(card usize, address usize, seed usize) inet.Stack {
 
 fn twist(seed usize, connections usize, size usize, loss usize, delay usize, jitter usize, isEvil bool) void {
     var world = World {
+        gaveUp = false
         isEvil = isEvil
         now = 1000
         dice = seed * 7919 + 1
@@ -518,7 +522,7 @@ fn twist(seed usize, connections usize, size usize, loss usize, delay usize, jit
         here.Tick(world.now)
         there.Tick(world.now)
         if world.now - start > mostTime {
-            var isAlone = false
+            var isAlone = world.gaveUp
             for which in none..connections { if !isPaired[which] { isAlone = true } }
             if loss >= 100 && isAlone {
                 // This side heard an answer, but the other one gave up before it heard of that.
