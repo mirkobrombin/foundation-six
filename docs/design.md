@@ -36,6 +36,10 @@ door can read the mark, and nobody else can.
 A program can leave a note and wait at its own door in one request. When it really has to wait, whoever hears the
 note goes on at once on the same processor, as with a call, unless the processor where it was looks for work already.
 
+A call waits at a door until somebody listens there, also when the program that served it failed and the next one is
+still to come. `CallNow` does not wait for the next one: it ends with `Gone` as soon as nobody serves the door, and
+also when the one who serves fails before it took the call. Only the core knows this without a race.
+
 A timer leaves bits through a gate at a date, once or again and again. Its sleepers and the threads that
 give up at some time share one heap for each processor.
 

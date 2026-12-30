@@ -868,6 +868,85 @@ fn checkDebts() void {
     call.Say("rules: a debtor heard only notes and lost gates\n")
 }
 
+// Calls in a hurry. A small number hears that nobody serves, and another one gets an answer.
+extern c fn hurrying(number usize) never as six_rules_hurrying {
+    // SAFETY: the gate was written before this thread began.
+    unsafe {
+        var message = call.Empty()
+        message.Words[0] = number
+        const said = why(call.CallNow(shared.Gate, &message))
+        expect(said == if number < 10 { 1 } else { 0 }, "a call in a hurry went wrong")
+        if said == 0 { expect(message.Words[0] == number + 100, "somebody got the answer of another") }
+        discard shared.Count.Add(1, .Release)
+        discard call.Wake(shared.Count, 1)
+    }
+    call.LeaveThread()
+}
+
+// Serves a door for one call, which it never answers.
+extern c fn serving(number usize) never as six_rules_serving {
+    var message = call.Empty()
+    discard must(call.Listen(0, &message), "to listen")
+    call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 1000000 + number)
+    call.Leave()
+}
+
+// Another program serves a door and ends. Those in a hurry hear it at once, the one that it heard as well as those that
+// wait, and all others wait for the next one who serves.
+fn checkHurry() void {
+    const step = call.TicksPerMillisecond()
+    // SAFETY: the threads read these numbers only after their start.
+    unsafe {
+        const door = must(call.NewDoor(), "a door")
+        const ring = must(call.NewGate(door, 0), "a gate")
+        const timer = must(call.NewTimer(ring, 4), "a timer")
+        shared.Gate = must(call.NewGate(door, 44), "a gate")
+        var message = call.Empty()
+        expect(why(call.CallNow(shared.Gate, &message)) == 1, "a call in a hurry waits for the first one who serves")
+        for round in none..10 {
+            const before = shared.Count.Load(.Relaxed)
+            const stack = newStack(20)
+            const program = newCopy(purse)
+            discard must(call.GiveTo(program, door, call.Serve), "to give a door")
+            discard must(call.StartIn(program, address(serving), stack, round), "to start a copy")
+            while must(call.Look(program), "to look at a program") < 2 { call.Sleep(call.Ticks() + step) }
+            call.Sleep(call.Ticks() + step * 5)
+            for number in none..3 { discard must(call.Start(hurrying, newStack(21 + number), number), "a thread") }
+            // It only goes to the door when the copy is busy, so it cannot be the one that is lost with it.
+            call.Sleep(call.Ticks() + step * 5)
+            discard must(call.Start(asking, newStack(24), 5), "a thread")
+            call.Sleep(call.Ticks() + step * 5)
+            expect(shared.Count.Load(.Acquire) == before, "a call in a hurry did not wait for one who serves")
+            discard must(call.End(program), "to end a copy")
+            const date = call.Ticks() + step * 2000
+            while shared.Count.Load(.Acquire) != before + 3 {
+                const seen = shared.Count.Load(.Acquire)
+                if seen != before + 3 {
+                    expect(why(call.Wait(shared.Count, seen, date)) != 3, "a call in a hurry waits for the next one")
+                }
+            }
+            discard must(call.Drop(program), "to forget a copy")
+            expect(must(call.Listen(door, &message), "to listen") == 44 && message.Words[0] == 5, "a call is lost")
+            discard must(call.Start(hurrying, newStack(25), 10), "a thread")
+            message = call.Empty()
+            message.Words[0] = 105
+            expect(must(call.Answer(door, &message), "to answer") == 44 && message.Words[0] == 10, "no other call came")
+            message = call.Empty()
+            message.Words[0] = 110
+            discard must(call.SetTimer(timer, call.Ticks() + step, 0), "to set a timer")
+            expect(why(call.Answer(door, &message)) == 6, "another call came")
+            while shared.Count.Load(.Acquire) != before + 5 {
+                const seen = shared.Count.Load(.Acquire)
+                if seen != before + 5 { discard call.Wait(shared.Count, seen, 0) }
+            }
+            call.Sleep(call.Ticks() + step)
+            for number in none..6 { hide(stacks + (21 + number) * 0x10000 - 0x8000, 8) }
+        }
+        for each in [timer, shared.Gate, ring, door] { discard must(call.Drop(each), "to drop a handle") }
+    }
+    call.Say("rules: calls in a hurry did not wait for the next one who serves\n")
+}
+
 // Counts how long it really runs: a pause shows as a jump of the counter.
 extern c fn busy(number usize) never as six_rules_busy {
     var before = call.Ticks()
@@ -1086,6 +1165,7 @@ extern c fn start() never as _start {
     checkFaults()
     checkMessages()
     checkDebts()
+    checkHurry()
     checkExchange()
     checkSeveral()
     checkNotes()

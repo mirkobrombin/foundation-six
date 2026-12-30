@@ -171,20 +171,21 @@ fn enqueueCaller(door *Door, thread *Thread) void {
     }
 }
 
-fn call(thread *Thread, asked usize) *Thread {
+fn call(thread *Thread, asked usize, isHasty bool) *Thread {
     // SAFETY: the epoch keeps the gate and its door.
     unsafe {
         const word = entryFor((*thread).Program, asked >> 32, kindGate, 0)
         if word == 0 return result(thread, refused(Wrong))
         const gate = pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))
         (*thread).Trouble = 0
+        (*thread).IsHasty = isHasty
         const next = callThrough(thread, (*gate).Door, (*gate).Mark)
         return if isNull(next) { result(thread, refused(Gone)) } else { next }
     }
 }
 
 // Makes a thread wait for an answer from a door. Gives the thread that goes on, or null when the
-// door is closed.
+// door is closed, or when nobody serves it and the thread does not wait for that.
 fn callThrough(thread *Thread, door *Door, mark usize) *Thread {
     // SAFETY: the epoch keeps the door, and its lock guards the queues.
     unsafe {
@@ -194,6 +195,10 @@ fn callThrough(thread *Thread, door *Door, mark usize) *Thread {
             return noThread()
         }
         const listener = takeListener(door)
+        if isNull(listener) && (*thread).IsHasty && (*door).Host == 0 {
+            memory.Drop(addressOf((*door).Lock))
+            return noThread()
+        }
         park(thread)
         (*thread).Door = door
         if isNull(listener) {
@@ -344,6 +349,7 @@ fn waitAtDoor(thread *Thread, asked usize) bool {
             (*thread).Frame.Rax = refused(Gone)
             return false
         }
+        (*door).Host = (*(*thread).Program).Name
         const notes = (*door).Notes
         const lost = (*door).Lost
         const quiet = notes == 0 && isNull(lost)
@@ -387,6 +393,46 @@ fn answer(thread *Thread, asked usize) *Thread {
     listen(thread, asked, caller)
 }
 
+// The program that listened at a door ended. Calls that are not for the next one go on.
+fn loseHost(door *Door, name usize) void {
+    // SAFETY: the lock guards the queues, and the caller is still a user of the door.
+    unsafe {
+        memory.Take(addressOf((*door).Lock))
+        if (*door).Host != name {
+            memory.Drop(addressOf((*door).Lock))
+            return
+        }
+        (*door).Host = 0
+        var gone = Queue { First = noThread() Last = noThread() }
+        var each = (*door).Callers.First
+        while !isNull(each) {
+            const next = (*each).Next
+            if (*each).IsHasty {
+                dequeue(addressOf((*door).Callers), each)
+                // Their state keeps everybody else away from them until they go on below.
+                (*each).State = Ready
+                enqueue(addressOf(gone), each)
+            }
+            each = next
+        }
+        memory.Drop(addressOf((*door).Lock))
+        letDownAll(gone.First)
+    }
+}
+
+// Lets callers go on who stand in a queue that nobody else reaches.
+fn letDownAll(first *Thread) void {
+    // SAFETY: nobody else reaches these threads, and one that goes on is not looked at again.
+    unsafe {
+        var caller = first
+        while !isNull(caller) {
+            const next = (*caller).Next
+            letDown(caller)
+            caller = next
+        }
+    }
+}
+
 // Nobody can listen at the door any more, so everybody who waits there goes on.
 fn closeDoor(door *Door) void {
     // SAFETY: the lock guards the queues, and the caller is still a user of the door.
@@ -394,9 +440,9 @@ fn closeDoor(door *Door) void {
         memory.Take(addressOf((*door).Lock))
         (*door).Closed = 1
         // Their state keeps everybody else away from them until they go on below.
-        var caller = (*door).Callers.First
+        const callers = (*door).Callers.First
         (*door).Callers = Queue { First = noThread() Last = noThread() }
-        var each = caller
+        var each = callers
         while !isNull(each) {
             (*each).State = Ready
             each = (*each).Next
@@ -410,11 +456,7 @@ fn closeDoor(door *Door) void {
         var lost = (*door).Lost
         (*door).Lost = null<*Gate>()
         memory.Drop(addressOf((*door).Lock))
-        while !isNull(caller) {
-            const next = (*caller).Next
-            letDown(caller)
-            caller = next
-        }
+        letDownAll(callers)
         while !isNull(lost) {
             const next = (*lost).NextLost
             buryGate(lost)

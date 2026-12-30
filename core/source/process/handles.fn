@@ -221,6 +221,16 @@ fn copyHandle(from *Program, number usize, rights usize, to *Program) Option<usi
     .Some(added)
 }
 
+// When a program that served a door ends, those who only wanted that one do not wait for the next.
+fn leaveDoor(program *Program, word usize) void {
+    // SAFETY: the entry is a user of the object.
+    unsafe {
+        const object = objectOf(word)
+        if (*object).Kind != kindDoor || (rightsOf(word) & RightServe) == 0 return
+        loseHost(pointerCast<*Door>(pointerCast<*void>(object)), (*program).Name)
+    }
+}
+
 // Drops the handles in one room of a program that ended. Says whether it was the last one.
 fn dropRoom(program *Program, at usize) bool {
     // SAFETY: the program has no threads, and nobody adds to a closed table.
@@ -232,7 +242,10 @@ fn dropRoom(program *Program, at usize) bool {
         if room == 0 return true
         for index in none..roomSize {
             const word = *pointerFromAddress<*const usize>(room + index * 8)
-            if (word & 1) == 0 { dropEntry(word) }
+            if (word & 1) == 0 {
+                leaveDoor(program, word)
+                dropEntry(word)
+            }
         }
         (*program).Table.Rooms[at] = 0
         memory.FreeFrame(room - memory.Direct())
