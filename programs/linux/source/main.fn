@@ -35,7 +35,12 @@ struct Process {
     Number usize
     Parent usize
     Program usize
+    // One more than the slot of a process that uses the memory of this one, or 0, and the other way around.
+    Guest usize
+    Host usize
     Desk usize
+    // Whether it has memory of its own after it wrote to that of its parent.
+    Apart usize
     Status usize
     Group usize
     Session usize
@@ -164,7 +169,7 @@ fn giveDesk(program usize, desk usize) bool {
 }
 
 // Makes what a process needs besides its memory. Gives its slot, or the most.
-fn newProcess(program usize, parent usize) usize {
+fn newProcess(parent usize) usize {
     // SAFETY: bounds: a slot is below the most.
     unsafe {
         var slot usize = 0
@@ -172,11 +177,7 @@ fn newProcess(program usize, parent usize) usize {
         if slot == mostProcesses return mostProcesses
         const desk = valueOr(call.NewMemory(session.DeskSize / page), call.None)
         if desk == call.None return mostProcesses
-        const gate = valueOr(call.NewGate(state.Door, slot + 1), call.None)
-        // The gate is the first thing that the new program has.
-        const given = gate != call.None && valueOr(call.GiveTo(program, gate, call.All), 1) == session.Gate
-        if gate != call.None { discard call.Drop(gate) }
-        if !given || !show(desk, deskOf(slot), session.DeskSize) {
+        if !show(desk, deskOf(slot), session.DeskSize) {
             discard call.Drop(desk)
             return mostProcesses
         }
@@ -187,12 +188,45 @@ fn newProcess(program usize, parent usize) usize {
         setWord(deskOf(slot) + session.DeskParent, parent)
         setWord(deskOf(slot) + session.DeskStatus, session.NoStatus)
         state.Processes[slot] = Process {
-            State = isNew Number = number Parent = parent Program = program Desk = desk Status = 0
+            State = isNew Number = number Parent = parent Program = call.None Guest = 0 Host = 0 Desk = desk Apart = 0 Status = 0
             Group = number Session = number Stopped = 0 News = 0 Began = call.Ticks() Title = [0; 2] Ran = 0
             ChildrenRan = 0
         }
         tellGroup(slot)
         return slot
+    }
+}
+
+// Gives a process its program, which has its gate and its desk before anything else.
+fn giveProgram(slot usize, program usize) bool {
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe {
+        const gate = valueOr(call.NewGate(state.Door, slot + 1), call.None)
+        // The gate is the first thing that the new program has.
+        const given = gate != call.None && valueOr(call.GiveTo(program, gate, call.All), 1) == session.Gate
+        if gate != call.None { discard call.Drop(gate) }
+        if !given || !giveDesk(program, state.Processes[slot].Desk) return false
+        state.Processes[slot].Program = program
+    }
+    true
+}
+
+// Takes a process away that never ran.
+fn forget(slot usize) void {
+    discard call.TakeAway(call.None, deskOf(slot), deskOf(slot) + session.DeskSize)
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe {
+        discard call.Drop(state.Processes[slot].Desk)
+        state.Processes[slot].State = isFree
+    }
+}
+
+// The program where the memory of a process is.
+fn programOf(process *Process) usize {
+    // SAFETY: bounds: the host is a slot of the table.
+    unsafe {
+        if (*process).Program != call.None || (*process).Host == 0 return (*process).Program
+        return state.Processes[(*process).Host - 1].Program
     }
 }
 
@@ -221,14 +255,24 @@ fn ended(slot usize) void {
     unsafe {
         const process = addressOf(state.Processes[slot])
         if (*process).State != isRunning && (*process).State != isNew return
+        if (*process).Guest != 0 {
+            // Nobody speaks any more for the one that used its memory.
+            const guest = (*process).Guest - 1
+            state.Processes[guest].Host = 0
+            (*process).Guest = 0
+            setWord(deskOf(guest) + session.DeskStatus, 9)
+            endGuest(guest)
+        }
         const said = word(deskOf(slot) + session.DeskStatus)
         // Whoever said nothing was ended by the core, for what Linux calls a bad address.
         (*process).Status = if said == session.NoStatus { 11 } else { said & 0xffff }
         (*process).Title[0] = word(deskOf(slot) + session.DeskTitle)
         (*process).Title[1] = word(deskOf(slot) + session.DeskTitle + 8)
-        (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
+        if (*process).Program != call.None {
+            (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
+            discard call.Drop((*process).Program)
+        }
         (*process).ChildrenRan = word(deskOf(slot) + session.DeskChildrenRan)
-        discard call.Drop((*process).Program)
         discard call.TakeAway(call.None, deskOf(slot), deskOf(slot) + session.DeskSize)
         discard call.Drop((*process).Desk)
         const wasNew = (*process).State == isNew
@@ -240,7 +284,7 @@ fn ended(slot usize) void {
             if (*child).State == isRunning {
                 setWord(deskOf(other) + session.DeskParent, 1)
                 // Its parent ended before it could start it, so nobody else will.
-                if valueOr(call.Look((*child).Program), 0) == 1 { discard call.End((*child).Program) }
+                if (*child).Program != call.None && valueOr(call.Look((*child).Program), 0) == 1 { discard call.End((*child).Program) }
             }
             if (*child).State == isEnded { childChanged(child) }
         }
@@ -284,8 +328,11 @@ fn signal(slot usize, number usize) void {
         const process = addressOf(state.Processes[slot])
         if number == 9 {
             setWord(desk + session.DeskStatus, 9)
-            discard call.End((*process).Program)
-            return
+            // One without a program finds the signal itself, for its memory belongs to another one.
+            if (*process).Program != call.None {
+                discard call.End((*process).Program)
+                return
+            }
         }
         if number == 18 && (*process).Stopped != 0 {
             (*process).Stopped = 0
@@ -297,7 +344,7 @@ fn signal(slot usize, number usize) void {
         if (word(desk + session.DeskIgnored) & bit) != 0 return
         const signals = pointerFromAddress<*atomic.Atomic<usize>>(desk + session.DeskSignals)
         discard (*signals).Or(bit, .SequentiallyConsistent)
-        discard call.Alert((*process).Program, call.None)
+        discard call.Alert(programOf(process), call.None)
     }
 }
 
@@ -451,33 +498,113 @@ fn endOf(index usize, end usize, &message call.Message) usize {
     0
 }
 
-fn fork(slot usize, &message call.Message) usize {
+// Makes a process that is like the one that asks. Gives its slot, or the most.
+fn likeIt(slot usize) usize {
     // SAFETY: bounds: the slot is that of the caller.
     unsafe {
-        const program = valueOr(call.NewProgram(purse, "linux"), call.None)
-        if program == call.None return session.Again
-        const made = newProcess(program, state.Processes[slot].Number)
-        if made == mostProcesses {
-            discard call.Drop(program)
-            return session.Again
-        }
-        const process = addressOf(state.Processes[made])
-        (*process).Group = state.Processes[slot].Group
-        (*process).Session = state.Processes[slot].Session
+        const made = newProcess(state.Processes[slot].Number)
+        if made == mostProcesses return made
+        state.Processes[made].Group = state.Processes[slot].Group
+        state.Processes[made].Session = state.Processes[slot].Session
         tellGroup(made)
         setWord(deskOf(made) + session.DeskClock, word(deskOf(slot) + session.DeskClock))
         copy(deskOf(made) + session.DeskTitle, deskOf(slot) + session.DeskTitle, 24)
+        copy(deskOf(made) + session.DeskLimits, deskOf(slot) + session.DeskLimits, session.LimitsSize)
         copy(deskOf(made) + session.DeskWords, deskOf(slot) + session.DeskWords, wordsOf(slot))
-        if !giveDesk(program, (*process).Desk) {
-            discard call.End(program)
-            return session.Again
-        }
+        return made
+    }
+}
+
+fn fork(slot usize, &message call.Message) usize {
+    const program = valueOr(call.NewProgram(purse, "linux"), call.None)
+    if program == call.None return session.Again
+    const made = likeIt(slot)
+    if made == mostProcesses || !giveProgram(made, program) {
+        // The core tells of the end of a program only to those that it knows.
+        discard call.End(program)
+        discard call.Drop(program)
+        if made != mostProcesses { forget(made) }
+        return session.Again
+    }
+    // SAFETY: bounds: the slot is below the most.
+    unsafe {
         // The caller starts it without asking again.
-        (*process).State = isRunning
-        message.Words[1] = (*process).Number
+        state.Processes[made].State = isRunning
+        message.Words[1] = state.Processes[made].Number
         call.Attach(&message, program, call.All)
     }
     0
+}
+
+// Shows a program another desk in the place of the one that it has.
+fn changeDesk(program usize, desk usize) bool {
+    discard call.TakeAway(program, session.DeskFrom, session.DeskFrom + session.DeskSize)
+    giveDesk(program, desk)
+}
+
+fn lend(slot usize, &message call.Message) usize {
+    // SAFETY: bounds: the slots are below the most.
+    unsafe {
+        const host = addressOf(state.Processes[slot])
+        if (*host).Host != 0 return session.NotAllowed
+        const made = likeIt(slot)
+        if made == mostProcesses return session.Again
+        if !changeDesk((*host).Program, state.Processes[made].Desk) {
+            forget(made)
+            // Without a desk it cannot go on.
+            if !giveDesk((*host).Program, (*host).Desk) { discard call.End((*host).Program) }
+            return session.Again
+        }
+        state.Processes[made].State = isRunning
+        state.Processes[made].Host = slot + 1
+        (*host).Guest = made + 1
+        message.Words[1] = state.Processes[made].Number
+    }
+    0
+}
+
+fn giveBody(slot usize, &message call.Message) usize {
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        if (*process).Host == 0 || (*process).Program != call.None return session.NotAllowed
+        const program = valueOr(call.NewProgram(purse, "linux"), call.None)
+        if program == call.None return session.NoMemory
+        if !giveNames(program) || !giveProgram(slot, program) {
+            discard call.End(program)
+            discard call.Drop(program)
+            return session.NoMemory
+        }
+        call.Attach(&message, program, call.All)
+    }
+    0
+}
+
+// The process whose memory another one used goes on as itself.
+fn takeBack(slot usize, isOver bool, status usize) usize {
+    // SAFETY: bounds: the slots are below the most.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        if (*process).Host == 0 return session.NotAllowed
+        const host = addressOf(state.Processes[(*process).Host - 1])
+        (*host).Guest = 0
+        (*process).Host = 0
+        if !changeDesk((*host).Program, (*host).Desk) { discard call.End((*host).Program) }
+        if isOver {
+            setWord(deskOf(slot) + session.DeskStatus, status)
+            endGuest(slot)
+        }
+    }
+    0
+}
+
+// Ends a process that never ran in memory of its own.
+fn endGuest(slot usize) void {
+    // SAFETY: bounds: the slot is below the most.
+    unsafe {
+        // The loss of its gate tells the rest.
+        if state.Processes[slot].Program != call.None { discard call.End(state.Processes[slot].Program) } else { ended(slot) }
+    }
 }
 
 fn giveUp(slot usize, number usize) usize {
@@ -489,7 +616,8 @@ fn giveUp(slot usize, number usize) usize {
         }
         const process = addressOf(state.Processes[made])
         // Only one that never ran.
-        if (*process).State != isRunning || valueOr(call.Look((*process).Program), 0) != 1 return session.NoProcess
+        if (*process).State != isRunning || (*process).Program == call.None ||
+            valueOr(call.Look((*process).Program), 0) != 1 return session.NoProcess
         (*process).State = isNew
         discard call.End((*process).Program)
     }
@@ -530,16 +658,37 @@ fn tellProcess(slot usize, which usize, after bool, &message call.Message) usize
         if (*process).State != isEnded {
             message.Words[7] = wordsOf(found)
             copy(to, deskOf(found) + session.DeskTitle, 16)
+            copy(deskOf(slot) + session.ProcessLimits, deskOf(found) + session.DeskLimits, session.LimitsSize)
             copy(to + 16, deskOf(found) + session.DeskWords, message.Words[7])
-            (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
+            if (*process).Program != call.None {
+                (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
+            }
             (*process).ChildrenRan = word(deskOf(found) + session.DeskChildrenRan)
         }
         const use = deskOf(slot) + session.ProcessUse
         setWord(use, (*process).Ran)
         setWord(use + 8, (*process).ChildrenRan)
         setWord(use + 16, if (*process).State == isEnded { 0 } else {
-            valueOr(call.LookHeld((*process).Program), 0)
+            valueOr(call.LookHeld(programOf(process)), 0)
         })
+    }
+    0
+}
+
+fn goApart(slot usize, number usize, &message call.Message) usize {
+    // SAFETY: bounds: the slots are below the most.
+    unsafe {
+        if number != 0 {
+            const other = slotOf(number)
+            const process = addressOf(state.Processes[if other == mostProcesses { 0 } else { other }])
+            message.Words[1] = if other == mostProcesses || (*process).State == isEnded || (*process).Apart != 0 { 1 } else { 0 }
+            return 0
+        }
+        state.Processes[slot].Apart = 1
+        const parent = slotOf(state.Processes[slot].Parent)
+        if parent != mostProcesses && state.Processes[parent].State == isRunning {
+            rouse(deskOf(parent) + session.DeskEvents)
+        }
     }
     0
 }
@@ -553,24 +702,36 @@ fn wait(slot usize, which usize, options usize, &message call.Message) usize {
             const child = addressOf(state.Processes[other])
             if (*child).State == isFree || (*child).Parent != (*caller).Number continue
             if !isMeant(child, which, caller) continue
+            // One that ended is no child any more for those who do not ask for that.
+            if (*child).State == isEnded && (options & 4) == 0 continue
             some = true
             message.Words[1] = (*child).Number
+            const leaves = (options & 0x1000000) != 0
             if (*child).State == isEnded {
                 message.Words[2] = (*child).Status
                 message.Words[3] = (*child).Ran + (*child).ChildrenRan
-                (*child).State = isFree
+                if !leaves { (*child).State = isFree }
                 return 0
             }
             const news = (*child).News
             if (news == 1 && (options & 2) != 0) || (news == 2 && (options & 8) != 0) {
                 message.Words[2] = if news == 1 { (*child).Stopped << 8 | 0x7f } else { 0xffff }
-                (*child).News = 0
+                if !leaves { (*child).News = 0 }
                 return 0
             }
         }
     }
     message.Words[1] = 0
     if some { 0 } else { session.NoChild }
+}
+
+// The process for which a program asks: its own, or one that uses its memory now.
+fn speaker(slot usize) usize {
+    // SAFETY: bounds: the slot comes from a mark that this program gave.
+    unsafe {
+        const guest = state.Processes[slot].Guest
+        return if guest == 0 { slot } else { guest - 1 }
+    }
 }
 
 fn answer(slot usize, &message call.Message) usize {
@@ -671,6 +832,10 @@ fn answer(slot usize, &message call.Message) usize {
                 return 0
             }
             session.AskFork: { return fork(slot, &message) }
+            session.AskLend: { return lend(slot, &message) }
+            session.AskBody: { return giveBody(slot, &message) }
+            session.AskBack: { return takeBack(slot, first == 1, second) }
+            session.AskApart: { return goApart(slot, first, &message) }
             session.AskGiveUp: { return giveUp(slot, first) }
             session.AskWait: { return wait(slot, first, second, &message) }
             session.AskKill: { return kill(slot, first, second) }
@@ -678,7 +843,7 @@ fn answer(slot usize, &message call.Message) usize {
             session.AskSetProcessors: {
                 const process = processAt(slot, first)
                 if isNull(process) || (*process).State != isRunning return session.NoProcess
-                const said = call.SetProcessors((*process).Program, call.None,
+                const said = call.SetProcessors(programOf(process), call.None,
                     [second, third, message.Words[4], message.Words[5]])
                 return if fine(said) { 0 } else { session.Invalid }
             }
@@ -686,7 +851,7 @@ fn answer(slot usize, &message call.Message) usize {
                 const process = processAt(slot, first)
                 if isNull(process) || (*process).State != isRunning return session.NoProcess
                 for word in none..4 {
-                    message.Words[1 + word] = valueOr(call.LookProcessors((*process).Program, 0, word), 0)
+                    message.Words[1 + word] = valueOr(call.LookProcessors(programOf(process), 0, word), 0)
                 }
                 return 0
             }
@@ -779,7 +944,7 @@ extern c fn start(size usize) never as _start {
     }
     // SAFETY: bounds: the first process has the first slot.
     unsafe {
-        if newProcess(loaded.Program, 0) != 0 || !giveDesk(loaded.Program, state.Processes[0].Desk) ||
+        if newProcess(0) != 0 || !giveProgram(0, loaded.Program) ||
             !giveNames(loaded.Program) {
             panic("the first process could not be made")
         }
@@ -807,7 +972,7 @@ fn serve() never {
                         message.Words[0] = session.NoRequest
                     } else {
                         if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
-                        message.Words[0] = answer(mark - 1, &message)
+                        message.Words[0] = answer(speaker(mark - 1), &message)
                     }
                     owes = true
                 }

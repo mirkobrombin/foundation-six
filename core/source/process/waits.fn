@@ -166,6 +166,40 @@ fn placeOf(key usize) *Place {
     unsafe { return addressOf(places.All[mixed % placeCount]) }
 }
 
+// Which number a thread names. One that all programs may see is known by its place in memory. The page of one
+// that belongs to a program alone may get another place at any time, so its address there names it.
+struct Number {
+    Key usize
+    Owner *Program
+}
+
+fn numberFor(program *Program, address usize) Option<Number> {
+    const at = reachFor(program, address, 0) else { return .None }
+    // SAFETY: the program of a running thread is alive.
+    unsafe {
+        const entry = memory.FindEntry((*program).Root, address, 0) else { return .None }
+        if (entry & (memory.Paid | memory.Borrowed)) != 0 return .Some(Number { Key = address Owner = program })
+        return .Some(Number { Key = at Owner = null<*Program>() })
+    }
+    .None
+}
+
+fn placeFor(number Number) *Place {
+    placeOf(number.Key ^ pointerAddress(number.Owner) >> 6)
+}
+
+// Whether a number has a value. The caller counts as coming, so whoever changes it later wakes it. The page
+// may have moved a moment ago, so this looks for it once more. One that is gone counts as changed: the lock
+// of the place is held, so nothing can bring it back here.
+fn isStill(program *Program, address usize, value usize) bool {
+    // SAFETY: the core reaches all memory. A page that moves now has the same number in both places, or
+    // whoever changes it finds the caller coming.
+    unsafe {
+        const at = memory.Find((*program).Root, address, 0) else { return false }
+        return usize.From(volatileRead(pointerFromAddress<*const u32>(memory.Reach(at)))) == value
+    }
+}
+
 // Waits while the number of 32 bits at an address is the expected one, at most until a date.
 fn waitFor(thread *Thread) *Thread {
     // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
@@ -174,22 +208,22 @@ fn waitFor(thread *Thread) *Thread {
         const expected = (*thread).Frame.Rsi & 0xffffffff
         const until = (*thread).Frame.Rdx
         if address % 4 != 0 return result(thread, refused(Wrong))
-        const key = reachFor((*thread).Program, address, 0) else { return result(thread, refused(Wrong)) }
+        const number = numberFor((*thread).Program, address) else { return result(thread, refused(Wrong)) }
         if until != 0 && until <= machine.Ticks() return result(thread, refused(Late))
         if wasAlerted(thread) return result(thread, refused(Alerted))
-        const place = placeOf(key)
+        const place = placeFor(number)
         // Whoever changes the number and then finds nobody coming did so before the look below.
         discard (*place).Coming.Add(1, .SequentiallyConsistent)
         memory.Take(addressOf((*place).Lock))
-        const now = volatileRead(pointerFromAddress<*const u32>(memory.Reach(key)))
-        if usize.From(now) != expected {
+        if !isStill((*thread).Program, address, expected) {
             discard (*place).Coming.Subtract(1, .Release)
             memory.Drop(addressOf((*place).Lock))
             return result(thread, refused(Changed))
         }
         park(thread)
         (*thread).Frame.Rax = 0
-        (*thread).Key = key
+        (*thread).Key = number.Key
+        (*thread).KeyOwner = number.Owner
         (*thread).Place = place
         (*thread).State = Waiting
         (*thread).Turn += 1
@@ -245,10 +279,10 @@ fn wakeAt(thread *Thread) *Thread {
     // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
     unsafe {
         const most = (*thread).Frame.Rsi
-        const key = reachFor((*thread).Program, (*thread).Frame.Rdi, 0) else {
+        const number = numberFor((*thread).Program, (*thread).Frame.Rdi) else {
             return result(thread, refused(Wrong))
         }
-        const place = placeOf(key)
+        const place = placeFor(number)
         // Whoever comes after this look reads the changed number and does not wait. The queue comes
         // second, because a thread counts as coming until it is there.
         atomic.Fence(.SequentiallyConsistent)
@@ -262,7 +296,7 @@ fn wakeAt(thread *Thread) *Thread {
         while !isNull(next) && woken < most {
             const sleeper = next
             next = (*sleeper).Next
-            if (*sleeper).Key == key {
+            if (*sleeper).Key == number.Key && (*sleeper).KeyOwner == number.Owner {
                 dequeue(addressOf((*place).Waiting), sleeper)
                 (*sleeper).Place = null<*Place>()
                 dropSleeper(addressOf((*sleeper).Sleeper))
@@ -272,7 +306,7 @@ fn wakeAt(thread *Thread) *Thread {
         }
         const more = !isNull((*place).Several.First)
         memory.Drop(addressOf((*place).Lock))
-        if more { woken += wakeSeveral(place, key, most - woken) }
+        if more { woken += wakeSeveral(place, number, most - woken) }
     }
     result(thread, woken)
 }

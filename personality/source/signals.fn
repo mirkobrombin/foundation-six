@@ -90,17 +90,27 @@ fn isStopped() bool {
     unsafe { return (*stopNumber()).Load(.Acquire) != 0 }
 }
 
-// Whether a request that waits has to end for a signal. Those that nobody wants are forgotten here.
+// Whether a signal ends what a thread waits for. One that stops the process does so here, and the wait goes on
+// after that as if nothing had been. One without a function that does nothing is gone.
 fn hasSignal() bool {
-    if isStopped() return true
-    var all = waitingSignals()
-    while all != 0 {
+    while true {
+        stayStopped()
+        const all = waitingSignals()
+        if all == 0 return false
         const number = lowestBit(all) + 1
-        all = all & all - 1
-        if !isIgnored(number) return true
-        discard takeSignal(number)
+        if isIgnored(number) {
+            discard takeSignal(number)
+            continue
+        }
+        if !stopsHere(number) return true
+        if takeSignal(number) { stop(number) }
     }
     false
+}
+
+fn stopsHere(number usize) bool {
+    // SAFETY: bounds: the number of a signal is at most 64.
+    unsafe { return stops(number) && signals.Actions[number * 4] == 0 }
 }
 
 fn lowestBit(value usize) usize {
@@ -561,7 +571,9 @@ extern c fn alerted(frame *Frame) void as six_linux_alerted {
     unsafe {
         const mine = area()
         if from >= session.PartFrom && from < pointerAddress(addressOf(textEnd)) {
-            if (*mine).Answers != 0 { abandon((*mine).PartStack - frameSize) }
+            // Only an address that the program gave can be wrong here. Anything else is a fault of ours.
+            const address = trouble == 14 || trouble == 15
+            if (*mine).Answers != 0 && address { abandon((*mine).PartStack - frameSize) }
             // A signal without a stack, or a new program that does not fit.
             endProcess(11)
         }

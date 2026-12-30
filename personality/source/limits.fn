@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.call
+import six.session
+
+// What a process may use at most. A new process has the limits of its parent, and keeps them for the next
+// program. Only two of them mean something here: the stack of the next program and the open files.
+
+const limitStack usize = 3
+const limitCore usize = 4
+const limitFiles usize = 7
+const limitCount usize = 16
+const largestStack usize = 1 << 32
+
+// The place of a limit on the desk, where a new process finds it, too: what counts now, and behind that how
+// far the process may raise it.
+fn limitAt(what usize) usize {
+    session.DeskFrom + session.DeskLimits + what * 16
+}
+
+fn beginLimits() void {
+    for at in none..limitCount {
+        setWord(limitAt(at), ~none)
+        setWord(limitAt(at) + 8, ~none)
+    }
+    setWord(limitAt(limitStack), stackRoom)
+    setWord(limitAt(limitCore), 0)
+    setWord(limitAt(limitFiles), mostNumbers)
+    setWord(limitAt(limitFiles) + 8, mostNumbers)
+}
+
+// Tells a limit and sets it, both when an address is given.
+fn limit(process usize, what usize, wish usize, old usize) usize {
+    if what >= limitCount return fail(session.Invalid)
+    if process != 0 && process != pid() return fail(session.NoProcess)
+    const first = word(limitAt(what))
+    const second = word(limitAt(what) + 8)
+    if wish != 0 {
+        const next = word(wish)
+        const most = word(wish + 8)
+        if next > most return fail(session.Invalid)
+        // The table of numbers has no more places.
+        if what == limitFiles && most > mostNumbers return fail(session.NotAllowed)
+        setWord(limitAt(what), next)
+        setWord(limitAt(what) + 8, most)
+    }
+    if old != 0 {
+        setWord(old, first)
+        setWord(old + 8, second)
+    }
+    0
+}
+
+// How many numbers for open files the process may have.
+fn numbersEnd() usize {
+    word(limitAt(limitFiles))
+}
+
+// The room for the stack of a new program.
+fn roomForStack() usize {
+    const wanted = word(limitAt(limitStack))
+    if wanted > largestStack return if wanted == ~none { stackRoom } else { largestStack }
+    if wanted < 0x20000 { 0x20000 } else { pagesUp(wanted) }
+}
+
+fn putLimit(&text Text, name String, at usize, unit String) void {
+    put(&text, name)
+    for part in none..2 {
+        const value = word(at + part * 8)
+        const from = text.At
+        if value == ~none { put(&text, "unlimited") } else { putNumber(&text, value) }
+        while text.At < from + 21 { putLetter(&text, 32) }
+    }
+    put(&text, unit)
+    putLetter(&text, 10)
+}
+
+// The limits of a process.
+fn putLimits(&text Text, number usize) void {
+    var message = call.Empty()
+    message.Words[0] = session.AskProcess
+    message.Words[1] = number
+    take(deskLock())
+    if ask(&message) == 0 { putAll(&text, session.DeskFrom + session.ProcessLimits) }
+    drop(deskLock())
+}
+
+fn putAll(&text Text, from usize) void {
+    put(&text, "Limit                     Soft Limit           Hard Limit           Units     \n")
+    putLimit(&text, "Max cpu time              ", from, "seconds   ")
+    putLimit(&text, "Max file size             ", from + 16, "bytes     ")
+    putLimit(&text, "Max data size             ", from + 32, "bytes     ")
+    putLimit(&text, "Max stack size            ", from + 48, "bytes     ")
+    putLimit(&text, "Max core file size        ", from + 64, "bytes     ")
+    putLimit(&text, "Max processes             ", from + 96, "processes ")
+    putLimit(&text, "Max open files            ", from + 112, "files     ")
+    putLimit(&text, "Max locked memory         ", from + 128, "bytes     ")
+    putLimit(&text, "Max address space         ", from + 144, "bytes     ")
+}

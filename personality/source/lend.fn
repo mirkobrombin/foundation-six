@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.call
+import six.session
+
+// A new process that uses the memory of its parent until it runs a program, as vfork and posix_spawn want
+// it. The thread of the parent plays the child meanwhile, for nobody else of the parent runs: it gets the
+// desk of the child, and whatever a child has for itself is kept here and comes back later. This copies no
+// memory, and what the child writes for its parent arrives there.
+
+// Nobody plays, a thread plays a child, or this is the memory for the child that will run a program.
+const playsNobody usize = 0
+const playsChild usize = 1
+const playsSelf usize = 2
+// Several threads of the parent run, so the child has a program of its own that writes to the same memory.
+const playsBeside usize = 3
+
+@layout(c)
+struct Lent {
+    Plays usize
+    // The number of the child.
+    Number usize
+    // What the parent goes on with.
+    Frame Frame
+    Area [64]usize
+    Tls usize
+    Folder usize
+    Mask usize
+    // No number of the parent from here on was in use.
+    End usize
+    Numbers [1024]usize
+    Actions [260]usize
+    // Whether the child chose its processors, and those of the parent.
+    Moved usize
+    Processors [4]usize
+    // What the child wants to run.
+    Image Image
+    Library Image
+    Texts Texts
+}
+
+export c var lent Lent as six_linux_lent = Lent {}
+
+extern c fn saveVectors() void as six_linux_save_vectors
+extern c fn giveVectors() void as six_linux_give_vectors
+extern c fn goOn(frame *Frame) never as six_linux_go_on
+
+// Whether the running thread plays a child.
+fn isLent() bool {
+    // SAFETY: only the thread that plays changes it, and no other one runs.
+    unsafe { return lent.Plays == playsChild }
+}
+
+// Lets this thread play a new process. The parent goes on when that runs a program or ends.
+fn lend(frame *Frame, flags usize, stack usize, parent usize, child usize, tls usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskLend
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const number = message.Words[1]
+    // SAFETY: the area is that of this thread, and no other one runs.
+    unsafe {
+        const mine = area()
+        saveVectors()
+        lent.Number = number
+        lent.Frame = *frame
+        copy(pointerAddress(addressOf(lent.Area[0])), pointerAddress(mine), sizeOf<Area>())
+        lent.Tls = asm<usize>("rdfsbase %0", "=r")
+        lent.Folder = files.Folder
+        lent.Mask = usize.From(newMask.Load(.Relaxed))
+        lent.Moved = 0
+        lent.End = 0
+        for at in none..mostNumbers { if files.Numbers[at] != 0 { lent.End = at + 1 } }
+        // Each number of the parent names its opening once more, for the child.
+        for at in none..lent.End {
+            const names = files.Numbers[at]
+            lent.Numbers[at] = names
+            if names != 0 { files.All[(names & 0xffffffff) - 1].Users += 1 }
+        }
+        for index in none..260 { lent.Actions[index] = signals.Actions[index] }
+        lent.Plays = playsChild
+        if (flags & cloneParentNumber) != 0 { setHalf(parent, number) }
+        if (flags & cloneSetNumber) != 0 { setHalf(child, number) }
+        (*mine).Tid = number
+        (*mine).ClearTid = if (flags & cloneClearNumber) != 0 { child } else { 0 }
+        (*mine).Pending.Store(0, .Relaxed)
+        (*mine).HasOldMask = 0
+        if stack != 0 { (*frame).Rsp = stack }
+        if (flags & cloneTls) != 0 {
+            (*mine).Tls = tls
+            asm("wrfsbase %0", "r", tls)
+        }
+    }
+    tellIgnored()
+    0
+}
+
+// The child ended, or runs its program elsewhere: the parent goes on.
+fn giveBack(ended bool, status usize) never {
+    // SAFETY: the area is that of this thread, and no other one runs.
+    unsafe {
+        const mine = area()
+        if ended && (*mine).ClearTid != 0 { setHalf((*mine).ClearTid, 0) }
+        take(filesLock())
+        for at in none..mostNumbers {
+            if files.Numbers[at] != 0 {
+                const open = openAt(at)
+                (*open).Users -= 1
+                if (*open).Users == 0 { endOpen(open) }
+            }
+            const before usize = if at < lent.End { lent.Numbers[at] } else { 0 }
+            if files.Numbers[at] != before { files.Numbers[at] = before }
+        }
+        drop(filesLock())
+        files.Folder = lent.Folder
+        discard setNewMask(lent.Mask)
+        if lent.Moved != 0 {
+            lent.Moved = 0
+            discard call.SetProcessors(call.None, 0, lent.Processors)
+        }
+        for index in none..260 { signals.Actions[index] = lent.Actions[index] }
+        copy(pointerAddress(mine), pointerAddress(addressOf(lent.Area[0])), sizeOf<Area>())
+        lent.Plays = playsNobody
+        var message = call.Empty()
+        message.Words[0] = session.AskBack
+        message.Words[1] = if ended { 1 } else { 0 }
+        message.Words[2] = status
+        if ask(&message) != 0 { panic("a process did not get its desk back") }
+        const frame = pointerFromAddress<*Frame>(pointerAddress(mine) - frameSize)
+        *frame = lent.Frame
+        (*frame).Rax = lent.Number
+        asm("wrfsbase %0", "r", lent.Tls)
+        giveVectors()
+        goOn(frame)
+    }
+}
+
+// The parent goes on after its request.
+extern c fn wentOn(frame *Frame) usize as six_linux_went_on {
+    // SAFETY: the area is that of this thread.
+    unsafe { (*area()).Answers = 0 }
+    finish(frame, 56)
+}
+
+// Keeps the processors of the parent before the child chooses its own.
+fn noteProcessors() void {
+    // SAFETY: only the thread that plays comes here.
+    unsafe {
+        if lent.Moved != 0 return
+        lent.Moved = 1
+        for word in none..4 {
+            lent.Processors[word] = valueOr(call.LookProcessors(call.None, 0, word), 0)
+        }
+    }
+}
+
+// Runs a program for the child in memory of its own. It gets nothing of the parent but our part and what it
+// has open. This comes back only when there is no memory for it, and says so.
+fn runElsewhere(image Image, library Image, texts Texts) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskBody
+    const why = ask(&message)
+    if why != 0 return why
+    const program = call.Attached(&message)
+    // SAFETY: the area is that of this thread, and no other one runs.
+    unsafe {
+        const mine = area()
+        // The two that are opened for the program itself close when it is there.
+        const kept = files.Numbers[image.Number]
+        const second usize = if failed(library.Number) { 0 } else { files.Numbers[library.Number] }
+        files.Numbers[image.Number] = kept & ~closesAtExec
+        if second != 0 { files.Numbers[library.Number] = second & ~closesAtExec }
+        closeForExec()
+        files.Numbers[image.Number] = kept
+        if second != 0 { files.Numbers[library.Number] = second }
+        take(filesLock())
+        var good = shareFiles(program, true) && takeRequests(program)
+        lent.Plays = playsSelf
+        lent.Image = image
+        lent.Library = library
+        lent.Texts = texts
+        (*mine).Forked = 1
+        good = good && copyPart(program, session.PartFrom, session.PartEnd, argumentsFrom) &&
+            copyPart(program, sharedFrom, files.NextShared + page, sharedFrom)
+        for index in none..files.End {
+            const open = addressOf(files.All[index])
+            if good && (*open).Kind == isFile && countNames(index + 1) != 0 {
+                good = !isNull(headOf(open)) && copyPart(program, (*open).At,
+                    (*open).At + session.FilePages * page, (*open).At)
+            }
+        }
+        lent.Plays = playsChild
+        (*mine).Forked = 0
+        drop(filesLock())
+        good = good && fine(call.StartIn(program, addressNumbered(continueAt),
+            pointerAddress(mine) - frameSize, pointerAddress(mine)))
+        discard call.Drop(program)
+        freeArguments()
+        // From here on there is no program to tell of an error.
+        giveBack(!good, 9)
+    }
+}
+
+// Gives the child what lies between two addresses. The pages before a third one are copied at once.
+fn copyPart(program usize, from usize, end usize, soon usize) bool {
+    fine(call.Clone(program, call.Copying {
+        From = from End = end SoonFrom = from SoonEnd = soon Page = 0 Together = false
+    }))
+}
+
+// Waits until a child that writes to the memory of this process ends, or has its own.
+fn awaitApart(number usize) void {
+    const events = counter(session.DeskFrom + session.DeskEvents)
+    while true {
+        // SAFETY: the desk stays as long as the process.
+        unsafe {
+            const seen = (*events).Load(.SequentiallyConsistent)
+            var message = call.Empty()
+            message.Words[0] = session.AskApart
+            message.Words[1] = number
+            if ask(&message) != 0 || message.Words[1] != 0 return
+            // Signals wait as long as this does.
+            discard call.Wait(*events, seen, 0)
+        }
+    }
+}
+
+// Lets the parent go on that waits for this process.
+fn goApart() void {
+    // SAFETY: only one thread exists.
+    unsafe {
+        if lent.Plays != playsBeside return
+        lent.Plays = playsNobody
+    }
+    var message = call.Empty()
+    message.Words[0] = session.AskApart
+    discard ask(&message)
+}
+
+// How many numbers name an opening, which is given as one more than its place.
+fn countNames(names usize) usize {
+    var count usize = 0
+    // SAFETY: bounds: a number is below the most.
+    unsafe {
+        for at in none..mostNumbers { if (files.Numbers[at] & 0xffffffff) == names { count += 1 } }
+    }
+    count
+}
+
+// A process that began as the child of one that plays has only what its own numbers name.
+fn takeNamed(self bool) void {
+    // SAFETY: bounds: an index is below the most, and only one thread exists.
+    unsafe {
+        if self {
+            // The parent keeps its closed files, whose memory is not here.
+            for index in none..mostKept { kept.Places[index] = 0 }
+            heads.Count = 0
+            for index in none..4096 { if heads.Shown[index] != 0 { heads.Shown[index] = 0 } }
+        }
+        for index in none..files.End {
+            const open = addressOf(files.All[index])
+            if (*open).Kind == isNone || (*open).Kind == isKept && !self continue
+            (*open).Users = countNames(index + 1)
+            if (*open).Users != 0 continue
+            if self && ((*open).Kind == isFile || (*open).Kind == isKept) { (*open).Kind = isNone } else { endOpen(open) }
+        }
+    }
+}

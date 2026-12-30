@@ -424,20 +424,35 @@ fn Keep(program usize, gate usize) Result<usize, Refusal> {
     outcome(request(program << 32 | 25, gate, 0, 1))
 }
 
-/// Gives a program that never ran the memory of this one, where it has none yet. Both see the same
-/// until one changes it.
-fn Clone(program usize) Result<usize, Refusal> {
-    CloneSoon(program, 0, 0, 0)
+/// How a program that never ran gets the memory of this one.
+struct Copying {
+    /// The addresses, up to an end, or up to the last one when that is 0.
+    From usize
+    End usize
+    /// Pages that both programs will soon write to are copied at once: those of a stretch, and the page with
+    /// one more address.
+    SoonFrom usize
+    SoonEnd usize
+    Page usize
+    /// Whether outside of that stretch both go on with the same pages, so that each sees what the other one
+    /// writes there. Pages that this program never used are not among them.
+    Together bool
 }
 
-/// Like Clone, and copies those pages at once that both programs will soon write to: from an address on up
-/// to an end, and the page with one more address.
-fn CloneSoon(program usize, from usize, end usize, address usize) Result<usize, Refusal> {
+/// All memory, without a copy at once.
+fn AllMemory() Copying {
+    Copying { From = 0 End = 0 SoonFrom = 0 SoonEnd = 0 Page = 0 Together = false }
+}
+
+/// Gives a program that never ran the memory of this one, where it has none yet. Both see the same
+/// until one changes it.
+fn Clone(program usize, how Copying) Result<usize, Refusal> {
+    const together usize = if how.Together { 1 } else { 0 }
     // SAFETY: the copy takes several turns, which move the first number.
     unsafe {
-        return outcome(asm<usize>("mov %4, %%r8; xor %%edi, %%edi; syscall",
-            "={rax},{rax},{rsi},{rdx},r,~rdi,~r8,~rcx,~r11,~memory", program << 32 | 26, from, end,
-            address))
+        return outcome(asm<usize>("mov %4, %%rdi; mov %5, %%r8; mov %6, %%r9; mov %7, %%r10; syscall",
+            "={rax},{rax},{rsi},{rdx},r,r,r,r,~rdi,~r8,~r9,~r10,~rcx,~r11,~memory", program << 32 | 26,
+            how.SoonFrom, how.SoonEnd, how.From, how.Page, how.End, together))
     }
 }
 

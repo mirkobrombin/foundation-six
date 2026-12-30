@@ -17,6 +17,7 @@ struct Lookout {
     // Null when it is at no place. The lock of the place guards this and its neighbours.
     Place *Place
     Key usize
+    KeyOwner *Program
     Thread *Thread
     Turn usize
     Index usize
@@ -156,16 +157,16 @@ fn postLookout(thread *Thread, at usize, index usize) usize {
     unsafe {
         const program = (*thread).Program
         if !readFrom(program, at, pointerCast<*u8>(addressOf(wanted)), 16) || wanted.Address % 4 != 0 return Wrong
-        const key = reachFor(program, wanted.Address, 0) else { return Wrong }
-        const place = placeOf(key)
+        const number = numberFor(program, wanted.Address) else { return Wrong }
+        const place = placeFor(number)
         const lookout = lookoutOf(thread, index)
         discard (*place).Coming.Add(1, .SequentiallyConsistent)
         memory.Take(addressOf((*place).Lock))
-        const now = volatileRead(pointerFromAddress<*const u32>(memory.Reach(key)))
-        const same = usize.From(now) == wanted.Value % (1 << 32)
+        const same = isStill(program, wanted.Address, wanted.Value % (1 << 32))
         (*lookout).Place = null<*Place>()
         if same {
-            (*lookout).Key = key
+            (*lookout).Key = number.Key
+            (*lookout).KeyOwner = number.Owner
             (*lookout).Thread = thread
             (*lookout).Turn = (*thread).Turn
             (*lookout).Index = index
@@ -215,14 +216,14 @@ fn endWait(thread *Thread, turn usize, index usize) bool {
 }
 
 // Wakes up to a count of those that look out for a number.
-fn wakeSeveral(place *Place, key usize, most usize) usize {
+fn wakeSeveral(place *Place, number Number, most usize) usize {
     var woken usize = 0
     // SAFETY: the lock guards the lookouts, and the epoch keeps their threads.
     unsafe {
         while woken < most {
             memory.Take(addressOf((*place).Lock))
             var lookout = (*place).Several.First
-            while !isNull(lookout) && (*lookout).Key != key { lookout = (*lookout).Next }
+            while !isNull(lookout) && ((*lookout).Key != number.Key || (*lookout).KeyOwner != number.Owner) { lookout = (*lookout).Next }
             if isNull(lookout) {
                 memory.Drop(addressOf((*place).Lock))
                 return woken

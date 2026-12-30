@@ -302,7 +302,8 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
         const first = offsetAt(region, page)
         const count = aheadFor(region, page)
         const private = (*region).Private != 0
-        const marks usize = if (*shown).Fixed == 0 { 0 } else { memory.Uncounted | deviceBits(shown) }
+        const kind usize = if (*shown).Fixed == 0 { 0 } else { memory.Uncounted | deviceBits(shown) }
+        const marks = kind | if private { memory.Borrowed } else { 0 }
         // A private page can only be read until it has its own copy.
         const rights = if private { (*region).Rights & ~RightWrite } else { (*region).Rights }
         // Whoever writes through memory in order gets a few new pages at once, too.
@@ -354,7 +355,7 @@ fn changeEntry(program *Program, region *Region, place usize, entry usize, writi
     // SAFETY: the caller holds the lock of the program.
     unsafe {
         const frame = memory.FrameOf(entry)
-        const marks = entry & (memory.Paid | memory.Uncounted | memory.Device)
+        const marks = entry & (memory.Paid | memory.Uncounted | memory.Borrowed | memory.Device)
         const rights = (*region).Rights
         const shared = !isNull((*region).Memory) && (*region).Private == 0
         const paid = (entry & memory.Paid) != 0
@@ -454,7 +455,7 @@ fn limitEntries(root usize, from usize, end usize, rights usize) bool {
         while place != 0 && at < last {
             const entry = memory.EntryAt(place)
             if entry != 0 {
-                const marks = entry & (memory.Paid | memory.Uncounted | memory.Device)
+                const marks = entry & (memory.Paid | memory.Uncounted | memory.Borrowed | memory.Device)
                 const now = entryFrom(memory.FrameOf(entry), rights & ~RightWrite, marks)
                 discard memory.SetEntryAt(place, now)
                 changed = true
@@ -474,11 +475,14 @@ struct Soon {
     From usize
     End usize
     Page usize
+    // Whether both go on with the same pages elsewhere.
+    Together bool
 }
 
 // Shows a stretch of the running program to a new one, page by page, so that both have the same
-// memory until one of them writes. Gives the address where it stopped, or a refusal.
-fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
+// memory until one of them writes. Gives the address where it stopped, 0 when nothing is left below the
+// limit, or a refusal.
+fn cloneFrom(program *Program, to *Program, from usize, limit usize, soon Soon) usize {
     const region = newRegion(to)
     // SAFETY: the target never ran before this request, so none of its threads can be here with the
     // same two locks the other way around.
@@ -488,7 +492,7 @@ fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
         memory.Take(addressOf((*to).Lock))
         const source = regionFrom(program, from)
         const ends = (*to).Ending.Load(.Acquire) != 0
-        if isNull(source) || ends {
+        if isNull(source) || (*source).From >= limit || from >= limit || ends {
             memory.Drop(addressOf((*to).Lock))
             memory.Drop(addressOf((*program).Lock))
             freeRegion(to, region)
@@ -496,9 +500,10 @@ fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
         }
         const start = if (*source).From > from { (*source).From } else { from }
         const whole = !isNull((*source).Memory) && (*source).Private == 0
-        const first = memory.NextShown((*program).Root, start, (*source).End)
+        const last = if (*source).End < limit { (*source).End } else { limit }
+        const first = memory.NextShown((*program).Root, start, last)
         const most = first + memory.FrameSize * 4096
-        const end = if whole || (*source).End < most { (*source).End } else { most }
+        const end = if whole || last < most { last } else { most }
         const there = regionFrom(to, start)
         const has = !isNull(there) && (*there).From <= start && (*there).End >= end
         if !isFree(to, start, end) {
@@ -584,6 +589,28 @@ fn isWanted(entry usize, &walk Walk) bool {
     true
 }
 
+// Lets both programs write to the same page. One that others still see is copied for the two first.
+fn joinEntry(to *Program, place usize, target usize, entry usize, &walk Walk) bool {
+    var now = entry
+    const old = memory.FrameOf(entry)
+    if (entry & memory.Write) == 0 {
+        if memory.IsAlone(old) { now = entryFrom(old, walk.Rights, memory.Paid) } else {
+            const copy = memory.CopyFrame(old) else error {
+                discard error
+                refund(to, memory.FrameSize)
+                return false
+            }
+            now = entryFrom(copy, walk.Rights, memory.Paid)
+            walk.Changed = true
+        }
+        discard memory.SetEntryAt(place, now)
+    }
+    memory.ShareFrame(memory.FrameOf(now))
+    discard memory.SetEntryAt(target, now)
+    if memory.FrameOf(now) != old { memory.DropFrame(old) }
+    true
+}
+
 fn shareEntry(to *Program, at usize, place usize, target usize, entry usize, &walk Walk) bool {
     const paid = (entry & memory.Paid) != 0
     if paid && !pay(to, memory.FrameSize) return false
@@ -599,6 +626,9 @@ fn shareEntry(to *Program, at usize, place usize, target usize, entry usize, &wa
         discard memory.SetEntryAt(place, entry & ~memory.Written)
         walk.Changed = true
         return true
+    }
+    if paid && !soon && walk.Soon.Together && (walk.Rights & RightWrite) != 0 {
+        return joinEntry(to, place, target, entry, &walk)
     }
     const still = entry & ~memory.Write
     if still != entry {

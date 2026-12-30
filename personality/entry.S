@@ -11,6 +11,8 @@
 // What is only used after the alert has been looked at.
 #define SPARE 72
 #define PART_ROOM 0x1f000
+// The old registers, those of 128, 256, and 512 bits.
+#define VECTORS 0xe7
 
 .section .text.entry, "ax"
 .global six_linux_entry, six_linux_return, six_linux_continue, six_linux_enter, six_linux_switch
@@ -124,6 +126,35 @@ six_linux_abandon:
     test %eax, %eax
     jnz six_linux_resume
     jmp six_linux_return
+
+// Goes on with the registers at %rdi, which are those of a request that was answered in the meantime.
+.global six_linux_go_on
+six_linux_go_on:
+    mov %rdi, %rsp
+    xor %ebp, %ebp
+    call six_linux_went_on
+    test %eax, %eax
+    jnz six_linux_resume
+    jmp six_linux_return
+
+// The vector registers of the parent stay here while its thread plays a child.
+.global six_linux_save_vectors, six_linux_give_vectors
+six_linux_save_vectors:
+    mov $VECTORS, %eax
+    xor %edx, %edx
+    xsave64 vectors(%rip)
+    ret
+six_linux_give_vectors:
+    mov $VECTORS, %eax
+    xor %edx, %edx
+    xrstor64 vectors(%rip)
+    ret
+
+.section .bss, "aw", @nobits
+.balign 64
+vectors:
+    .skip 2752
+.section .text.entry, "ax"
 
 // A new thread, or the thread of a new process. %rdi has its place, and its registers lie below that.
 six_linux_continue:
