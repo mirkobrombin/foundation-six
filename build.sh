@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# Builds the core and the first programs into build/, or only what changed since the last time.
+# Builds the core and the first programs into build/, or only what changed since the last time. Another
+# compiler builds everything anew.
 # FOUNDATIONC names the compiler, KEEP=1 keeps what the last build left.
 set -eu
 cd "$(dirname "$0")"
@@ -61,6 +62,12 @@ image() {
 
 programs='first ask answer many rules stray device'
 services='disk files look change sinit frail net inet wire talk linux'
+made=$(ls -lL "$(command -v "$compiler")")
+if [ "$made" != "$(cat build/compiler 2> /dev/null)" ]; then
+    rm -f build/six build/bundle/personality
+    for program in $programs $services; do rm -f "build/bundle/$program"; done
+    echo "$made" > build/compiler
+fi
 jobs=
 for program in $programs $services; do lock "programs/$program"; done
 lock personality
