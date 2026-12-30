@@ -46,6 +46,9 @@ struct Process {
     // The tick at which it began, and its title once it ended.
     Began usize
     Title [2]usize
+    // The ticks that it used in the end, and those of its children.
+    Ran usize
+    ChildrenRan usize
 }
 
 @layout(c)
@@ -182,7 +185,8 @@ fn newProcess(program usize, parent usize) usize {
         setWord(deskOf(slot) + session.DeskStatus, session.NoStatus)
         state.Processes[slot] = Process {
             State = isNew Number = number Parent = parent Program = program Desk = desk Status = 0
-            Group = number Session = number Stopped = 0 News = 0 Began = call.Ticks() Title = [0; 2]
+            Group = number Session = number Stopped = 0 News = 0 Began = call.Ticks() Title = [0; 2] Ran = 0
+            ChildrenRan = 0
         }
         tellGroup(slot)
         return slot
@@ -219,6 +223,8 @@ fn ended(slot usize) void {
         (*process).Status = if said == session.NoStatus { 11 } else { said & 0xffff }
         (*process).Title[0] = word(deskOf(slot) + session.DeskTitle)
         (*process).Title[1] = word(deskOf(slot) + session.DeskTitle + 8)
+        (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
+        (*process).ChildrenRan = word(deskOf(slot) + session.DeskChildrenRan)
         discard call.Drop((*process).Program)
         discard call.TakeAway(call.None, deskOf(slot), deskOf(slot) + session.DeskSize)
         discard call.Drop((*process).Desk)
@@ -521,7 +527,15 @@ fn tellProcess(slot usize, which usize, after bool, &message call.Message) usize
             message.Words[7] = wordsOf(found)
             copy(to, deskOf(found) + session.DeskTitle, 16)
             copy(to + 16, deskOf(found) + session.DeskWords, message.Words[7])
+            (*process).Ran = valueOr(call.LookProgramRan((*process).Program), 0)
+            (*process).ChildrenRan = word(deskOf(found) + session.DeskChildrenRan)
         }
+        const use = deskOf(slot) + session.ProcessUse
+        setWord(use, (*process).Ran)
+        setWord(use + 8, (*process).ChildrenRan)
+        setWord(use + 16, if (*process).State == isEnded { 0 } else {
+            valueOr(call.LookHeld((*process).Program), 0)
+        })
     }
     0
 }
@@ -539,6 +553,7 @@ fn wait(slot usize, which usize, options usize, &message call.Message) usize {
             message.Words[1] = (*child).Number
             if (*child).State == isEnded {
                 message.Words[2] = (*child).Status
+                message.Words[3] = (*child).Ran + (*child).ChildrenRan
                 (*child).State = isFree
                 return 0
             }
@@ -737,6 +752,7 @@ extern c fn start(size usize) never as _start {
         state.NextNumber = 1
     }
     beginConsole()
+    const began = timeOfDay(board)
     const program = valueOr(call.NewProgram(purse, "linux"), call.None)
     const loaded = load.FillCopied(program, archive.Find(all, "personality")) else error {
         discard error
@@ -749,6 +765,7 @@ extern c fn start(size usize) never as _start {
             panic("the first process could not be made")
         }
         state.Processes[0].State = isRunning
+        setWord(deskOf(0) + session.DeskClock, began)
     }
     layStart(archive.Find(all, "start"))
     if !load.Run(loaded, session.FirstThread) { panic("the first process could not run") }

@@ -60,6 +60,7 @@ const askMove usize = 49
 const askLookStretch usize = 50
 const askForget usize = 51
 const askEmpty usize = 52
+const askLookUse usize = 53
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -227,6 +228,7 @@ fn manage(thread *Thread, asked usize) usize {
             askLookStretch: lookStretch(program, at, first, second)
             askForget: takeStretch(thread, at, first, second, true)
             askEmpty: emptyMemory(thread, at)
+            askLookUse: lookUse(thread, at, first, second)
             _: refused(Wrong)
         }
     }
@@ -350,6 +352,68 @@ fn lookStretch(program *Program, at usize, address usize, what usize) usize {
         }
         memory.Drop(addressOf((*other).Lock))
         return said
+    }
+}
+
+// The ticks that a thread ran, up to now if it does.
+fn ticksOf(thread *Thread) usize {
+    // SAFETY: bounds: a home is below the count of processors. The caller runs the thread or holds the lock
+    // of its program.
+    unsafe {
+        const target = addressOf(works.All[(*thread).Home])
+        const before = (*thread).Ran
+        if volatileRead(addressOf((*target).Current)) != thread return before
+        const since = volatileRead(addressOf((*target).Since))
+        const present = machine.Ticks()
+        return if present > since { before + (present - since) } else { before }
+    }
+}
+
+// The ticks that the running thread ran, a program with all its threads (1), or its thread with a number
+// (3), and those that a processor had nothing to do (2). Also the bytes of memory that a program has for
+// itself (4), and the most that it ever had (5).
+fn lookUse(thread *Thread, at usize, what usize, number usize) usize {
+    if what == 0 return ticksOf(thread)
+    // SAFETY: bounds: the number is below the count of processors. The epoch keeps the program.
+    unsafe {
+        if what == 2 {
+            if number >= Processors() return refused(Wrong)
+            return volatileRead(addressOf(works.All[number].Rested))
+        }
+        const program = programFor((*thread).Program, at)
+        if isNull(program) return refused(Wrong)
+        return match what {
+            1: ranOf(program, 0)
+            3: ranOf(program, number)
+            4: {
+                const paid = (*program).Paid.Load(.Relaxed)
+                const credit = (*program).Credit.Load(.Relaxed)
+                if paid > credit { paid - credit } else { 0 }
+            }
+            5: (*program).MostPaid
+            _: refused(Wrong)
+        }
+    }
+}
+
+// The ticks that all threads of a program ran, also those that ended, or the one thread with a number.
+fn ranOf(program *Program, number usize) usize {
+    // SAFETY: the epoch keeps the program, and its lock the list of threads.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        var all = (*program).Ran
+        var thread = (*program).Threads
+        while !isNull(thread) {
+            if number != 0 && (*thread).Number == number {
+                all = ticksOf(thread)
+                break
+            }
+            all += ticksOf(thread)
+            thread = (*thread).Sibling
+        }
+        const missing = number != 0 && isNull(thread)
+        memory.Drop(addressOf((*program).Lock))
+        return if missing { refused(Gone) } else { all }
     }
 }
 

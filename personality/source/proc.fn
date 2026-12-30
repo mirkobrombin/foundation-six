@@ -65,6 +65,11 @@ struct Known {
     Front usize
     Terminal usize
     Length usize
+    // The ticks that it and its children used.
+    Ran usize
+    ChildrenRan usize
+    // The bytes that it has for itself.
+    Held usize
 }
 
 // The texts go to an address, or nowhere for 0. There must be room for the longest.
@@ -76,12 +81,17 @@ fn askProcess(number usize, after bool, to usize) Known {
     take(deskLock())
     const why = ask(&message)
     if why == 0 && to != 0 { copy(to, session.DeskFrom + session.DeskData, 16 + message.Words[7]) }
+    const use = session.DeskFrom + session.ProcessUse
+    const ran = word(use)
+    const below = word(use + 8)
+    const held = word(use + 16)
     drop(deskLock())
     const small usize = 0xffffffff
     Known {
         Why = why Number = message.Words[1] Parent = message.Words[2] Group = message.Words[3] & small
         Session = message.Words[3] >> 32 State = message.Words[4] Began = message.Words[5]
         Front = message.Words[6] & small Terminal = message.Words[6] >> 32 Length = message.Words[7]
+        Ran = ran ChildrenRan = below Held = held
     }
 }
 
@@ -560,13 +570,19 @@ fn putStatLine(&text Text, node usize) void {
     putSpaced(&text, known.Session)
     putSpaced(&text, known.Terminal)
     if known.Terminal == 0 { put(&text, "-1 ") } else { putSpaced(&text, known.Front) }
-    // The flags, four counts of missing pages, and four times that nobody counts for one process yet.
-    put(&text, "4194304 0 0 0 0 0 0 0 0 20 0 ")
+    // The flags, four counts of missing pages, and the times of the process and its children. Nobody tells
+    // the time in requests apart.
+    put(&text, "4194304 0 0 0 0 ")
+    putSpaced(&text, hundredths(known.Ran))
+    put(&text, "0 ")
+    putSpaced(&text, hundredths(known.ChildrenRan))
+    put(&text, "0 20 0 ")
     putSpaced(&text, if ours { threadCount() } else { 1 })
     put(&text, "0 ")
     putSpaced(&text, known.Began / rate() / 10)
     putSpaced(&text, if ours { addressSpace() } else { 0 })
-    put(&text, "0 18446744073709551615 0 0 ")
+    putSpaced(&text, known.Held / page)
+    put(&text, "18446744073709551615 0 0 ")
     // SAFETY: bounds: the list has the place of the texts of the program.
     unsafe { putSpaced(&text, if ours { beginning[33] } else { 0 }) }
     put(&text, "0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 ")
@@ -634,7 +650,11 @@ fn putStatus(&text Text, node usize) void {
     putField(&text, "NSpid:\t", thread)
     putField(&text, "NSpgid:\t", known.Group)
     putField(&text, "NSsid:\t", known.Session)
-    if ours { putSize(&text, "VmSize:\t", addressSpace()) }
+    if ours {
+        putSize(&text, "VmSize:\t", addressSpace())
+        putSize(&text, "VmHWM:\t", valueOr(call.LookMostHeld(call.None), 0))
+    }
+    putSize(&text, "VmRSS:\t", known.Held)
     putField(&text, "Threads:\t", if ours { threadCount() } else { 1 })
     if ours { putSignals(&text) }
     put(&text, "CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n")
@@ -722,14 +742,36 @@ fn putMemory(&text Text) void {
     put(&text, "HugePages_Total: 0\nHugePages_Free:  0\nHugepagesize:    2048 kB\n")
 }
 
+fn restedOf(processor usize, since usize) usize {
+    const ticks = match call.LookRested(processor) {
+        Ok(found): found
+        Err(error): {
+            discard error
+            0
+        }
+    }
+    const found = hundredths(ticks)
+    if found < since { found } else { since }
+}
+
+// How long one processor worked and rested, or all of them together.
+fn putCpu(&text Text, processor usize, whole usize, rested usize) void {
+    put(&text, "cpu")
+    if processor == call.None { put(&text, " ") } else { putNumber(&text, processor) }
+    put(&text, " ")
+    putSpaced(&text, whole - rested)
+    put(&text, "0 0 ")
+    putSpaced(&text, rested)
+    put(&text, "0 0 0 0 0 0\n")
+}
+
 fn putTimes(&text Text) void {
     const count = call.Processors()
-    put(&text, "cpu  0 0 0 0 0 0 0 0 0 0\n")
-    for index in none..count {
-        put(&text, "cpu")
-        putNumber(&text, index)
-        put(&text, " 0 0 0 0 0 0 0 0 0 0\n")
-    }
+    const since = hundredths(call.Ticks())
+    var rested usize = 0
+    for index in none..count { rested += restedOf(index, since) }
+    putCpu(&text, call.None, since * count, rested)
+    for index in none..count { putCpu(&text, index, since, restedOf(index, since)) }
     put(&text, "intr 0\nctxt 0\n")
     putField(&text, "btime ", word(session.DeskFrom + session.DeskClock) / second)
     var message = call.Empty()
@@ -908,7 +950,8 @@ fn writeProc(&text Text, node usize) void {
         session.ProcTaskStatus: { putStatus(&text, node) }
         session.ProcSizes: {
             putSpaced(&text, if owner == pid() { addressSpace() / page } else { 0 })
-            put(&text, "0 0 0 0 0 0\n")
+            putSpaced(&text, askProcess(owner, false, 0).Held / page)
+            put(&text, "0 0 0 0 0\n")
         }
         session.ProcWords: {
             // The title goes away again.

@@ -69,7 +69,8 @@ for program in $programs $services; do
     image "build/bundle/$program" "programs/$program" programs/program.ld &
     jobs="$jobs $!"
 done
-image build/bundle/personality personality personality/personality.ld --kernel --native personality/entry.S &
+image build/bundle/personality personality personality/personality.ld --kernel \
+    --native personality/entry.S --native personality/shared.S &
 jobs="$jobs $!"
 image build/six core core/core.ld --kernel --native core/start.S
 shared="$shared blocks erofs f2fs files links lz4 paths pci queue release ring sign store sums tables tree

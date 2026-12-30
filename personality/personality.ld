@@ -5,6 +5,7 @@ SECTIONS {
     .text : { *(.text .text.*) }
     . = ALIGN(4096);
     six_part_text_end = .;
+    .shared : { *(.shared) }
     .rodata : { *(.rodata .rodata.*) }
     . = ALIGN(4096);
     .got : { *(.got .got.plt) }

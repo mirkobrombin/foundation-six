@@ -201,9 +201,20 @@ fn pay(program *Program, price usize) bool {
         const purse = (*program).Object.Purse
         if payPurse(purse, price + batch) {
             discard (*program).Credit.Add(batch, .Relaxed)
+            countPaid(program, price + batch)
             return true
         }
-        return payPurse(purse, price)
+        const paid = payPurse(purse, price)
+        if paid { countPaid(program, price) }
+        return paid
+    }
+}
+
+fn countPaid(program *Program, size usize) void {
+    // SAFETY: the caller keeps the program. Two threads at once can only make the most a little too small.
+    unsafe {
+        const all = (*program).Paid.Add(size, .Relaxed) + size
+        if all > (*program).MostPaid { (*program).MostPaid = all }
     }
 }
 
@@ -216,6 +227,7 @@ fn refund(program *Program, price usize) void {
         if credit <= batch * 2 return
         const extra = credit - batch
         if (*program).Credit.CompareExchange(credit, batch, .Relaxed) == credit {
+            discard (*program).Paid.Subtract(extra, .Relaxed)
             refundPurse((*program).Object.Purse, extra)
         }
     }

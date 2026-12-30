@@ -9,29 +9,153 @@ import six.session
 const second usize = 1000000000
 
 export c var ticksPerMillisecond usize as six_linux_ticks = 0
+// The nanoseconds of a tick with 32 bits behind the point. The library in shared.S counts with it too, so
+// that both ways to read a clock agree.
+export c var nanosecondsPerTick usize as six_linux_scale = 0
 
-fn rate() usize {
-    // SAFETY: every thread would write the same number.
+// Whether the processor can say its number without reading the counter of ticks as well.
+export c var quickNumber u32 as six_linux_quick_number = 0
+
+// Runs before the program does.
+fn beginClocks() void {
+    const each = call.TicksPerMillisecond()
+    // SAFETY: only one thread exists.
     unsafe {
-        if ticksPerMillisecond == 0 { ticksPerMillisecond = call.TicksPerMillisecond() }
-        return ticksPerMillisecond
+        ticksPerMillisecond = each
+        nanosecondsPerTick = 1000000 * (1 << 32) / each
+        const found = asm<usize>("mov $7, %%eax; xor %%ecx, %%ecx; cpuid; mov %%ecx, %%eax", "={rax},~rbx,~rcx,~rdx")
+        quickNumber = low(found >> 22 & 1)
     }
 }
 
-fn fromTicks(ticks usize) usize {
-    const each = rate()
-    ticks / each * 1000000 + ticks % each * 1000000 / each
+fn rate() usize {
+    // SAFETY: the number stays the same.
+    unsafe { return ticksPerMillisecond }
 }
 
+fn fromTicks(ticks usize) usize {
+    // SAFETY: the upper half of the product is below the scale, so the result has 64 bits.
+    unsafe {
+        return asm<usize>("mulq %2; shrd $32, %%rdx, %%rax", "={rax},{rax},r,~rdx", ticks,
+            nanosecondsPerTick)
+    }
+}
+
+// The ticks whose time is at most the wanted one. One tick more is never too early. Times above 70 years
+// are as good as endless.
 fn toTicks(nanoseconds usize) usize {
-    const each = rate()
-    nanoseconds / 1000000 * each + nanoseconds % 1000000 * each / 1000000
+    const most usize = 1 << 61
+    const wanted = if nanoseconds < most { nanoseconds } else { most }
+    // SAFETY: the upper half is below the scale for every processor slower than 8 GHz, so the division fits.
+    unsafe {
+        return asm<usize>("mov %2, %%rdx; divq %3", "={rax},{rax},r,r,~rdx", wanted << 32, wanted >> 32,
+            nanosecondsPerTick)
+    }
+}
+
+// Clocks from the start of the machine, exact ones and those that may be old.
+fn isSinceStart(clock usize) bool {
+    clock == 1 || clock == 4 || clock == 6 || clock == 7
+}
+
+fn isTimeOfDay(clock usize) bool {
+    clock == 0 || clock == 5 || clock == 11
 }
 
 fn now(clock usize) usize {
     const since = fromTicks(call.Ticks())
-    // The clocks of a process and of a thread count what they used, which nobody asks the core yet.
-    if clock == 0 || clock == 5 { since + word(session.DeskFrom + session.DeskClock) } else { since }
+    if isTimeOfDay(clock) { since + word(session.DeskFrom + session.DeskClock) } else { since }
+}
+
+// The ticks that this process used, or its children of which it has heard.
+fn ranHere() usize {
+    valueOr(call.LookProgramRan(call.None), 0)
+}
+
+fn ranBelow() usize {
+    word(session.DeskFrom + session.DeskChildrenRan)
+}
+
+// Tells a clock. Those of a process or a thread have its number turned around above three bits, and 0 for
+// the own one.
+fn tellClock(clock usize, at usize) usize {
+    if isSinceStart(clock) || isTimeOfDay(clock) {
+        putTime(at, now(clock))
+        return 0
+    }
+    if clock == 2 {
+        putTime(at, fromTicks(ranHere()))
+        return 0
+    }
+    if clock == 3 {
+        putTime(at, fromTicks(call.LookRan()))
+        return 0
+    }
+    if (clock >> 31 & 1) == 0 return fail(session.Invalid)
+    const number = ~(signed(clock) >> 3 | 7 << 61)
+    if (clock & 4) != 0 {
+        if number == 0 return tellClock(3, at)
+        const slot = threadWith(number)
+        if slot == mostThreads return fail(session.Invalid)
+        match call.LookThreadRan(areaAt(slot)) {
+            Ok(ticks): { putTime(at, fromTicks(ticks)) }
+            Err(error): {
+                discard error
+                return fail(session.Invalid)
+            }
+        }
+        return 0
+    }
+    if number == 0 || number == pid() return tellClock(2, at)
+    const known = askProcess(number, false, 0)
+    if known.Why != 0 return fail(session.Invalid)
+    putTime(at, fromTicks(known.Ran))
+    0
+}
+
+fn tellStep(clock usize, at usize) usize {
+    if clock > 11 && (clock >> 31 & 1) == 0 return fail(session.Invalid)
+    if at != 0 { putTime(at, 1) }
+    0
+}
+
+// Fills what Linux counts for a program. Nobody tells the time in requests apart.
+fn putUsage(at usize, ticks usize) void {
+    clear(at, 144)
+    const time = fromTicks(ticks)
+    setWord(at, time / second)
+    setWord(at + 8, time % second / 1000)
+}
+
+fn tellUsage(whose usize, at usize) usize {
+    const which = signed(whose)
+    if which == 0 {
+        putUsage(at, ranHere())
+        setWord(at + 32, valueOr(call.LookMostHeld(call.None), 0) / 1024)
+        return 0
+    }
+    if ~which == 0 {
+        putUsage(at, ranBelow())
+        return 0
+    }
+    if which != 1 return fail(session.Invalid)
+    putUsage(at, call.LookRan())
+    0
+}
+
+fn hundredths(ticks usize) usize {
+    ticks / rate() / 10
+}
+
+// The times of the process and its children in hundredths of a second, and those since the start.
+fn tellTimes(at usize) usize {
+    if at != 0 {
+        setWord(at, hundredths(ranHere()))
+        setWord(at + 8, 0)
+        setWord(at + 16, hundredths(ranBelow()))
+        setWord(at + 24, 0)
+    }
+    hundredths(call.Ticks())
 }
 
 fn putTime(at usize, nanoseconds usize) void {
