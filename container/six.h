@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef __SIX_H
+#define __SIX_H
+
+/*
+ * The desk: memory that this kernel shares with the program that serves its device to others. The same layout is
+ * written down in cage/source/cage.fn.
+ */
+#define SIX_PAGES	2
+#define SIX_SLOTS	32
+#define SIX_ROOM	131072
+
+enum { SIX_STARTING, SIX_READY, SIX_FAILED };
+enum { SIX_DISK = 1 };
+enum { SIX_READS_ONLY = 1 };
+enum { SIX_FREE, SIX_ASKED, SIX_TAKEN, SIX_DONE };
+enum { SIX_READ = 1, SIX_WRITE, SIX_FLUSH };
+
+struct six_head {
+	unsigned int state;
+	unsigned int kind;
+	unsigned long long sectors;
+	unsigned int flags;
+	unsigned int slots;
+	unsigned char address[8];
+};
+
+struct six_slot {
+	unsigned int state;
+	unsigned int work;
+	unsigned long long sector;
+	unsigned int bytes;
+	unsigned int answer;
+	unsigned long long room;
+	unsigned char rest[32];
+};
+
+/* What runs outside of the kernel, with the C library. */
+int six_open(void **desk);
+int six_bell(int desk);
+void six_quiet(int bell);
+void six_wake(unsigned int *number);
+
+#endif
