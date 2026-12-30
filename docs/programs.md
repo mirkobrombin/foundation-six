@@ -19,7 +19,8 @@ program can only read it.
 | `names` | a gate to the service that finds the addresses of names |
 | `terminal` | the memory of the terminal that it belongs to |
 
-A program that is missing one of them starts anyway, and what needs it gives an error.
+A program that is missing one of them starts anyway, and what needs it gives an error. Things that `sinit` gives a
+service come under their names too: `six_thing("screen", 6)` is the handle of `gate:screen`.
 
 `_start` in `runtime` reads the block and calls the function `foundation_main` with the words.
 
