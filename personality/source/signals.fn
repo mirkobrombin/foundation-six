@@ -157,6 +157,8 @@ fn setThreadMask(mask usize) void {
 // Waits for a number as the core does, and stops for a signal. Gives 0 or an error.
 fn pauseOn(at *const atomic.Atomic<u32>, seen u32, until usize) usize {
     while true {
+        // An alert that ended the last wait, or one for a lock before, may stand for an alarm.
+        lookAlarms()
         if hasSignal() return session.Interrupted
         settleKept()
         // SAFETY: the caller names a number of this process.
@@ -168,7 +170,7 @@ fn pauseOn(at *const atomic.Atomic<u32>, seen u32, until usize) usize {
                 }
                 Err(error): {
                     match error {
-                        Alerted: { lookAlarms() }
+                        Alerted: {}
                         Late: { return session.LateDate }
                         Changed: { return session.Again }
                         _: { return session.BadAddress }
@@ -362,13 +364,18 @@ fn forgetSignals() void {
 fn raise(told session.Told) usize {
     if isUnwanted(told.Number) return 0
     if addOne(told, 0) == wasTooMany return fail(session.Again)
-    if isAlone() return 0
+    alertFor(told)
+    0
+}
+
+// Lets the threads look that a new signal is for. This one looks anyway.
+fn alertFor(told session.Told) void {
+    if isAlone() return
     if told.Thread == 0 { discard call.Alert(call.None, call.None) } else {
         const slot = threadWith(told.Thread)
         // SAFETY: the area is that of this thread.
-        unsafe { if slot != (*area()).Slot { discard call.Alert(call.None, areaAt(slot)) } }
+        unsafe { if slot != mostThreads && slot != (*area()).Slot { discard call.Alert(call.None, areaAt(slot)) } }
     }
-    0
 }
 
 // Sends a signal to this thread for something that it did.
