@@ -33,6 +33,8 @@ methods Server {
         const path = self.pathFrom(client, from, message.Words[2], 0)
         const into = message.Words[4]
         if path.Size != paths.PlaceOf(message.Words[2]).Size || !holds(client, into, page) return paths.Wrong
+        const checked = self.check(&disk, client, message.Words[1], 0)
+        if checked != paths.Done return checked
         const folder = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -61,6 +63,8 @@ methods Server {
         const given = self.pathFrom(client, from, message.Words[2], 0)
         if !holds(client, bytes.At, bytes.Size) || given.Size == 0 return paths.Wrong
         var folder = message.Words[1]
+        const checked = self.check(&disk, client, folder, 0)
+        if checked != paths.Done return checked
         var path = given
         var found = files.NoNode()
         var isNew = false
@@ -73,12 +77,19 @@ methods Server {
                 Ok(node): {
                     if (how & paths.Fresh) != 0 return paths.Exists
                     found = node
+                    if (how & paths.Make) != 0 && !self.isMaster() {
+                        const goal = self.goalFrom(&disk, folder, path) else problem {
+                            return why(problem)
+                        }
+                        const allowed = self.allowsAgain(&disk, goal.Folder, node)
+                        if allowed != paths.Done return allowed
+                    }
                     break
                 }
                 Err(error): { if error != .Missing || (how & paths.Make) == 0 return why(error) }
             }
             if turn + 1 == mostLinks return paths.Broken
-            const goal = self.goalOf(&disk, folder, path) else error {
+            const goal = self.goalFrom(&disk, folder, path) else error {
                 return why(error)
             }
             match self.numberOf(&disk, goal) {
@@ -115,9 +126,7 @@ methods Server {
                         Group = people & low
                         Device = 0
                     }
-                    self.begin()
-                    const made = tree.Create(&disk, &self.volume, goal.Folder, goal.Name, about,
-                        store.NoPiece()) else problem {
+                    const made = self.make(&disk, goal, about, store.NoPiece(), message.Words[7]) else problem {
                         return why(problem)
                     }
                     self.touch(goal.Folder)
@@ -134,6 +143,9 @@ methods Server {
         if (how & paths.Empty) != 0 && kind == .File && found.Size != 0 {
             const allowed = self.allows(client)
             if allowed != paths.Done return allowed
+            const mine = self.allowsFile(&disk, found, tree.ToWrite)
+            if mine != paths.Done return mine
+            self.dropRunsAs(&disk, found.Number)
             self.forgetKept(found.Number)
             self.begin()
             const answer = howWent(tree.Cut(&disk, &self.volume, found.Number, 0))
@@ -144,7 +156,7 @@ methods Server {
             }
             found = node
         }
-        const answer = self.finishGet(&disk, client, from, found, how, bytes, &message)
+        const answer = self.finishGet(&disk, client, from, found, how, bytes, isNew, &message)
         if isNew || (how & paths.Empty) != 0 {
             if self.touching != 0 { self.tellWatches(&disk) }
             self.after()
@@ -184,11 +196,10 @@ methods Server {
                 const number = self.draw() % 36
                 store.PutByte(ending.From + at, if number < 26 { 97 + number } else { 22 + number })
             }
-            const goal = self.goalOf(&disk, message.Words[1], whole) else error {
+            const goal = self.goalOf(&disk, client, message.Words[1], whole) else error {
                 return why(error)
             }
-            self.begin()
-            const made = tree.Create(&disk, &self.volume, goal.Folder, goal.Name, about, store.NoPiece()) else error {
+            const made = self.make(&disk, goal, about, store.NoPiece(), message.Words[7]) else error {
                 if error == .Exists { continue }
                 return why(error)
             }
@@ -196,13 +207,28 @@ methods Server {
             ending.CopyTo(from + into.At)
             self.touch(goal.Folder)
             message.Words[1] = made
-            if (message.Words[6] & paths.Hold) != 0 && !self.hold(client.Place, made) return paths.Full
+            if (message.Words[6] & paths.Hold) != 0 && !self.hold(client.Place, made, 7) return paths.Full
             return paths.Done
         }
         paths.Exists
     }
 
-    fn copy(&self, &disk store.Store, &message call.Message) usize {
+    // In a folder where everybody puts files, nobody gets one of somebody else in the belief that it is new.
+    fn allowsAgain(&self, &disk store.Store, folder usize, node files.Node) usize {
+        const above = self.look(&disk, folder) else error {
+            return why(error)
+        }
+        const isOpen = (above.Mode & tree.OnlyOwn) != 0 && (above.Mode & tree.ToWrite) != 0
+        const kind = files.KindOf(node.Mode)
+        if !isOpen || kind != .File && kind != .Pipe || node.User == above.User return paths.Done
+        if self.volume.Person.Owns(node) { paths.Done } else { paths.Denied }
+    }
+
+    fn copy(&self, &disk store.Store, client Client, &message call.Message) usize {
+        const checked = self.check(&disk, client, message.Words[1], tree.ToRead)
+        if checked != paths.Done return checked
+        const allowed = self.check(&disk, client, message.Words[3], tree.ToWrite)
+        if allowed != paths.Done return allowed
         const source = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -218,6 +244,7 @@ methods Server {
         if read == 0 return paths.Done
         self.forgetKept(number)
         self.begin()
+        self.dropRunsAs(&disk, number)
         const written = tree.Write(&disk, &self.volume, number, into, copyAt, read) else error {
             return why(error)
         }
@@ -226,8 +253,13 @@ methods Server {
         paths.Done
     }
 
-    fn watch(&self, mark usize, gate usize, &message call.Message) usize {
+    fn watch(&self, &disk store.Store, client Client, mark usize, gate usize, &message call.Message) usize {
         if gate == call.None return paths.Wrong
+        const checked = self.check(&disk, client, message.Words[1], tree.ToRead)
+        if checked != paths.Done {
+            discard call.Drop(gate)
+            return checked
+        }
         for at in none..mostWatches {
             if self.watches[at].Gate != 0 { continue }
             self.watches[at] = Watch {

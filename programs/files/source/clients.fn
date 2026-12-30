@@ -4,6 +4,7 @@ package six.serve
 import six.call
 import six.house
 import six.paths
+import six.store
 
 // The programs that use the files. Each is known by the mark of its gate, and found by it in one step. A program can
 // ask for a gate for another one, which then is a client of its own.
@@ -15,7 +16,7 @@ const clientSize usize = 64
 const tableSize usize = clientChains * 8 + mostClients * clientSize
 // The memory of a client starts at its own step, and is never larger.
 const clientStep usize = mostShared
-// Marks that this program makes have this bit. The rest is a number that only goes up.
+// Marks that this program makes have this bit. The others say which person it is, and a number that only goes up.
 const madeHere usize = 1 << 62
 
 // Places count from 1, so that 0 ends a chain. Without a size nobody has the place.
@@ -115,6 +116,10 @@ methods Server {
     // Takes the memory of a client, and says how that went. One that was here already goes on with the new memory.
     fn join(&self, mark usize, memory usize, size usize, isAgain bool) usize {
         if memory == call.None return paths.Wrong
+        if personIn(mark) >= wordAt(personsAt) {
+            discard call.Drop(memory)
+            return paths.Denied
+        }
         if size == 0 || size > mostShared || size % page != 0 {
             discard call.Drop(memory)
             return paths.Wrong
@@ -142,30 +147,59 @@ methods Server {
         var client = clientOf(place)
         client.Size = size
         client.Memory = memory
-        client.IsBehind = if isAgain && self.volume.CanChange() { 1 } else { 0 }
+        // What was held is not known any more, and a person needs it.
+        client.IsBehind = if isAgain && (self.volume.CanChange() || personIn(mark) != 0) { 1 } else { 0 }
         setClient(place, client)
         paths.Done
     }
 
     // A mark that nobody has or had. The counter of the processor goes up faster than anybody asks, so the marks of
     // a program that begins anew lie behind all that it made before.
-    fn newMark(&self) usize {
-        const now = call.Ticks() >> 10
+    fn newMark(&self, person usize) usize {
+        const now = call.Ticks() >> 12
         self.lastMark = if now > self.lastMark { now } else { self.lastMark + 1 }
-        madeHere | self.lastMark >> 32 << 33 | self.lastMark & low
+        madeHere | person << personShift | (self.lastMark >> 32 & 32767) << 33 | self.lastMark & low
     }
 
     // Makes a gate for another program, which is a client from then on, and may change things only if this one may.
-    fn share(&self, client Client, memory usize, &message call.Message) usize {
-        const mark = self.newMark() | client.Mark & house.MayChange
+    fn share(&self, &disk store.Store, client Client, from usize, memory usize, &message call.Message) usize {
+        const how = message.Words[5]
+        var person = personIn(client.Mark)
+        if (how & paths.Named) != 0 {
+            if !self.isMaster() {
+                discard call.Drop(memory)
+                return paths.Denied
+            }
+            const user = message.Words[2]
+            const found = self.enterPerson(client, from, user >> 32, user & low, paths.PlaceOf(message.Words[3])) else {
+                discard call.Drop(memory)
+                return paths.Full
+            }
+            person = found
+        }
+        const change = if (how & paths.OnlyRead) != 0 { none } else { client.Mark & house.MayChange }
+        const mark = self.newMark(person) | change
         const answer = self.join(mark, memory, message.Words[1], false)
         if answer != paths.Done return answer
-        const gate = call.NewGate(door, mark) else error {
-            discard error
+        const place = self.find(mark)
+        const handed = self.handHolds(&disk, clientOf(client.Place), from, place, paths.PlaceOf(message.Words[4]))
+        const gate = if handed == paths.Done { numberOr(call.NewGate(door, mark)) } else { call.None }
+        if gate == call.None {
+            self.letAll(&disk, mark)
             self.forget(mark)
-            return paths.Full
+            return if handed == paths.Done { paths.Full } else { handed }
         }
         call.Hand(&message, gate, call.Give)
         paths.Done
+    }
+}
+
+fn numberOr(outcome Result<usize, call.Refusal>) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.None
+        }
     }
 }

@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.change
+
+import six.call
+import six.files
+import six.paths
+import six.store
+
+// What other users than 0 may do, held against the rules as they are written down here once more, and in a few cases
+// that have to come out in one way.
+
+const personsAt usize = 6 << 40
+const ownerUser usize = 1000
+const ownerGroup usize = 100
+const extraGroup usize = 200
+const strangerUser usize = 2000
+const strangerGroup usize = 900
+const holdsAt usize = 40000
+
+fn aboutFor(mode usize, user usize, group usize) files.About {
+    files.About {
+        Mode = mode
+        User = user
+        Group = group
+        Device = 0
+    }
+}
+
+fn putNumber(tree paths.Tree, at usize, value usize) void { store.PutLong(tree.Memory + at, value) }
+
+// Another program for a user, who belongs to a second group if that is not 0.
+fn personOf(all paths.Tree, index usize, user usize, group usize, second usize) paths.Tree {
+    const at = personsAt + index * childSize
+    const memory = showNew(at)
+    store.PutWord(all.Memory + holdsAt, 7)
+    store.PutWord(all.Memory + holdsAt + 4, second)
+    const gate = need(all.ShareFor(memory, childSize, .Some(paths.Person {
+        User = user
+        Group = group
+        Groups = paths.Place {
+            At = holdsAt
+            Size = if second == 0 { 4 } else { 8 }
+        }
+    }), paths.NoPlace(), true), "a gate for a user")
+    paths.Joined(gate, memory, childSize, at)
+}
+
+fn answerOf(outcome Result<paths.About, usize>) usize {
+    match outcome {
+        Ok(about): {
+            discard about
+            paths.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn resultOf(outcome Result<usize, usize>) usize {
+    match outcome {
+        Ok(value): {
+            discard value
+            paths.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn moreOf(outcome Result<paths.More, usize>) usize {
+    match outcome {
+        Ok(more): {
+            discard more
+            paths.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn howIs(outcome Result<void, usize>) usize {
+    match outcome {
+        Ok: paths.Done
+        Err(answer): answer
+    }
+}
+
+fn wants(answer usize, wanted usize, what String) void {
+    if answer == wanted return
+    say("change: answer ", answer)
+    panic(what)
+}
+
+fn openAs(tree paths.Tree, name String, how usize) usize {
+    answerOf(tree.Open(paths.Root, pathOf(tree, 0, name), how, plain(0x81a4), paths.NoPlace()))
+}
+
+fn heldAs(tree paths.Tree, name String, how usize) usize {
+    opened(tree.Open(paths.Root, pathOf(tree, 0, name), how | paths.Hold, plain(0x81a4), paths.NoPlace()), name).Number
+}
+
+// Each mode against each kind of user and each wish.
+fn testModes(all paths.Tree, persons [4]paths.Tree) void {
+    const root = paths.Root
+    const file = need(all.Create(root, pathOf(all, pathAt, "/mode"), aboutFor(0x8000, ownerUser, ownerGroup),
+        paths.NoPlace(), 0), "a file")
+    const folder = need(all.Create(root, pathOf(all, pathAt, "/modes"), aboutFor(0x41ff, ownerUser, ownerGroup),
+        paths.NoPlace(), 0), "a folder")
+    discard need(all.Create(root, pathOf(all, pathAt, "/modes/in"), aboutFor(0x81ff, ownerUser, ownerGroup),
+        paths.NoPlace(), 0), "a file in it")
+    for mode in none..512 {
+        wants(howIs(all.Change(file, files.NewMode, plain(mode), 0, 0)), paths.Done, "a mode")
+        wants(howIs(all.Change(folder, files.NewMode, plain(mode), 0, 0)), paths.Done, "a mode of a folder")
+        // The owner, the group, one with it as a second group, and a stranger.
+        for index in none..4 {
+            const tree = persons[index]
+            const rights = match index {
+                0: mode >> 6
+                3: mode & 7
+                _: mode >> 3 & 7
+            }
+            for wish in none..8 {
+                const mayRun = (mode & 73) != 0
+                const isGood = (rights & wish) == wish && (mayRun || (wish & 1) == 0)
+                wants(openAs(tree, "/mode", wish << 7), if isGood { paths.Done } else { paths.Denied }, "a wish")
+            }
+            wants(openAs(tree, "/modes/in", 0), if (rights & 1) != 0 { paths.Done } else { paths.Denied }, "a way")
+            const mayMake = (rights & 3) == 3
+            const path = pathOf(tree, 0, "/modes/new")
+            const made = resultOf(tree.Create(root, path, plain(0x81a4), paths.NoPlace(), 0))
+            wants(made, if mayMake { paths.Done } else { paths.Denied }, "a new file")
+            if mayMake { wants(resultOf(tree.Remove(root, path, 0)), paths.Done, "the file goes") }
+            // Names need another right than what is behind them.
+            const held = answerOf(tree.Open(root, pathOf(tree, 0, "/modes"), paths.Hold | paths.ToRead, plain(0),
+                paths.NoPlace()))
+            wants(held, if (rights & 4) != 0 { paths.Done } else { paths.Denied }, "reading names")
+            if held == paths.Done {
+                var place usize = 0
+                wants(resultOf(tree.ListAbout(folder, &place, 1024, 4096)), paths.Done, "the names")
+                wants(resultOf(tree.Write(folder, 0, paths.Place { At = 0 Size = 1 })), paths.Denied, "writing a folder")
+                wants(howIs(tree.LetGo(folder)), paths.Done, "letting go")
+            }
+        }
+    }
+}
+
+// Numbers are good for nothing without a hold, and with one they stay good.
+fn testHolds(all paths.Tree, persons [4]paths.Tree) void {
+    const root = paths.Root
+    const owner = persons[0]
+    const stranger = persons[3]
+    const file = need(all.Create(root, pathOf(all, pathAt, "/held"), aboutFor(0x81b4, ownerUser, ownerGroup),
+        paths.NoPlace(), 0), "a file")
+    const bytes = paths.Place {
+        At = 1024
+        Size = 100
+    }
+    wants(resultOf(stranger.Read(file, 0, 1024, 100)), paths.Denied, "a guessed number")
+    wants(answerOf(stranger.Get(file, 0, 0, 0, 0, 0)), paths.Denied, "a guessed number says something")
+    wants(moreOf(stranger.Further(file)), paths.Denied, "a guessed number says more")
+    discard heldAs(stranger, "/held", paths.ToRead)
+    wants(resultOf(stranger.Read(file, 0, 1024, 100)), paths.Done, "reading")
+    wants(resultOf(stranger.Write(file, 0, bytes)), paths.Denied, "writing what is only for reading")
+    wants(howIs(stranger.Cut(file, 0)), paths.Denied, "cutting what is only for reading")
+    discard heldAs(owner, "/held", paths.ToRead | paths.ToWrite)
+    // What was opened stays open.
+    wants(howIs(owner.Change(file, files.NewMode, plain(0), 0, 0)), paths.Done, "the owner changes a mode")
+    wants(resultOf(owner.Write(file, 0, bytes)), paths.Done, "writing on")
+    wants(resultOf(stranger.Read(file, 0, 1024, 100)), paths.Done, "reading on")
+    wants(openAs(stranger, "/held", paths.ToRead), paths.Denied, "opening again")
+    wants(openAs(owner, "/held", paths.ToRead), paths.Denied, "opening again as the owner")
+    // A program for somebody else gets some of it, and no more than its parent has.
+    const at = personsAt + 8 * childSize
+    const memory = showNew(at)
+    putNumber(stranger, 2048, file)
+    putNumber(stranger, 2056, paths.Right(paths.ToRead | paths.ToWrite))
+    const list = paths.Place {
+        At = 2048
+        Size = 16
+    }
+    wants(resultOf(stranger.ShareFor(memory, childSize, .None, list, true)), paths.Denied, "more than the parent has")
+    putNumber(stranger, 2056, paths.Right(paths.ToRead))
+    const gate = need(stranger.ShareFor(memory, childSize, .None, list, true), "a gate for a child")
+    const child = paths.Joined(gate, memory, childSize, at)
+    wants(resultOf(child.Read(file, 0, 1024, 100)), paths.Done, "reading what the parent opened")
+    wants(resultOf(child.Write(file, 0, bytes)), paths.Denied, "a child writes")
+    wants(howIs(child.LetGo(file)), paths.Done, "a child lets go")
+    wants(resultOf(child.Read(file, 0, 1024, 100)), paths.Denied, "reading after that")
+    wants(resultOf(child.ShareFor(memory, childSize, .Some(paths.Person {
+        User = 0
+        Group = 0
+        Groups = paths.NoPlace()
+    }), paths.NoPlace(), true)), paths.Denied, "a user becomes the first one")
+    wants(howIs(stranger.LetGo(file)), paths.Done, "letting go")
+    wants(howIs(owner.LetGo(file)), paths.Done, "the owner lets go")
+}
+
+fn factsOf(all paths.Tree, name String) paths.About {
+    const path = pathOf(all, pathAt, name)
+    opened(all.Get(paths.Root, path.At, path.Size, paths.Stay, 0, 0), name)
+}
+
+// Folders that hand on their group, or keep the files of each apart, and files that run as somebody else.
+fn testFolders(all paths.Tree, persons [4]paths.Tree) void {
+    const root = paths.Root
+    const nowhere = paths.NoPlace()
+    const owner = persons[0]
+    const stranger = persons[3]
+    discard need(all.Create(root, pathOf(all, pathAt, "/all"), plain(0x43ff), nowhere, 0), "a folder for all")
+    discard need(all.Create(root, pathOf(all, pathAt, "/team"), aboutFor(0x45ff, 0, extraGroup), nowhere, 0), "a team")
+    wants(openAs(owner, "/all/mine", paths.Make), paths.Done, "a file for me")
+    wants(openAs(owner, "/all/other", paths.Make), paths.Done, "another file for me")
+    const mine = factsOf(all, "/all/mine")
+    expect(mine.User == ownerUser && mine.Group == strangerGroup, "a new file belongs to somebody else")
+    wants(resultOf(stranger.Remove(root, pathOf(stranger, 0, "/all/mine"), 0)), paths.Denied, "a stranger removes")
+    wants(resultOf(stranger.Rename(root, pathOf(stranger, 0, "/all/mine"), root, pathOf(stranger, 512, "/all/his"),
+        .Replace)), paths.Denied, "a stranger renames")
+    wants(openAs(stranger, "/all/his", paths.Make), paths.Done, "a file for a stranger")
+    wants(resultOf(stranger.Rename(root, pathOf(stranger, 0, "/all/his"), root, pathOf(stranger, 512, "/all/mine"),
+        .Replace)), paths.Denied, "a stranger renames over mine")
+    wants(openAs(stranger, "/all/mine", paths.Make), paths.Denied, "a file that is not new")
+    wants(openAs(stranger, "/all/mine", 0), paths.Done, "looking at mine")
+    wants(resultOf(stranger.Create(root, pathOf(stranger, 0, "/all/link"), plain(0xa1ff),
+        pathOf(stranger, 512, "/all/mine"), 0)), paths.Done, "a link")
+    wants(openAs(owner, "/all/link", 0), paths.Denied, "following the link of a stranger")
+    wants(openAs(stranger, "/all/link", 0), paths.Done, "following his own link")
+    wants(resultOf(owner.Remove(root, pathOf(owner, 0, "/all/mine"), 0)), paths.Done, "removing mine")
+    // The group of the folder goes to what is in it.
+    wants(openAs(stranger, "/team/file", paths.Make), paths.Done, "a file of the team")
+    wants(resultOf(owner.Create(root, pathOf(owner, 0, "/team/deep"), plain(0x41ed), nowhere, 0)), paths.Done, "a folder")
+    expect(factsOf(all, "/team/file").Group == extraGroup, "the group is another one")
+    const deep = factsOf(all, "/team/deep")
+    expect(deep.Group == extraGroup && deep.Mode == 0x45ed, "a folder does not hand on its group")
+    // Only the owner changes facts, and only to what is his.
+    const file = heldAs(owner, "/all/other", 0)
+    wants(howIs(owner.Change(file, files.NewMode, plain(0x9ff), 0, 0)), paths.Done, "a file that runs as its owner")
+    wants(howIs(owner.Change(file, files.NewGroup, aboutFor(0, 0, 555), 0, 0)), paths.Denied, "a strange group")
+    wants(howIs(owner.Change(file, files.NewUser, aboutFor(0, strangerUser, 0), 0, 0)), paths.Denied, "a gift")
+    discard heldAs(stranger, "/all/other", paths.ToWrite)
+    wants(howIs(stranger.Change(file, files.NewMode, plain(0x1ff), 0, 0)), paths.Denied, "a stranger changes a mode")
+    wants(howIs(stranger.SetTimes(file, files.NewTime | files.NewUse, files.NoTimes())), paths.Denied, "a false time")
+    wants(howIs(stranger.SetTimes(file, files.NewTime | files.NewUse | paths.Now, files.NoTimes())), paths.Done, "now")
+    expect(factsOf(all, "/all/other").Mode == 0x89ff, "the mode is another one")
+    wants(resultOf(stranger.Write(file, 0, paths.Place { At = 0 Size = 5 })), paths.Done, "writing")
+    expect(factsOf(all, "/all/other").Mode == 0x81ff, "a file with strange bytes runs as its owner")
+    wants(howIs(owner.SetTimes(file, files.NewTime | files.NewUse, files.Times {
+        Seconds = 1000000007
+        Nanoseconds = 11
+        UseSeconds = 1000000009
+        UseNanoseconds = 13
+    })), paths.Done, "times")
+    const more = owner.Further(file) else error {
+        say("change: answer ", error)
+        panic("nothing further")
+    }
+    const facts = factsOf(all, "/all/other")
+    expect(facts.Seconds == 1000000007 && facts.Nanoseconds == 11, "the time of the bytes is another one")
+    expect(more.UseSeconds == 1000000009 && more.UseNanoseconds == 13, "the time of the last use is another one")
+    expect(more.ChangeSeconds > 1000000009 && more.Disk != 0, "the further facts are wrong")
+    // Links to files of others, and folders that move.
+    const secret = need(all.Create(root, pathOf(all, pathAt, "/secret"), plain(0x81a4), nowhere, 0), "a file")
+    discard heldAs(stranger, "/secret", paths.ToRead)
+    wants(howIs(stranger.Link(secret, root, pathOf(stranger, 0, "/all/name"))), paths.Denied, "a name for a strange file")
+    wants(resultOf(stranger.Create(root, pathOf(stranger, 0, "/all/disk"), plain(0x61b6), nowhere, 0)), paths.Denied,
+        "a user makes a device")
+    var masked = owner
+    masked.Mask = 63
+    wants(openAs(masked, "/all/masked", paths.Make), paths.Done, "a file with a mask")
+    expect(factsOf(all, "/all/masked").Mode == 0x8180, "the mask does not count")
+}
+
+// One list of rights in the form of programs, from words of a mark, bits and a user or group.
+fn putRights(tree paths.Tree, at usize, words [18]usize, count usize) paths.Place {
+    store.PutWord(tree.Memory + at, 2)
+    for index in none..count {
+        const place = tree.Memory + at + 4 + index * 8
+        store.PutHalf(place, words[index * 3])
+        store.PutHalf(place + 2, words[index * 3 + 1])
+        store.PutWord(place + 4, words[index * 3 + 2])
+    }
+    paths.Place {
+        At = at
+        Size = 4 + count * 8
+    }
+}
+
+const noId usize = 0xffffffff
+
+fn testLists(all paths.Tree, persons [4]paths.Tree) void {
+    const root = paths.Root
+    const nowhere = paths.NoPlace()
+    const owner = persons[0]
+    const stranger = persons[3]
+    const file = need(all.Create(root, pathOf(all, pathAt, "/listed"), aboutFor(0x8180, ownerUser, ownerGroup), nowhere, 0),
+        "a file")
+    discard heldAs(owner, "/listed", 0)
+    // The stranger may read and write, but no more than reading counts.
+    const list = putRights(owner, 1024, [1, 6, noId, 2, 6, strangerUser, 4, 0, noId, 8, 4, 7, 16, 4, noId, 32, 0, noId], 6)
+    const name = pathOf(owner, 0, "system.posix_acl_access")
+    wants(howIs(owner.Mark(file, name, list, .Replace, 0)), paths.Done, "a list of rights")
+    expect(factsOf(all, "/listed").Mode == 0x81a0, "a list does not change the mode")
+    wants(openAs(stranger, "/listed", paths.ToRead), paths.Done, "reading by a list")
+    wants(openAs(stranger, "/listed", paths.ToWrite), paths.Denied, "writing past a limit")
+    // Everybody here also is in group 7, which the list names.
+    wants(openAs(persons[1], "/listed", paths.ToRead), paths.Done, "reading by a named group")
+    wants(howIs(owner.Change(file, files.NewMode, plain(0x1b0), 0, 0)), paths.Done, "a mode with more")
+    wants(openAs(stranger, "/listed", paths.ToWrite), paths.Done, "writing up to the limit")
+    wants(openAs(persons[1], "/listed", paths.ToWrite), paths.Denied, "a named group writes")
+    wants(howIs(owner.Change(file, files.NewMode, plain(0x180), 0, 0)), paths.Done, "a mode with less")
+    wants(openAs(stranger, "/listed", paths.ToRead), paths.Denied, "reading without a limit")
+    // The list comes back as it was given, but for the limit.
+    var place usize = 0
+    const size = need(owner.Attributes(file, &place, 8192, 4096), "attributes")
+    expect(size == 8 + 23 + list.Size, "a list has another size")
+    const given = store.Piece {
+        From = owner.Memory + list.At
+        Size = 36
+    }
+    const taken = store.Piece {
+        From = owner.Memory + 8192 + 8 + 23
+        Size = 36
+    }
+    expect(given.Same(taken), "a list is another one")
+    // Wrong ones are refused.
+    const wrong = putRights(owner, 1024, [1, 6, noId, 2, 6, strangerUser, 4, 0, noId, 32, 0, noId, 0, 0, 0, 0, 0, 0], 4)
+    wants(howIs(owner.Mark(file, name, wrong, .Replace, 0)), paths.Wrong, "a list without a limit")
+    // A folder gives its list to what is made in it, and no mask counts then.
+    const folder = need(all.Create(root, pathOf(all, pathAt, "/listing"), aboutFor(0x41ed, ownerUser, ownerGroup), nowhere,
+        0), "a folder")
+    discard heldAs(owner, "/listing", 0)
+    const forNew = putRights(owner, 1024, [1, 7, noId, 2, 7, strangerUser, 4, 5, noId, 16, 7, noId, 32, 0, noId, 0, 0, 0], 5)
+    const other = pathOf(owner, 0, "system.posix_acl_default")
+    wants(howIs(owner.Mark(folder, other, forNew, .Replace, 0)), paths.Done, "a list for new files")
+    var masked = owner
+    masked.Mask = 63
+    wants(answerOf(masked.Open(root, pathOf(masked, 0, "/listing/file"), paths.Make, plain(0x81b6), nowhere)), paths.Done,
+        "a new file")
+    expect(factsOf(all, "/listing/file").Mode == 0x81b0, "a new file has other rights")
+    wants(openAs(stranger, "/listing/file", paths.ToRead | paths.ToWrite), paths.Done, "a new file with a list")
+    wants(resultOf(masked.Create(root, pathOf(masked, 0, "/listing/deep"), plain(0x41ff), nowhere, 0)), paths.Done, "deep")
+    wants(openAs(stranger, "/listing/deep/file", paths.Make), paths.Done, "a list goes on")
+    expect(factsOf(all, "/listing/deep/file").Mode == 0x81a0, "a list does not go on")
+    // Attributes of the system are not for users, and theirs need the right to write.
+    const value = pathOf(owner, 512, "value")
+    wants(howIs(owner.Mark(file, pathOf(owner, 0, "trusted.x"), value, .Replace, 0)), paths.Denied, "a trusted name")
+    wants(howIs(owner.Mark(file, pathOf(owner, 0, "security.x"), value, .Replace, 0)), paths.Denied, "a security name")
+    discard heldAs(owner, "/listed", paths.ToWrite)
+    wants(howIs(owner.Mark(file, pathOf(owner, 0, "user.x"), value, .Replace, 0)), paths.Done, "an own name")
+}
+
+fn testPersons(all paths.Tree) void {
+    const persons = [personOf(all, 0, ownerUser, strangerGroup, ownerGroup), personOf(all, 1, 1001, ownerGroup, 0),
+        personOf(all, 2, 1002, strangerGroup, ownerGroup), personOf(all, 3, strangerUser, strangerGroup, 0)]
+    testModes(all, persons)
+    call.Say("change: each user may do what a mode says\n")
+    testHolds(all, persons)
+    call.Say("change: files that are held are right\n")
+    testFolders(all, persons)
+    call.Say("change: folders with rules of their own are right\n")
+    testLists(all, persons)
+    call.Say("change: lists of rights are right\n")
+}
+
+// While the service fails again and again, a user stays the one that it was, and its children too.
+fn testStaying(all paths.Tree, count usize) void {
+    const root = paths.Root
+    const owner = personOf(all, 0, ownerUser, strangerGroup, ownerGroup)
+    const stranger = personOf(all, 1, strangerUser, strangerGroup, 0)
+    var isMade = false
+    while !isMade {
+        const made = resultOf(all.Create(root, pathOf(all, pathAt, "/secret"), aboutFor(0x81a0, 0, ownerGroup),
+            paths.NoPlace(), 0))
+        isMade = (made == paths.Done || made == paths.Exists) && howIs(all.KeepAll()) == paths.Done
+    }
+    var lost usize = 0
+    for index in none..count {
+        discard index
+        const no = openAs(stranger, "/secret", paths.ToRead)
+        if no == paths.Lost { lost += 1 } else { wants(no, paths.Denied, "a stranger reads after a failure") }
+        const yes = openAs(owner, "/secret", paths.ToRead)
+        if yes == paths.Lost { lost += 1 } else { wants(yes, paths.Done, "a group is gone after a failure") }
+        const write = openAs(owner, "/secret", paths.ToWrite)
+        if write == paths.Lost { lost += 1 } else { wants(write, paths.Denied, "a group writes after a failure") }
+    }
+    say("change: users stayed the same, answers lost ", lost)
+}

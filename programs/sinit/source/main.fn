@@ -55,6 +55,8 @@ struct Service {
     ThingCount usize
     // A door that stays when the service starts again, or `call.None`.
     Door usize
+    // Memory that stays when the service starts again, or `call.None`.
+    Memory usize
     // A gate to it that tells the service about the end of the system.
     Last usize
     // It failed too often and does not start again. Whoever calls it hears that nobody is there.
@@ -155,6 +157,7 @@ fn noService() Service {
         Things = [store.NoPiece(); 8]
         ThingCount = 0
         Door = call.None
+        Memory = call.None
         Last = call.None
         IsAway = false
         Purse = 0
@@ -199,6 +202,11 @@ methods System {
             one.Things[one.ThingCount] = thing
             if startsWith(thing, "word:") && !one.IsNative { panic("only a program with a block gets words") }
             one.ThingCount += 1
+            if startsWith(thing, "keep:") {
+                if one.Memory != call.None { panic("a service keeps two memories") }
+                const digits = if thing.Byte(thing.Size - 1) == 43 { thing.Size - 6 } else { thing.Size - 5 }
+                one.Memory = must(call.NewMemory(numberOf(thing.Part(5, digits))), "memory")
+            }
             if startsWith(thing, "door") {
                 one.Door = must(call.NewDoor(), "a door")
                 one.Last = must(call.NewGate(one.Door, house.End), "a gate")
@@ -212,13 +220,16 @@ methods System {
 
     // Gives a program one of the things that its line names, and gives the number that it has there, or
     // `call.None`. It can pass on those with a `+` behind.
-    fn hand(&self, system archive.Bytes, program usize, given store.Piece, door usize) usize {
+    fn hand(&self, system archive.Bytes, program usize, given store.Piece, one Service) usize {
         const isLoose = given.Byte(given.Size - 1) == 43
         const thing = if isLoose { given.Part(0, given.Size - 1) } else { given }
         const more usize = if isLoose { call.Give } else { 0 }
         if isText(thing, "board") return valueOr(call.GiveTo(program, board, call.Control | more), call.None)
-        if isText(thing, "door") return valueOr(call.GiveTo(program, door, call.Serve | more), call.None)
+        if isText(thing, "door") return valueOr(call.GiveTo(program, one.Door, call.Serve | more), call.None)
         if isText(thing, "clock") return valueOr(call.GiveTo(program, self.Clock, call.Read | more), call.None)
+        if startsWith(thing, "keep:") {
+            return valueOr(call.GiveTo(program, one.Memory, call.Read | call.Write | more), call.None)
+        }
         const mayChange = startsWith(thing, "change:")
         if startsWith(thing, "gate:") || mayChange {
             const skipped usize = if mayChange { 7 } else { 5 }
@@ -275,7 +286,7 @@ methods System {
         } else {
             isGood = isDone(call.GiveTo(program, from, call.Control))
             for at in none..one.ThingCount {
-                isGood = isGood && self.hand(system, program, one.Things[at], one.Door) != call.None
+                isGood = isGood && self.hand(system, program, one.Things[at], one) != call.None
             }
         }
         isGood = isGood && isDone(call.Watch(program, self.Gate, 1 << index))
@@ -303,7 +314,7 @@ methods System {
         for at in none..one.ThingCount {
             const thing = one.Things[at]
             if startsWith(thing, "word:") { continue }
-            const number = self.hand(system, program, thing, one.Door)
+            const number = self.hand(system, program, thing, one)
             isGood = isGood && number != call.None
             writer.AddThingNamed(nameOf(thing), number)
         }

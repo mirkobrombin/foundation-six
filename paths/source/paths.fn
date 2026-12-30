@@ -42,6 +42,7 @@ const Watch usize = 23
 const Unwatch usize = 24
 const Share usize = 25
 const Open usize = 26
+const Further usize = 27
 
 /// What an answer says, in its first number.
 const Done usize = 0
@@ -61,6 +62,9 @@ const Exists usize = 7
 const Filled usize = 8
 /// The files cannot be changed, or not by this program.
 const Fixed usize = 9
+/// The user of this program may not do that with this file or folder. Any other user than 0 also has to hold a file
+/// before its number is good for something, except for `Root`.
+const Denied usize = 10
 
 /// Look at a link itself, not at what it leads to.
 const Stay usize = 1
@@ -76,11 +80,24 @@ const Make usize = 16
 const Fresh usize = 32
 /// Take away the bytes that a file has.
 const Empty usize = 64
-/// The place behind the last byte of a file, wherever that is when the bytes are written.
+/// What this program wants to do with the file. With `Hold` it may do that until `LetGo`, whatever others change, and
+/// nothing else. Without any of the three it may do what the file allows at this moment.
+const ToRun usize = 128
+const ToWrite usize = 256
+const ToRead usize = 512
+/// Not a time that is given, but this moment, for `Change` and `SetTimes`.
+const Now usize = 32
+
+// For `Share`: a person is named, and no changes are allowed.
+const Named usize = 1
+const OnlyRead usize = 2
+/// The most groups of a person besides the first one.
+const MostGroups usize = 32
 /// How many letters `CreateUnused` puts behind a name.
 const UnusedLetters usize = 12
 /// The most bytes that one `Copy` moves.
 const MostCopied usize = 1 << 18
+/// The place behind the last byte of a file, wherever that is when the bytes are written.
 const Behind usize = 0xffffffff << 32 | 0xffffffff
 /// The first folder.
 const Root usize = 0
@@ -98,6 +115,9 @@ fn PlaceOf(word usize) Place {
         Size = word & 0xffffffff
     }
 }
+
+/// The second number for a file in the list of `ShareFor`, from some of `ToRun`, `ToWrite` and `ToRead`.
+fn Right(bits usize) usize { bits >> 7 & 7 }
 
 /// No bytes.
 fn NoPlace() Place {
@@ -122,6 +142,30 @@ struct Tree {
     Size usize
     // What is shared, so that it can be shared again.
     shared usize
+    /// The rights that new files never get, unless their folder has a list of rights for them.
+    Mask usize
+}
+
+/// For whom another program uses files.
+struct Person {
+    User usize
+    Group usize
+    /// Where other groups lie in the shared memory, at most `MostGroups`, each a number of four bytes.
+    Groups Place
+}
+
+/// What few programs ask about a file.
+struct More {
+    /// A number for the disk. Together with the number of a file it names that one among all.
+    Disk usize
+    UseSeconds usize
+    UseNanoseconds usize
+    /// When anything about the file changed.
+    ChangeSeconds usize
+    ChangeNanoseconds usize
+    /// When the file was made, or 0 when the disk does not know that.
+    BirthSeconds usize
+    BirthNanoseconds usize
 }
 
 /// What a file is.
@@ -206,6 +250,7 @@ fn Joined(gate usize, memory usize, size usize, address usize) Tree {
         Memory = address
         Size = size
         shared = memory
+        Mask = 0
     }
 }
 
@@ -259,17 +304,35 @@ methods Tree {
     fn Open(self, folder usize, path Place, how usize, about files.About, into Place) Result<About, usize> {
         var message = call.Empty()
         const answer = self.request([Open, folder, path.Word(), how, about.Mode, about.User << 32 | about.Group,
-            into.Word(), 0], &message)
+            into.Word(), self.Mask], &message)
         if answer != Done return .Err(answer)
         .Ok(aboutFrom(message.Words))
     }
 
     /// Gives a gate for another program, which shares this memory with the files from then on. It can change files if
-    /// this program can. The other one makes its `Tree` with `Joined`.
+    /// this program can, and works for the same user. The other one makes its `Tree` with `Joined`.
     fn Share(self, memory usize, size usize) Result<usize, usize> {
+        self.shareWith(memory, size, [0, NoPlace().Word(), NoPlace().Word(), 0])
+    }
+
+    /// The same for a program that gets some of the files that this one holds. The list lies in the shared memory. It
+    /// has the number of each file and what the other program may do with it, both in eight bytes: `Right` makes the
+    /// second one. The other program lets them go like its own. Only the user 0 can name another person.
+    /// `canChange` can only take away what this program has.
+    fn ShareFor(self, memory usize, size usize, person Option<Person>, holds Place,
+        canChange bool) Result<usize, usize> {
+        const base usize = if canChange { 0 } else { OnlyRead }
+        match person {
+            Some(one): self.shareWith(memory, size, [one.User << 32 | one.Group, one.Groups.Word(), holds.Word(),
+                base | Named])
+            None: self.shareWith(memory, size, [0, NoPlace().Word(), holds.Word(), base])
+        }
+    }
+
+    fn shareWith(self, memory usize, size usize, words [4]usize) Result<usize, usize> {
         while true {
             var message = call.Empty()
-            message.Words = [Share, size, 0, 0, 0, 0, 0, 0]
+            message.Words = [Share, size, words[0], words[1], words[2], words[3], 0, 0]
             call.Attach(&message, memory, call.Read | call.Write)
             const answer = ask(self.Gate, &message)
             const gate = call.Attached(&message)
@@ -391,7 +454,7 @@ methods Tree {
     /// the text in the shared memory of where it leads. With `Hold` this program uses it at once.
     fn Create(self, folder usize, path Place, about files.About, target Place, how usize) Result<usize, usize> {
         self.count([Create, folder, path.Word(), about.Mode << 32 | about.Device, about.User << 32 | about.Group,
-            target.Word(), how, 0])
+            target.Word(), how, self.Mask])
     }
 
     /// The same for a file that has to have a name that nobody uses: the path ends with the beginning of the name, and
@@ -402,7 +465,7 @@ methods Tree {
             Size = UnusedLetters
         }
         self.count([CreateUnused, folder, path.Word(), about.Mode << 32 | about.Device,
-            about.User << 32 | about.Group, into.Word(), how, 0])
+            about.User << 32 | about.Group, into.Word(), how, self.Mask])
     }
 
     /// Copies bytes from one file into another without a way through this program. Gives how many, at most
@@ -445,6 +508,30 @@ methods Tree {
     fn Change(self, number usize, which usize, about files.About, seconds usize,
         nanoseconds usize) Result<void, usize> {
         self.tell([Change, number, which, about.Mode, about.User << 32 | about.Group, seconds, nanoseconds, 0])
+    }
+
+    /// Gives a file times: that of its bytes with `files.NewTime`, that of its last use with `files.NewUse`. With `Now`
+    /// both are this moment, and whoever may write to the file may do that.
+    fn SetTimes(self, number usize, which usize, times files.Times) Result<void, usize> {
+        self.tell([Change, number, which, 0, 0, times.Seconds, times.UseNanoseconds << 32 | times.Nanoseconds,
+            times.UseSeconds])
+    }
+
+    /// What `Get` does not say about a file.
+    fn Further(self, number usize) Result<More, usize> {
+        var message = call.Empty()
+        const answer = self.request([Further, number, 0, 0, 0, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        const low usize = 0xffffffff
+        .Ok(More {
+            Disk = message.Words[1]
+            UseSeconds = message.Words[2]
+            UseNanoseconds = message.Words[5] >> 32
+            ChangeSeconds = message.Words[3]
+            ChangeNanoseconds = message.Words[5] & low
+            BirthSeconds = message.Words[4]
+            BirthNanoseconds = message.Words[6]
+        })
     }
 
     /// Gives a file an attribute with a whole name, or takes it away with `Gone`. When there is one already or none,

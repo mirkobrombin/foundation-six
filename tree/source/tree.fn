@@ -33,10 +33,12 @@ struct Volume {
     // What was found before, or 0.
     memo usize
     memoMask usize
+    /// For whom files are looked for and used.
+    Person Person
 }
 
 /// How much memory a volume needs. Only the part that is used is touched.
-const WorkSize usize = systemRoom + 2 * most
+const WorkSize usize = systemRoom + 2 * most + files.AttributeRoom + listRoom
 // Each file system has a room of its own.
 const systemRoom usize = erofs.WorkSize + f2fs.WorkSize
 
@@ -54,6 +56,7 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
             path = path
             memo = 0
             memoMask = 0
+            Person = Master()
         })
         Err(error): if error != .Unknown { .Err(error) } else { openOther(&disk, work + erofs.WorkSize, path) }
     }
@@ -69,6 +72,7 @@ fn openOther(&disk store.Store, work usize, path usize) Result<Volume, files.Pro
             path = path
             memo = 0
             memoMask = 0
+            Person = Master()
         })
         Err(error): .Err(error)
     }
@@ -178,6 +182,33 @@ fn findOnDisk(&disk store.Store, &volume Volume, folder files.Node, name store.P
     }
 }
 
+/// More about a file.
+fn FurtherOf(&disk store.Store, &volume Volume, node files.Node) Result<files.Further, files.Problem> {
+    match volume.System {
+        Erofs: .Ok(files.Further {
+            Times = files.Times {
+                Seconds = node.Seconds
+                Nanoseconds = node.Nanoseconds
+                UseSeconds = node.Seconds
+                UseNanoseconds = node.Nanoseconds
+            }
+            ChangeSeconds = node.Seconds
+            ChangeNanoseconds = node.Nanoseconds
+            BirthSeconds = 0
+            BirthNanoseconds = 0
+        })
+        F2fs: f2fs.FurtherOf(&disk, &volume.f2fs, node.Number)
+    }
+}
+
+/// A number that this disk has and hardly any other one. It stays the same each time.
+fn IdentityOf(volume Volume) usize {
+    match volume.System {
+        Erofs: volume.erofs.Identity
+        F2fs: volume.f2fs.Identity
+    }
+}
+
 /// How much room the disk has.
 fn RoomOf(volume Volume) files.Room {
     match volume.System {
@@ -260,6 +291,12 @@ fn follow(&disk store.Store, &volume Volume, from files.Node, path store.Piece, 
         left = left.Part(size, left.Size - size)
         if files.KindOf(here.Mode) != .Folder return .Err(.Wrong)
         const folder = here
+        if volume.Person.User != 0 {
+            const isAllowed = May(&disk, &volume, folder, ToRun) else error {
+                return .Err(error)
+            }
+            if !isAllowed return .Err(.Denied)
+        }
         if size == 1 && name.Byte(0) == dot { continue }
         const number = Find(&disk, &volume, folder, name) else error {
             return .Err(error)
@@ -271,6 +308,10 @@ fn follow(&disk store.Store, &volume Volume, from files.Node, path store.Piece, 
         if trace != 0 && !noteStep(trace, &traced, name) return .Err(.Small)
         if files.KindOf(here.Mode) != .Link || stays && left.Size == 0 { continue }
         links += 1
+        // In a folder where everybody puts files, a link of somebody else could lead anywhere.
+        const user = volume.Person.User
+        const isOpen = (folder.Mode & OnlyOwn) != 0 && (folder.Mode & ToWrite) != 0
+        if user != 0 && isOpen && here.User != user && here.User != folder.User return .Err(.Denied)
         if links > mostLinks || here.Size == 0 || here.Size + left.Size > most return .Err(.Broken)
         const place = volume.path + side * most
         side = 1 - side

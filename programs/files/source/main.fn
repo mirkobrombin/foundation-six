@@ -47,6 +47,7 @@ const clientsAt usize = 8 << 40
 const wholeAt usize = 9 << 40
 const mostKept usize = 64
 const chunk usize = 1 << 20
+const listRoom usize = 65536
 
 // A file that lies in memory as a whole, so that programs can show it at addresses of theirs.
 @layout(c)
@@ -117,6 +118,7 @@ fn why(problem files.Problem) usize {
         Exists: paths.Exists
         Filled: paths.Filled
         Fixed: paths.Fixed
+        Denied: paths.Denied
         _: paths.Broken
     }
 }
@@ -145,6 +147,8 @@ methods Server {
             From = self.path
             Size = size
         }
+        const checked = self.check(&disk, client, message.Words[1], 0)
+        if checked != paths.Done return checked
         const folder = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -158,13 +162,32 @@ methods Server {
         self.finishGet(&disk, client, from, node, how, paths.Place {
             At = into
             Size = room
-        }, &message)
+        }, false, &message)
     }
 
     // The answer to who found a file: its first bytes if there is room for them, everything about it, and the hold.
     fn finishGet(&self, &disk store.Store, client Client, from usize, node files.Node, how usize, bytes paths.Place,
-        &message call.Message) usize {
+        isNew bool, &message call.Message) usize {
         const kind = files.KindOf(node.Mode)
+        // Whoever makes a file may use it as wished this once, whatever its mode says.
+        var rights usize = 7
+        if !isNew && !self.isMaster() {
+            const found = tree.RightsOf(&disk, &self.volume, node) else error {
+                return why(error)
+            }
+            rights = found
+        }
+        // Nobody can run a file that is not for running.
+        if kind == .File && (node.Mode & 73) == 0 { rights = rights & 6 }
+        const wished = how >> 7 & 7
+        if (wished & rights) != wished return paths.Denied
+        if (wished & tree.ToWrite) != 0 {
+            if kind == .Folder return paths.Wrong
+            const allowed = if kind == .File { self.allows(client) } else { paths.Done }
+            if allowed != paths.Done return allowed
+        }
+        if bytes.Size != 0 && kind == .File && (rights & tree.ToRead) == 0 return paths.Denied
+        if wished != 0 { rights = wished }
         var read usize = 0
         if bytes.Size != 0 && (kind == .File || kind == .Link) {
             const got = tree.Read(&disk, &self.volume, node, 0, from + bytes.At, bytes.Size) else error {
@@ -174,7 +197,7 @@ methods Server {
         }
         // These have no bytes, so the number of the device takes that place.
         if kind == .Blocks || kind == .Characters { read = node.Device }
-        if (how & paths.Hold) != 0 && !self.hold(client.Place, node.Number) return paths.Full
+        if (how & paths.Hold) != 0 && !self.hold(client.Place, node.Number, rights) return paths.Full
         message.Words = [paths.Done, node.Number, node.Mode, node.Size, read,
             node.User << 32 | node.Group & low, node.Links << 32 | node.Nanoseconds & low,
             node.Seconds]
@@ -185,6 +208,8 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) return paths.Wrong
+        const checked = self.check(&disk, client, message.Words[1], tree.ToRead)
+        if checked != paths.Done return checked
         const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -249,7 +274,11 @@ methods Server {
         answer
     }
 
-    fn whole(&self, &disk store.Store, &message call.Message) usize {
+    fn whole(&self, &disk store.Store, client Client, &message call.Message) usize {
+        if self.check(&disk, client, message.Words[1], tree.ToRead) != paths.Done {
+            const checked = self.check(&disk, client, message.Words[1], tree.ToRun)
+            if checked != paths.Done return checked
+        }
         const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -303,6 +332,8 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) return paths.Wrong
+        const checked = self.check(&disk, client, message.Words[1], tree.ToRead)
+        if checked != paths.Done return checked
         const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -339,6 +370,10 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) || into % 8 != 0 return paths.Wrong
+        const checked = self.check(&disk, client, message.Words[1], tree.ToRead)
+        if checked != paths.Done return checked
+        // Without the right to go through a folder there are only names.
+        const isOpen = self.check(&disk, client, message.Words[1], tree.ToRun) == paths.Done
         const folder = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
@@ -363,9 +398,11 @@ methods Server {
             entry.Name.CopyTo(at + 64)
             const number = entry.Number
             var node = files.NoNode()
-            match tree.Look(&disk, &self.volume, number) {
-                Ok(found): { node = found }
-                Err(error): { if error == .Failed return why(error) }
+            if isOpen {
+                match tree.Look(&disk, &self.volume, number) {
+                    Ok(found): { node = found }
+                    Err(error): { if error == .Failed return why(error) }
+                }
             }
             store.PutLong(at, size)
             store.PutLong(at + 8, number)
@@ -387,9 +424,12 @@ methods Server {
         const into = message.Words[3]
         const room = message.Words[4]
         if !holds(client, into, room) return paths.Wrong
+        const checked = self.check(&disk, client, message.Words[1], 0)
+        if checked != paths.Done return checked
         const node = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
+        const canRead = self.check(&disk, client, message.Words[1], tree.ToRead) == paths.Done
         var place = message.Words[2]
         var done usize = 0
         const kept = self.room
@@ -399,10 +439,23 @@ methods Server {
                 if error != .Missing return why(error)
                 break
             }
+            if !canRead && found.Space == 1 || found.Space == 4 && !self.isMaster() {
+                place = next
+                continue
+            }
             const space = files.SpaceName(found.Space)
+            // Each disk has its own form for lists of rights, and programs know only one.
+            var value = found.Value
+            if found.Space == 2 || found.Space == 3 {
+                const list = kept + files.AttributeRoom
+                value = store.Piece {
+                    From = list
+                    Size = tree.PutList(found.Value, list, listRoom, true)
+                }
+            }
             const start usize = len(space)
             const name = start + found.Shared.Size + found.Name.Size
-            if done + 8 + name + found.Value.Size > room {
+            if done + 8 + name + value.Size > room {
                 if done == 0 return paths.Wrong
                 break
             }
@@ -410,13 +463,13 @@ methods Server {
             // SAFETY: bounds: the room was measured above.
             for byte in none..4 {
                 putByte(at + byte, name >> byte * 8 & 255)
-                putByte(at + 4 + byte, found.Value.Size >> byte * 8 & 255)
+                putByte(at + 4 + byte, value.Size >> byte * 8 & 255)
             }
             putText(at + 8, space)
             found.Shared.CopyTo(at + 8 + start)
             found.Name.CopyTo(at + 8 + start + found.Shared.Size)
-            found.Value.CopyTo(at + 8 + name)
-            done += 8 + name + found.Value.Size
+            value.CopyTo(at + 8 + name)
+            done += 8 + name + value.Size
             place = next
         }
         message.Words[1] = done
@@ -447,21 +500,23 @@ methods Server {
             message.Words[0] = paths.Lost
             return
         }
+        self.volume.Person = personOf(personIn(mark))
         // A disk that failed once is asked again for the next one.
         disk.Failed = false
         message.Words[0] = match what {
             2: self.get(&disk, client, from, &message)
             3: self.read(&disk, client, from, &message)
             4: self.list(&disk, client, from, &message)
-            6: self.whole(&disk, &message)
+            6: self.whole(&disk, client, &message)
             5: self.attributes(&disk, client, from, &message)
             7: self.free(&disk, client, message.Words[1])
             18: self.listAbout(&disk, client, from, &message)
             19: self.roomLeft(&message)
             20: self.settle(&disk, client, from, &message)
-            23: self.watch(mark, attached, &message)
+            23: self.watch(&disk, client, mark, attached, &message)
             24: self.unwatch(mark, message.Words[1])
-            25: self.share(client, attached, &message)
+            25: self.share(&disk, client, from, attached, &message)
+            27: self.further(&disk, client, &message)
             26: self.open(&disk, client, from, &message)
             _: self.alter(&disk, client, from, what, &message)
         }
@@ -540,7 +595,6 @@ fn allowChanges(&disk store.Store, &volume tree.Volume) void {
     discard give(changesAt, size)
     match tree.Allow(&disk, &volume, changesAt, house.Seconds(house.Now(clockAt))) {
         Ok: {
-            discard give(holdsAt, holdsSize)
             discard give(copyAt, paths.MostCopied)
         }
         Err(error): { sayProblem("the files can only be read", error) }
@@ -553,6 +607,7 @@ extern c fn writeBehind(index usize) never as six_serve_write_behind {
 }
 
 fn start(given usize) void {
+    beginPersons(if (given & (withAnchor | withChanges)) != 0 { 4 } else { 3 })
     const isChanging = (given & withAnchor) == 0 && (given & withChanges) != 0
     const helpers usize = if isChanging { mostHelpers } else { 0 }
     const pages = blocks.PagesFor(1 + helpers)
@@ -596,7 +651,7 @@ fn start(given usize) void {
         discard must(call.Start(writeBehind, from + helperStack, index), "a thread")
     }
     if isChanging && !disk.Allow(blocks.WritePages, blocks.KeepPages) { panic("changes need more memory") }
-    discard give(workAt, tree.WorkSize + 2 * page + files.AttributeRoom)
+    discard give(workAt, tree.WorkSize + 2 * page + files.AttributeRoom + listRoom)
     const found = tree.Open(&disk, workAt) else error {
         panic(match error {
             Failed: "the disk could not be read, or a page of it is not the one that was signed"
@@ -630,6 +685,7 @@ fn start(given usize) void {
         isWaiting = false
     }
     discard give(tableAt, tableSize)
+    discard give(holdsAt, holdsSize)
     var message = call.Empty()
     var isAnswer = false
     while true {

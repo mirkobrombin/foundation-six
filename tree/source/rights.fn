@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tree
+
+import six.files
+import six.store
+
+// Who may do what. The rights of a file stand in its mode, and in a list when it has one.
+
+/// What somebody may do with a file, or with the names of a folder. To run a folder is to go through it.
+const ToRun usize = 1
+const ToWrite usize = 2
+const ToRead usize = 4
+
+/// The bits of a mode that let a program be somebody else, or keep a folder in order.
+const RunsAsUser usize = 2048
+const RunsAsGroup usize = 1024
+const OnlyOwn usize = 512
+
+/// For whom files are used. The user 0 may do everything. The groups are numbers of four bytes in memory.
+@layout(c)
+struct Person {
+    User usize
+    Group usize
+    Count usize
+    Groups usize
+}
+
+/// The user 0 without other groups.
+fn Master() Person {
+    Person {
+        User = 0
+        Group = 0
+        Count = 0
+        Groups = 0
+    }
+}
+
+methods Person {
+    /// Whether this one belongs to a group.
+    fn IsIn(self, group usize) bool {
+        if self.Group == group return true
+        const others = store.Piece {
+            From = self.Groups
+            Size = self.Count * 4
+        }
+        for at in none..self.Count { if others.Word(at * 4) == group return true }
+        false
+    }
+
+    /// Whether this one may change the facts of a file.
+    fn Owns(self, node files.Node) bool { self.User == 0 || self.User == node.User }
+}
+
+// The marks of the entries of a list.
+const theOwner usize = 1
+const oneUser usize = 2
+const theGroup usize = 4
+const oneGroup usize = 8
+const theMost usize = 16
+const allOthers usize = 32
+
+const nobody usize = 0xffffffff
+const inShortForm usize = 1
+const inLongForm usize = 2
+
+struct entry {
+    Mark usize
+    Bits usize
+    Who usize
+}
+
+/// How a list of rights begins that programs give or get. Each entry behind it has eight bytes.
+const ListHead usize = 4
+
+// The next entry of a list, in the form of a disk or of programs. On F2FS some entries have no number.
+fn nextEntry(list store.Piece, &at usize) Option<entry> {
+    if at == 0 { at = 4 }
+    if !list.Holds(at + 0, 4) return .None
+    const mark = list.Half(at + 0)
+    const isLong = list.Word(0) == inLongForm || mark == oneUser || mark == oneGroup
+    const size usize = if isLong { 8 } else { 4 }
+    if !list.Holds(at + 0, size) return .None
+    const found = entry {
+        Mark = mark
+        Bits = list.Half(at + 2) & 7
+        Who = if isLong { list.Word(at + 4) } else { nobody }
+    }
+    at += size
+    .Some(found)
+}
+
+// Finds a list of rights among the attributes of a file, in the memory of the volume.
+fn listOf(&disk store.Store, &volume Volume, node files.Node, space usize) Result<store.Piece, files.Problem> {
+    var place usize = 0
+    const room = volume.path + 2 * most
+    while true {
+        const found = NextAttribute(&disk, &volume, node, &place, room) else error {
+            return if error == .Missing { .Ok(store.NoPiece()) } else { .Err(error) }
+        }
+        if found.Space == space && found.Name.Size == 0 && found.Shared.Size == 0 {
+            const form = if found.Value.Size < 4 { none } else { found.Value.Word(0) }
+            return if form == inShortForm || form == inLongForm { .Ok(found.Value) } else { .Err(.Broken) }
+        }
+    }
+    .Err(.Broken)
+}
+
+/// Whether the person of a volume has all of some rights for a file.
+fn May(&disk store.Store, &volume Volume, node files.Node, wanted usize) Result<bool, files.Problem> {
+    const who = volume.Person
+    if who.User == 0 return .Ok(true)
+    if who.User == node.User return .Ok((node.Mode >> 6 & wanted) == wanted)
+    // Without a right for the group no entry of a list counts either.
+    if (node.Mode & 56) != 0 && files.KindOf(node.Mode) != .Link {
+        const list = listOf(&disk, &volume, node, 2) else error {
+            return .Err(error)
+        }
+        if list.Size != 0 return .Ok(mayByList(who, node, list, wanted))
+    }
+    const rights = if who.IsIn(node.Group) { node.Mode >> 3 } else { node.Mode }
+    .Ok((rights & wanted) == wanted)
+}
+
+fn mayByList(who Person, node files.Node, list store.Piece, wanted usize) bool {
+    var limit usize = 7
+    var others usize = 0
+    var at usize = 0
+    while true {
+        const one = nextEntry(list, &at) else { break }
+        if one.Mark == theMost { limit = one.Bits }
+        if one.Mark == allOthers { others = one.Bits }
+    }
+    var isMember = false
+    var isAllowed = false
+    at = 0
+    while true {
+        const one = nextEntry(list, &at) else { break }
+        if one.Mark == oneUser && one.Who == who.User return (one.Bits & limit & wanted) == wanted
+        const isMine = one.Mark == theGroup && who.IsIn(node.Group) || one.Mark == oneGroup && who.IsIn(one.Who)
+        if !isMine { continue }
+        isMember = true
+        if (one.Bits & limit & wanted) == wanted { isAllowed = true }
+    }
+    if isMember { isAllowed } else { (others & wanted) == wanted }
+}
+
+/// All rights that the person of a volume has for a file.
+fn RightsOf(&disk store.Store, &volume Volume, node files.Node) Result<usize, files.Problem> {
+    var all usize = 0
+    for right in [ToRun, ToWrite, ToRead] {
+        const isAllowed = May(&disk, &volume, node, right) else error {
+            return .Err(error)
+        }
+        if isAllowed { all = all | right }
+    }
+    .Ok(all)
+}
+
+// One entry behind the others of a list.
+fn putEntry(into usize, &size usize, isLong bool, one entry) void {
+    store.PutHalf(into + size, one.Mark)
+    store.PutHalf(into + size + 2, one.Bits)
+    const hasNumber = one.Mark == oneUser || one.Mark == oneGroup
+    if isLong || hasNumber { store.PutWord(into + size + 4, if hasNumber { one.Who } else { nobody }) }
+    size += if isLong || hasNumber { 8 } else { 4 }
+}
+
+/// Writes a list of rights in the form that programs know, or in the one of F2FS. Gives its size, or 0 when the list
+/// is wrong or has no room.
+///
+/// SAFETY: the caller owns the place, and the list does not lie in it.
+fn PutList(list store.Piece, into usize, room usize, isLong bool) usize {
+    if list.Size < 4 || list.Word(0) != inShortForm && list.Word(0) != inLongForm return 0
+    store.PutWord(into, if isLong { inLongForm } else { inShortForm })
+    var size = ListHead
+    var at usize = 0
+    while true {
+        const one = nextEntry(list, &at) else { break }
+        if size + 8 > room return 0
+        putEntry(into, &size, isLong, one)
+    }
+    if at != list.Size && at != 0 || at == 0 && list.Size != 4 { 0 } else { size }
+}
+
+/// Whether a list that a program gives is whole: its entries are in order, none is twice, and those that each list
+/// needs are there. A list without entries takes the rights away.
+fn IsList(list store.Piece) bool {
+    if list.Size < 4 || list.Word(0) != inLongForm || (list.Size - 4) % 8 != 0 return false
+    var at usize = 0
+    var before usize = 0
+    var who usize = 0
+    var marks usize = 0
+    while true {
+        const one = nextEntry(list, &at) else { break }
+        const isNamed = one.Mark == oneUser || one.Mark == oneGroup
+        const isKnown = isNamed || one.Mark == theOwner || one.Mark == theGroup || one.Mark == theMost ||
+            one.Mark == allOthers
+        if !isKnown || list.Half(at - 6) > 7 || one.Mark < before return false
+        if one.Mark == before && (!isNamed || one.Who <= who) return false
+        if isNamed && one.Who == nobody return false
+        before = one.Mark
+        who = one.Who
+        marks = marks | one.Mark
+    }
+    const needed = theOwner | theGroup | allOthers
+    if marks == 0 return true
+    (marks & needed) == needed && ((marks & (oneUser | oneGroup)) == 0 || (marks & theMost) != 0)
+}
+
+/// The nine bits of a mode that a list stands for. `isSimple` says whether they say everything that the list does.
+fn ModeOf(list store.Piece, &isSimple bool) usize {
+    var at usize = 0
+    var bits usize = 0
+    var limit usize = 8
+    isSimple = true
+    while true {
+        const one = nextEntry(list, &at) else { break }
+        match one.Mark {
+            1: { bits = bits | one.Bits << 6 }
+            4: { bits = bits | one.Bits << 3 }
+            32: { bits = bits | one.Bits }
+            16: { limit = one.Bits }
+            _: {}
+        }
+        if one.Mark == oneUser || one.Mark == oneGroup || one.Mark == theMost { isSimple = false }
+    }
+    if limit == 8 { bits } else { bits & 455 | limit << 3 }
+}
+
+// Writes a list again with the bits of a mode in it, in the form of F2FS. A new file takes no more than the list of
+// its folder allows, and `mode` becomes that. An old one gets the mode as it is.
+fn putListFor(list store.Piece, &mode usize, isNew bool, into usize) usize {
+    var at usize = 0
+    var hasLimit = false
+    while true {
+        const one = nextEntry(list, &at) else { break }
+        if one.Mark == theMost { hasLimit = true }
+    }
+    store.PutWord(into, inShortForm)
+    var size = ListHead
+    var bits usize = 0
+    at = 0
+    while true {
+        const found = nextEntry(list, &at) else { break }
+        var one = found
+        const shift usize = match one.Mark {
+            1: 6
+            16: 3
+            4: if hasLimit { 16 } else { 3 }
+            32: 0
+            _: 16
+        }
+        if shift != 16 {
+            one.Bits = mode >> shift & (if isNew { one.Bits } else { ToRead | ToWrite | ToRun })
+            bits = bits | one.Bits << shift
+        }
+        putEntry(into, &size, false, one)
+    }
+    mode = mode >> 9 << 9 | bits
+    size
+}
+
+const listRoom usize = 65536
+
+// Where a changed list is made, behind the room for attributes.
+fn listPlace(&volume Volume) usize { volume.path + 2 * most + files.AttributeRoom }
+
+// The rights of a new file from the list of its folder. Without such a list the mask of the program counts.
+fn inherit(&disk store.Store, &volume Volume, folder files.Node, &about files.About, mask usize,
+    &size usize, &later usize) Result<void, files.Problem> {
+    size = 0
+    later = 0
+    const kind = files.KindOf(about.Mode)
+    if kind == .Link return .Ok
+    const list = listOf(&disk, &volume, folder, 3) else error {
+        return .Err(error)
+    }
+    if list.Size <= ListHead {
+        about.Mode = about.Mode & (0xffff ^ mask & 511)
+        return .Ok
+    }
+    var isSimple = true
+    discard ModeOf(list, &isSimple)
+    var mode = about.Mode + 0
+    size = putListFor(list, &mode, true, listPlace(&volume))
+    about.Mode = mode
+    // The folder in it gets the list for later files too, behind its own rights.
+    if kind == .Folder {
+        // SAFETY: bounds: a list is smaller than half of the room.
+        list.CopyTo(listPlace(&volume) + listRoom / 2)
+        later = list.Size
+    }
+    if isSimple { size = 0 }
+    .Ok
+}
+
+/// Makes a file like `Create`, with the rights that the folder has for new files: its group when it hands that on,
+/// and its list of rights. Without a list, `mask` takes rights away.
+fn CreateIn(&disk store.Store, &volume Volume, folder files.Node, name store.Piece, given files.About,
+    target store.Piece, mask usize) Result<usize, files.Problem> {
+    var about = given
+    if (folder.Mode & RunsAsGroup) != 0 {
+        about.Group = folder.Group
+        if files.KindOf(about.Mode) == .Folder { about.Mode = about.Mode | RunsAsGroup }
+    }
+    var size usize = 0
+    var later usize = 0
+    match inherit(&disk, &volume, folder, &about, mask, &size, &later) {
+        Ok: {}
+        Err(error): { return .Err(error) }
+    }
+    const number = Create(&disk, &volume, folder.Number, name, about, target) else error {
+        return .Err(error)
+    }
+    const from = listPlace(&volume)
+    const first usize = 2
+    for space in first..4 {
+        const list = store.Piece {
+            From = if space == 2 { from } else { from + listRoom / 2 }
+            Size = if space == 2 { size } else { later }
+        }
+        if list.Size == 0 { continue }
+        match SetAttribute(&disk, &volume, number, space, store.NoPiece(), list, .Replace, false) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    .Ok(number)
+}
+
+/// Gives a file another mode, also in its list of rights.
+fn ChangeMode(&disk store.Store, &volume Volume, node files.Node, mode usize) Result<void, files.Problem> {
+    const list = listOf(&disk, &volume, node, 2) else error {
+        return .Err(error)
+    }
+    if list.Size != 0 {
+        var wanted = mode + 0
+        const from = listPlace(&volume)
+        const size = putListFor(list, &wanted, false, from)
+        match SetAttribute(&disk, &volume, node.Number, 2, store.NoPiece(), store.Piece {
+            From = from
+            Size = size
+        }, .Replace, false) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    ChangeAbout(&disk, &volume, node.Number, files.NewMode, files.About {
+        Mode = mode
+        User = 0
+        Group = 0
+        Device = 0
+    }, files.NoTimes())
+}
+
+/// Gives a file a list of rights in the form of programs. The one for its own rights changes its mode too, and goes
+/// away when the mode says as much. A list without entries takes away what was there.
+fn SetList(&disk store.Store, &volume Volume, node files.Node, space usize, list store.Piece,
+    meeting files.Meeting) Result<void, files.Problem> {
+    const kind = files.KindOf(node.Mode)
+    if kind == .Link || space == 3 && kind != .Folder || !IsList(list) return .Err(.Wrong)
+    var isSimple = false
+    const mode = ModeOf(list, &isSimple)
+    const isEmpty = list.Size == ListHead
+    const from = listPlace(&volume)
+    const size = PutList(list, from, listRoom, false)
+    if size == 0 return .Err(.Wrong)
+    if space == 2 && !isEmpty {
+        match ChangeAbout(&disk, &volume, node.Number, files.NewMode, files.About {
+            Mode = node.Mode >> 9 << 9 | mode
+            User = 0
+            Group = 0
+            Device = 0
+        }, files.NoTimes()) {
+            Ok: {}
+            Err(error): { return .Err(error) }
+        }
+    }
+    const isGone = isEmpty || space == 2 && isSimple
+    match SetAttribute(&disk, &volume, node.Number, space, store.NoPiece(), store.Piece {
+        From = from
+        Size = size
+    }, if isGone { .Replace } else { meeting }, isGone) {
+        Ok: .Ok
+        Err(error): if isGone && error == .Missing { .Ok } else { .Err(error) }
+    }
+}

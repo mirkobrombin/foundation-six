@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.files
+import six.house
+import six.paths
+import six.store
+import six.tree
+
+// For whom the clients work. The mark of a client says which person it is, because only the core keeps it when this
+// program fails. The persons stand in memory that the first program keeps, and none of them ever changes. The first
+// one is the user 0. Without that memory they are gone with this program, and nobody gets in with their marks.
+
+const personsAt usize = 16 << 40
+const personSize usize = 160
+const mostPersons usize = 16384
+const personPages usize = 1 + mostPersons * personSize / page
+const personShift usize = 48
+
+fn personAt(index usize) usize { personsAt + page + index * personSize }
+
+fn personIn(mark usize) usize { if (mark & madeHere) == 0 { 0 } else { mark >> personShift & (mostPersons - 1) } }
+
+fn personOf(index usize) tree.Person {
+    const at = personAt(index)
+    tree.Person {
+        User = wordAt(at)
+        Group = wordAt(at + 8)
+        Count = wordAt(at + 16)
+        Groups = at + 24
+    }
+}
+
+// Shows the memory for persons, which is all zeros the first time.
+fn beginPersons(kept usize) void {
+    match call.Map(call.None, call.Stretch {
+        Memory = kept Offset = 0 From = personsAt End = personsAt + personPages * page
+        Rights = call.Read | call.Write Private = false
+    }) {
+        Ok(value): { discard value }
+        Err(error): {
+            discard error
+            discard give(personsAt, personPages * page)
+        }
+    }
+    if wordAt(personsAt) == 0 { setWord(personsAt, 1) }
+}
+
+fn isSame(one tree.Person, other tree.Person) bool {
+    if one.User != other.User || one.Group != other.Group || one.Count != other.Count return false
+    const first = store.Piece {
+        From = one.Groups
+        Size = one.Count * 4
+    }
+    first.Same(store.Piece {
+        From = other.Groups
+        Size = first.Size
+    })
+}
+
+methods Server {
+    // The place of a person, who gets one the first time.
+    fn enterPerson(self, client Client, from usize, user usize, group usize, groups paths.Place) Option<usize> {
+        if groups.Size % 4 != 0 || groups.Size > paths.MostGroups * 4 return .None
+        if !holds(client, groups.At, groups.Size) return .None
+        const count = wordAt(personsAt)
+        // Behind the last one there is room for one more, where the client cannot change it any more.
+        const at = personAt(count)
+        if count == mostPersons return .None
+        store.Clear(at, personSize)
+        setWord(at, user)
+        setWord(at + 8, group)
+        setWord(at + 16, groups.Size / 4)
+        const given = store.Piece {
+            From = from + groups.At
+            Size = groups.Size
+        }
+        // SAFETY: bounds: a person has room for all groups.
+        given.CopyTo(at + 24)
+        const wanted = personOf(count)
+        for index in none..count { if isSame(personOf(index), wanted) return .Some(index) }
+        if count + 1 == mostPersons return .None
+        // Only now it counts, so a failure in between leaves none that is not whole.
+        setWord(personsAt, count + 1)
+        .Some(count)
+    }
+
+    fn isMaster(self) bool { self.volume.Person.User == 0 }
+
+    // The hold that a client has of a file, or 0.
+    fn holdBy(self, client usize, number usize) usize {
+        var place = wordAt(chainOf(number))
+        while place != 0 {
+            const hold = holdOf(place)
+            if hold.Number == number && hold.Client == client return place
+            place = hold.Next
+        }
+        0
+    }
+
+    // Whether a client may use the number of a file in some way, as an answer. Any other user than 0 has to hold it,
+    // and keeps what was allowed then.
+    fn check(&self, &disk store.Store, client Client, number usize, wanted usize) usize {
+        if self.isMaster() return paths.Done
+        const place = self.holdBy(client.Place, self.realNumber(number))
+        if place != 0 return if (holdOf(place).Rights & wanted) == wanted { paths.Done } else { paths.Denied }
+        if self.realNumber(number) != self.volume.Root return paths.Denied
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        self.allowsFile(&disk, node, wanted)
+    }
+
+    fn allowsFile(&self, &disk store.Store, node files.Node, wanted usize) usize {
+        const isAllowed = tree.May(&disk, &self.volume, node, wanted) else error {
+            return why(error)
+        }
+        if isAllowed { paths.Done } else { paths.Denied }
+    }
+
+    // Whether names of a folder may change.
+    fn allowsNames(&self, &disk store.Store, folder usize) usize {
+        if self.isMaster() return paths.Done
+        const node = self.look(&disk, folder) else error {
+            return why(error)
+        }
+        if files.KindOf(node.Mode) != .Folder return paths.Wrong
+        self.allowsFile(&disk, node, tree.ToWrite | tree.ToRun)
+    }
+
+    // Whether a name may go away or lead elsewhere. In some folders that is only for the owner of the file.
+    fn allowsLosing(&self, &disk store.Store, folder usize, number usize) usize {
+        if self.isMaster() return paths.Done
+        const answer = self.allowsNames(&disk, folder)
+        if answer != paths.Done return answer
+        const above = self.look(&disk, folder) else error {
+            return why(error)
+        }
+        if (above.Mode & tree.OnlyOwn) == 0 || self.volume.Person.Owns(above) return paths.Done
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        if self.volume.Person.Owns(node) { paths.Done } else { paths.Denied }
+    }
+
+    // Whose a new file is. Only the user 0 can make files for others, and devices.
+    fn ownNew(self, about files.About, folder files.Node) Option<files.About> {
+        if self.isMaster() return .Some(about)
+        const who = self.volume.Person
+        const kind = files.KindOf(about.Mode)
+        if kind == .Blocks || kind == .Characters return .None
+        const group = if who.IsIn(about.Group) { about.Group } else { who.Group }
+        const isForeign = (folder.Mode & tree.RunsAsGroup) != 0 && !who.IsIn(folder.Group)
+        const mode = if isForeign && kind != .Folder { withoutBits(about.Mode, tree.RunsAsGroup) } else { about.Mode }
+        .Some(files.About {
+            Mode = mode
+            User = who.User
+            Group = group
+            Device = about.Device
+        })
+    }
+
+    // Makes a file in a folder for the person of this moment.
+    fn make(&self, &disk store.Store, goal Goal, about files.About, target store.Piece,
+        mask usize) Result<usize, files.Problem> {
+        const folder = self.look(&disk, goal.Folder) else error {
+            return .Err(error)
+        }
+        if !self.isMaster() {
+            const isAllowed = tree.May(&disk, &self.volume, folder, tree.ToWrite | tree.ToRun) else error {
+                return .Err(error)
+            }
+            if !isAllowed return .Err(.Denied)
+        }
+        const mine = self.ownNew(about, folder) else { return .Err(.Denied) }
+        self.begin()
+        tree.CreateIn(&disk, &self.volume, folder, goal.Name, mine, target, mask)
+    }
+
+    // A program that runs as its owner must not run for others with bytes from somebody else.
+    fn dropRunsAs(&self, &disk store.Store, number usize) void {
+        if self.isMaster() return
+        const node = self.look(&disk, number) else error {
+            discard error
+            return
+        }
+        const mode = safeMode(node.Mode)
+        if mode == node.Mode || files.KindOf(node.Mode) != .File return
+        const outcome = tree.ChangeAbout(&disk, &self.volume, number, files.NewMode, aboutMode(mode), files.NoTimes())
+        discard howWent(outcome)
+    }
+
+    // Changes who may use a file, whose it is, and its times.
+    fn change(&self, &disk store.Store, client Client, &message call.Message) usize {
+        const number = self.realNumber(message.Words[1])
+        const answer = self.check(&disk, client, number, 0)
+        if answer != paths.Done return answer
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        var which = message.Words[2] & 63
+        const user = message.Words[4] >> 32
+        const group = message.Words[4] & low
+        var mode = message.Words[3] & 0xfff
+        const who = self.volume.Person
+        const isNow = (which & paths.Now) != 0
+        if !who.Owns(node) {
+            // Whoever may write can say that it happened now.
+            const isTime = (which & 7) == 0 && isNow
+            if !isTime || self.check(&disk, client, number, tree.ToWrite) != paths.Done return paths.Denied
+        }
+        if !self.isMaster() {
+            if (which & files.NewUser) != 0 && user != node.User return paths.Denied
+            if (which & files.NewGroup) != 0 && group != node.Group && !who.IsIn(group) return paths.Denied
+            const later = if (which & files.NewGroup) != 0 { group } else { node.Group }
+            if files.KindOf(node.Mode) != .Folder && !who.IsIn(later) { mode = withoutBits(mode, tree.RunsAsGroup) }
+        }
+        self.begin()
+        self.touch(number)
+        const isOther = (which & (files.NewUser | files.NewGroup)) != 0
+        if (which & files.NewMode) == 0 && isOther && files.KindOf(node.Mode) == .File {
+            mode = safeMode(node.Mode & 0xfff)
+            if mode != (node.Mode & 0xfff) { which = which | files.NewMode }
+        }
+        if (which & files.NewMode) != 0 {
+            const changed = howWent(tree.ChangeMode(&disk, &self.volume, node, mode))
+            if changed != paths.Done return changed
+        }
+        var times = files.Times {
+            Seconds = message.Words[5]
+            Nanoseconds = message.Words[6] & low
+            UseSeconds = message.Words[7]
+            UseNanoseconds = message.Words[6] >> 32
+        }
+        if isNow {
+            const now = house.Now(clockAt)
+            times = files.Times {
+                Seconds = house.Seconds(now)
+                Nanoseconds = house.Nanoseconds(now)
+                UseSeconds = house.Seconds(now)
+                UseNanoseconds = house.Nanoseconds(now)
+            }
+        }
+        const others = which & (files.NewUser | files.NewGroup | files.NewTime | files.NewUse)
+        howWent(tree.ChangeAbout(&disk, &self.volume, number, others, files.About {
+            Mode = 0
+            User = user
+            Group = group
+            Device = 0
+        }, times))
+    }
+
+    // What few programs ask about a file.
+    fn further(&self, &disk store.Store, client Client, &message call.Message) usize {
+        const answer = self.check(&disk, client, message.Words[1], 0)
+        if answer != paths.Done return answer
+        const node = self.look(&disk, message.Words[1]) else error {
+            return why(error)
+        }
+        const more = tree.FurtherOf(&disk, &self.volume, node) else error {
+            return why(error)
+        }
+        message.Words = [paths.Done, tree.IdentityOf(self.volume), more.Times.UseSeconds, more.ChangeSeconds,
+            more.BirthSeconds, more.Times.UseNanoseconds << 32 | more.ChangeNanoseconds & low, more.BirthNanoseconds, 0]
+        paths.Done
+    }
+
+    // Who may change an attribute, as an answer.
+    fn allowsAttribute(&self, &disk store.Store, client Client, number usize, space usize) usize {
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        const kind = files.KindOf(node.Mode)
+        if space == 1 && kind != .File && kind != .Folder return paths.Denied
+        const answer = self.check(&disk, client, number, if space == 1 { tree.ToWrite } else { 0 })
+        if answer != paths.Done || self.isMaster() return answer
+        const isOwner = self.volume.Person.Owns(node)
+        const isGood = match space {
+            1: kind == .File || isOwner || (node.Mode & tree.OnlyOwn) == 0
+            2: isOwner
+            3: isOwner
+            _: false
+        }
+        if isGood { paths.Done } else { paths.Denied }
+    }
+
+    // Gives a new client the files that this one holds, with no more than was allowed here.
+    fn handHolds(&self, &disk store.Store, client Client, from usize, place usize, list paths.Place) usize {
+        if list.Size % 16 != 0 || !holds(client, list.At, list.Size) return paths.Wrong
+        var at usize = 0
+        while at < list.Size {
+            const one = store.Piece {
+                From = from + list.At + at
+                Size = 16
+            }
+            const number = self.realNumber(one.Long(0))
+            const rights = one.Long(8) & 7
+            at += 16
+            const mine = self.holdBy(client.Place, number)
+            if mine == 0 && !self.isMaster() return paths.Denied
+            if mine == 0 {
+                // The user 0 needs none for a file, but it has to be there.
+                const node = self.look(&disk, number) else error {
+                    return why(error)
+                }
+                discard node
+            } else if !self.isMaster() && (holdOf(mine).Rights & rights) != rights {
+                return paths.Denied
+            }
+            if !self.holdWith(place, number, rights) return paths.Full
+        }
+        paths.Done
+    }
+}
+
+fn withoutBits(mode usize, bits usize) usize { mode & (0xffff ^ bits) }
+
+// The mode of a file that somebody else wrote to or got.
+fn safeMode(mode usize) usize {
+    const some = withoutBits(mode, tree.RunsAsUser)
+    if (mode & 8) != 0 { withoutBits(some, tree.RunsAsGroup) } else { some }
+}
+
+fn aboutMode(mode usize) files.About {
+    files.About {
+        Mode = mode
+        User = 0
+        Group = 0
+        Device = 0
+    }
+}

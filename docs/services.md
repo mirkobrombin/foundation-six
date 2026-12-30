@@ -36,7 +36,7 @@ One line for each service, in the order in which they start. A line that begins 
 
     # NAME  PROGRAM  MEGABYTES  NUMBER  PATIENCE  THINGS
     disk    disk     64         0       5         board door
-    files   files    192        32769   5         gate:disk door file:root.anchor
+    files   files    192        32769   5         gate:disk door file:root.anchor keep:641
     look    look     64         1       0         gate:files
 
 - `PROGRAM` is a file in `system`.
@@ -54,6 +54,7 @@ One line for each service, in the order in which they start. A line that begins 
   - `change:NAME`: the same, and the program may also change things there, for example files.
   - `clock`: a page with the time of day, for `house.Now`.
   - `file:NAME`: a file of `system`, as memory that can be read.
+  - `keep:PAGES`: memory of so many pages, all zeros at first, that stays when the service fails and starts again.
   - `word:TEXT`: a word for a program with the runtime, after its name.
 
   A `+` behind a thing lets the program pass it on.
@@ -63,7 +64,7 @@ One line for each service, in the order in which they start. A line that begins 
 | Program | What it does | Its number |
 | --- | --- | --- |
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
-| `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. From bit 8 on: megabytes of cache |
+| `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. The last thing is `keep:641`, memory for the users of its clients. From bit 8 on: megabytes of cache |
 | `net` | a virtio network card, protocol in `links` | which card, from 0 |
 | `inet` | TCP, UDP and ICMP over that card, protocol in `talks` | the address, or 0 to ask the network for one |
 | `names` | finds the addresses of names with DNS, protocol in `names` | none |
@@ -95,6 +96,14 @@ own, which can change files only if the one who asked can. There can be 4096 cli
 `Whole` gives the memory of a file, which all programs share. The page behind the last one of the file says with its
 first four bytes whether the memory is still right: 0, or 1 from the moment before the file changes. `paths.MarkOf`
 gives its place. It also becomes 1 when `files` fails, because the core writes it when a token of `files` is gone.
+
+Each client of `files` works for one user. The gates that `sinit` makes are for the user 0, who may do everything.
+`ShareFor` makes a gate for another user with its groups, and only the user 0 can name one. For any other user `files`
+checks the rights of folders and files as Linux does: modes, lists of rights, folders in which only owners remove
+files, and folders that hand on their group. A user has to hold a file before its number is good for something, and
+keeps what was allowed at that moment, whatever others change. `ShareFor` can also hand on files that a program holds.
+The users stand in the memory that `sinit` keeps, so they stay the same when `files` fails. Without that memory the
+gates of other users end with it.
 
 A program reaches the network in one of two ways, both in `talks`. `Net` is for one thread that looks after many
 connections itself, and never waits. `Sockets` is for programs with threads: each request waits until it is done or a

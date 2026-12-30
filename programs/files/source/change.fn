@@ -74,7 +74,14 @@ methods Server {
         }
     }
 
-    fn goalOf(&self, &disk store.Store, folder usize, path store.Piece) Result<Goal, files.Problem> {
+    fn goalOf(&self, &disk store.Store, client Client, folder usize,
+        path store.Piece) Result<Goal, files.Problem> {
+        if self.check(&disk, client, folder, 0) != paths.Done return .Err(.Denied)
+        self.goalFrom(&disk, folder, path)
+    }
+
+    // The same from a folder that this program found itself.
+    fn goalFrom(&self, &disk store.Store, folder usize, path store.Piece) Result<Goal, files.Problem> {
         var end = path.Size
         while end > 0 && path.Byte(end - 1) == slash { end -= 1 }
         var start = end
@@ -110,19 +117,18 @@ methods Server {
     fn create(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const path = self.pathFrom(client, from, message.Words[2], 0)
         const target = self.pathFrom(client, from, message.Words[5], 1)
-        const goal = self.goalOf(&disk, message.Words[1], path) else error {
+        const goal = self.goalOf(&disk, client, message.Words[1], path) else error {
             return why(error)
         }
         const about = aboutFrom(&message)
         const how = message.Words[6]
-        self.begin()
-        const made = tree.Create(&disk, &self.volume, goal.Folder, goal.Name, about, target) else error {
+        const made = self.make(&disk, goal, about, target, message.Words[7]) else error {
             return why(error)
         }
         self.touch(goal.Folder)
         message.Words[1] = made
         // The file is there all the same when it cannot be held.
-        if (how & paths.Hold) != 0 && !self.hold(client.Place, made) return paths.Full
+        if (how & paths.Hold) != 0 && !self.hold(client.Place, made, 7) return paths.Full
         paths.Done
     }
 
@@ -131,6 +137,8 @@ methods Server {
         const start = message.Words[3]
         const size = message.Words[4]
         if !holds(client, start, size) return paths.Wrong
+        const checked = self.check(&disk, client, number, tree.ToWrite)
+        if checked != paths.Done return checked
         var at = message.Words[2]
         if at == paths.Behind {
             const node = self.look(&disk, number) else error {
@@ -143,6 +151,7 @@ methods Server {
         self.forgetKept(number)
         self.begin()
         self.touch(number)
+        self.dropRunsAs(&disk, number)
         var done usize = 0
         while done < size {
             const left = size - done
@@ -158,19 +167,26 @@ methods Server {
         paths.Done
     }
 
-    fn cut(&self, &disk store.Store, &message call.Message) usize {
+    fn cut(&self, &disk store.Store, client Client, &message call.Message) usize {
         const number = self.realNumber(message.Words[1])
+        const checked = self.check(&disk, client, number, tree.ToWrite)
+        if checked != paths.Done return checked
         self.forgetKept(number)
         self.begin()
         self.touch(number)
+        self.dropRunsAs(&disk, number)
         howWent(tree.Cut(&disk, &self.volume, number, message.Words[2]))
     }
 
     fn link(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const path = self.pathFrom(client, from, message.Words[3], 0)
-        const goal = self.goalOf(&disk, message.Words[2], path) else error {
+        const goal = self.goalOf(&disk, client, message.Words[2], path) else error {
             return why(error)
         }
+        const names = self.allowsNames(&disk, goal.Folder)
+        if names != paths.Done return names
+        const checked = self.allowsLink(&disk, client, self.realNumber(message.Words[1]))
+        if checked != paths.Done return checked
         self.begin()
         self.touch(goal.Folder)
         howWent(tree.Link(&disk, &self.volume, message.Words[1], goal.Folder, goal.Name))
@@ -178,12 +194,14 @@ methods Server {
 
     fn remove(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const path = self.pathFrom(client, from, message.Words[2], 0)
-        const goal = self.goalOf(&disk, message.Words[1], path) else error {
+        const goal = self.goalOf(&disk, client, message.Words[1], path) else error {
             return why(error)
         }
         const number = self.numberOf(&disk, goal) else error {
             return why(error)
         }
+        const checked = self.allowsLosing(&disk, goal.Folder, number)
+        if checked != paths.Done return checked
         const isFolder = (message.Words[3] & paths.Folder) != 0
         const isUsed = self.isUsed(number)
         self.begin()
@@ -200,15 +218,24 @@ methods Server {
     fn rename(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const path = self.pathFrom(client, from, message.Words[2], 0)
         const newPath = self.pathFrom(client, from, message.Words[4], 1)
-        const goal = self.goalOf(&disk, message.Words[1], path) else error {
+        const goal = self.goalOf(&disk, client, message.Words[1], path) else error {
             return why(error)
         }
-        const newGoal = self.goalOf(&disk, message.Words[3], newPath) else error {
+        const newGoal = self.goalOf(&disk, client, message.Words[3], newPath) else error {
             return why(error)
         }
+        const isOther = goal.Folder != newGoal.Folder
+        const checked = self.allowsMove(&disk, goal, isOther)
+        if checked != paths.Done return checked
+        const names = self.allowsNames(&disk, newGoal.Folder)
+        if names != paths.Done return names
         var isUsed = false
         match self.numberOf(&disk, newGoal) {
-            Ok(number): { isUsed = self.isUsed(number) }
+            Ok(number): {
+                isUsed = self.isUsed(number)
+                const allowed = self.allowsMove(&disk, newGoal, isOther && message.Words[5] == 2)
+                if allowed != paths.Done return allowed
+            }
             Err(error): { if error != .Missing return why(error) }
         }
         const meeting = meetingOf(message.Words[5]) else { return paths.Wrong }
@@ -227,20 +254,6 @@ methods Server {
         paths.Done
     }
 
-    fn change(&self, &disk store.Store, &message call.Message) usize {
-        const about = files.About {
-            Mode = message.Words[3]
-            User = message.Words[4] >> 32
-            Group = message.Words[4] & low
-            Device = 0
-        }
-        const number = self.realNumber(message.Words[1])
-        self.begin()
-        self.touch(number)
-        howWent(tree.ChangeAbout(&disk, &self.volume, number, message.Words[2], about, message.Words[5],
-            message.Words[6]))
-    }
-
     fn mark(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
         const name = self.pathFrom(client, from, message.Words[2], 0)
         const value = self.pathFrom(client, from, message.Words[3], 1)
@@ -250,13 +263,50 @@ methods Server {
         if space == 0 return paths.Wrong
         const meeting = meetingOf(message.Words[4]) else { return paths.Wrong }
         const number = self.realNumber(message.Words[1])
+        const checked = self.allowsAttribute(&disk, client, number, space)
+        if checked != paths.Done return checked
+        const isGone = (message.Words[5] & paths.Gone) != 0
         self.begin()
         self.touch(number)
-        howWent(tree.SetAttribute(&disk, &self.volume, number, space, rest, value, meeting,
-            (message.Words[5] & paths.Gone) != 0))
+        if !isGone && (space == 2 || space == 3) {
+            const node = self.look(&disk, number) else error {
+                return why(error)
+            }
+            return howWent(tree.SetList(&disk, &self.volume, node, space, value, meeting))
+        }
+        howWent(tree.SetAttribute(&disk, &self.volume, number, space, rest, value, meeting, isGone))
     }
 
-    fn keep(&self, &disk store.Store, number usize) usize {
+    // Whether a file may get another name. A name in a folder of somebody else could keep an old program alive.
+    fn allowsLink(&self, &disk store.Store, client Client, number usize) usize {
+        const checked = self.check(&disk, client, number, 0)
+        if checked != paths.Done || self.isMaster() return checked
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        if self.volume.Person.Owns(node) return paths.Done
+        if files.KindOf(node.Mode) != .File || safeMode(node.Mode) != node.Mode return paths.Denied
+        self.allowsFile(&disk, node, tree.ToRead | tree.ToWrite)
+    }
+
+    // Whether what a name leads to may move. A folder that gets into another one changes itself.
+    fn allowsMove(&self, &disk store.Store, goal Goal, isOther bool) usize {
+        if self.isMaster() return paths.Done
+        const number = self.numberOf(&disk, goal) else error {
+            return why(error)
+        }
+        const checked = self.allowsLosing(&disk, goal.Folder, number)
+        if checked != paths.Done || !isOther return checked
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        if files.KindOf(node.Mode) != .Folder return paths.Done
+        self.allowsFile(&disk, node, tree.ToWrite)
+    }
+
+    fn keep(&self, &disk store.Store, client Client, number usize) usize {
+        const checked = self.check(&disk, client, number, 0)
+        if checked != paths.Done return checked
         const real = self.realNumber(number)
         howWent(tree.SaveFile(&disk, &self.volume, real))
     }
@@ -286,16 +336,16 @@ methods Server {
         const answer = match what {
             8: self.create(&disk, client, from, &message)
             9: self.write(&disk, client, from, &message)
-            10: self.cut(&disk, &message)
+            10: self.cut(&disk, client, &message)
             11: self.link(&disk, client, from, &message)
             12: self.remove(&disk, client, from, &message)
             13: self.rename(&disk, client, from, &message)
-            14: self.change(&disk, &message)
+            14: self.change(&disk, client, &message)
             15: self.mark(&disk, client, from, &message)
-            16: self.keep(&disk, message.Words[1])
+            16: self.keep(&disk, client, message.Words[1])
             17: self.save(&disk)
             21: self.createUnused(&disk, client, from, &message)
-            22: self.copy(&disk, &message)
+            22: self.copy(&disk, client, &message)
             _: paths.Wrong
         }
         if self.touching != 0 { self.tellWatches(&disk) }

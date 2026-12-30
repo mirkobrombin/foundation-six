@@ -26,6 +26,8 @@ struct Hold {
     // The next and the last one of the same client.
     Behind usize
     Before usize
+    // What the client may do with the file, whatever its mode says later.
+    Rights usize
 }
 
 fn wordAt(at usize) usize {
@@ -65,15 +67,20 @@ methods Server {
     }
 
     // Counts one use more. It fails when the memory for this is full.
-    fn hold(&self, client usize, number usize) bool {
+    fn hold(&self, client usize, number usize, rights usize) bool {
         // On a disk that never changes no file goes away.
-        if !self.volume.CanChange() return true
+        if !self.volume.CanChange() && self.isMaster() return true
+        self.holdWith(client, number, rights)
+    }
+
+    fn holdWith(&self, client usize, number usize, rights usize) bool {
         const chain = chainOf(number)
         var place = wordAt(chain)
         while place != 0 {
             var hold = holdOf(place)
             if hold.Number == number && hold.Client == client {
                 hold.Count += 1
+                hold.Rights = hold.Rights | rights
                 setHold(place, hold)
                 return true
             }
@@ -95,6 +102,7 @@ methods Server {
             Next = wordAt(chain)
             Behind = clientOf(client).Holds
             Before = 0
+            Rights = rights
         })
         setWord(chain, free)
         self.setFirst(client, free)
@@ -136,7 +144,7 @@ methods Server {
             hold.Next = self.freeHold
             setHold(place, hold)
             self.freeHold = place
-            if !self.isUsed(number) { self.dropFile(&disk, number) }
+            if self.volume.CanChange() && !self.isUsed(number) { self.dropFile(&disk, number) }
             return true
         }
         false
@@ -182,5 +190,6 @@ fn sayProblem(what String, problem files.Problem) void {
         Exists: ", it is there already\n"
         Filled: ", it is not empty\n"
         Fixed: ", it cannot be changed\n"
+        Denied: ", it is not allowed\n"
     })
 }

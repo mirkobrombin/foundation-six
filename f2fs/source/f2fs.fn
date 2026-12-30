@@ -44,6 +44,8 @@ const mostRead usize = 28
 /// What the first block and the last checkpoint say about a disk.
 @layout(c)
 struct Volume {
+    /// A number that this disk has and hardly any other one.
+    Identity usize
     /// The number of the first folder.
     Root usize
     /// How many blocks there are, how many are used, and how many files.
@@ -142,6 +144,7 @@ struct Volume {
 /// A volume that nobody opened.
 fn NoVolume() Volume {
     Volume {
+        Identity = 0
         Root = 0
         Blocks = 0
         Used = 0
@@ -279,6 +282,7 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
         mainAt < blocks && blocks <= mostSize / blockSize && blocks <= disk.Size / blockSize
     if !isOrdered return .Err(.Broken)
     var volume = NoVolume()
+    volume.Identity = page.Long(108) ^ page.Long(116)
     volume.Root = page.Word(96)
     volume.Blocks = blocks
     volume.features = features
@@ -484,6 +488,29 @@ fn Look(&disk store.Store, &volume Volume, number usize) Result<files.Node, file
         Start = if kind == .Folder { node.Half(72) | node.Byte(347) << 16 } else { whole }
         Head = from
         More = count
+    })
+}
+
+/// More about a file.
+fn FurtherOf(&disk store.Store, &volume Volume, number usize) Result<files.Further, files.Problem> {
+    const node = nodeAt(&disk, &volume, number, number) else error {
+        return .Err(error)
+    }
+    // Files keep this one only when the disk was made for it.
+    const place = addressesAt + 12
+    const hasBirth = (node.Byte(3) & keptExtra) != 0 && (volume.features & hasTimes) != 0 &&
+        node.Half(addressesAt) >= 24
+    .Ok(files.Further {
+        Times = files.Times {
+            Seconds = node.Long(48)
+            Nanoseconds = node.Word(64)
+            UseSeconds = node.Long(32)
+            UseNanoseconds = node.Word(56)
+        }
+        ChangeSeconds = node.Long(40)
+        ChangeNanoseconds = node.Word(60)
+        BirthSeconds = if hasBirth { node.Long(place) } else { 0 }
+        BirthNanoseconds = if hasBirth { node.Word(place + 8) } else { 0 }
     })
 }
 
