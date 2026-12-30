@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+package userland.kernel
+
+import std.array
+
+// Users and groups, from the lists that Unix systems keep in /etc.
+
+@target(six)
+fn linesOf(name String) array.Array<Block> {
+    var all = array.New<Block>()
+    var text = New()
+    const file = Open(Here, FromText(name), ReadOnly, 0) else { return all }
+    var more = true
+    while more {
+        const got = Read(file, &text, 4096) else { 0 }
+        more = got > 0
+    }
+    discard Close(file)
+    var at usize = 0
+    while at < len(text) {
+        const end = Find(text, at, len(text), 10)
+        all.Push($text.Part(at, end))
+        at = end + 1
+    }
+    all
+}
+
+// A part between colons, from 0 on. What is missing is empty.
+@target(six)
+fn partOf(line Block, wanted usize) Block {
+    var at usize = 0
+    for index in 0..wanted {
+        const end = Find(line, at, len(line), 58)
+        if end == len(line) return New()
+        at = end + 1
+    }
+    line.Part(at, Find(line, at, len(line), 58))
+}
+
+@target(six)
+fn numberIn(text Block) Option<u32> {
+    if text.IsEmpty() || len(text) > 10 return .None
+    var value u64 = 0
+    for byte in text {
+        if byte < 48 || byte > 57 return .None
+        value = value * 10 + u64.From(byte - 48)
+    }
+    const number = u32.From(value) else { return .None }
+    .Some(number)
+}
+
+@target(six)
+fn userIn(line Block) Option<User> {
+    const number = numberIn(partOf(line, 2)) else { return .None }
+    const group = numberIn(partOf(line, 3)) else { return .None }
+    .Some(User { Name = $partOf(line, 0) Number = number Group = group })
+}
+
+@target(six)
+fn FindUser(name Block) Option<User> {
+    for line in linesOf("/etc/passwd") {
+        if !name.IsEmpty() && partOf(line, 0).Same(name) return userIn(line)
+    }
+    .None
+}
+
+@target(six)
+fn UserOf(number u32) Option<User> {
+    for line in linesOf("/etc/passwd") {
+        match userIn(line) {
+            Some(user): { if user.Number == number return .Some(User { Name = $user.Name.Copy() Number = number Group = user.Group }) }
+            None: {}
+        }
+    }
+    .None
+}
+
+@target(six)
+fn UserName(number u32) Block {
+    match UserOf(number) {
+        Some(user): user.Name.Copy()
+        None: New()
+    }
+}
+
+@target(six)
+fn FindGroup(name Block) Option<u32> {
+    for line in linesOf("/etc/group") {
+        if !name.IsEmpty() && partOf(line, 0).Same(name) return numberIn(partOf(line, 2))
+    }
+    .None
+}
+
+@target(six)
+fn GroupName(number u32) Block {
+    for line in linesOf("/etc/group") {
+        match numberIn(partOf(line, 2)) {
+            Some(found): { if found == number return partOf(line, 0) }
+            None: {}
+        }
+    }
+    New()
+}
+
+// Writes the groups of a user, and gives how many there are, or -1 when there is no room for all.
+@target(six)
+fn fillGroups(name Block, group u32, &into array.Array<u32>, &count i32) i32 {
+    // The name comes with a zero after it.
+    const plain = name.Part(0, len(name) - 1)
+    const room = len(into)
+    var many usize = 0
+    if room > 0 { into[0] = group }
+    many += 1
+    for line in linesOf("/etc/group") {
+        const number = numberIn(partOf(line, 2)) else { continue }
+        if number == group || !isListed(partOf(line, 3), plain) { continue }
+        if many < room { into[many] = number }
+        many += 1
+    }
+    const found = i32.From(many) else 0
+    count = found
+    found if many <= room else -1
+}
+
+// Whether a name stands in a list with commas.
+@target(six)
+fn isListed(list Block, name Block) bool {
+    var at usize = 0
+    while at < len(list) {
+        const end = Find(list, at, len(list), 44)
+        if list.Part(at, end).Same(name) return true
+        at = end + 1
+    }
+    false
+}
+
+@target(six)
+fn LoginName() Block { UserName(Me()) }
+
+// The number that a computer got when it was set up, or 0.
+@target(six)
+fn HostNumber() u32 {
+    var text = New()
+    const file = Open(Here, FromText("/etc/hostid"), ReadOnly, 0) else { return 0 }
+    discard Read(file, &text, 4)
+    discard Close(file)
+    if len(text) != 4 return 0
+    u32.From(text[0]) | u32.From(text[1]) << 8 | u32.From(text[2]) << 16 | u32.From(text[3]) << 24
+}
+
+@target(six)
+fn TerminalName(file i32) Result<Block, i32> {
+    if !IsTerminal(file) return .Err(noTerminal)
+    .Ok(FromText("/dev/console"))
+}
+
+@target(six)
+const noTerminal i32 = 25

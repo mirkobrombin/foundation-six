@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MPL-2.0
+package userland.kernel
+
+import std.text
+
+// The languages that SIX knows: C, and the ones whose text is UTF-8. A handle is the name of one of them.
+
+@target(six)
+fn isWide(language *void) bool {
+    // SAFETY: lifetime: every handle is one of the two constants of openLanguage, or null.
+    unsafe {
+        if isNull(language) return false
+        return *(pointerCast<*const u8>(language) + 1) == 46
+    }
+}
+
+// The value of the first variable that is set, for the language or for one part of it.
+@target(six)
+fn languageAsked(part String) Block {
+    for name in ["LC_ALL", text.Copy(part), "LANG"] {
+        const value = VariableBytes(name)
+        if !value.IsEmpty() return value.Copy()
+    }
+    New()
+}
+
+// Opens the language that a text names, or with an empty text the one of the environment. Null when it is not there.
+@target(six)
+fn openLanguage(mask i32, name *const u8, base *void) *void {
+    var asked = textAt(name)
+    if asked.IsEmpty() {
+        var part = "LC_CTYPE"
+        if (mask & 1) == 0 {
+            part = "LC_NUMERIC"
+            if (mask & 4) != 0 { part = "LC_TIME" }
+            if (mask & 8) != 0 { part = "LC_COLLATE" }
+            if (mask & 32) != 0 { part = "LC_MESSAGES" }
+        }
+        asked = languageAsked(part)
+    }
+    // SAFETY: lifetime: both names are constants.
+    unsafe {
+        if asked.IsEmpty() || asked.Same(FromText("C")) || asked.Same(FromText("POSIX")) {
+            return pointerCast<*void>(cString("C"))
+        }
+        const point = Find(asked, 0, len(asked), 46)
+        if point < len(asked) {
+            const kind = asked.Part(point + 1, len(asked))
+            if kind.Same(FromText("UTF-8")) || kind.Same(FromText("utf8")) {
+                return pointerCast<*void>(cString("C.UTF-8"))
+            }
+        }
+        return null<*void>()
+    }
+}
+
+@target(six)
+fn closeLanguage(language *void) void {}
+
+// What a language says about itself, under the numbers of the C library.
+@target(six)
+fn languageItem(item i32, language *void) *const u8 {
+    // SAFETY: lifetime: the texts are constants.
+    unsafe {
+        return match item {
+            14: cString("UTF-8") if isWide(language) else cString("ANSI_X3.4-1968")
+            65536: cString(".")
+            131086: cString("Jan")
+            131087: cString("Feb")
+            131088: cString("Mar")
+            131089: cString("Apr")
+            131090: cString("May")
+            131091: cString("Jun")
+            131092: cString("Jul")
+            131093: cString("Aug")
+            131094: cString("Sep")
+            131095: cString("Oct")
+            131096: cString("Nov")
+            131097: cString("Dec")
+            0x50000: cString("^[yY]")
+            // No rules of order, so words follow their bytes.
+            196608: null<*const u8>()
+            _: cString("")
+        }
+    }
+}
+
+// Words in the order of their bytes.
+@target(six)
+fn compareWords(left *const u8, right *const u8, language *void) i32 {
+    var at usize = 0
+    // SAFETY: bounds: both words end in a zero, and the first difference ends the turn.
+    unsafe {
+        while *(left + at) == *(right + at) {
+            if *(left + at) == 0 return 0
+            at += 1
+        }
+        return -1 if *(left + at) < *(right + at) else 1
+    }
+}
+
+@target(six)
+fn orderedForm(target *u8, source *const u8, size usize, language *void) usize {
+    var count usize = 0
+    // SAFETY: bounds: the source ends in a zero, and the target has room for `size` bytes.
+    unsafe {
+        while *(source + count) != 0 {
+            if count < size { *(target + count) = *(source + count) }
+            count += 1
+        }
+        if count < size { *(target + count) = 0 }
+    }
+    count
+}
+
+@target(six)
+fn messageOf(code i32) *const u8 {
+    // SAFETY: lifetime: the texts are constants.
+    unsafe {
+        return match code {
+            0: cString("Success")
+            1: cString("Operation not permitted")
+            2: cString("No such file or directory")
+            3: cString("No such process")
+            4: cString("Interrupted system call")
+            5: cString("Input/output error")
+            6: cString("No such device or address")
+            7: cString("Argument list too long")
+            8: cString("Exec format error")
+            9: cString("Bad file descriptor")
+            10: cString("No child processes")
+            11: cString("Resource temporarily unavailable")
+            12: cString("Cannot allocate memory")
+            13: cString("Permission denied")
+            14: cString("Bad address")
+            15: cString("Block device required")
+            16: cString("Device or resource busy")
+            17: cString("File exists")
+            18: cString("Invalid cross-device link")
+            19: cString("No such device")
+            20: cString("Not a directory")
+            21: cString("Is a directory")
+            22: cString("Invalid argument")
+            23: cString("Too many open files in system")
+            24: cString("Too many open files")
+            25: cString("Inappropriate ioctl for device")
+            26: cString("Text file busy")
+            27: cString("File too large")
+            28: cString("No space left on device")
+            29: cString("Illegal seek")
+            30: cString("Read-only file system")
+            31: cString("Too many links")
+            32: cString("Broken pipe")
+            33: cString("Numerical argument out of domain")
+            34: cString("Numerical result out of range")
+            35: cString("Resource deadlock avoided")
+            36: cString("File name too long")
+            37: cString("No locks available")
+            38: cString("Function not implemented")
+            39: cString("Directory not empty")
+            40: cString("Too many levels of symbolic links")
+            61: cString("No data available")
+            62: cString("Timer expired")
+            71: cString("Protocol error")
+            74: cString("Bad message")
+            75: cString("Value too large for defined data type")
+            77: cString("File descriptor in bad state")
+            84: cString("Invalid or incomplete multibyte or wide character")
+            88: cString("Socket operation on non-socket")
+            90: cString("Message too long")
+            95: cString("Operation not supported")
+            98: cString("Address already in use")
+            99: cString("Cannot assign requested address")
+            101: cString("Network is unreachable")
+            103: cString("Software caused connection abort")
+            104: cString("Connection reset by peer")
+            105: cString("No buffer space available")
+            107: cString("Transport endpoint is not connected")
+            110: cString("Connection timed out")
+            111: cString("Connection refused")
+            112: cString("Host is down")
+            113: cString("No route to host")
+            116: cString("Stale file handle")
+            122: cString("Disk quota exceeded")
+            125: cString("Operation canceled")
+            _: cString("Unknown error")
+        }
+    }
+}
+
+// Whether the processor is an ARM64, whose flags of files differ on Linux. Here they are the same everywhere.
+@target(six)
+fn IsArm() bool { false }
+
+// Characters beyond ASCII. The language C has none.
+@target(six)
+fn printsIn(code u32, language *void) i32 { 0 }
+
+@target(six)
+fn spaceIn(code u32, language *void) i32 { 0 }
+
+@target(six)
+fn columnsOf(code u32, language *void) i32 { -1 }
+
+@target(six)
+fn kindOf(name *const u8, language *void) usize { 0 }
+
+@target(six)
+fn isOfKind(code u32, kind usize, language *void) i32 { 0 }
+
+@target(six)
+fn upperOf(code u32, language *void) u32 { code }
+
+@target(six)
+fn lowerOf(code u32, language *void) u32 { code }

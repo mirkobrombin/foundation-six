@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MPL-2.0
+package userland.kernel
+
+import std.array
+
+// Names against patterns with *, ? and sets in brackets.
+
+// The characters of a text: those of UTF-8 when the language has it and the text is well formed, or else the bytes.
+@target(six)
+fn lettersOf(text Block, wide bool) array.Array<u32> {
+    var all = array.New<u32>()
+    var at usize = 0
+    if wide {
+        while at < len(text) {
+            const rune = Decode(text, at, len(text))
+            if rune.Size == 0 break
+            all.Push(rune.Code)
+            at += rune.Size
+        }
+        if at == len(text) return all
+        all = array.New<u32>()
+    }
+    for byte in text { all.Push(u32.From(byte)) }
+    all
+}
+
+// What a set says about a character, and where the pattern goes on. Without an end it is no set.
+@target(six)
+struct Found {
+    IsSet bool
+    IsWrong bool
+    Holds bool
+    Next usize
+}
+
+@target(six)
+fn fits(pattern *const u8, name *const u8, flags i32, language *void) bool {
+    const wide = isWide(language)
+    const rules = lettersOf(textAt(pattern), wide)
+    const letters = lettersOf(textAt(name), wide)
+    // With 4 a point at the start has to be in the pattern.
+    if (flags & 4) != 0 && len(letters) > 0 && letters[0] == 46 {
+        const isEscaped = len(rules) > 1 && rules[0] == 92 && rules[1] == 46
+        if len(rules) == 0 || rules[0] != 46 && !isEscaped return false
+    }
+    var at usize = 0
+    var from usize = 0
+    // The last * and the place where the text after it was tried.
+    var star usize = 0
+    var tried usize = 0
+    var isOpen = false
+    while from < len(letters) {
+        var next usize = 0
+        var good = false
+        if at < len(rules) {
+            const rule = rules[at]
+            if rule == 42 {
+                star = at + 1
+                tried = from
+                isOpen = true
+                at += 1
+                continue
+            }
+            next = at + 1
+            good = rule == letters[from]
+            if rule == 63 { good = true }
+            if rule == 92 {
+                // A backslash at the end fits nothing.
+                good = at + 1 < len(rules) && rules[at + 1] == letters[from]
+                next = at + 2
+            }
+            if rule == 91 {
+                const found = inSet(rules, at + 1, letters[from], language)
+                if found.IsWrong return false
+                if found.IsSet {
+                    good = found.Holds
+                    next = found.Next
+                }
+            }
+        }
+        if good {
+            at = next
+            from += 1
+            continue
+        }
+        if !isOpen return false
+        tried += 1
+        from = tried
+        at = star
+    }
+    while at < len(rules) && rules[at] == 42 { at += 1 }
+    at == len(rules)
+}
+
+// Reads a set from behind its bracket.
+@target(six)
+fn inSet(rules array.Array<u32>, start usize, letter u32, language *void) Found {
+    const no = Found { IsSet = false IsWrong = false Holds = false Next = 0 }
+    var at = start
+    var isTurned = false
+    if at < len(rules) && (rules[at] == 33 || rules[at] == 94) {
+        isTurned = true
+        at += 1
+    }
+    var holds = false
+    var isFirst = true
+    while true {
+        if at >= len(rules) return no
+        if rules[at] == 93 && !isFirst {
+            return Found { IsSet = true IsWrong = false Holds = holds != isTurned Next = at + 1 }
+        }
+        isFirst = false
+        if rules[at] == 91 && at + 1 < len(rules) && rules[at + 1] == 58 {
+            const end = endOf(rules, at + 2, 58)
+            if end < len(rules) {
+                const kind = kindNamed(rules, at + 2, end)
+                if kind < 0 return Found { IsSet = false IsWrong = true Holds = false Next = 0 }
+                if isKindIn(letter, kind, language) { holds = true }
+                at = end + 2
+                continue
+            }
+        }
+        const first = memberAt(rules, at)
+        if first.Next == 0 return no
+        at = first.Next
+        if at + 1 < len(rules) && rules[at] == 45 && rules[at + 1] != 93 {
+            const last = memberAt(rules, at + 1)
+            if last.Next == 0 return no
+            at = last.Next
+            if letter >= first.Code && letter <= last.Code { holds = true }
+            continue
+        }
+        if letter == first.Code { holds = true }
+    }
+    no
+}
+
+// Where a name such as [:alpha:] ends, or the end of the pattern.
+@target(six)
+fn endOf(rules array.Array<u32>, from usize, sign u32) usize {
+    var at = from
+    while at + 1 < len(rules) {
+        if rules[at] == sign && rules[at + 1] == 93 return at
+        at += 1
+    }
+    len(rules)
+}
+
+@target(six)
+struct Member {
+    Code u32
+    // Behind the member, or 0 when the pattern ends too soon.
+    Next usize
+}
+
+// One character of a set, which can have a backslash before it or stand in [. .] or [= =].
+@target(six)
+fn memberAt(rules array.Array<u32>, at usize) Member {
+    const rule = rules[at]
+    if rule == 92 {
+        if at + 1 >= len(rules) return Member { Code = 0 Next = 0 }
+        return Member { Code = rules[at + 1] Next = at + 2 }
+    }
+    if rule == 91 && at + 4 < len(rules) && (rules[at + 1] == 46 || rules[at + 1] == 61) {
+        if endOf(rules, at + 3, rules[at + 1]) == at + 3 return Member { Code = rules[at + 2] Next = at + 5 }
+    }
+    Member { Code = rule Next = at + 1 }
+}
+
+// The kind with a name, as isPlainKind counts them, or -1.
+@target(six)
+fn kindNamed(rules array.Array<u32>, from usize, end usize) i32 {
+    var name = New()
+    for index in from..end { AddRune(&name, rules[index]) }
+    var kind i32 = 0
+    while kind < 12 {
+        // SAFETY: lifetime: the names are constants that end in a zero.
+        unsafe { if textAt(kindName(kind)).Same(name) return kind }
+        kind += 1
+    }
+    -1
+}
+
+@target(six)
+fn isKindIn(letter u32, kind i32, language *void) bool {
+    if letter < 128 return isPlainKind(letter, kind)
+    if !isWide(language) return false
+    // SAFETY: lifetime: the name is a constant.
+    unsafe { return isOfKind(letter, kindOf(kindName(kind), language), language) != 0 }
+}

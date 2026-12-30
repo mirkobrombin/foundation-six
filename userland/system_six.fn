@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: MPL-2.0
+package userland.kernel
+
+import std.array
+
+// What this package asks of the runtime of SIX. Every function that is lent a name also gets its size, so names need
+// no zero at the end.
+
+@target(six)
+extern c fn askOpen(folder i32, name *const u8, size usize, flags u32, rights u32) isize as six_open
+@target(six)
+extern c fn askClose(file i32) isize as six_close
+@target(six)
+extern c fn askRead(file i32, into *u8, size usize) isize as six_read
+@target(six)
+extern c fn askReadAt(file i32, into *u8, size usize, place u64) isize as six_read_at
+@target(six)
+extern c fn askWrite(file i32, from *const u8, size usize) isize as six_write
+@target(six)
+extern c fn askSeek(file i32, distance i64, way i32) isize as six_seek
+@target(six)
+extern c fn askFacts(file i32, into *Facts) isize as six_facts
+@target(six)
+extern c fn askFactsOf(folder i32, name *const u8, size usize, stays bool, into *Facts) isize as six_facts_of
+@target(six)
+extern c fn askList(file i32, into *u8, room usize) isize as six_list
+@target(six)
+extern c fn askMake(folder i32, name *const u8, size usize, mode u32, device u64) isize as six_make
+@target(six)
+extern c fn askMakeLink(folder i32, name *const u8, size usize, to *const u8, toSize usize) isize as six_make_link
+@target(six)
+extern c fn askAddName(
+    folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize, stays bool
+) isize as six_add_name
+@target(six)
+extern c fn askRemove(folder i32, name *const u8, size usize, ofFolder bool) isize as six_remove
+@target(six)
+extern c fn askRename(
+    folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize, way i32
+) isize as six_rename
+@target(six)
+extern c fn askLinkTarget(folder i32, name *const u8, size usize, into *u8, room usize) isize as six_link_target
+@target(six)
+extern c fn askChange(
+    folder i32, name *const u8, size usize, stays bool, which u32, mode u32, user u32, group u32
+) isize as six_change
+@target(six)
+extern c fn askSetTimes(
+    folder i32, name *const u8, size usize, stays bool, which u32, times *const TimePair
+) isize as six_set_times
+@target(six)
+extern c fn askSettle(folder i32, name *const u8, size usize, into *u8, room usize) isize as six_settle
+@target(six)
+extern c fn askSetSize(file i32, size u64) isize as six_set_size
+@target(six)
+extern c fn askKeep(file i32) isize as six_keep
+@target(six)
+extern c fn askMay(folder i32, name *const u8, size usize, what u32) isize as six_may
+@target(six)
+extern c fn askFolderPath(folder i32, into *u8, room usize) isize as six_folder_path
+@target(six)
+extern c fn askGoTo(folder i32, name *const u8, size usize) isize as six_go_to
+@target(six)
+extern c fn askCopy(file i32, least i32) isize as six_copy
+@target(six)
+extern c fn askCopyTo(file i32, to i32) isize as six_copy_to
+@target(six)
+extern c fn askPipe(both *i32) isize as six_pipe
+@target(six)
+extern c fn askHearBroken(hears bool) void as six_hear_broken_pipes
+@target(six)
+extern c fn askIsTerminal(file i32) bool as six_is_terminal
+@target(six)
+extern c fn askUser() u32 as six_user
+@target(six)
+extern c fn askGroup() u32 as six_group
+@target(six)
+extern c fn askTime(clock i32) u64 as six_time
+@target(six)
+extern c fn askSleepUntil(date u64) void as six_sleep_until
+@target(six)
+extern c fn askRandom(into *u8, size usize) void as six_random
+@target(six)
+extern c fn askProcessors() usize as six_processors
+@target(six)
+extern c fn askMemory() u64 as six_memory
+@target(six)
+extern c fn askRun(work extern c fn(*void) *void, data *void) usize as six_run
+@target(six)
+extern c fn askWaitRun(number u64) *void as six_wait_run
+@target(six)
+extern c fn askWords() *const *const u8 as six_words
+@target(six)
+extern c fn askVariables() *const *const u8 as six_variables
+@target(six)
+extern c fn askHide(rights u32) u32 as six_hide_rights
+@target(six)
+extern c fn askStart(plan *const Plan) isize as six_start
+@target(six)
+extern c fn askWait(number usize, waits bool, into *Ended) isize as six_wait
+@target(six)
+extern c fn askExit(code i32) void as six_exit
+@target(six)
+extern c fn variable(name *const u8) *const u8 as six_variable
+
+@target(six)
+const second u64 = 1000000000
+
+// The number of an error that says that the system has no such thing.
+@target(six)
+const noSuchCall i32 = 38
+
+// What a new program begins with, as the runtime reads it.
+@target(six)
+@layout(c)
+struct Plan {
+    Folder i32
+    Limit usize
+    Name *const u8
+    NameSize usize
+    Words *const *const u8
+    Variables *const *const u8
+    Opens *const i32
+    OpenCount usize
+}
+
+@target(six)
+@layout(c)
+struct Ended {
+    Code u32
+    Died u32
+}
+
+@target(six)
+fn MakeFolder(folder i32, name Block, rights u32) Result<void, i32> {
+    MakeNode(folder, name, rights & 0xfff | FolderKind, 0)
+}
+
+@target(six)
+fn MakeNode(folder i32, name Block, mode u32, device u64) Result<void, i32> {
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe { return quiet(outcome(askMake(folder, name.items, name.count, mode, device))) }
+}
+
+@target(six)
+fn MakeLink(folder i32, name Block, target Block) Result<void, i32> {
+    // SAFETY: bounds: both sizes are those of the texts.
+    unsafe { return quiet(outcome(askMakeLink(folder, name.items, name.count, target.items, target.count))) }
+}
+
+@target(six)
+fn AddName(from i32, name Block, folder i32, other Block, follow bool) Result<void, i32> {
+    // SAFETY: bounds: both sizes are those of the names.
+    unsafe {
+        return quiet(outcome(
+            askAddName(from, name.items, name.count, folder, other.items, other.count, !follow)
+        ))
+    }
+}
+
+@target(six)
+fn Rename(from i32, name Block, folder i32, other Block) Result<void, i32> {
+    // SAFETY: bounds: both sizes are those of the names.
+    unsafe {
+        return quiet(outcome(askRename(from, name.items, name.count, folder, other.items, other.count, 0)))
+    }
+}
+
+@target(six)
+fn LinkTarget(folder i32, name Block) Result<Block, i32> {
+    var room usize = 256
+    while true {
+        var text = WithRoom(room)
+        // SAFETY: bounds: the block has that much room.
+        unsafe {
+            const size = outcome(askLinkTarget(folder, name.items, name.count, text.items, room)) else code {
+                return .Err(code)
+            }
+            if size < room {
+                text.count = size
+                return .Ok($text)
+            }
+        }
+        room *= 2
+    }
+    .Err(Invalid)
+}
+
+// What a change is about.
+@target(six)
+const changeRights u32 = 1
+@target(six)
+const changeUser u32 = 2
+@target(six)
+const changeGroup u32 = 4
+
+@target(six)
+fn change(folder i32, name Block, stays bool, which u32, mode u32, user u32, group u32) Result<void, i32> {
+    if which == 0 return .Ok()
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe { return quiet(outcome(askChange(folder, name.items, name.count, stays, which, mode, user, group))) }
+}
+
+// When a file was written, and when it was last read, as the runtime takes them. A time before 1970 has the bits of a
+// number below zero.
+@target(six)
+@layout(c)
+struct TimePair {
+    Seconds i64
+    Nanos u64
+    UseSeconds i64
+    UseNanos u64
+}
+
+// Two values stand for the time now and for a time that stays.
+@target(six)
+const timeNow u32 = 0x3fffffff
+@target(six)
+const timeStays u32 = 0x3ffffffe
+
+@target(six)
+fn changeTimes(folder i32, name Block, stays bool, read Moment, written Moment) Result<void, i32> {
+    var which u32 = 0
+    if written.Nanos != timeStays { which += 1 }
+    if read.Nanos != timeStays { which += 2 }
+    if which == 0 return .Ok()
+    // Whoever may write to a file may set both times to now, and only its owner may do more.
+    if read.Nanos == timeNow && written.Nanos == timeNow { which += 4 }
+    const now = Now()
+    const last = if written.Nanos == timeNow { now } else { written }
+    const use = if read.Nanos == timeNow { now } else { read }
+    const pair = TimePair {
+        Seconds = last.Seconds
+        Nanos = u64.From(last.Nanos)
+        UseSeconds = use.Seconds
+        UseNanos = u64.From(use.Nanos)
+    }
+    // SAFETY: bounds: the size of the name is its own, and the times stay as long as the call.
+    unsafe { return quiet(outcome(askSetTimes(folder, name.items, name.count, stays, which, addressOf(pair)))) }
+}
+
+@target(six)
+fn SetRights(file i32, mode u32) Result<void, i32> { change(file, New(), false, changeRights, mode, 0, 0) }
+
+@target(six)
+fn SetNameRights(folder i32, name Block, mode u32) Result<void, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    change(folder, name, false, changeRights, mode, 0, 0)
+}
+
+// A user or a group that stays has the highest number.
+@target(six)
+fn whose(user u32, group u32) u32 {
+    (0 if user == SameOwner else changeUser) | (0 if group == SameOwner else changeGroup)
+}
+
+@target(six)
+fn SetOwner(file i32, user u32, group u32) Result<void, i32> {
+    change(file, New(), false, whose(user, group), 0, user, group)
+}
+
+@target(six)
+fn SetNameOwner(folder i32, name Block, user u32, group u32) Result<void, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    change(folder, name, true, whose(user, group), 0, user, group)
+}
+
+@target(six)
+fn SetTargetOwner(folder i32, name Block, user u32, group u32) Result<void, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    change(folder, name, false, whose(user, group), 0, user, group)
+}
+
+@target(six)
+fn SetTimes(file i32, read Moment, written Moment) Result<void, i32> {
+    changeTimes(file, New(), false, read, written)
+}
+
+@target(six)
+fn SetNameTimes(folder i32, name Block, read Moment, written Moment) Result<void, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    changeTimes(folder, name, true, read, written)
+}
+
+@target(six)
+fn Clone(to i32, from i32) Result<void, i32> { .Err(Unsupported) }
+
+@target(six)
+fn May(folder i32, name Block, what i32) bool {
+    const wanted = u32.From(what) else { return false }
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe { return askMay(folder, name.items, name.count, wanted) == 0 }
+}
+
+@target(six)
+fn MayRead(folder i32, name Block) Result<void, i32> {
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe { return quiet(outcome(askMay(folder, name.items, name.count, 4))) }
+}
+
+@target(six)
+fn Me() u32 {
+    // SAFETY: abi: nothing crosses.
+    unsafe { return askUser() }
+}
+
+@target(six)
+fn MyGroup() u32 {
+    // SAFETY: abi: nothing crosses.
+    unsafe { return askGroup() }
+}
+
+// The serial line does not say how many columns the other end has.
+@target(six)
+fn TerminalWidth(file i32) usize { 0 }
+
+@target(six)
+fn IsTerminal(file i32) bool {
+    // SAFETY: abi: only a number crosses.
+    unsafe { return askIsTerminal(file) }
+}
+
+@target(six)
+fn readFolder(folder i32, &into Block, most usize) Result<usize, i32> {
+    into.Reserve(most)
+    // SAFETY: bounds: there is room for that many bytes at the start of an empty block.
+    unsafe {
+        const size = outcome(askList(folder, into.items, most)) else code { return .Err(code) }
+        into.count = size
+        return .Ok(size)
+    }
+}
+
+// The files have no attributes besides those of `Facts`.
+@target(six)
+fn AttributeNamesOf(folder i32, name Block, follow bool) Result<Block, i32> { .Err(Unsupported) }
+
+@target(six)
+fn DropAttribute(file i32, name Block) Result<void, i32> { .Err(Unsupported) }
+
+@target(six)
+fn AttributeOf(folder i32, name Block, what String, follow bool) Result<Block, i32> { .Err(Unsupported) }
+
+@target(six)
+fn AttributeNames(file i32) Result<Block, i32> { .Err(Unsupported) }
+
+@target(six)
+fn Attribute(file i32, name Block) Result<Block, i32> { .Err(Unsupported) }
+
+@target(six)
+fn SetAttribute(file i32, name Block, value Block) Result<void, i32> { .Err(Unsupported) }
+
+@target(six)
+fn Now() Moment {
+    var now u64 = 0
+    // SAFETY: abi: only numbers cross.
+    unsafe { now = askTime(0) }
+    const seconds = i64.From(now / second) else 0
+    const nanos = u32.From(now % second) else 0
+    Moment { Seconds = seconds Nanos = nanos Spare = 0 }
+}
+
+@target(six)
+fn Sleep(nanos u64) void {
+    // SAFETY: abi: only numbers cross.
+    unsafe { askSleepUntil(askTime(1) + nanos) }
+}
+
+@target(six)
+fn readOnceAt(file i32, into Block, most usize, place u64) Result<usize, i32> {
+    // SAFETY: bounds: ReadAt made room for that many bytes after the count.
+    unsafe { return outcome(askReadAt(file, into.items + into.count, most, place)) }
+}
+
+@target(six)
+fn readOnce(file i32, into Block, most usize) Result<usize, i32> {
+    // SAFETY: bounds: Read made room for that many bytes after the count.
+    unsafe { return outcome(askRead(file, into.items + into.count, most)) }
+}
+
+@target(six)
+fn writeOnce(file i32, from Block, start usize, end usize) Result<usize, i32> {
+    // SAFETY: bounds: Write checked the range.
+    unsafe { return outcome(askWrite(file, from.items + start, end - start)) }
+}
+
+@target(six)
+fn Open(folder i32, name Block, flags u32, rights u32) Result<i32, i32> {
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe {
+        const size = outcome(askOpen(folder, name.items, name.count, flags, rights)) else code { return .Err(code) }
+        const file = i32.From(size) else { return .Err(Invalid) }
+        if file > 2 return .Ok(file)
+        // A command can start with a closed input. Its place must not go to another file.
+        const apart = Aside(file)
+        discard Close(file)
+        return apart
+    }
+}
+
+@target(six)
+fn Close(file i32) Result<void, i32> {
+    // SAFETY: abi: only a number crosses.
+    unsafe { return quiet(outcome(askClose(file))) }
+}
+
+@target(six)
+fn FactsAt(folder i32, names Block, start usize, follow bool, &found Facts) i32 {
+    if start >= names.count || names[names.count - 1] != 0 { panic("no name") }
+    // SAFETY: bounds: the block ends in a zero, so the name does.
+    unsafe {
+        const size = Find(names, start, names.count, 0) - start
+        match outcome(askFactsOf(folder, names.items + start, size, !follow, addressOf(found))) {
+            Ok(_): { return 0 }
+            Err(code): { return code }
+        }
+    }
+}
+
+// An empty name with the flag 0x1000 stands for the open file.
+@target(six)
+fn facts(folder i32, name Block, flags i32) Result<Facts, i32> {
+    var found = NoFacts()
+    var answer isize = 0
+    // SAFETY: bounds: the size of the name is its own, and Facts has the layout of the runtime.
+    unsafe {
+        if name.IsEmpty() && (flags & 0x1000) != 0 {
+            answer = askFacts(folder, addressOf(found))
+        } else {
+            answer = askFactsOf(folder, name.items, name.count, (flags & 0x100) != 0, addressOf(found))
+        }
+    }
+    match outcome(answer) {
+        Ok(_): .Ok(found)
+        Err(code): .Err(code)
+    }
+}
+
+// Bytes go through the memory of a program, so the callers copy them on their own.
+@target(six)
+fn Send(to i32, from i32, most usize) Result<usize, i32> { .Err(Invalid) }
+
+@target(six)
+fn CopyRange(to i32, from i32, most usize) Result<usize, i32> { .Err(Unsupported) }
+
+@target(six)
+fn Splice(to i32, from i32, most usize) Result<usize, i32> { .Err(Invalid) }
+
+@target(six)
+fn Seek(file i32, distance i64, way i32) Result<u64, i32> {
+    // SAFETY: abi: only numbers cross.
+    unsafe {
+        const place = outcome(askSeek(file, distance, way)) else code { return .Err(code) }
+        return .Ok(u64.From(place))
+    }
+}
+
+@target(six)
+extern c fn askFlags(file i32) isize as six_flags
+
+@target(six)
+fn FlagsOf(file i32) Result<u32, i32> {
+    // SAFETY: abi: only a number crosses.
+    unsafe {
+        const flags = outcome(askFlags(file)) else code { return .Err(code) }
+        const small = u32.From(flags) else { return .Err(Invalid) }
+        return .Ok(small)
+    }
+}
+
+// Pipes have one size, and files are read ahead by whoever keeps them.
+@target(six)
+fn WidenPipe(file i32, size usize) void {}
+
+@target(six)
+fn ReadAhead(file i32) void {}
+
+@target(six)
+fn InMemory() Result<i32, i32> { Spare(FromText("/tmp")) }
+
+@target(six)
+fn Remove(folder i32, name Block, isFolder bool) Result<void, i32> {
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe { return quiet(outcome(askRemove(folder, name.items, name.count, isFolder))) }
+}
+
+@target(six)
+fn RandomNumber() u64 {
+    var value u64 = 0
+    // SAFETY: bounds: eight bytes are written to a number of eight bytes.
+    unsafe { askRandom(pointerCast<*u8>(addressOf(value)), 8) }
+    value
+}
+
+@target(six)
+fn AddRandom(&into Block, size usize) void {
+    into.Reserve(size)
+    // SAFETY: bounds: there is room for that many bytes after the count.
+    unsafe { askRandom(into.items + into.count, size) }
+    into.count += size
+}
+
+@target(six)
+fn MostFiles() u64 { 1024 }
+
+@target(six)
+fn MemorySize() u64 {
+    // SAFETY: abi: only a number crosses.
+    unsafe { return askMemory() }
+}
+
+@target(six)
+fn SetSize(file i32, size u64) Result<void, i32> {
+    // SAFETY: abi: only numbers cross.
+    unsafe { return quiet(outcome(askSetSize(file, size))) }
+}
+
+// The first line of a small file, without its end.
+@target(six)
+fn lineOf(name String) Block {
+    var text = New()
+    const file = Open(Here, FromText(name), ReadOnly, 0) else { return text }
+    discard Read(file, &text, 4096)
+    discard Close(file)
+    text.Truncate(Find(text, 0, len(text), 10))
+    text
+}
+
+@target(six)
+fn HostName() Block {
+    const name = lineOf("/etc/hostname")
+    if name.IsEmpty() return FromText("six")
+    name.Copy()
+}
+
+@target(six)
+fn SystemNames() array.Array<Block> {
+    var all = array.New<Block>()
+    all.Push($FromText("SIX"))
+    all.Push($HostName())
+    all.Push($FromText("1"))
+    all.Push($FromText("1"))
+    all.Push($FromText("aarch64" if IsArm() else "x86_64"))
+    all
+}
+
+@target(six)
+fn SyncAll() void {
+    // SAFETY: abi: a number below zero stands for every file.
+    unsafe { discard askKeep(-1) }
+}
+
+@target(six)
+fn Sync(file i32, what i32) Result<void, i32> {
+    // SAFETY: abi: only a number crosses.
+    unsafe { return quiet(outcome(askKeep(-1 if what == 2 else file))) }
+}
+
+// A program works for one user and one group.
+@target(six)
+fn groupCount() Result<usize, i32> { .Ok(0) }
+
+@target(six)
+fn readGroups(&into array.Array<u32>) Result<usize, i32> { .Ok(0) }
+
+@target(six)
+fn realUser() Result<usize, i32> { .Ok(usize.From(Me())) }
+
+@target(six)
+fn realGroup() Result<usize, i32> { .Ok(usize.From(MyGroup())) }
+
+@target(six)
+fn Exit(code i32) void {
+    // SAFETY: abi: only a number crosses.
+    unsafe { askExit(code) }
+    panic("the program did not end")
+}
+
+@target(six)
+fn MakePipe() Result<Ends, i32> {
+    var both [2]i32 = [0; 2]
+    // SAFETY: bounds: two numbers of four bytes are written.
+    unsafe { const done = outcome(askPipe(addressOf(both[0]))) else code { return .Err(code) } }
+    .Ok(Ends { From = both[0] To = both[1] })
+}
+
+// Starts a program with the input, the output and the errors of this one.
+@target(six)
+fn started(path Block, words array.Array<Block>, variables array.Array<Block>) Result<usize, i32> {
+    const first = joinEnded(words)
+    const other = joinEnded(variables)
+    const one = pointersTo(first, len(words))
+    const two = pointersTo(other, len(variables))
+    // SAFETY: lifetime: the lists and their texts stay until the call is over. The list of files is not given, so the
+    // program gets the first three.
+    unsafe {
+        const plan = Plan {
+            Folder = Here Limit = 0 Name = path.items NameSize = path.count Words = addressOf(one[0])
+            Variables = addressOf(two[0]) Opens = null<*const i32>() OpenCount = 0
+        }
+        return outcome(askStart(addressOf(plan)))
+    }
+}
+
+// Runs a program in the place of this one, which stays only to give its code to whoever waits. It comes back with
+// the number of an error when the program cannot start.
+@target(six)
+fn Execute(path Block, words array.Array<Block>, variables array.Array<Block>) i32 {
+    const number = started(path, words, variables) else code { return code }
+    var ended = Ended { Code = 0 Died = 0 }
+    // SAFETY: abi: the runtime writes how the program ended.
+    unsafe { if askWait(number, true, addressOf(ended)) < 0 return Invalid }
+    // A program that something else ended has the code that a shell shows for a killed one.
+    const code = i32.From(ended.Code) else 0
+    Exit(137 if ended.Died != 0 else code)
+    0
+}
+
+@target(six)
+fn waited(process i32, &state i32) Result<usize, i32> {
+    const number = usize.From(process) else { return .Err(noChild) }
+    var ended = Ended { Code = 0 Died = 0 }
+    // SAFETY: abi: the runtime writes how the program ended.
+    unsafe {
+        const found = outcome(askWait(number, true, addressOf(ended))) else code { return .Err(code) }
+        // The form that Linux has: the signal in the lowest bits, or the code above them.
+        const code = i32.From(ended.Code & 255) else 0
+        state = 9 if ended.Died != 0 else code << 8
+        return .Ok(found)
+    }
+}
+
+@target(six)
+const noChild i32 = 10
+
+// There is no copy of a program with its memory. `Start` runs another one.
+@target(six)
+fn Fork() Result<i32, i32> { .Err(noSuchCall) }
+
+@target(six)
+fn Duplicate(file i32, to i32) Result<void, i32> {
+    if file == to return .Ok()
+    // SAFETY: abi: only numbers cross.
+    unsafe { return quiet(outcome(askCopyTo(file, to))) }
+}
+
+@target(six)
+fn Aside(file i32) Result<i32, i32> {
+    // SAFETY: abi: only numbers cross.
+    unsafe {
+        const got = outcome(askCopy(file, 3)) else code { return .Err(code) }
+        const number = i32.From(got) else { return .Err(Invalid) }
+        return .Ok(number)
+    }
+}
+
+@target(six)
+fn GoTo(name Block) Result<void, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    // SAFETY: bounds: the size of the name is its own.
+    unsafe { return quiet(outcome(askGoTo(Here, name.items, name.count))) }
+}
+
+@target(six)
+fn GoToFile(folder i32) Result<void, i32> {
+    const none = New()
+    // SAFETY: abi: without a name the call is about the open folder.
+    unsafe { return quiet(outcome(askGoTo(folder, none.items, 0))) }
+}
+
+@target(six)
+fn FolderPath(folder i32) Result<Block, i32> {
+    var room = WithRoom(4096)
+    // SAFETY: bounds: the block has that much room.
+    unsafe {
+        const size = outcome(askFolderPath(folder, room.items, 4096)) else code { return .Err(code) }
+        room.count = size
+    }
+    .Ok($room)
+}
+
+// The path of a file from the root, without any link on the way.
+@target(six)
+fn WholeName(folder i32, name Block) Result<Block, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    var room = WithRoom(4096)
+    // SAFETY: bounds: the block has that much room, and the size of the name is its own.
+    unsafe {
+        const size = outcome(askSettle(folder, name.items, name.count, room.items, 4096)) else code {
+            return .Err(code)
+        }
+        room.count = size
+    }
+    .Ok($room)
+}
+
+// Every program gets the same share of the processors.
+@target(six)
+fn priority() Result<usize, i32> { .Ok(20) }
+
+@target(six)
+fn SetNiceness(value i32) Result<void, i32> { .Err(noSuchCall) }
+
+// Only a pipe that nobody reads is something that a program hears of.
+@target(six)
+fn SetSignal(number i32, does usize) Result<void, i32> {
+    if number != BrokenPipe return .Ok()
+    // SAFETY: abi: only a yes or a no crosses.
+    unsafe { askHearBroken(does == IgnoreSignal) }
+    .Ok()
+}
+
+@target(six)
+fn IsIgnored(number i32) bool { false }
+
+@target(six)
+fn Blocked() u64 { 0 }
+
+@target(six)
+fn SetBlocked(set u64) void {}
+
+@target(six)
+fn NewWatch() Watch { Watch { file = -1 } }
+
+@target(six)
+methods Watch {
+    fn File(self, name Block) void {}
+
+    fn Folder(self, name Block) void {}
+
+    // Nothing says that a file changed, so whoever waits looks again after the longest time.
+    fn Wait(self, most i32) void {
+        const time = u64.From(most) else 1000
+        Sleep(time * 1000000)
+    }
+
+    fn Close(self) void {}
+}
+
+@target(six)
+fn IsRunning(process i32) bool { false }
+
+@target(six)
+extern c fn askIsLeft(from i32, pipe i32) bool as six_is_left
+
+@target(six)
+fn IsLeft(from i32, pipe i32) bool {
+    // SAFETY: abi: only numbers cross.
+    unsafe { return askIsLeft(from, pipe) }
+}
+
+@target(six)
+fn HiddenRights() u32 {
+    // SAFETY: abi: only a number crosses, and the second call puts it back.
+    unsafe {
+        const rights = askHide(0)
+        discard askHide(rights)
+        return rights
+    }
+}
+
+@target(six)
+fn OwnWords() Block {
+    var out = New()
+    // SAFETY: abi: the list ends in a null, and each of its texts in a zero.
+    unsafe {
+        var at = askWords()
+        while !isNull(*at) {
+            out.Add(textAt(*at))
+            out.Push(0)
+            at = at + 1
+        }
+    }
+    out
+}
+
+@target(six)
+fn NameOfOpen(file i32) Block {
+    var name = FromText("/dev/fd/")
+    const number = u64.From(file) else 0
+    name.AddNumber(number, 1)
+    name
+}
+
+@target(six)
+fn Environment() array.Array<Block> {
+    var all = array.New<Block>()
+    // SAFETY: abi: the list ends in a null, and each of its texts in a zero.
+    unsafe {
+        var at = askVariables()
+        while !isNull(*at) {
+            all.Push($textAt(*at))
+            at = at + 1
+        }
+    }
+    all
+}
+
+@target(six)
+fn Cores() usize {
+    // SAFETY: abi: only a number crosses.
+    unsafe { return askProcessors() }
+}
+
+@target(six)
+fn AllCores() usize { Cores() }
+
+// Threads, in the form of the C library.
+@target(six)
+fn startThread(into *u64, kind *const void, work extern c fn(*void) *void, data *void) i32 {
+    // SAFETY: lifetime: the caller keeps the data until the thread is over.
+    unsafe {
+        const number = askRun(work, data)
+        if number == 0 return Again
+        *into = u64.From(number)
+    }
+    0
+}
+
+@target(six)
+fn joinThread(thread u64, result *void) i32 {
+    // SAFETY: abi: the number is that of a thread which nobody waited for yet.
+    unsafe { discard askWaitRun(thread) }
+    0
+}

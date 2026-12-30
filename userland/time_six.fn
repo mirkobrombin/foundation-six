@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: MPL-2.0
+package userland.kernel
+
+// Days and hours of a place, from the files of the time zone database (RFC 9636) or a rule in TZ, and how they are
+// written.
+
+@target(six)
+const dayLength i64 = 86400
+
+// A day in the year on which the clocks change, and the second of that day.
+@target(six)
+@layout(c)
+struct Edge {
+    // 77 for month, week and day of the week, 74 for a day from 1 on without the 29th of February, 0 for a day
+    // from 0 on.
+    Kind i32
+    Month i32
+    Week i32
+    Day i32
+    Time i64
+}
+
+// A rule such as CET-1CEST,M3.5.0,M10.5.0/3.
+@target(six)
+@layout(c)
+struct Rule {
+    IsGood bool
+    HasSummer bool
+    // Seconds ahead of UTC.
+    Ahead i64
+    SummerAhead i64
+    Begin Edge
+    End Edge
+    Name [16]u8
+    SummerName [16]u8
+}
+
+@target(six)
+@layout(c)
+struct Zone {
+    // Whether there is a file, and its part with times of 8 bytes.
+    IsKnown bool
+    Data [32768]u8
+    Times i32
+    Types i32
+    Letters i32
+    Last Rule
+}
+
+@target(six)
+fn noEdge() Edge { Edge { Kind = 0 Month = 0 Week = 0 Day = 0 Time = 7200 } }
+
+@target(six)
+fn worldTime() Rule {
+    Rule {
+        IsGood = true HasSummer = false Ahead = 0 SummerAhead = 0 Begin = noEdge() End = noEdge()
+        Name = [85, 84, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] SummerName = [0; 16]
+    }
+}
+
+// Set once by OpenZone, before a command starts threads.
+@target(six)
+export c var zone Zone as userland_zone = Zone {}
+
+@target(six)
+fn readZone() void {
+    // SAFETY: only one thread runs when the zone is read, and what it points to stays until the program ends.
+    unsafe {
+        zone.IsKnown = false
+        zone.Last = worldTime()
+        if !HasVariable("TZ") {
+            discard takeZone(FromText("/etc/localtime"))
+            return
+        }
+        var asked = VariableBytes("TZ")
+        if asked.IsEmpty() return
+        if asked[0] == 58 { asked = asked.Part(1, len(asked)) }
+        if !asked.IsEmpty() {
+            var path = New()
+            if asked[0] != 47 { path = FromText("/usr/share/zoneinfo/") }
+            path.Add(asked)
+            if takeZone(path) return
+        }
+        const rule = ruleFrom(asked)
+        if rule.IsGood { zone.Last = rule }
+    }
+}
+
+// Reads a file of the database.
+@target(six)
+fn takeZone(path Block) bool {
+    var text = New()
+    const file = Open(Here, path, ReadOnly, 0) else { return false }
+    var more = true
+    while more && len(text) < 1048576 {
+        const got = Read(file, &text, 16384) else { 0 }
+        more = got > 0
+    }
+    discard Close(file)
+    if len(text) < 44 || !text.Part(0, 4).Same(FromText("TZif")) return false
+    // The first part has times of 4 bytes and is there for old readers only.
+    if text[4] < 50 return false
+    const second = partSize(text, 0, 4) + 44
+    if second + 44 > len(text) || !text.Part(second, second + 4).Same(FromText("TZif")) return false
+    const size = partSize(text, second, 8)
+    const start = second + 44
+    if size > 32768 || start + size > len(text) || bigNumber(text, second + 36) == 0 return false
+    const times = bigNumber(text, second + 32)
+    const types = bigNumber(text, second + 36)
+    const letters = bigNumber(text, second + 40)
+    if !isSound(text, start, times, types, letters) return false
+    // SAFETY: bounds: the part lies inside the text and fits. Only one thread runs.
+    unsafe {
+        copyMemory(addressOf(zone.Data[0]), text.items + start, size)
+        zone.IsKnown = true
+        zone.Times = countOf(times)
+        zone.Types = countOf(types)
+        zone.Letters = countOf(letters)
+        zone.Last = worldTime()
+        zone.Last.IsGood = false
+        const from = start + size + 1
+        if from < len(text) { zone.Last = ruleFrom(text.Part(from, Find(text, from, len(text), 10))) }
+    }
+    true
+}
+
+@target(six)
+fn countOf(size usize) i32 {
+    const small = i32.From(size) else 0
+    small
+}
+
+@target(six)
+fn zoneData() *const u8 {
+    // SAFETY: lifetime: the zone stays as long as the program.
+    unsafe { return addressOf(zone.Data[0]) }
+}
+
+// Whether the numbers in a part name only what is there, so that nobody has to look again later.
+@target(six)
+fn isSound(text Block, start usize, times usize, types usize, letters usize) bool {
+    if letters == 0 || text[start + times * 9 + types * 6 + letters - 1] != 0 return false
+    for index in 0..times { if usize.From(text[start + times * 8 + index]) >= types return false }
+    for index in 0..types { if usize.From(text[start + times * 9 + index * 6 + 5]) >= letters return false }
+    true
+}
+
+@target(six)
+fn bigNumber(text Block, at usize) usize {
+    usize.From(text[at]) << 24 | usize.From(text[at + 1]) << 16 | usize.From(text[at + 2]) << 8 | usize.From(text[at + 3])
+}
+
+@target(six)
+fn partSize(text Block, head usize, width usize) usize {
+    const leaps = bigNumber(text, head + 28)
+    const times = bigNumber(text, head + 32)
+    times * (width + 1) + bigNumber(text, head + 36) * 6 + bigNumber(text, head + 40) + leaps * (width + 4) +
+        bigNumber(text, head + 24) + bigNumber(text, head + 20)
+}
+
+// Reads a text from left to right.
+@target(six)
+struct Reader {
+    Text Block
+    At usize
+    IsGood bool
+
+    fn Next(self) u8 { self.Text[self.At] if self.At < len(self.Text) else 0 }
+
+    fn Takes(&self, sign u8) bool {
+        if self.Next() != sign return false
+        self.At += 1
+        true
+    }
+
+    fn Number(&self, most i64) i64 {
+        const start = self.At
+        var value i64 = 0
+        while IsDigit(self.Next()) && value <= most {
+            value = value * 10 + i64.From(self.Next() - 48)
+            self.At += 1
+        }
+        if self.At == start || value > most { self.IsGood = false }
+        value
+    }
+
+    // Hours, and perhaps minutes and seconds, in seconds.
+    fn Time(&self, most i64) i64 {
+        var minus = false
+        if self.Takes(45) { minus = true } else { discard self.Takes(43) }
+        var value = self.Number(most) * 3600
+        if self.Takes(58) {
+            value += self.Number(59) * 60
+            if self.Takes(58) { value += self.Number(59) }
+        }
+        0 - value if minus else value
+    }
+
+    // A name of letters, or of anything between < and >.
+    fn Name(&self) [16]u8 {
+        var name [16]u8 = [0; 16]
+        var count usize = 0
+        const quoted = self.Takes(60)
+        while true {
+            const byte = self.Next()
+            const big = byte >= 65 && byte <= 90
+            const small = byte >= 97 && byte <= 122
+            if byte == 0 || quoted && byte == 62 || !quoted && !big && !small break
+            if count < 15 { name[count] = byte }
+            count += 1
+            self.At += 1
+        }
+        if quoted && !self.Takes(62) { self.IsGood = false }
+        if count < 3 { self.IsGood = false }
+        name
+    }
+
+    fn Edge(&self) Edge {
+        var edge = noEdge()
+        if self.Takes(77) {
+            edge.Kind = 77
+            edge.Month = self.small(12)
+            if !self.Takes(46) { self.IsGood = false }
+            edge.Week = self.small(5)
+            if !self.Takes(46) { self.IsGood = false }
+            edge.Day = self.small(6)
+            if edge.Month == 0 || edge.Week == 0 { self.IsGood = false }
+        } else {
+            if self.Takes(74) { edge.Kind = 74 }
+            edge.Day = self.small(365)
+            if edge.Kind == 74 && edge.Day == 0 { self.IsGood = false }
+        }
+        if self.Takes(47) { edge.Time = self.Time(167) }
+        edge
+    }
+
+    fn small(&self, most i64) i32 {
+        const value = i32.From(self.Number(most)) else 0
+        value
+    }
+}
+
+@target(six)
+fn ruleFrom(text Block) Rule {
+    var rule = worldTime()
+    var reader = Reader { Text = $text.Copy() At = 0 IsGood = true }
+    rule.Name = reader.Name()
+    rule.Ahead = 0 - reader.Time(24)
+    if reader.IsGood && reader.At < len(reader.Text) {
+        rule.HasSummer = true
+        rule.SummerName = reader.Name()
+        rule.SummerAhead = rule.Ahead + 3600
+        if reader.Next() != 44 && reader.At < len(reader.Text) { rule.SummerAhead = 0 - reader.Time(24) }
+        if reader.Takes(44) {
+            rule.Begin = reader.Edge()
+            if !reader.Takes(44) { reader.IsGood = false }
+            rule.End = reader.Edge()
+        } else {
+            // Without dates the ones of the United States hold.
+            rule.Begin = Edge { Kind = 77 Month = 3 Week = 2 Day = 0 Time = 7200 }
+            rule.End = Edge { Kind = 77 Month = 11 Week = 1 Day = 0 Time = 7200 }
+        }
+    }
+    rule.IsGood = reader.IsGood && reader.At == len(reader.Text)
+    rule
+}
+
+// Division that rounds down, also below zero.
+@target(six)
+fn floorOf(value i64, by i64) i64 {
+    const part = value / by
+    part - 1 if value % by < 0 else part
+}
+
+@target(six)
+fn restOf(value i64, by i64) i64 { value - floorOf(value, by) * by }
+
+@target(six)
+fn isLeap(year i64) bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+// How many days lie between the first day of 1970 and the first day of a year.
+@target(six)
+fn daysBefore(year i64) i64 {
+    const last = year - 1
+    last * 365 + floorOf(last, 4) - floorOf(last, 100) + floorOf(last, 400) - 719162
+}
+
+// How many days of a year lie before a month, from 0 to 12.
+@target(six)
+fn daysUntil(month i64, leap bool) i64 {
+    const days i64 = match month {
+        0: 0
+        1: 31
+        2: 59
+        3: 90
+        4: 120
+        5: 151
+        6: 181
+        7: 212
+        8: 243
+        9: 273
+        10: 304
+        11: 334
+        _: 365
+    }
+    days + 1 if leap && month > 1 else days
+}
+
+// The year of a day that is counted from 1970.
+@target(six)
+fn yearOf(days i64) i64 {
+    // 400 years have 146097 days. The guess is at most one year away.
+    var year i64 = 1970 + floorOf(days * 400, 146097)
+    while daysBefore(year) > days { year -= 1 }
+    while daysBefore(year + 1) <= days { year += 1 }
+    year
+}
+
+// The second of a year, from its start, at which an edge lies in the time that holds until then.
+@target(six)
+fn secondOf(edge Edge, year i64) i64 {
+    const leap = isLeap(year)
+    var day = i64.From(edge.Day)
+    if edge.Kind == 74 { day = day if leap && day > 59 else day - 1 }
+    if edge.Kind == 77 {
+        const month = i64.From(edge.Month)
+        const first = daysUntil(month - 1, leap)
+        // The first day of 1970 was a Thursday, and 0 is Sunday.
+        const weekDay = restOf(daysBefore(year) + first + 4, 7)
+        day = first + restOf(i64.From(edge.Day) - weekDay, 7) + (i64.From(edge.Week) - 1) * 7
+        if day >= daysUntil(month, leap) { day -= 7 }
+    }
+    day * dayLength + edge.Time
+}
+
+@target(six)
+fn isSummer(rule Rule, seconds i64) bool {
+    if !rule.HasSummer return false
+    const year = yearOf(floorOf(seconds + rule.Ahead, dayLength))
+    const start = daysBefore(year) * dayLength
+    const begin = start + secondOf(rule.Begin, year) - rule.Ahead
+    const end = start + secondOf(rule.End, year) - rule.SummerAhead
+    if begin < end return seconds >= begin && seconds < end
+    seconds >= begin || seconds < end
+}
+
+// Writes the day and hour of a moment in UTC, moved by some seconds. False when the year has no room.
+@target(six)
+fn putDay(into *Day, seconds i64, ahead i64) bool {
+    const limit i64 = 1 << 55
+    if seconds > limit || seconds < 0 - limit return false
+    const all = seconds + ahead
+    const days = floorOf(all, dayLength)
+    const rest = restOf(all, dayLength)
+    const year = yearOf(days)
+    const counted = i32.From(year - 1900) else { return false }
+    const yearDay = days - daysBefore(year)
+    const leap = isLeap(year)
+    var month i64 = 0
+    while daysUntil(month + 1, leap) <= yearDay { month += 1 }
+    // SAFETY: the caller has room for a day.
+    unsafe {
+        *into = Day {
+            Second = few(rest % 60) Minute = few(rest / 60 % 60) Hour = few(rest / 3600)
+            Date = few(yearDay - daysUntil(month, leap) + 1) Month = few(month) Year = counted
+            WeekDay = few(restOf(days + 4, 7)) YearDay = few(yearDay) Summer = 0 Spare = 0 Ahead = ahead Zone = 0
+        }
+    }
+    true
+}
+
+@target(six)
+fn few(value i64) i32 {
+    const small = i32.From(value) else 0
+    small
+}
+
+@target(six)
+fn localTime(seconds *const i64, into *Day) *Day {
+    // SAFETY: bounds: takeZone has checked the counts and places of the file. The zone does not change any more.
+    unsafe {
+        const moment = *seconds
+        const times = usize.From(zone.Times) else 0
+        const types = usize.From(zone.Types) else 0
+        const isPast = !zone.IsKnown || zone.Last.IsGood && (times == 0 || moment >= timeAt((times - 1) * 8))
+        if isPast {
+            const summer = isSummer(zone.Last, moment)
+            if !putDay(into, moment, zone.Last.SummerAhead if summer else zone.Last.Ahead) return null<*Day>()
+            (*into).Summer = 1 if summer else 0
+            (*into).Zone = pointerAddress(addressOf(zone.Last.SummerName[0]) if summer else addressOf(zone.Last.Name[0]))
+            return into
+        }
+        // The last change that is not after the moment.
+        var low usize = 0
+        var high = times
+        while low < high {
+            const middle = (low + high) / 2
+            if timeAt(middle * 8) <= moment { low = middle + 1 } else { high = middle }
+        }
+        const kind = usize.From(*(zoneData() + (times * 8 + low - 1))) if low > 0 else 0
+        const place = times * 9 + kind * 6
+        const none usize = 0
+        var ahead i64 = 0
+        for index in none..4 { ahead = ahead << 8 | i64.From(*(zoneData() + (place + index))) }
+        if ahead >= 0x80000000 { ahead -= 0x100000000 }
+        if !putDay(into, moment, ahead) return null<*Day>()
+        (*into).Summer = 1 if *(zoneData() + (place + 4)) != 0 else 0
+        const letters = times * 9 + types * 6 + usize.From(*(zoneData() + (place + 5)))
+        (*into).Zone = pointerAddress(zoneData() + letters)
+        return into
+    }
+}
+
+// A time of 8 bytes in the file, highest byte first.
+@target(six)
+fn timeAt(place usize) i64 {
+    var high i64 = 0
+    var low i64 = 0
+    const none usize = 0
+    // SAFETY: bounds: the callers name a time that is there.
+    unsafe {
+        for index in none..4 {
+            high = high << 8 | i64.From(*(zoneData() + (place + index)))
+            low = low << 8 | i64.From(*(zoneData() + (place + 4 + index)))
+        }
+    }
+    if high >= 0x80000000 { high -= 0x100000000 }
+    high * 0x100000000 + low
+}
+
+// How a number is written: with zeros, spaces or nothing before it, and how wide at least.
+@target(six)
+struct Look {
+    Flag u8
+    Width usize
+    IsBig bool
+    IsTurned bool
+}
+
+@target(six)
+const weekDays String = "Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday"
+@target(six)
+const months String =
+    "January,February,March,April,May,June,July,August,September,October,November,December"
+
+// A name out of a list with commas, or ? when the number is too large.
+@target(six)
+fn nameIn(list String, wanted i32) Block {
+    const all = FromText(list)
+    var at usize = 0
+    var index i32 = 0
+    if wanted < 0 return FromText("?")
+    while at < len(all) {
+        const end = Find(all, at, len(all), 44)
+        if index == wanted return all.Part(at, end)
+        index += 1
+        at = end + 1
+    }
+    FromText("?")
+}
+
+@target(six)
+fn shortName(list String, wanted i32) Block {
+    const name = nameIn(list, wanted)
+    name.Part(0, 3 if len(name) > 3 else len(name))
+}
+
+@target(six)
+fn addText(&out Block, look Look, text Block) void {
+    const fill u8 = 48 if look.Flag == 48 else 32
+    for index in len(text)..look.Width { out.Push(fill) }
+    for byte in text {
+        const isSmall = byte >= 97 && byte <= 122
+        out.Push(byte - 32 if look.IsBig && isSmall else byte)
+    }
+}
+
+// A number without its sign.
+@target(six)
+fn plainOf(value i64) i64 { -value if value < 0 else value }
+
+// Adds a number with at least `digits` places. The usual sign before it is `fill`.
+@target(six)
+fn addCount(&out Block, look Look, value i64, digits usize, fill u8) void {
+    var text = New()
+    const size = u64.From(plainOf(value)) else 0
+    text.AddNumber(size, 1)
+    var before = fill
+    if look.Flag == 95 || look.Flag == 45 { before = 32 }
+    if look.Flag == 48 { before = 48 }
+    const least usize = 0 if look.Flag == 45 else digits
+    const width = look.Width if look.Width > 0 else least
+    const used = len(text) + (1 if value < 0 else 0)
+    if before == 48 && value < 0 { out.Push(45) }
+    for index in used..width { out.Push(before) }
+    if before != 48 && value < 0 { out.Push(45) }
+    out.Add(text)
+}
+
+// The year and the week that ISO 8601 gives to a day.
+@target(six)
+struct Week {
+    Year i64
+    Number i64
+}
+
+@target(six)
+fn weekOf(day Day) Week {
+    const yearDay = i64.From(day.YearDay)
+    var year = i64.From(day.Year) + 1900
+    // The week belongs to the year of its Thursday.
+    const thursday = yearDay - restOf(i64.From(day.WeekDay) + 6, 7) + 3
+    const length i64 = 366 if isLeap(year) else 365
+    var place = thursday
+    if thursday < 0 {
+        year -= 1
+        place = thursday + (366 if isLeap(year) else 365)
+    }
+    if thursday >= length {
+        year += 1
+        place = thursday - length
+    }
+    Week { Year = year Number = place / 7 + 1 }
+}
+
+// Seconds from 1970 to a day and hour of a place.
+@target(six)
+fn secondsOf(day Day) i64 {
+    (daysBefore(i64.From(day.Year) + 1900) + i64.From(day.YearDay)) * dayLength + i64.From(day.Hour) * 3600 +
+        i64.From(day.Minute) * 60 + i64.From(day.Second) - day.Ahead
+}
+
+// Writes a day in a format, with a zero after it, and gives the size without the zero, or 0 without enough room.
+@target(six)
+fn timeText(into *u8, most usize, format *const u8, day *const Day, language *void) usize {
+    var out = New()
+    // SAFETY: bounds: the text is written only when it fits with its zero. The day is that of the caller.
+    unsafe {
+        addFormat(&out, textAt(format), *day)
+        if len(out) >= most return 0
+        out.Push(0)
+        copyMemory(into, out.items, len(out))
+    }
+    len(out) - 1
+}
+
+@target(six)
+fn addFormat(&out Block, format Block, day Day) void {
+    var at usize = 0
+    while at < len(format) {
+        const start = at
+        if format[at] != 37 {
+            out.Push(format[at])
+            at += 1
+            continue
+        }
+        at += 1
+        var look = Look { Flag = 0 Width = 0 IsBig = false IsTurned = false }
+        while at < len(format) {
+            const sign = format[at]
+            if sign == 94 { look.IsBig = true } else {
+                if sign == 35 { look.IsTurned = true } else {
+                    if sign != 45 && sign != 95 && sign != 48 break
+                    look.Flag = sign
+                }
+            }
+            at += 1
+        }
+        while at < len(format) && IsDigit(format[at]) {
+            if look.Width < 10000 { look.Width = look.Width * 10 + usize.From(format[at] - 48) }
+            at += 1
+        }
+        // Other forms of eras and digits, which these languages do not have.
+        if at < len(format) && (format[at] == 69 || format[at] == 79) { at += 1 }
+        const letter = format[at] if at < len(format) else 0
+        if at < len(format) { at += 1 }
+        if !addPart(&out, look, letter, day) { out.AddPart(format, start, at) }
+    }
+}
+
+// Several letters that stand for a format of their own.
+@target(six)
+fn addShort(&out Block, look Look, format String, day Day) void {
+    var text = New()
+    addFormat(&text, FromText(format), day)
+    addText(&out, look, text)
+}
+
+// Writes what one letter stands for, or nothing when it has no meaning.
+@target(six)
+fn addPart(&out Block, look Look, letter u8, day Day) bool {
+    const year = i64.From(day.Year) + 1900
+    const hour = i64.From(day.Hour)
+    const half i64 = 12 if hour % 12 == 0 else hour % 12
+    const weekDay = i64.From(day.WeekDay)
+    const yearDay = i64.From(day.YearDay)
+    var names = look
+    if look.IsTurned { names.IsBig = true }
+    match letter {
+        37: out.Push(37)
+        110: addText(&out, look, FromText("\n"))
+        116: addText(&out, look, FromText("\t"))
+        97: addText(&out, names, shortName(weekDays, day.WeekDay))
+        65: addText(&out, names, nameIn(weekDays, day.WeekDay))
+        98: addText(&out, names, shortName(months, day.Month))
+        104: addText(&out, names, shortName(months, day.Month))
+        66: addText(&out, names, nameIn(months, day.Month))
+        99: addShort(&out, look, "%a %b %e %H:%M:%S %Y", day)
+        120: addShort(&out, look, "%m/%d/%y", day)
+        68: addShort(&out, look, "%m/%d/%y", day)
+        88: addShort(&out, look, "%H:%M:%S", day)
+        84: addShort(&out, look, "%H:%M:%S", day)
+        82: addShort(&out, look, "%H:%M", day)
+        114: addShort(&out, look, "%I:%M:%S %p", day)
+        70: {
+            var text = New()
+            addCount(&text, plainLook(), year, 4, 48)
+            addFormat(&text, FromText("-%m-%d"), day)
+            addText(&out, look, text)
+        }
+        67: addCount(&out, look, floorOf(year, 100), 2, 48)
+        121: addCount(&out, look, restOf(year, 100), 2, 48)
+        89: addCount(&out, look, year, 4 if look.Flag == 95 || look.Flag == 48 else 1, 48)
+        71: addCount(&out, look, weekOf(day).Year, 1, 48)
+        103: addCount(&out, look, restOf(weekOf(day).Year, 100), 2, 48)
+        86: addCount(&out, look, weekOf(day).Number, 2, 48)
+        85: addCount(&out, look, (yearDay - weekDay + 7) / 7, 2, 48)
+        87: addCount(&out, look, (yearDay - restOf(weekDay + 6, 7) + 7) / 7, 2, 48)
+        109: addCount(&out, look, i64.From(day.Month) + 1, 2, 48)
+        100: addCount(&out, look, i64.From(day.Date), 2, 48)
+        101: addCount(&out, look, i64.From(day.Date), 2, 32)
+        72: addCount(&out, look, hour, 2, 48)
+        107: addCount(&out, look, hour, 2, 32)
+        73: addCount(&out, look, half, 2, 48)
+        108: addCount(&out, look, half, 2, 32)
+        77: addCount(&out, look, i64.From(day.Minute), 2, 48)
+        83: addCount(&out, look, i64.From(day.Second), 2, 48)
+        106: addCount(&out, look, yearDay + 1, 3, 48)
+        117: addCount(&out, look, 7 if weekDay == 0 else weekDay, 1, 48)
+        119: addCount(&out, look, weekDay, 1, 48)
+        115: addCount(&out, look, secondsOf(day), 1, 48)
+        112: addText(&out, look, FromText(("pm" if hour > 11 else "am") if look.IsTurned else "PM" if hour > 11 else "AM"))
+        80: addText(&out, look, FromText("pm" if hour > 11 else "am"))
+        90: {
+            // SAFETY: abi: the zone keeps the names, each with a zero after it.
+            unsafe {
+                var text = New()
+                if day.Zone != 0 { text = textAt(pointerFromAddress<*const u8>(day.Zone)) }
+                if look.IsTurned {
+                    var low = New()
+                    for byte in text { low.Push(byte + 32 if byte >= 65 && byte <= 90 else byte) }
+                    text = low.Copy()
+                }
+                addText(&out, look, text)
+            }
+        }
+        122: {
+            const minutes = plainOf(day.Ahead) / 60
+            const shown = minutes / 60 * 100 + minutes % 60
+            out.Push(45 if day.Ahead < 0 else 43)
+            addCount(&out, plainLook(), shown, 4, 48)
+        }
+        _: { return false }
+    }
+    true
+}
+
+@target(six)
+fn plainLook() Look { Look { Flag = 0 Width = 0 IsBig = false IsTurned = false } }
