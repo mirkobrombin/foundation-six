@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.native
+
+// Numbers as text, and the search for bytes.
+
+@layout(c)
+struct Written {
+    Data usize
+    Length usize
+    State usize
+}
+
+extern c fn withDecimals(value f64, decimals u32) Written as foundation_runtime_format_f64_fixed
+extern c fn withDigits(value f64, digits u32) Written as foundation_runtime_format_f64_general
+extern c fn findBytes(from *const void, size usize, wanted *const void, length usize) *void as memmem
+extern c fn findByte(from *const void, value i32, size usize) *void as memchr
+extern c fn findLastByte(from *const void, value i32, size usize) *void as memrchr
+
+// A number that ends before another byte. Its place goes behind that byte.
+fn nextNumber(&at usize) usize {
+    var value usize = 0
+    while byteAt(at) != 32 {
+        value = value * 10 + (byteAt(at) - 48)
+        at += 1
+    }
+    at += 1
+    value
+}
+
+// Each line of /reals has the bits of a number, which form it gets, how many digits, and the text that C gives.
+fn checkNumbers() void {
+    const room = take(1 << 20)
+    var count usize = 0
+    // SAFETY: bounds: the file is smaller than the room, and each text has its length.
+    unsafe {
+        const file = small(good(open("/reals", 0), "to open the numbers"))
+        const size = good(readFile(file, pointerFromAddress<*u8>(room), 1 << 20), "to read the numbers")
+        expect(size < 1 << 20, "there are too many numbers")
+        close(file)
+        var at = room
+        while at < room + size {
+            const bits = take(8)
+            write(bits, nextNumber(&at))
+            const value = *pointerFromAddress<*const f64>(bits)
+            give(bits)
+            const isShort = nextNumber(&at) == 1
+            const asked = u32.From(nextNumber(&at)) else { panic("too many digits") }
+            const got = if isShort { withDigits(value, asked) } else { withDecimals(value, asked) }
+            count += 1
+            for index in none..got.Length {
+                if byteAt(at + index) != byteAt(got.Data + index) { panic("another number in line " + digits(count)) }
+            }
+            if byteAt(at + got.Length) != 10 { panic("a longer number in line " + digits(count)) }
+            at += got.Length + 1
+            give(got.Data)
+        }
+    }
+    give(room)
+    printNumber("native: numbers with the text that C gives: ", count)
+}
+
+// Bytes of few kinds, so that many beginnings look right.
+fn checkSearch() void {
+    const room = take(4096)
+    const wanted = take(256)
+    var chance usize = 77
+    for turn in none..60000 {
+        chance = (chance * 1103515245 + 12345) & 0x7fffffff
+        const kinds usize = 1 + (chance >> 9) % 3
+        const size = (chance >> 12) % if turn % 50 == 0 { 4000 } else { 90 }
+        const length = (chance >> 5) % if turn % 3 == 0 { 40 } else { 6 }
+        for index in none..size {
+            chance = (chance * 1103515245 + 12345) & 0x7fffffff
+            writeByte(room + index, (chance >> 16) % kinds + 65)
+        }
+        // Every other time the bytes come from the place itself, so that there is something to find.
+        const from = if size > length { (chance >> 7) % (size - length + 1) } else { 0 }
+        for index in none..length {
+            chance = (chance * 1103515245 + 12345) & 0x7fffffff
+            const copied = turn % 2 == 0 && from + index < size
+            writeByte(wanted + index, if copied { byteAt(room + from + index) } else { (chance >> 16) % kinds + 65 })
+        }
+        var first usize = 0
+        var place usize = 0
+        while first == 0 && place + length <= size {
+            var held usize = 0
+            while held < length && byteAt(room + place + held) == byteAt(wanted + held) { held += 1 }
+            if held == length { first = room + place }
+            place += 1
+        }
+        var one usize = 0
+        var last usize = 0
+        for index in none..size {
+            if byteAt(room + index) == 66 {
+                if one == 0 { one = room + index }
+                last = room + index
+            }
+        }
+        // SAFETY: bounds: both places have as many bytes as the calls hear.
+        unsafe {
+            const text = pointerFromAddress<*const void>(room)
+            const found = pointerAddress(findBytes(text, size, pointerFromAddress<*const void>(wanted), length))
+            expect(found == first, "bytes were found at a wrong place")
+            expect(pointerAddress(findByte(text, 66, size)) == one, "the first byte is wrong")
+            expect(pointerAddress(findLastByte(text, 66, size)) == last, "the last byte is wrong")
+        }
+    }
+    give(room)
+    give(wanted)
+    print("native: bytes are found where they are")
+}

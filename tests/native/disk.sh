@@ -8,7 +8,10 @@ mkdir -p build/native/tree/bin build/native/tree/folder/below
 cp build/bundle/native build/native/tree/bin/
 printf 'first line\nsecond line\n' > build/native/tree/text
 seq 200000 > build/native/tree/numbers
+python3 tests/native/numbers.py > build/native/tree/reals
 ln -s text build/native/tree/link
+ln -s back build/native/tree/around
+ln -s around build/native/tree/back
 truncate -s 128M build/native/disk
 mkfs.f2fs -q build/native/disk > /dev/null
 sload.f2fs -f build/native/tree -t / build/native/disk > /dev/null

@@ -91,6 +91,8 @@ fn fill(letter usize, count usize) i32 {
 fn all() i32 {
     checkMemory()
     checkThreads()
+    checkNumbers()
+    checkSearch()
     checkFiles()
     checkPipes()
     checkChildren()
@@ -203,6 +205,46 @@ const wantsOnlyNew u32 = 128
 const wantsEmpty u32 = 512
 const wantsBehind u32 = 1024
 
+// What is asked about names, and bytes that go from file to file without passing here.
+fn checkMore(bytes *u8) void {
+    const room = pointerAddress(bytes)
+    // SAFETY: bounds: each call has room for what it asks.
+    unsafe {
+        var facts = noFacts()
+        expect(factsNamed(here, put(0, "/new/file"), 9, false, addressOf(facts)) == 0, "a file has no facts")
+        expect((facts.Mode & 0xfff) == 0x1a4, "a new file is open to others")
+        expect(may(here, put(0, "/new/file"), 9, 6) == 0, "a file cannot be used")
+        expect(may(here, put(0, "/new/file"), 9, 1) == -13, "a file that is not for running can run")
+        expect(settle(here, put(0, "/new/../link"), 12, bytes, 100) == 5 && byteAt(room + 1) == 116, "a path is wrong")
+        expect(settle(here, put(0, "/link"), 5, bytes, 4) == -34, "a path went into too little room")
+        const from = small(good(open("/text", 0), "to open a file"))
+        const into = small(good(open("/new/copy", wantsBoth | wantsNew), "to make a file"))
+        expect(copyBytes(from, 3, into, 0, 1000) == 20, "bytes did not go to the other file")
+        expect(copyBytes(from, 23, into, 20, 1000) == 0, "bytes went behind the end")
+        expect(copyBytes(into, 0, from, 0, 10) == -9, "a file for reading was written")
+        expect(readFile(into, bytes, 100) == 20 && seekFile(from, 0, 1) == 0, "a position moved")
+        close(into)
+        close(from)
+        expect(removeFile(here, put(0, "/new/copy"), 9, false) == 0, "a file stays")
+        // The names of devices work without files for them, and nothing else changes in their place.
+        expect(factsNamed(here, put(0, "/dev/null"), 9, false, addressOf(facts)) == 0, "a device has no facts")
+        expect((facts.Mode & 0xf000) == 0x2000 && may(here, put(0, "/dev/null"), 9, 6) == 0, "a device is a file")
+        expect(changeFile(here, put(0, "/dev/null"), 9, false, 1, 0, 0, 0) == -2, "a missing device was changed")
+        // Links that lead to each other.
+        expect(open("/around", 0) == -40, "a circle of links has an end")
+    }
+    // The reader of the second pipe goes away while nothing comes from the first.
+    var first [2]i32 = [0, 0]
+    var second [2]i32 = [0, 0]
+    // SAFETY: bounds: each pipe gives two numbers.
+    unsafe {
+        expect(makePipe(addressOf(first[0])) == 0 && makePipe(addressOf(second[0])) == 0, "no pipe")
+        close(second[0])
+        expect(isLeft(first[0], second[1]), "nobody told that the reader is gone")
+    }
+    for file in [first[0], first[1], second[1]] { close(file) }
+}
+
 fn checkFiles() void {
     // SAFETY: bounds: each read has room for what it asks.
     unsafe {
@@ -257,6 +299,7 @@ fn checkFiles() void {
         expect(writeFile(behind, bytes, 7) == 7 && writeFile(behind, bytes, 9) == 9, "nothing went behind a file")
         expect(seekFile(behind, 0, 1) == (1 << 20) + 16, "a file did not grow")
         close(behind)
+        checkMore(bytes)
         expect(factsNamed(here, put(0, "/new/file"), 9, false, addressOf(facts)) == 0, "a file has no facts")
         expect(facts.Size == (1 << 20) + 16, "a file has another size")
         close(small(good(open("/new/file", 1 | wantsEmpty), "to empty a file")))
