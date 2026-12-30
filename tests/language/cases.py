@@ -18,6 +18,8 @@ WORDS = {
     "plugin-wasm-discovery": ["wasm-discovery"],
     "package-primitives": ["/work"],
     "cpio": ["fs", "cpio-output"],
+    "process-pty": ["/usr/bin/helper"],
+    "process-stream": ["/usr/bin/helper"],
 }
 VARIABLES = {"environment": ["FOUNDATION_ENV_TEST=foundation env value"]}
 # Programs that leave files, which no other one may see.

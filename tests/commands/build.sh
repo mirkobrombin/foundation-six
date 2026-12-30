@@ -8,7 +8,7 @@ keys=$(realpath "$1") userland=$(realpath "$2")
 shift 2
 cd "$(dirname "$0")/../.."
 compiler=${FOUNDATIONC:-foundationc}
-rm -rf build/commands/bin
+rm -rf build/commands/bin build/commands/tools
 sh userland/build.sh "$userland" build/commands/bin "$@"
 "$compiler" package resolve tests/commands --target six > /dev/null
 "$compiler" build tests/commands --target six --sysroot build/sysroot -o build/bundle/commands

@@ -11,6 +11,10 @@ tree=build/commands/tree disk=build/commands/disk
 rm -rf "$tree" "$disk"
 mkdir -p "$tree/bin" "$tree/etc" "$tree/usr/share/zoneinfo/Europe"
 cp build/commands/bin/* "$tree/bin/"
+if [ -d build/commands/tools ]; then
+    mkdir -p "$tree/usr/bin"
+    cp build/commands/tools/* "$tree/usr/bin/"
+fi
 cp "$cases" "$tree/cases"
 cp "$zone" "$tree/usr/share/zoneinfo/Europe/Rome"
 printf 'root:x:0:0::/:/bin/sh\nada:x:1000:1000::/:/bin/sh\n' > "$tree/etc/passwd"
