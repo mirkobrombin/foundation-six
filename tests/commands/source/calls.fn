@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.commands
+
+import std.text
+
+// What the runtime offers, as a program that is linked with it sees it.
+
+@layout(c)
+struct Plan {
+    Folder i32
+    Limit usize
+    Name *const u8
+    NameSize usize
+    Words *const usize
+    Variables *const usize
+    Opens *const i32
+    OpenCount usize
+}
+
+@layout(c)
+struct Ended {
+    Code u32
+    Died u32
+}
+
+@layout(c)
+struct Times {
+    Seconds usize
+    Nanoseconds usize
+    UseSeconds usize
+    UseNanoseconds usize
+}
+
+extern c fn openFile(folder i32, name *const u8, size usize, flags u32, rights u32) isize as six_open
+extern c fn closeFile(file i32) isize as six_close
+extern c fn readFile(file i32, into *u8, size usize) isize as six_read
+extern c fn writeFile(file i32, from *const u8, size usize) isize as six_write
+extern c fn seekFile(file i32, distance isize, way i32) isize as six_seek
+extern c fn makeFile(folder i32, name *const u8, size usize, mode u32, device usize) isize as six_make
+extern c fn makeLink(folder i32, name *const u8, size usize, to *const u8, toSize usize) isize as six_make_link
+extern c fn renameFile(folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize,
+    way i32) isize as six_rename
+extern c fn changeFile(folder i32, name *const u8, size usize, stays bool, which u32, mode u32, user u32,
+    group u32) isize as six_change
+extern c fn setTimes(folder i32, name *const u8, size usize, stays bool, which u32,
+    times *const Times) isize as six_set_times
+extern c fn goTo(folder i32, name *const u8, size usize) isize as six_go_to
+extern c fn makePipe(both *i32) isize as six_pipe
+extern c fn hearBroken(hears bool) void as six_hear_broken_pipes
+extern c fn startProgram(plan *const Plan) isize as six_start
+extern c fn waitProgram(number usize, waits bool, into *Ended) isize as six_wait
+extern c fn endProgram(number usize) isize as six_end
+extern c fn timeOf(clock i32) usize as six_time
+extern c fn sleepUntil(date usize) void as six_sleep_until
+extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate
+extern c fn release(block *void) void as foundation_image_release
+
+const here i32 = -100
+const none usize = 0
+
+// A stretch of memory. The callers say why it is theirs.
+struct Part {
+    At usize
+    Size usize
+}
+
+fn byteAt(at usize) usize {
+    // SAFETY: the callers own the memory.
+    unsafe { return usize.From(*pointerFromAddress<*const u8>(at)) }
+}
+
+fn putByte(at usize, value usize) void {
+    const byte = u8.From(value & 255) else { return }
+    // SAFETY: the callers own the memory.
+    unsafe { *pointerFromAddress<*u8>(at) = byte }
+}
+
+fn putWord(at usize, value usize) void {
+    // SAFETY: the callers own the memory.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn wordAt(at usize) usize {
+    // SAFETY: the callers own the memory.
+    unsafe { return *pointerFromAddress<*const usize>(at) }
+}
+
+fn take(size usize) usize {
+    // SAFETY: the block is used only after it is known to be there.
+    unsafe {
+        const at = pointerAddress(allocate(if size == 0 { 1 } else { size }, 16))
+        if at == 0 { panic("no memory is left") }
+        return at
+    }
+}
+
+fn give(at usize) void {
+    // SAFETY: ownership: the callers do not use the block again.
+    unsafe { release(pointerFromAddress<*void>(at)) }
+}
+
+fn copy(from usize, to usize, size usize) void {
+    for index in none..size { putByte(to + index, byteAt(from + index)) }
+}
+
+fn isSame(left Part, right Part) bool {
+    if left.Size != right.Size return false
+    for index in none..left.Size {
+        if byteAt(left.At + index) != byteAt(right.At + index) return false
+    }
+    true
+}
+
+fn is(value Part, wanted String) bool {
+    const other = partOf(wanted)
+    const answer = isSame(value, other)
+    give(other.At)
+    answer
+}
+
+// The bytes of a text in a block of their own.
+fn partOf(value String) Part {
+    const size usize = len(value)
+    const at = take(size + 1)
+    for index in none..size {
+        const letter = text.ByteAt(value, u64.From(index)) else { panic("no letter") }
+        const byte = usize.From(letter)
+        putByte(at + index, byte)
+    }
+    putByte(at + size, 0)
+    Part { At = at Size = size }
+}
+
+fn good(outcome isize, what String) usize {
+    if outcome < 0 { panic(f"${what}: error ${-outcome}") }
+    const value = usize.From(outcome) else { return 0 }
+    value
+}

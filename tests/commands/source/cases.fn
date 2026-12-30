@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.commands
+
+// The file with the cases: fields one after the other, each with its size as a decimal number and a colon.
+
+const allBits usize = 0xffffffff << 32 | 0xffffffff
+
+struct Reader {
+    At usize
+    End usize
+}
+
+methods Reader {
+    fn Next(&self) Part {
+        var size usize = 0
+        while self.At < self.End && byteAt(self.At) != 58 {
+            size = size * 10 + byteAt(self.At) - 48
+            self.At += 1
+        }
+        if self.At + 1 + size > self.End { panic("the file with the cases ends too early") }
+        const part = Part { At = self.At + 1 Size = size }
+        self.At += 1 + size
+        part
+    }
+
+    fn Number(&self) usize {
+        const part = self.Next()
+        // A time before 1970 is below zero, with the bits that a signed number has.
+        const isBelow = byteAt(part.At) == 45
+        const first usize = if isBelow { 1 } else { 0 }
+        var value usize = 0
+        for index in first..part.Size { value = value * 10 + byteAt(part.At + index) - 48 }
+        if isBelow { (value - 1) ^ allBits } else { value }
+    }
+
+    // A list of texts, as the start of a program wants it: addresses of texts that end in a zero, and a zero.
+    fn List(&self) usize {
+        const count = self.Number()
+        const list = take(count * 8 + 8)
+        for index in none..count {
+            const part = self.Next()
+            const text = take(part.Size + 1)
+            copy(part.At, text, part.Size)
+            putByte(text + part.Size, 0)
+            putWord(list + index * 8, text)
+        }
+        putWord(list + count * 8, 0)
+        list
+    }
+}
+
+fn dropList(list usize) void {
+    var at = list
+    while wordAt(at) != 0 {
+        give(wordAt(at))
+        at += 8
+    }
+    give(list)
+}
+
+fn name(part Part) *const u8 {
+    // SAFETY: the part stays as long as the calls that get the pointer.
+    unsafe { return pointerFromAddress<*const u8>(part.At) }
+}
+
+fn small(value usize) u32 {
+    const number = u32.From(value) else { return 0 }
+    number
+}
+
+fn closeNumber(file i32) void {
+    // SAFETY: abi: only a number crosses.
+    unsafe { discard closeFile(file) }
+}
+
+fn openPart(part Part, flags u32) i32 {
+    // SAFETY: bounds: the part has its size.
+    unsafe {
+        const number = good(openFile(here, name(part), part.Size, flags, 438), f"to open a file of ${part.Size} letters")
+        const file = i32.From(number) else { return -1 }
+        return file
+    }
+}
+
+fn openNamed(path String, flags u32) i32 {
+    const part = partOf(path)
+    const file = openPart(part, flags)
+    give(part.At)
+    file
+}
+
+fn writeAll(file i32, part Part) bool {
+    var done usize = 0
+    while done < part.Size {
+        // SAFETY: bounds: the part has its size.
+        unsafe {
+            const got = writeFile(file, pointerFromAddress<*const u8>(part.At + done), part.Size - done)
+            if got <= 0 return false
+            const step = usize.From(got) else { return false }
+            done += step
+        }
+    }
+    true
+}
+
+// Everything from the start of an open file on.
+fn readAll(file i32) Part {
+    // SAFETY: bounds: the block always has room for what is read.
+    unsafe {
+        const size = good(seekFile(file, 0, 2), "to find the end of a file")
+        discard good(seekFile(file, 0, 0), "to go to the start of a file")
+        const at = take(size + 1)
+        var done usize = 0
+        while done < size {
+            const got = good(readFile(file, pointerFromAddress<*u8>(at + done), size - done), "to read a file")
+            if got == 0 break
+            done += got
+        }
+        return Part { At = at Size = done }
+    }
+}
+
+const folderMode usize = 16384
+const linkMode usize = 40960
+const pipeMode usize = 4096
+const kindMode usize = 61440
+
+struct Entry {
+    Path Part
+    Mode usize
+    Seconds usize
+    Nanoseconds usize
+    Content Part
+}
+
+fn entryOf(&reader Reader) Entry {
+    Entry {
+        Path = reader.Next()
+        Mode = reader.Number()
+        Seconds = reader.Number()
+        Nanoseconds = reader.Number()
+        Content = reader.Next()
+    }
+}
+
+// Makes the folder /work anew with everything that the next cases find there. An earlier one goes aside.
+fn makeTree(from Reader, number usize) void {
+    go("/")
+    if number != 0 {
+        const old = partOf("/work")
+        const aside = partOf(f"/old/${number}")
+        // SAFETY: bounds: both names have their sizes.
+        unsafe { discard good(renameFile(here, name(old), old.Size, here, name(aside), aside.Size, 0), "to rename") }
+        give(old.At)
+        give(aside.At)
+    }
+    make("/work")
+    if number == 0 {
+        makeDevices()
+        make("/tmp")
+    }
+    go("/work")
+    var reader = from
+    const count = reader.Number()
+    const places = take(count * 8 + 8)
+    for index in none..count {
+        putWord(places + index * 8, reader.At)
+        const entry = entryOf(&reader)
+        if is(entry.Path, ".") continue
+        const kind = entry.Mode & kindMode
+        // SAFETY: bounds: all parts have their sizes.
+        unsafe {
+            if kind == folderMode || kind == pipeMode {
+                discard good(makeFile(here, name(entry.Path), entry.Path.Size, small(entry.Mode), 0), "to make a file")
+            } else if kind == linkMode {
+                discard good(makeLink(here, name(entry.Path), entry.Path.Size, name(entry.Content), entry.Content.Size),
+                    "to make a link")
+            } else {
+                const file = openPart(entry.Path, 577)
+                if !writeAll(file, entry.Content) { panic("to write a file") }
+                closeNumber(file)
+            }
+        }
+    }
+    // From the last one back, so that no later change touches the time of a folder.
+    var left = count
+    while left != 0 {
+        left -= 1
+        var one = Reader { At = wordAt(places + left * 8) End = from.End }
+        const entry = entryOf(&one)
+        const times = Times {
+            Seconds = entry.Seconds
+            Nanoseconds = entry.Nanoseconds
+            UseSeconds = entry.Seconds
+            UseNanoseconds = entry.Nanoseconds
+        }
+        // SAFETY: bounds: the path has its size.
+        unsafe {
+            if (entry.Mode & kindMode) != linkMode {
+                discard good(changeFile(here, name(entry.Path), entry.Path.Size, false, 1, small(entry.Mode & 4095), 0, 0),
+                    "to change rights")
+            }
+            discard good(setTimes(here, name(entry.Path), entry.Path.Size, true, 3, addressOf(times)), "to set times")
+        }
+    }
+    give(places)
+    go("/")
+}
+
+fn go(path String) void {
+    const part = partOf(path)
+    // SAFETY: bounds: the name has its size.
+    unsafe { discard good(goTo(here, name(part), part.Size), "to change the folder") }
+    give(part.At)
+}
+
+// The devices that every program finds, as files on the disk.
+fn makeDevices() void {
+    make("/dev")
+    makeDevice("/dev/null", 0x103)
+    makeDevice("/dev/zero", 0x105)
+    makeDevice("/dev/full", 0x107)
+    makeDevice("/dev/random", 0x108)
+    makeDevice("/dev/urandom", 0x109)
+}
+
+fn makeDevice(path String, number usize) void {
+    const part = partOf(path)
+    // SAFETY: bounds: the name has its size.
+    unsafe {
+        discard good(makeFile(here, name(part), part.Size, 0x2000 | 0x1b6, number), "to make a device")
+        // Everybody may use it, whatever rights new files do not get.
+        discard good(changeFile(here, name(part), part.Size, false, 1, 0x1b6, 0, 0), "to open a device to all")
+    }
+    give(part.At)
+}
+
+fn make(path String) void {
+    const part = partOf(path)
+    // SAFETY: bounds: the name has its size.
+    unsafe { discard good(makeFile(here, name(part), part.Size, 16877, 0), "to make a folder") }
+    give(part.At)
+}

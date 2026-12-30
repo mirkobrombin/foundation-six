@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.commands
+
+import std.text
+
+// Starts commands that were built for SIX as they were started on Linux, with the same words, variables, files, and
+// input, and compares what they give: output, errors, code, and the files that they write. The cases come from
+// record.py. Each difference is shown with the bytes that came, which judge.py reads.
+
+const closed i32 = -1
+
+struct Outcome {
+    Code usize
+    IsLate bool
+    Out Part
+    Errors Part
+}
+
+fn outputFor(kind Part, path String) i32 {
+    if is(kind, "null") return openNamed("/dev/null", 1)
+    if is(kind, "full") return openNamed("/dev/full", 1)
+    if is(kind, "closed") return closed
+    openNamed(path, 578)
+}
+
+fn taken(file i32) Part {
+    if file == closed return Part { At = take(1) Size = 0 }
+    const part = readAll(file)
+    closeNumber(file)
+    part
+}
+
+// Waits for a program, but not for ever.
+fn waitFor(number usize, &isLate bool) usize {
+    var ended = Ended { Code = 0 Died = 0 }
+    // SAFETY: abi: the runtime writes how the program ended.
+    unsafe {
+        const last = timeOf(1) + 30000000000
+        var pause usize = 50000
+        while waitProgram(number, false, addressOf(ended)) == 0 {
+            if timeOf(1) > last {
+                isLate = true
+                discard endProgram(number)
+                discard waitProgram(number, true, addressOf(ended))
+                break
+            }
+            sleepUntil(timeOf(1) + pause)
+            if pause < 5000000 { pause += pause / 2 }
+        }
+    }
+    const code usize = usize.From(ended.Code)
+    if ended.Died != 0 { 137 } else { code }
+}
+
+fn runCase(&reader Reader) Outcome {
+    const folder = reader.Next()
+    const kind = reader.Next()
+    const path = reader.Next()
+    const place = reader.Number()
+    const content = reader.Next()
+    const outKind = reader.Next()
+    const errorKind = reader.Next()
+    const words = reader.List()
+    const variables = reader.List()
+    const command = partOf("/bin/")
+    const program = take(command.Size + 256)
+    copy(command.At, program, command.Size)
+    var size = command.Size
+    var from = wordAt(words)
+    while byteAt(from) != 0 {
+        putByte(program + size, byteAt(from))
+        from += 1
+        size += 1
+    }
+    const isPiped = is(kind, "other")
+    const outcome = outputFor(outKind, "/got/out")
+    const errors = outputFor(errorKind, "/got/errors")
+    var code usize = 0
+    var isLate = false
+    // SAFETY: bounds: the lists end in a zero, and the pairs are as many as the count says.
+    unsafe {
+        go("/work")
+        discard good(goTo(here, name(folder), folder.Size), "to go to the folder of a case")
+        var input = closed
+        var both [2]i32 = [0, 0]
+        if isPiped {
+            discard good(makePipe(addressOf(both[0])), "to make a pipe")
+            input = both[0]
+        } else if is(kind, "file") {
+            go("/work")
+            input = openPart(path, 0)
+            const start = isize.From(place) else 0
+            discard good(seekFile(input, start, 0), "to go on in a file")
+            discard good(goTo(here, name(folder), folder.Size), "to go to the folder of a case")
+        } else if !is(kind, "closed") {
+            input = openNamed("/dev/null", 0)
+        }
+        var pairs [6]i32 = [0; 6]
+        var count usize = 0
+        const wanted [3]i32 = [input, outcome, errors]
+        for index in none..3 {
+            if wanted[index] == closed continue
+            const number = i32.From(index) else 0
+            pairs[count * 2] = number
+            pairs[count * 2 + 1] = wanted[index]
+            count += 1
+        }
+        const plan = Plan {
+            Folder = here
+            Limit = 0
+            Name = pointerFromAddress<*const u8>(program)
+            NameSize = size
+            Words = pointerFromAddress<*const usize>(words)
+            Variables = pointerFromAddress<*const usize>(variables)
+            Opens = addressOf(pairs[0])
+            OpenCount = count
+        }
+        const number = good(startProgram(addressOf(plan)), "to start a command")
+        if input != closed { closeNumber(input) }
+        if isPiped {
+            discard writeAll(both[1], content)
+            closeNumber(both[1])
+        }
+        code = waitFor(number, &isLate)
+        go("/")
+    }
+    give(command.At)
+    give(program)
+    dropList(words)
+    dropList(variables)
+    Outcome {
+        Code = code
+        IsLate = isLate
+        Out = takenOf(outKind, outcome)
+        Errors = takenOf(errorKind, errors)
+    }
+}
+
+fn takenOf(kind Part, file i32) Part {
+    if is(kind, "other") return taken(file)
+    if file != closed { closeNumber(file) }
+    Part { At = take(1) Size = 0 }
+}
+
+const mostShown usize = 32768
+
+fn show(number usize, what String, got Part) void {
+    var line = f"got ${number} ${what} ${got.Size} "
+    const size = if got.Size < mostShown { got.Size } else { mostShown }
+    const digits = "0123456789abcdef"
+    for index in none..size {
+        const byte = byteAt(got.At + index)
+        for digit in [byte / 16, byte % 16] {
+            const at = u64.From(digit)
+            const letter = text.Slice(digits, at, at + 1) else { panic("no digit") }
+            line += letter
+        }
+    }
+    print(line)
+}
+
+// Compares one case. True when everything was the same.
+fn check(number usize, &reader Reader) bool {
+    const found = runCase(&reader)
+    const code = reader.Number()
+    const out = reader.Next()
+    const errors = reader.Next()
+    var isGood = true
+    if found.IsLate {
+        print(f"got ${number} late 0 ")
+        isGood = false
+    }
+    if found.Code != code {
+        print(f"got ${number} code ${found.Code} ")
+        isGood = false
+    }
+    if !isSame(found.Out, out) {
+        show(number, "out", found.Out)
+        isGood = false
+    }
+    if !isSame(found.Errors, errors) {
+        show(number, "errors", found.Errors)
+        isGood = false
+    }
+    give(found.Out.At)
+    give(found.Errors.At)
+    isGood
+}
+
+// Compares the files that the command was to write. True when there were none.
+fn checkFiles(number usize, &reader Reader, &isGood bool) bool {
+    const count = reader.Number()
+    go("/work")
+    for index in none..count {
+        const path = reader.Next()
+        const content = reader.Next()
+        // SAFETY: bounds: the path has its size.
+        unsafe {
+            const outcome = openFile(here, name(path), path.Size, 0, 0)
+            if outcome < 0 {
+                print(f"got ${number} missing ${index} ")
+                isGood = false
+                continue
+            }
+            const file = i32.From(outcome) else { continue }
+            const got = taken(file)
+            if !isSame(got, content) {
+                show(number, f"file-${index}", got)
+                isGood = false
+            }
+            give(got.At)
+        }
+    }
+    go("/")
+    count == 0
+}
+
+fn main() i32 {
+    // SAFETY: abi: only a truth value crosses.
+    unsafe { hearBroken(true) }
+    make("/got")
+    make("/old")
+    const file = openNamed("/cases", 0)
+    const whole = readAll(file)
+    closeNumber(file)
+    var reader = Reader { At = whole.At End = whole.At + whole.Size }
+    var tree = reader
+    var trees usize = 0
+    var isFresh = false
+    var count usize = 0
+    var same usize = 0
+    while true {
+        const what = reader.Next()
+        if is(what, "end") break
+        if is(what, "tree") {
+            tree = reader
+            isFresh = false
+            const entries = reader.Number()
+            for index in none..entries { discard entryOf(&reader) }
+            continue
+        }
+        const number = reader.Number()
+        if !isFresh {
+            makeTree(tree, trees)
+            trees += 1
+        }
+        var isGood = check(number, &reader)
+        // A command that writes files, or does something else than it should, leaves another folder behind.
+        const wroteNothing = checkFiles(number, &reader, &isGood)
+        isFresh = isGood && wroteNothing
+        count += 1
+        if isGood { same += 1 }
+        if count % 500 == 0 { print(f"commands: ${count} cases done") }
+    }
+    give(whole.At)
+    print(f"commands: ${same} of ${count} give the same as on Linux")
+    print("commands: all done")
+    0
+}
