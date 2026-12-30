@@ -11,6 +11,7 @@ disk are compared with what the system read and wrote:
   read   a disk with random bytes, whose sum has to be the same inside and outside, also with our own driver
   write  the system fills the disk, and the file has to have every byte
   renew  the same, while containers are ended again and again
+MORE has more arguments for QEMU, such as what it tells about a card.
 """
 import hashlib
 import os
@@ -95,7 +96,7 @@ def start(name, what, *devices, driver=""):
     with open(bundle, "ab") as file:
         file.write(bytes(1 << 20))
     machine = subprocess.run(
-        [str(ROOT / "run.sh"), *devices],
+        [str(ROOT / "run.sh"), *devices, *os.environ.get("MORE", "").split()],
         env={**os.environ, "BUNDLE": str(bundle), "MEMORY": "512", "LIMIT": os.environ.get("LIMIT", "200")},
         stdout=subprocess.PIPE, text=True, errors="replace")
     (WORK / "output").write_text(machine.stdout)

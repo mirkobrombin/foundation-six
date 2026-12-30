@@ -140,11 +140,10 @@ Everything here ran in QEMU. No real device has been tried.
 | --- | --- | --- |
 | Linux 7.3.11 starts on SIX as an ordinary program and sleeps by its timers | works | `devices.py`, `alarms.c` |
 | Filters and closing of ranges, timers while waiting for files | the same lines on Linux and SIX | `same.sh filters`, `same.sh alarms` |
-| Disk with the virtio driver of Linux, 16 and 64 MB | the same bytes as with our own driver, inside and in the file of the disk | `devices.py LINUX virtio` |
-| Containers ended under load, 2 with 16 MB and 10 with 64 MB | no wrong byte. Loss of power was not tried | `devices.py LINUX virtio` |
-| Disk with `ahci` | the driver finds the controller and its ports. Reading and writing not proven yet | `devices.py LINUX ahci` |
-| Disk with `nvme` | not proven yet | `devices.py LINUX nvme` |
-| Network with `virtio-net` | the card opens. Packets not proven yet | `devices.py LINUX virtio-net` |
-| Network with `e1000e` | not proven yet | `devices.py LINUX e1000e` |
+| Counters that tell only news (`EPOLLET`) | the same lines on Linux and SIX | `same.sh edges` |
+| Disks of 16 MB with the drivers `virtio_blk`, `ahci`, and `nvme` of Linux | every byte is right, inside and in the file of the disk | `devices.py LINUX virtio 16`, `ahci`, `nvme` |
+| The same while 2 containers end at work | no wrong byte. Loss of power was not tried | the same |
+| Our own drivers for virtio and NVMe disks | the same bytes | `devices.py - virtio 16`, `nvme` |
+| Network cards with the drivers `virtio_net` and `e1000e` of Linux | 200,000 packets of 30 to 1514 bytes, both ways at once, every byte right | `devices.py LINUX virtio-net`, `e1000e` |
 
 A real PC is needed for Wi-Fi, sound, graphics, USB controllers, devices with firmware files, and the loss of power.
