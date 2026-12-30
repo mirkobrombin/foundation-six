@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+import six.tty
+
+// Numbers that stand for a process and not for whoever has its number later (pidfd). The service `linux` tells its end in
+// memory that all of them share.
+
+const waitsPerson usize = 3
+const cloneNumber usize = 0x1000
+
+// A new number for a process.
+fn openPerson(process usize, flags usize) usize {
+    if (flags & ~flagNoWait) != 0 || process == 0 || signed(process) >> 63 != 0 return fail(session.Invalid)
+    var message = call.Empty()
+    message.Words[0] = session.AskEndOf
+    message.Words[1] = process & 0xffffffff
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const memory = call.Attached(&message)
+    take(filesLock())
+    const from = showShared(memory, page)
+    if from != 0 { keepShare(from, page, memory) }
+    const made = if from == 0 { fail(session.NoMemory) } else {
+        number(0, Open {
+            Kind = isPerson Users = 1 Size = process & 0xffffffff Mode = 0x180 Identity = from Flags = flagBoth | flags
+            Position = 0 Shared = 0 At = from End = 0 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
+        }, true)
+    }
+    if failed(made) && from != 0 {
+        forgetShare(from)
+        discard call.TakeAway(call.None, from, from + page)
+    }
+    drop(filesLock())
+    discard call.Drop(memory)
+    made
+}
+
+// What the service said about a process: nothing, `EndWaits`, or `EndOver`.
+fn endSaid(open *Open) usize {
+    // SAFETY: the memory of the opening stays while the number is open.
+    unsafe { return (*pipeAt(open)).Written.Load(.Acquire) }
+}
+
+fn personReady(open *Open) usize {
+    const said = endSaid(open)
+    if said == 0 return 0
+    readyIn | readyRead | if said == session.EndOver { readyEnd } else { 0 }
+}
+
+// The process for which a number stands, or an error.
+fn personOf(number usize) usize {
+    const open = openAt(number)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if isNull(open) || (*open).Kind != isPerson return fail(session.BadNumber)
+        return (*open).Size
+    }
+}
+
+// Sends a signal to the process of a number, or with 4 to its group.
+fn sendPerson(number usize, signal usize, info usize, flags usize) usize {
+    if flags != 0 && flags != 1 && flags != 2 && flags != 4 return fail(session.Invalid)
+    const process = personOf(number)
+    if failed(process) return process
+    const sent = signal & 0xffffffff
+    if endSaid(openAt(number)) == session.EndOver return fail(session.NoProcess)
+    var told = plain(sent, 0, pid())
+    if info != 0 {
+        told = infoAt(info, sent)
+        if half(info) != sent return fail(session.Invalid)
+        if (told.Code >> 31 == 0 || told.Code == codeKill) && process != pid() return fail(session.NotAllowed)
+    }
+    if flags != 4 return send(process, told)
+    const group = groupOf(process, 1)
+    if failed(group) { group } else { send(~group + 1, told) }
+}
+
+// Waits for the child of a number, as `waitKind` does.
+fn waitPerson(number usize, info usize, options usize, usage usize) usize {
+    const process = personOf(number)
+    if failed(process) return process
+    const open = openAt(number)
+    if endSaid(open) == session.EndOver return fail(session.NoChild)
+    var room [16]usize = [0; 16]
+    // SAFETY: bounds: the room is as large as what the request writes, and the program keeps its number open meanwhile.
+    unsafe {
+        if ((*open).Flags & flagNoWait) == 0 || (options & waitsNot) != 0 return waitKind(1, process, info, options, usage)
+        // Whoever does not want to wait hears that with an error and not with an empty answer.
+        const place = if info == 0 { pointerAddress(addressOf(room[0])) } else { info }
+        const tried = waitKind(1, process, place, options | waitsNot, usage)
+        return if failed(tried) || half(place + 16) != 0 { tried } else { fail(session.Again) }
+    }
+}

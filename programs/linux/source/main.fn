@@ -61,6 +61,8 @@ struct Process {
     // The ticks that it used in the end, and those of its children.
     Ran usize
     ChildrenRan usize
+    // One more than the memory that tells its end to others, or 0.
+    Told usize
 }
 
 @layout(c)
@@ -220,7 +222,7 @@ fn newProcess(parent usize) usize {
         state.Processes[slot] = Process {
             State = isNew Number = number Parent = parent Program = call.None Guest = 0 Host = 0 Desk = desk Sent = 0 Apart = 0 Status = 0
             Group = number Session = number Stopped = 0 News = 0 Began = call.Ticks() Title = [0; 2] Ran = 0
-            ChildrenRan = 0
+            ChildrenRan = 0 Told = 0
         }
         tellGroup(slot)
         return slot
@@ -247,7 +249,7 @@ fn forget(slot usize) void {
     // SAFETY: bounds: the slot is that of a process.
     unsafe {
         discard call.Drop(state.Processes[slot].Desk)
-        state.Processes[slot].State = isFree
+        release(addressOf(state.Processes[slot]))
     }
 }
 
@@ -308,6 +310,7 @@ fn ended(slot usize) void {
         discard call.Drop((*process).Desk)
         const wasNew = (*process).State == isNew
         (*process).State = isEnded
+        sayEnd(slot, session.EndWaits)
         for other in none..state.UsedSlots {
             const child = addressOf(state.Processes[other])
             if (*child).State == isFree || (*child).Parent != (*process).Number continue
@@ -339,7 +342,7 @@ fn ended(slot usize) void {
             call.Say("\n")
             call.Leave()
         }
-        if wasNew { (*process).State = isFree } else { childChanged(process) }
+        if wasNew { release(process) } else { childChanged(process) }
     }
 }
 
@@ -353,7 +356,7 @@ fn childChanged(child *Process) void {
         const told = changeOf(child)
         // Nobody will ask, so nothing has to stay.
         if (*child).State == isEnded && (!lives || (word(deskOf(slot) + session.DeskNoWait) & 1) != 0) {
-            (*child).State = isFree
+            release(child)
         }
         if !lives return
         const still = !over && (word(deskOf(slot) + session.DeskNoWait) & 2) != 0
@@ -953,7 +956,7 @@ fn wait(slot usize, which usize, options usize, &message call.Message) usize {
             if (*child).State == isEnded {
                 message.Words[2] = (*child).Status
                 message.Words[3] = (*child).Ran + (*child).ChildrenRan
-                if !leaves { (*child).State = isFree }
+                if !leaves { release(child) }
                 return 0
             }
             const news = (*child).News
@@ -1122,6 +1125,7 @@ fn answer(slot usize, &message call.Message) usize {
             }
             session.AskSocket: { return makeSocket(slot, &message) }
             session.AskPipe: { return newPipe(&message) }
+            session.AskEndOf: { return tellEnd(first, &message) }
             session.AskChannel: { return channelOf(first, &message) }
             session.AskTerminal: { return openTerminal(slot, first, second, third != 0, &message) }
             session.AskTerminalEnd: { return endOfTerminal(slot, &message) }

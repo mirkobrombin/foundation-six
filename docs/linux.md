@@ -42,11 +42,14 @@ What differs from Linux:
 - Everybody is the first user. A program can only become who it already is, and it has all rights beyond those of others.
 - What a program says of its importance is kept and told, and changes nothing: all threads get the same turns. Nobody gets a
   way of sharing processors with a priority.
-- `clone3` does what `clone` does. For a number of the new process, for a group with limits, and for handlers that go back to
-  the usual, it answers as a Linux without it, and libraries then use `clone`. There is no `rseq` either.
+- `clone3` does what `clone` does. For a group with limits, and for handlers that go back to the usual, it answers as a
+  Linux without it, and libraries then use `clone`. There is no `rseq` either, and nobody hears of changes to files
+  (`inotify`).
+- Numbers that stand for processes work with `pidfd_open`, `clone`, `clone3`, `pidfd_send_signal`, `waitid`, `poll`, and
+  sets, and can be sent. They stand for whole processes, never for one thread, and `pidfd_getfd` is missing.
 - What lies in a pipe with a name is lost when nobody has it open any more, as on Linux.
 
-`same.sh calls` and `same.sh given` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
+`same.sh calls`, `same.sh given`, and `same.sh ends` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
 make and tar, with the same words on Linux and on SIX.
 
 ## Windows

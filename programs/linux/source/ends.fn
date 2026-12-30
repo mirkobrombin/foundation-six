@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import std.atomic
+import six.call
+import six.session
+import six.tty
+
+// Tells others that a process ended: a page for each process about which somebody asked, shared with all who did. It
+// begins like a pipe, so that a program can wait for it together with other things.
+
+const endsFrom usize = 4 << 40
+
+fn endPageOf(slot usize) usize { endsFrom + slot * page * 2 }
+
+// Gives the memory that tells the end of a process.
+fn tellEnd(number usize, &message call.Message) usize {
+    const slot = slotOf(number)
+    if slot == mostProcesses return session.NoProcess
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        if (*process).Told == 0 {
+            const memory = valueOr(call.NewMemory(1), call.None)
+            if memory == call.None return session.NoMemory
+            if !show(memory, endPageOf(slot), page) {
+                discard call.Drop(memory)
+                return session.NoMemory
+            }
+            (*process).Told = memory + 1
+            if (*process).State == isEnded { sayEnd(slot, session.EndWaits) }
+        }
+        // Whoever has it may pass it on, as a file.
+        call.Attach(&message, (*process).Told - 1, call.Read | call.Write | call.Give)
+    }
+    0
+}
+
+// Changes what the page of a process says, and wakes everybody who waits for that.
+fn sayEnd(slot usize, how usize) void {
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe {
+        if state.Processes[slot].Told == 0 return
+        const ring = pointerFromAddress<*tty.Ring>(endPageOf(slot))
+        (*ring).Written.Store(how, .SequentiallyConsistent)
+        discard (*ring).ForReaders.Add(1, .SequentiallyConsistent)
+        discard call.Wake((*ring).ForReaders, 1 << 30)
+    }
+}
+
+// Forgets a process about which nobody can ask any more.
+fn release(process *Process) void {
+    // SAFETY: bounds: the process lies in the table.
+    unsafe {
+        const slot = (pointerAddress(process) - pointerAddress(addressOf(state.Processes[0]))) / sizeOf<Process>()
+        sayEnd(slot, session.EndOver)
+        if (*process).Told != 0 {
+            discard call.TakeAway(call.None, endPageOf(slot), endPageOf(slot) + page)
+            discard call.Drop((*process).Told - 1)
+            (*process).Told = 0
+        }
+        (*process).State = isFree
+    }
+}

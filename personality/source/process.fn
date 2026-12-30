@@ -286,17 +286,29 @@ fn cloneAs(frame *Frame, how usize, size usize) usize {
     if size < 64 return fail(session.Invalid)
     if size > page return fail(session.TooLong)
     const flags = word(how)
-    // A number for the process, no handlers, and a group of processes with limits.
-    if (flags & (0x1000 | 1 << 32 | 1 << 33)) != 0 || size >= 80 && word(how + 72) != 0 return fail(session.NoRequest)
+    // No handlers, and a group of processes with limits.
+    if (flags & (1 << 32 | 1 << 33)) != 0 || size >= 80 && word(how + 72) != 0 return fail(session.NoRequest)
     const told = word(how + 32)
     const stack = word(how + 40)
     const room = word(how + 48)
     if (flags & 0xff) != 0 || flags >> 34 != 0 || told > 64 || (stack == 0) != (room == 0) return fail(session.Invalid)
-    if (flags & cloneThread) != 0 && told != 0 return fail(session.Invalid)
-    clone(frame, flags | told, if stack == 0 { 0 } else { stack + room }, word(how + 24), word(how + 16), word(how + 56))
+    if (flags & cloneThread) != 0 && (told != 0 || (flags & cloneNumber) != 0) return fail(session.Invalid)
+    const parent = word(how + 24)
+    const made = clone(frame, (flags | told) & ~cloneNumber, if stack == 0 { 0 } else { stack + room }, parent, word(how + 16), word(how + 56))
+    if (flags & cloneNumber) != 0 { numbered(made, word(how + 8)) } else { made }
+}
+
+// Tells the parent a number for its new process that nobody else gets later.
+fn numbered(process usize, at usize) usize {
+    if !failed(process) && process != 0 { setHalf(at, openPerson(process, 0)) }
+    process
 }
 
 fn clone(frame *Frame, flags usize, stack usize, parent usize, child usize, tls usize) usize {
+    if (flags & cloneNumber) != 0 {
+        if (flags & (cloneThread | cloneParentNumber)) != 0 return fail(session.Invalid)
+        return numbered(clone(frame, flags & ~cloneNumber, stack, 0, child, tls), parent)
+    }
     if (flags & cloneThread) != 0 {
         if (flags & cloneMemory) == 0 return fail(session.Invalid)
         if isLent() return fail(session.Again)
@@ -376,9 +388,10 @@ fn waitFor(which usize, status usize, options usize, usage usize) usize {
 fn waitKind(kind usize, which usize, info usize, options usize, usage usize) usize {
     const all = waitsStopped | waitsEnded | waitsGoing
     const extra usize = 0xe0000000
-    if (options & all) == 0 || (options & ~(all | waitsNot | waitsLeaves | extra)) != 0 || kind > 2 {
+    if (options & all) == 0 || (options & ~(all | waitsNot | waitsLeaves | extra)) != 0 || kind > waitsPerson {
         return fail(session.Invalid)
     }
+    if kind == waitsPerson return waitPerson(which & 0xffffffff, info, options, usage)
     const number = signed(which)
     if kind != 0 && (number > highest || (number == 0 && kind == 1)) return fail(session.Invalid)
     const meant = match kind {

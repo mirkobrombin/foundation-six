@@ -34,6 +34,11 @@ const isChannel usize = 16
 const isMaker usize = 20
 const isMachine usize = 21
 const isProcessor usize = 22
+// A process, by a number that nobody else gets later.
+const isPerson usize = 23
+
+// Whether an opening is a page that all processes with it share.
+fn isPage(kind usize) bool { kind == isCounter || kind == isClock || kind == isPerson }
 
 @layout(c)
 struct Open {
@@ -655,10 +660,10 @@ fn endOpen(open *Open) void {
             return
         }
         if hasEnd(open) { leaveEnd(open) }
-        if (*open).Kind == isCounter || (*open).Kind == isClock { forgetShare((*open).At) }
+        if isPage((*open).Kind) { forgetShare((*open).At) }
         if hasOwnHandle((*open).Kind) && (*open).End != 0 { discard call.Drop((*open).End - 1) }
         if (*open).Kind == isMachine || (*open).Kind == isProcessor { leaveMachine(open) }
-        if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
+        if isPage((*open).Kind) || (*open).Kind == isSet {
             discard call.TakeAway(call.None, (*open).At, (*open).At + sizeOfShared((*open).Kind))
         }
         (*open).Kind = isNone
@@ -721,6 +726,7 @@ fn read(number usize, at usize, size usize) usize {
             isSocket: { return readSocket(open, at, size) }
             isCounter: { return readCount(open, at, size) }
             isClock: { return readCount(open, at, size) }
+            isPerson: { return fail(session.Invalid) }
             isSignals: { return readSignals(open, at, size) }
             isZeros: {
                 clear(at, size)
@@ -935,6 +941,7 @@ fn write(number usize, at usize, size usize) usize {
             isFull: { return fail(session.NoSpace) }
             isSignals: { return fail(session.Invalid) }
             isClock: { return fail(session.Invalid) }
+            isPerson: { return fail(session.Invalid) }
             isSet: { return fail(session.Invalid) }
             _: { return fail(session.BadNumber) }
         }
