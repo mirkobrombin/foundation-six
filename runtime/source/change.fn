@@ -135,6 +135,23 @@ extern c fn removeName(folder i32, name *const u8, size usize, ofFolder bool) is
     outcome
 }
 
+// Why the folders before the last part of a name cannot be used, or 0.
+fn whyBefore(slot usize, folder usize, name usize, size usize) usize {
+    var end = size
+    while end > 0 && byteAt(name + end - 1) == 47 { end -= 1 }
+    while end > 0 && byteAt(name + end - 1) != 47 { end -= 1 }
+    if end == 0 return 0
+    // With the slash at its end the name has to be that of a folder.
+    const place = putName(slot, 0, name, end)
+    match tree().Get(folder, place.At, place.Size, 0, 0, 0) {
+        Ok(about): {
+            discard about
+            0
+        }
+        Err(why): nameError(why)
+    }
+}
+
 // Moves a name. With 1 it does not replace another file, and with 2 both change places.
 extern c fn rename(folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize,
     way i32) isize as six_rename {
@@ -148,6 +165,11 @@ extern c fn rename(folder i32, name *const u8, size usize, other i32, newName *c
     const from = nameInto(slot, 0, folder, pointerAddress(name), size)
     const to = nameInto(slot, 1, other, pointerAddress(newName), newSize)
     var outcome = fail(if from.Why != 0 { from.Why } else { to.Why })
+    if from.Why == 0 && to.Why != 0 {
+        // The folders of the old name come before what is wrong with the new one.
+        const why = whyBefore(slot, from.Folder, pointerAddress(name), size)
+        if why != 0 { outcome = fail(why) }
+    }
     if from.Why == 0 && to.Why == 0 {
         // SAFETY: the tree stays as long as the program.
         unsafe {
