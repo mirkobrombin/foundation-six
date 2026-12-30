@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.talks
+
+import std.atomic
+import six.flow
+import six.ring
+import six.store
+
+// The memory that a program shares with the one that knows the internet. It has places for connections. Each place
+// has a line that says how the connection is, and two streams of bytes. Two rings carry the numbers of the places
+// where something happened, one ring for each side.
+//
+//     page 0      counters of the rings, and who sleeps
+//     page 1      the lists of both rings
+//     page 2      for each place whether it stands in a ring already
+//     page 3..6   a line for each place
+//     then        256 bytes of counters for each place, and two streams for each
+
+/// The most places.
+const MostPlaces usize = 256
+const page usize = store.PageSize
+const none usize = 0
+
+/// Places where the program did something, and places where it should look.
+const ToServe usize = 0
+const ToLook usize = 1
+/// Where each side says in the first page that it sleeps.
+const ServerSleeps usize = 1024
+const ClientSleeps usize = 1088
+
+const listsAt usize = page
+const standingAt usize = page * 2
+const linesAt usize = page * 3
+const countersAt usize = page * 7
+const lineSize usize = 64
+const countersOfOne usize = 256
+
+/// Numbers in the line of a place.
+const State usize = 0
+const Reason usize = 1
+const PeerAddress usize = 2
+const PeerPort usize = 3
+const OwnPort usize = 4
+/// The other side sends no more bytes.
+const HasEnded usize = 5
+
+/// What a place is. The numbers are those of the package `inet`, but for the last ones.
+const Free usize = 0
+const Posted usize = 1
+const Asking usize = 2
+const Asked usize = 3
+const Open usize = 4
+const Resting usize = 5
+const Over usize = 6
+/// A port for messages.
+const Messages usize = 7
+
+/// Why a connection is over.
+const Ended usize = 0
+const Broken usize = 1
+const Silent usize = 2
+const NoWay usize = 3
+/// The program that knows the internet began anew.
+const Forgotten usize = 4
+
+/// Whether so many places with streams of this size can be shared.
+fn IsFit(places usize, size usize) bool {
+    places != 0 && places <= MostPlaces && size >= page && size <= 1 << 26 && (size & size - 1) == 0
+}
+
+fn streamsAt(places usize) usize { countersAt + (places * countersOfOne + page - 1) / page * page }
+
+/// How many pages have to be shared.
+fn PagesFor(places usize, size usize) usize { (streamsAt(places) + places * 2 * size) / page }
+
+/// One end of a ring in the shared memory.
+fn RingIn(ground usize, which usize, isGiver bool) ring.Ring {
+    const list = ground + listsAt + which * 2048
+    const counters = ground + which * ring.CounterRoom
+    if isGiver { ring.Giver(list, counters, MostPlaces) } else { ring.Taker(list, counters, MostPlaces) }
+}
+
+/// One end of a stream of a place: the bytes that go out, or those that come in.
+fn StreamIn(ground usize, places usize, size usize, place usize, isOut bool, isGiver bool) flow.Flow {
+    const which usize = if isOut { 0 } else { 1 }
+    const bytes = ground + streamsAt(places) + (place * 2 + which) * size
+    const counters = ground + countersAt + place * countersOfOne + which * flow.CounterRoom
+    if isGiver { flow.Giver(bytes, size, counters) } else { flow.Taker(bytes, size, counters) }
+}
+
+/// Makes both streams of a place empty. Nobody may use them meanwhile.
+fn ClearStreams(ground usize, place usize) void {
+    store.Clear(ground + countersAt + place * countersOfOne, countersOfOne)
+}
+
+/// Reads a number from the line of a place.
+fn Read(ground usize, place usize, what usize) usize {
+    // SAFETY: bounds: the callers name one of the places.
+    unsafe {
+        return volatileRead(pointerFromAddress<*const usize>(ground + linesAt + place * lineSize + what * 8))
+    }
+}
+
+fn Write(ground usize, place usize, what usize, value usize) void {
+    // SAFETY: bounds: the callers name one of the places.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(ground + linesAt + place * lineSize + what * 8), value) }
+}
+
+/// Puts a place into a ring, unless it stands there already.
+fn Tell(ground usize, which usize, &list ring.Ring, place usize) void {
+    // SAFETY: bounds: the second page has a number for each place and ring.
+    unsafe {
+        const at = pointerFromAddress<*atomic.Atomic<u32>>(ground + standingAt + (which * MostPlaces + place) * 4)
+        if (*at).Swap(1, .SequentiallyConsistent) != 0 return
+    }
+    // Both sides are honest or the ring breaks, which harms only this program.
+    discard list.Give(place)
+}
+
+/// Takes the next place out of a ring. What happened before is visible now, and what comes later puts it in again.
+fn NextTold(ground usize, which usize, &list ring.Ring) Option<usize> {
+    const place = list.Take() else { return .None }
+    if place >= MostPlaces {
+        list.IsBroken = true
+        return .None
+    }
+    // SAFETY: bounds: the place was looked at.
+    unsafe {
+        const at = pointerFromAddress<*atomic.Atomic<u32>>(ground + standingAt + (which * MostPlaces + place) * 4)
+        discard (*at).Swap(0, .SequentiallyConsistent)
+    }
+    .Some(place)
+}
+
+/// Says in the shared memory whether a side sleeps.
+fn SetSleeps(ground usize, side usize, value usize) void {
+    // SAFETY: the callers have the shared memory.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(ground + side), value) }
+    // Whoever says so looks at the rings once more afterwards, or both could sleep.
+    atomic.Fence(.SequentiallyConsistent)
+}
+
+/// Whether the other side sleeps, seen after everything that this one put into the rings.
+fn DoesSleep(ground usize, side usize) bool {
+    atomic.Fence(.SequentiallyConsistent)
+    // SAFETY: the callers have the shared memory.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(ground + side)) != 0 }
+}

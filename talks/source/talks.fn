@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.talks
+
+import six.call
+import six.flow
+import six.ring
+import six.store
+
+// How a program talks to others over the internet. A message opens, posts or ends a connection. Bytes go through
+// shared memory without any message, and notes only wake a side that sleeps.
+
+/// What a message asks for, in its first number. `Join` brings the shared memory, and `Bell` a gate to the door where
+/// the client sleeps.
+const Join usize = 1
+const Bell usize = 2
+/// The own address, the mask of the network near by, the gateway, and who knows names.
+const About usize = 3
+const Connect usize = 4
+const Listen usize = 5
+const Post usize = 6
+const Unlisten usize = 7
+const End usize = 8
+const LetGo usize = 9
+const OpenPort usize = 10
+const SetEager usize = 11
+
+/// What an answer says, in its first number.
+const Done usize = 0
+const Refused usize = 1
+/// The other side began anew and does not know this program yet.
+const Unknown usize = 2
+/// Somebody else has the port.
+const Taken usize = 3
+/// There is no place left.
+const Full usize = 4
+
+/// The bit that a client leaves at the door of the other side.
+const Awake usize = 1
+
+/// In front of each message: its size in four bytes, the port of the other side in four, and its address in eight.
+const MarkSize usize = 16
+
+const freeOnes usize = 0
+const kept usize = 128
+// Behind the first of the two ends: whether the place is in use.
+const usedAt usize = 56
+
+/// The way to the internet of this program. Its own memory has the ends of the streams.
+struct Net {
+    Gate usize
+    Ground usize
+    Places usize
+    Size usize
+    shared usize
+    bell usize
+    mine usize
+    freeCount usize
+    toServe ring.Ring
+    toLook ring.Ring
+}
+
+/// The address and the port of the other side of a connection.
+struct Peer {
+    Address usize
+    Port usize
+}
+
+/// How this side is known to others. An address is 0 when there is none.
+struct Home {
+    Address usize
+    Mask usize
+    Gateway usize
+    Names usize
+}
+
+/// How many bytes of its own a client needs.
+fn OwnSize(places usize) usize { page + places * kept }
+
+fn askOnce(gate usize, &message call.Message) usize {
+    match call.Call(gate, &message) {
+        Ok(value): {
+            discard value
+            message.Words[0]
+        }
+        Err(error): {
+            discard error
+            Unknown
+        }
+    }
+}
+
+/// Shares memory with the program that knows the internet. The memory is zeros and of `PagesFor` pages, and is seen at
+/// the address of the ground. The bell is a gate to a door of this program, and goes away to the other side: when that
+/// fails, the door hears `Lost` with the mark of the bell. The own memory has `OwnSize` bytes.
+fn Begin(gate usize, bell usize, memory usize, ground usize, places usize, size usize, mine usize) Option<Net> {
+    if !IsFit(places, size) return .None
+    var net = Net {
+        Gate = gate
+        Ground = ground
+        Places = places
+        Size = size
+        shared = memory
+        bell = bell
+        mine = mine
+        freeCount = 0
+        toServe = RingIn(ground, ToServe, true)
+        toLook = RingIn(ground, ToLook, false)
+    }
+    if !net.Again(bell) return .None
+    .Some(net)
+}
+
+methods Net {
+    fn ownWord(self, at usize) usize {
+        // SAFETY: bounds: the callers stay within the own memory.
+        unsafe { return *pointerFromAddress<*usize>(self.mine + at) }
+    }
+
+    fn setOwnWord(self, at usize, value usize) void {
+        // SAFETY: bounds: the callers stay within the own memory.
+        unsafe { *pointerFromAddress<*usize>(self.mine + at) = value }
+    }
+
+    // Where the ends of the streams of a place are kept: that of the bytes that go out comes first.
+    fn endAt(self, place usize, isOut bool) *flow.Flow {
+        const from = self.mine + page + place * kept
+        // SAFETY: bounds: the own memory has room for each place.
+        unsafe { return pointerFromAddress<*flow.Flow>(if isOut { from } else { from + kept / 2 }) }
+    }
+
+    /// Begins anew, with a new bell, after the other side did. All connections are gone.
+    fn Again(&self, bell usize) bool {
+        store.Clear(self.Ground, linesAt + self.Places * lineSize)
+        self.toServe = RingIn(self.Ground, ToServe, true)
+        self.toLook = RingIn(self.Ground, ToLook, false)
+        self.bell = bell
+        self.freeCount = 0
+        for place in none..self.Places {
+            self.setOwnWord(page + place * kept + usedAt, 1)
+            self.setFree(place)
+        }
+        while true {
+            var message = call.Empty()
+            message.Words[0] = Join
+            message.Words[1] = self.Places
+            message.Words[2] = self.Size
+            call.Attach(&message, self.shared, call.Read | call.Write)
+            const answer = askOnce(self.Gate, &message)
+            if answer == Done { break }
+            // The other side may have failed just now, and the next one answers.
+            if answer != Unknown return false
+            match call.Note(self.Gate, 0) {
+                Ok(value): { discard value }
+                Err(error): {
+                    discard error
+                    return false
+                }
+            }
+        }
+        var message = call.Empty()
+        message.Words[0] = Bell
+        call.Hand(&message, bell, 0)
+        askOnce(self.Gate, &message) == Done
+    }
+
+    // A place can be told to be free twice, but it is so only once.
+    fn setFree(&self, place usize) void {
+        const mark = page + place * kept + usedAt
+        if self.ownWord(mark) == 0 return
+        self.setOwnWord(mark, 0)
+        self.setOwnWord(freeOnes + self.freeCount * 8, place)
+        self.freeCount += 1
+    }
+
+    /// Asks for something that has numbers as its answer.
+    fn Ask(self, what usize, first usize, second usize, third usize) Result<[8]usize, usize> {
+        var message = call.Empty()
+        message.Words = [what, first, second, third, 0, 0, 0, 0]
+        const answer = askOnce(self.Gate, &message)
+        if answer == Done { .Ok(message.Words) } else { .Err(answer) }
+    }
+
+    /// The own address. It is 0 as long as the network gave none.
+    fn Home(self) Home {
+        const words = self.Ask(About, 0, 0, 0) else error {
+            discard error
+            [none; 8]
+        }
+        Home {
+            Address = words[1]
+            Mask = words[2]
+            Gateway = words[3]
+            Names = words[4]
+        }
+    }
+
+    // A free place with empty streams.
+    fn takePlace(&self) usize {
+        if self.freeCount == 0 return MostPlaces
+        self.freeCount -= 1
+        const place = self.ownWord(freeOnes + self.freeCount * 8)
+        self.setOwnWord(page + place * kept + usedAt, 1)
+        ClearStreams(self.Ground, place)
+        // SAFETY: bounds: the place is one of those that this program shares.
+        unsafe {
+            *self.endAt(place, true) = StreamIn(self.Ground, self.Places, self.Size, place, true, true)
+            *self.endAt(place, false) = StreamIn(self.Ground, self.Places, self.Size, place, false, false)
+        }
+        place
+    }
+
+    fn open(&self, what usize, first usize, second usize) Result<usize, usize> {
+        const place = self.takePlace()
+        if place == MostPlaces return .Err(Full)
+        match self.Ask(what, place, first, second) {
+            Ok(words): {
+                discard words
+                .Ok(place)
+            }
+            Err(error): {
+                self.setFree(place)
+                .Err(error)
+            }
+        }
+    }
+
+    /// Calls a port of another address. The place tells when it is open.
+    fn Connect(&self, address usize, port usize) Result<usize, usize> { self.open(Connect, address, port) }
+
+    /// Lets others call a port. Gives a number for `Post`.
+    fn Listen(self, port usize) Result<usize, usize> {
+        const words = self.Ask(Listen, port, 0, 0) else error { return .Err(error) }
+        .Ok(words[1])
+    }
+
+    /// Nobody can call any more.
+    fn Unlisten(self, listener usize) void { discard self.Ask(Unlisten, listener, 0, 0) }
+
+    /// Gives a place for the next one who calls. It is open as soon as somebody did.
+    fn Post(&self, listener usize) Result<usize, usize> { self.open(Post, listener, 0) }
+
+    /// Opens a port for messages, or with 0 any free one. `Peer` tells which.
+    fn OpenPort(&self, port usize) Result<usize, usize> { self.open(OpenPort, port, 0) }
+
+    /// Small packets do not wait for others any more.
+    fn SetEager(self, place usize) void { discard self.Ask(SetEager, place, 1, 0) }
+
+    /// This side gives no more bytes. Those that it gave still arrive.
+    fn End(self, place usize) void { discard self.Ask(End, place, 0, 0) }
+
+    /// This program does not need the place any more. Bytes that it gave still arrive, and the place is free later.
+    fn LetGo(self, place usize) void { discard self.Ask(LetGo, place, 0, 0) }
+
+    /// What the place is now.
+    fn State(self, place usize) usize { Read(self.Ground, place, State) }
+
+    /// Why a connection is over.
+    fn Reason(self, place usize) usize { Read(self.Ground, place, Reason) }
+
+    /// Who is at the other side, or the own port of a place for messages.
+    fn Peer(self, place usize) Peer {
+        Peer {
+            Address = Read(self.Ground, place, PeerAddress)
+            Port = Read(self.Ground, place, PeerPort)
+        }
+    }
+
+    /// The own port.
+    fn Port(self, place usize) usize { Read(self.Ground, place, OwnPort) }
+
+    /// Whether the other side gives no more bytes, and this one took all.
+    fn IsAtEnd(self, place usize) bool {
+        const isOver = Read(self.Ground, place, HasEnded) != 0 || self.State(place) == Over
+        isOver && self.Waiting(place) == 0
+    }
+
+    /// How many bytes came and wait to be taken.
+    fn Waiting(self, place usize) usize {
+        // SAFETY: bounds: the place is one of those that this program shares.
+        unsafe { return (*self.endAt(place, false)).Waiting() }
+    }
+
+    /// How many bytes there is room for.
+    fn Room(self, place usize) usize {
+        // SAFETY: bounds: the place is one of those that this program shares.
+        unsafe { return (*self.endAt(place, true)).Room() }
+    }
+
+    /// Gives bytes to a connection, as many as there is room for. `Wake` or `Rest` follow after the last ones.
+    fn Give(&self, place usize, piece store.Piece) usize {
+        var size usize = 0
+        // SAFETY: bounds: the place is one of those that this program shares.
+        unsafe { size = (*self.endAt(place, true)).Put(piece) }
+        if size != 0 { Tell(self.Ground, ToServe, &self.toServe, place) }
+        size
+    }
+
+    /// Takes bytes that came, up to a size.
+    ///
+    /// SAFETY: the caller owns the memory where they go.
+    fn Take(&self, place usize, into usize, most usize) usize {
+        // SAFETY: bounds: the place is one of those that this program shares.
+        unsafe {
+            const end = self.endAt(place, false)
+            const before = (*end).Count
+            const size = (*end).Take(into, most)
+            // The other side only has to hear of it when there is much more room.
+            const part = self.Size / 4
+            if before / part != (*end).Count / part { Tell(self.Ground, ToServe, &self.toServe, place) }
+            return size
+        }
+    }
+
+    /// Sends a message from a port to an address. Gives false when there is no room now.
+    fn Send(&self, place usize, to Peer, piece store.Piece) bool {
+        // SAFETY: bounds: the place is one of those that this program shares, and the mark lives as long as the call.
+        unsafe {
+            const end = self.endAt(place, true)
+            if (*end).Room() < MarkSize + piece.Size return false
+            var mark [2]usize = [piece.Size | to.Port << 32, to.Address]
+            const head = store.Piece {
+                From = pointerAddress(addressOf(mark[0]))
+                Size = MarkSize
+            }
+            (*end).Write((*end).Count, head)
+            (*end).Write((*end).Count + MarkSize, piece)
+            (*end).Advance(MarkSize + piece.Size)
+        }
+        Tell(self.Ground, ToServe, &self.toServe, place)
+        true
+    }
+
+    /// Takes the next message of a port. Gives its size, or nothing when none came. What does not fit is lost.
+    ///
+    /// SAFETY: the caller owns the memory where it goes.
+    fn Hear(&self, place usize, into usize, room usize, &from Peer) Option<usize> {
+        // SAFETY: bounds: the place is one of those that this program shares, and the mark lives as long as the call.
+        unsafe {
+            const end = self.endAt(place, false)
+            if (*end).Waiting() < MarkSize return .None
+            var mark [2]usize = [none; 2]
+            (*end).Read((*end).Count, pointerAddress(addressOf(mark[0])), MarkSize)
+            const whole = mark[0] & 0xffffffff
+            if (*end).Waiting() < MarkSize + whole return .None
+            const size = if whole < room { whole } else { room }
+            (*end).Read((*end).Count + MarkSize, into, size)
+            (*end).Advance(MarkSize + whole)
+            from.Port = mark[0] >> 32
+            from.Address = mark[1]
+            return .Some(size)
+        }
+    }
+
+    /// The next place where something happened: its state is another one, bytes came, or there is more room.
+    fn Next(&self) Option<usize> {
+        const place = NextTold(self.Ground, ToLook, &self.toLook) else { return .None }
+        if place >= self.Places return .None
+        // A place that was let go is free from now on.
+        if self.State(place) == Free {
+            self.setFree(place)
+            return self.Next()
+        }
+        .Some(place)
+    }
+
+    /// Wakes the other side if it sleeps, after bytes were given or taken.
+    fn Wake(self) void {
+        if DoesSleep(self.Ground, ServerSleeps) { discard call.Note(self.Gate, Awake) }
+    }
+
+    /// Says that this program goes to sleep at its door. Gives false when something came meanwhile, so that it must
+    /// not. Call `Rise` afterwards in any case.
+    fn Rest(&self) bool {
+        self.Wake()
+        SetSleeps(self.Ground, ClientSleeps, 1)
+        self.toLook.Waiting() == 0
+    }
+
+    fn Rise(self) void { SetSleeps(self.Ground, ClientSleeps, 0) }
+}

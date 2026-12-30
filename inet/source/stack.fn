@@ -24,14 +24,15 @@ const neighbors usize = 256
 const neighborSize usize = 32
 const wheelSlots usize = 4096
 const wheelWords usize = 64
-const mostListeners usize = 64
+/// The most ports that others can call.
+const MostListeners usize = 64
 /// The most ports for messages.
 const MostPorts usize = 64
 /// In front of each message in a stream: its size in four bytes, its port in four, and its address in eight.
 const MessageMark usize = 16
 
 const listsSize usize = chains * 4 + neighbors * neighborSize + wheelSlots * 4 + wheelWords * 8 +
-    mostListeners * 32
+    MostListeners * 32
 
 /// How much memory a number of connections needs. It has to be zeros. Only the part that is used is touched.
 fn SizeFor(connections usize) usize {
@@ -730,7 +731,7 @@ methods Stack {
 
     // Somebody calls. Gives false when nobody listens there.
     fn answerCall(&self, packet store.Piece, from usize, peerPort usize, port usize, segment Segment, now usize) bool {
-        for at in none..mostListeners {
+        for at in none..MostListeners {
             var one = self.listenerOf(at)
             if one.Port != port { continue }
             // Without a free place this call is left out, and the other side asks again.
@@ -855,13 +856,13 @@ methods Stack {
 
     /// Lets others call a port. Gives the number of the listener, or nothing when the port is taken.
     fn Listen(&self, port usize) Option<usize> {
-        var free = mostListeners
-        for at in none..mostListeners {
+        var free = MostListeners
+        for at in none..MostListeners {
             const one = self.listenerOf(at)
             if one.Port == port return .None
-            if one.Port == 0 && free == mostListeners { free = at }
+            if one.Port == 0 && free == MostListeners { free = at }
         }
-        if free == mostListeners || port == 0 return .None
+        if free == MostListeners || port == 0 return .None
         self.putListener(free, listener {
             Port = port
             First = 0
@@ -873,7 +874,7 @@ methods Stack {
 
     /// Gives a listener the streams for the next one who calls. Gives the number of the connection that this becomes.
     fn Post(&self, at usize, out flow.Flow, into flow.Flow) Option<usize> {
-        if at >= mostListeners || self.listenerOf(at).Port == 0 return .None
+        if at >= MostListeners || self.listenerOf(at).Port == 0 return .None
         const found = self.prepare(out, into)
         if found == 0 return .None
         self.repost(at, found - 1)
@@ -902,7 +903,7 @@ methods Stack {
 
     /// Nobody can call any more. The connections that still waited are over.
     fn Unlisten(&self, at usize) void {
-        if at >= mostListeners return
+        if at >= MostListeners return
         const one = self.listenerOf(at)
         // SAFETY: bounds: the lists hold only indexes of the table.
         unsafe {
@@ -939,6 +940,25 @@ methods Stack {
             if state == Asking || state == Asked || state == Open { (*one).close() }
         }
         self.Touch(index)
+    }
+
+    /// How many bytes came that the program did not take.
+    fn Unread(self, index usize) usize {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            if (*one).into.IsBroken return 0
+            return (*one).into.Size - (*one).room()
+        }
+    }
+
+    /// Whether a side wrote counts into its streams that cannot be.
+    fn IsSpoilt(self, index usize) bool {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            return (*one).into.IsBroken || (*one).out.IsBroken
+        }
     }
 
     /// A small packet does not wait for others any more.

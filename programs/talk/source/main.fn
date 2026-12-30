@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.talk
+
+import six.call
+import six.chance
+import six.house
+import six.store
+import six.talks
+
+// Tests connections over the internet. The low 8 bits of its number say what it does:
+//
+//     1  answers calls: port 7 sends everything back, 9 forgets it, 19 gives bytes without end, and a call at port 5
+//        ends the test. Port 7 also sends messages back.
+//     2  calls port 7 of the gateway as often as the next 24 bits say and looks at every byte that comes back
+//     3  measures: bytes to port 9 and from port 19 of the gateway, small ones to port 7 and back, and calls
+//
+// It begins with a purse and a gate to the program that knows the internet.
+
+const net usize = 1
+const none usize = 0
+const page usize = 4096
+const places usize = 64
+const streamSize usize = 1 << 18
+const groundAt usize = 1 << 40
+const mineAt usize = 2 << 40
+const scratchAt usize = 3 << 40
+const scratchSize usize = 65536
+const late usize = 2
+const bellMark usize = 77
+
+const echoPort usize = 7
+const sinkPort usize = 9
+const sourcePort usize = 19
+const endPort usize = 5
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("talk: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn need(outcome Result<usize, usize>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            call.Say("talk: answer ")
+            call.SayNumber(error)
+            call.Say(", ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+struct Job {
+    port usize
+    listener usize
+    given usize
+    taken usize
+    total usize
+    hasEnded bool
+}
+
+fn noJob() Job {
+    Job {
+        port = 0
+        listener = 0
+        given = 0
+        taken = 0
+        total = 0
+        hasEnded = false
+    }
+}
+
+struct Test {
+    net talks.Net
+    door usize
+    timer usize
+    dice usize
+    jobs [64]Job
+    broken usize
+    // How often the service of the internet failed.
+    deaths usize
+    // How many seconds nothing happened.
+    quiet usize
+}
+
+fn scratch(size usize) store.Piece {
+    store.Piece {
+        From = scratchAt
+        Size = size
+    }
+}
+
+fn letter(which usize, at usize) usize { at * 7 + at / 251 + which * 31 & 255 }
+
+methods Test {
+    // Sleeps until something happens, at most a second. Gives false when nothing did.
+    fn sleep(&self) bool {
+        var isAwake = true
+        if self.net.Rest() {
+            discard must(call.SetTimer(self.timer, call.Ticks() + call.TicksPerMillisecond() * 1000, 0), "a timer")
+            var message = call.Empty()
+            match call.Listen(self.door, &message) {
+                Ok(value): { discard value }
+                Err(error): {
+                    if error == .Lost && message.Words[0] >= bellMark {
+                        self.deaths += 1
+                        call.Say("talk: the service of the internet was lost\n")
+                        const bell = must(call.NewGate(self.door, bellMark + self.deaths), "a bell")
+                        if !self.net.Again(bell) { panic("the internet does not come back") }
+                        for at in none..places { self.jobs[at] = noJob() }
+                    }
+                    isAwake = (message.Words[0] & late) == 0
+                }
+            }
+        }
+        self.net.Rise()
+        isAwake
+    }
+
+    fn post(&self, listener usize, port usize) void {
+        const place = need(self.net.Post(listener), "to post")
+        self.jobs[place] = noJob()
+        self.jobs[place].port = port
+        self.jobs[place].listener = listener
+    }
+
+    // Does the work of one place of a server. Gives false when the test is over.
+    fn answer(&self, place usize) bool {
+        const job = self.jobs[place]
+        const state = self.net.State(place)
+        if state == talks.Messages {
+            var from = talks.Peer {
+                Address = 0
+                Port = 0
+            }
+            while true {
+                const size = self.net.Hear(place, scratchAt, scratchSize, &from) else { break }
+                discard self.net.Send(place, from, scratch(size))
+            }
+            return true
+        }
+        if state == talks.Posted || state == talks.Asked return true
+        if job.port == endPort return false
+        while true {
+            const room = self.net.Room(place)
+            const most = if room < scratchSize { room } else { scratchSize }
+            var size usize = 0
+            if job.port == sourcePort {
+                if most < scratchSize / 2 || self.jobs[place].hasEnded { break }
+                size = self.net.Give(place, scratch(most))
+            } else if job.port == sinkPort {
+                size = self.net.Take(place, scratchAt, scratchSize)
+            } else {
+                size = self.net.Take(place, scratchAt, most)
+                discard self.net.Give(place, scratch(size))
+            }
+            if size == 0 { break }
+        }
+        const isOver = state == talks.Over || state == talks.Resting
+        if self.net.IsAtEnd(place) && !self.jobs[place].hasEnded {
+            self.jobs[place].hasEnded = true
+            self.net.LetGo(place)
+            self.post(job.listener, job.port)
+        } else if isOver && !self.jobs[place].hasEnded && self.net.Waiting(place) == 0 {
+            self.jobs[place].hasEnded = true
+            self.net.LetGo(place)
+            self.post(job.listener, job.port)
+        }
+        true
+    }
+
+    fn serve(&self) void {
+        while true {
+            const before = self.deaths
+            for port in [echoPort, sinkPort, sourcePort, endPort] {
+                const listener = need(self.net.Listen(port), "to listen")
+                const count = if port == echoPort { places / 2 } else if port == endPort { 1 } else { 4 }
+                for turn in none..count {
+                    discard turn
+                    self.post(listener, port)
+                }
+            }
+            discard need(self.net.OpenPort(echoPort), "to open a port")
+            call.Say("talk: answers\n")
+            while before == self.deaths {
+                match self.net.Next() {
+                    Some(place): { if !self.answer(place) return }
+                    None: { discard self.sleep() }
+                }
+            }
+        }
+    }
+
+    // Gives and takes what a call can now. Gives whether the call is over.
+    fn step(&self, place usize) bool {
+        const which = place
+        const state = self.net.State(place)
+        if state == talks.Asking || state == talks.Free return false
+        if state == talks.Over && self.net.Reason(place) != talks.Ended {
+            self.broken += 1
+            call.Say("talk: a call broke, reason ")
+            call.SayNumber(self.net.Reason(place))
+            call.Say("\n")
+            self.net.LetGo(place)
+            return true
+        }
+        while self.jobs[place].given < self.jobs[place].total {
+            const left = self.jobs[place].total - self.jobs[place].given
+            const room = self.net.Room(place)
+            var size = if left < room { left } else { room }
+            if size > scratchSize { size = scratchSize }
+            if size == 0 { break }
+            for at in none..size { store.PutByte(scratchAt + at, letter(which, self.jobs[place].given + at)) }
+            self.jobs[place].given += size
+            discard self.net.Give(place, scratch(size))
+        }
+        if self.jobs[place].given == self.jobs[place].total && !self.jobs[place].hasEnded {
+            self.jobs[place].hasEnded = true
+            self.net.End(place)
+        }
+        while true {
+            const size = self.net.Take(place, scratchAt, scratchSize)
+            if size == 0 { break }
+            for at in none..size {
+                if scratch(size).Byte(at) != letter(which, self.jobs[place].taken + at) { panic("a byte is wrong") }
+            }
+            self.jobs[place].taken += size
+        }
+        if !self.net.IsAtEnd(place) return false
+        if self.jobs[place].taken != self.jobs[place].total { panic("bytes are missing") }
+        self.net.LetGo(place)
+        true
+    }
+
+    fn wait(&self) bool {
+        // The address comes from the network after a moment.
+        for turn in none..200 {
+            discard turn
+            if self.net.Home().Address != 0 return true
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 50)
+        }
+        false
+    }
+
+    fn callAll(&self, count usize) void {
+        const to = self.net.Home().Gateway
+        var begun usize = 0
+        var ended usize = 0
+        var bytes usize = 0
+        const from = house.Elapsed()
+        while ended < count {
+            const deaths = self.deaths
+            while begun < count && begun - ended < 16 {
+                const place = need(self.net.Connect(to, echoPort), "to call")
+                self.jobs[place] = noJob()
+                self.jobs[place].total = chance.Below(&self.dice, 400000)
+                bytes += self.jobs[place].total
+                begun += 1
+            }
+            match self.net.Next() {
+                Some(place): { if self.step(place) { ended += 1 } }
+                None: { discard self.sleep() }
+            }
+            if deaths != self.deaths {
+                self.broken += begun - ended
+                ended = begun + 0
+            }
+        }
+        const time = (house.Elapsed() - from) / 1000000 + 1
+        call.Say("talk: ")
+        call.SayNumber(count)
+        call.Say(" calls, ")
+        call.SayNumber(self.broken)
+        call.Say(" broken, ")
+        call.SayNumber(bytes)
+        call.Say(" bytes there and back in ")
+        call.SayNumber(time)
+        call.Say(" ms, all right\n")
+    }
+
+    // Opens a call and waits until it stands.
+    fn open(&self, port usize) usize {
+        const place = need(self.net.Connect(self.net.Home().Gateway, port), "to call")
+        while self.net.State(place) == talks.Asking {
+            match self.net.Next() {
+                Some(other): { discard other }
+                None: { discard self.sleep() }
+            }
+        }
+        if self.net.State(place) != talks.Open { panic("nobody answers the call") }
+        place
+    }
+
+    fn waitFor(&self, place usize) void {
+        match self.net.Next() {
+            Some(other): {
+                discard other
+                self.quiet = 0
+            }
+            None: {
+                self.quiet += 1
+                if self.sleep() { self.quiet = 0 }
+            }
+        }
+        if self.quiet == 8 {
+            call.Say("talk: state ")
+            call.SayNumber(self.net.State(place))
+            call.Say(", bytes that wait ")
+            call.SayNumber(self.net.Waiting(place))
+            call.Say(", room ")
+            call.SayNumber(self.net.Room(place))
+            call.Say("\n")
+            panic("a call stands still")
+        }
+        if self.net.State(place) == talks.Over && self.net.Waiting(place) == 0 { panic("the call ended") }
+    }
+
+    fn tell(self, what String, nanoseconds usize, count usize) void {
+        call.Say("talk: ")
+        call.Say(what)
+        call.Say(" ")
+        call.SayNumber(nanoseconds / count)
+        call.Say("\n")
+    }
+
+    fn measure(&self, megabytes usize) void {
+        const all = megabytes << 20
+        if megabytes == 0 {
+            self.measureCalls(1000)
+            return
+        }
+        var place = self.open(sinkPort)
+        var from = house.Elapsed()
+        var done usize = 0
+        while done < all {
+            const size = self.net.Give(place, scratch(scratchSize))
+            done += size
+            if size == 0 { self.waitFor(place) }
+        }
+        self.net.End(place)
+        while !self.net.IsAtEnd(place) { self.waitFor(place) }
+        self.tell("ns for 1024 bytes out", house.Elapsed() - from, all / 1024)
+        self.net.LetGo(place)
+        place = self.open(sourcePort)
+        from = house.Elapsed()
+        done = 0
+        while done < all {
+            const size = self.net.Take(place, scratchAt, scratchSize)
+            done += size
+            if size == 0 { self.waitFor(place) }
+        }
+        self.tell("ns for 1024 bytes in", house.Elapsed() - from, all / 1024)
+        self.net.LetGo(place)
+        place = self.open(echoPort)
+        self.net.SetEager(place)
+        from = house.Elapsed()
+        const count usize = 5000
+        for turn in none..count {
+            discard turn
+            discard self.net.Give(place, scratch(64))
+            var got usize = 0
+            while got < 64 {
+                const size = self.net.Take(place, scratchAt, 64 - got)
+                got += size
+                if size == 0 { self.waitFor(place) }
+            }
+        }
+        self.tell("ns for 64 bytes there and back", house.Elapsed() - from, count)
+        self.net.LetGo(place)
+        self.measureCalls(count / 5)
+    }
+
+    fn measureCalls(&self, count usize) void {
+        const from = house.Elapsed()
+        for turn in none..count {
+            discard turn
+            const place = self.open(echoPort)
+            discard self.net.Give(place, scratch(1))
+            while self.net.Take(place, scratchAt, 1) == 0 { self.waitFor(place) }
+            self.net.LetGo(place)
+        }
+        self.tell("ns for a call with one byte", house.Elapsed() - from, count)
+    }
+}
+
+extern c fn begin(number usize) never as _start {
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    const memory = give(groundAt, talks.PagesFor(places, streamSize))
+    discard give(mineAt, (talks.OwnSize(places) + page - 1) / page)
+    discard give(scratchAt, scratchSize / page)
+    const bell = must(call.NewGate(door, bellMark), "a bell")
+    const way = talks.Begin(net, bell, memory, groundAt, places, streamSize, mineAt) else {
+        panic("the internet does not answer")
+    }
+    var test = Test {
+        net = way
+        door = door
+        timer = must(call.NewTimer(gate, late), "a timer")
+        dice = 12345
+        jobs = [noJob(); 64]
+        broken = 0
+        deaths = 0
+        quiet = 0
+    }
+    if !test.wait() { panic("there is no address") }
+    const what = number & 255
+    if what == 1 { test.serve() } else if what == 2 { test.callAll(number >> 8) } else { test.measure(number >> 8) }
+    call.Say("talk: done\n")
+    call.Leave()
+}
