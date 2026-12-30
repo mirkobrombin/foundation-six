@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.talks
 
+import six.address
 import six.call
 import six.flow
 import six.ring
@@ -33,12 +34,19 @@ const Unknown usize = 2
 const Taken usize = 3
 /// There is no place left.
 const Full usize = 4
+/// This machine has no such address, or no way to it.
+const NoWay usize = 5
 
-/// The bit that a client leaves at the door of the other side.
+/// What `About` tells: an address of this machine, or a server for names.
+const AboutHome usize = 0
+const AboutNames usize = 1
+
+/// The bit that the other side leaves at the door of a client.
 const Awake usize = 1
 
-/// In front of each message: its size in four bytes, the port of the other side in four, and its address in eight.
-const MarkSize usize = 16
+/// In front of each message: its size in four bytes, the port of the other side in four, and its address in
+/// sixteen.
+const MarkSize usize = 24
 
 const freeOnes usize = 0
 const kept usize = 128
@@ -55,22 +63,19 @@ struct Net {
     bell usize
     mine usize
     freeCount usize
+    // Which bit wakes the other side.
+    bit usize
     toServe ring.Ring
     toLook ring.Ring
 }
 
-/// The address and the port of the other side of a connection.
-struct Peer {
-    Address usize
-    Port usize
-}
-
-/// How this side is known to others. An address is 0 when there is none.
+/// An address of this machine in the network.
 struct Home {
-    Address usize
-    Mask usize
-    Gateway usize
-    Names usize
+    Address address.Address
+    /// How many of its 128 bits all addresses nearby have in common.
+    Near usize
+    /// Who knows the way to all others, or nobody.
+    Gateway address.Address
 }
 
 /// How many bytes of its own a client needs.
@@ -103,6 +108,7 @@ fn Begin(gate usize, bell usize, memory usize, ground usize, places usize, size 
         bell = bell
         mine = mine
         freeCount = 0
+        bit = 0
         toServe = RingIn(ground, ToServe, true)
         toLook = RingIn(ground, ToLook, false)
     }
@@ -160,7 +166,9 @@ methods Net {
         var message = call.Empty()
         message.Words[0] = Bell
         call.Hand(&message, bell, 0)
-        askOnce(self.Gate, &message) == Done
+        const answer = askOnce(self.Gate, &message)
+        self.bit = message.Words[1]
+        answer == Done && self.bit < 64
     }
 
     // A place can be told to be free twice, but it is so only once.
@@ -173,25 +181,46 @@ methods Net {
     }
 
     /// Asks for something that has numbers as its answer.
-    fn Ask(self, what usize, first usize, second usize, third usize) Result<[8]usize, usize> {
+    fn Ask(self, what usize, first usize, second usize, one address.Address) Result<[8]usize, usize> {
         var message = call.Empty()
-        message.Words = [what, first, second, third, 0, 0, 0, 0]
+        message.Words = [what, first, second, one.High, one.Low, 0, 0, 0]
         const answer = askOnce(self.Gate, &message)
         if answer == Done { .Ok(message.Words) } else { .Err(answer) }
     }
 
-    /// The own address. It is 0 as long as the network gave none.
-    fn Home(self) Home {
-        const words = self.Ask(About, 0, 0, 0) else error {
+    fn tell(self, what usize, place usize, value usize) void {
+        discard self.Ask(what, place, value, address.Nobody())
+    }
+
+    /// The addresses of this machine in the network, beginning with 0. There is none as long as the network gave none.
+    fn Home(self, index usize) Option<Home> {
+        const words = self.Ask(About, AboutHome, index, address.Nobody()) else error {
             discard error
-            [none; 8]
+            return .None
         }
-        Home {
-            Address = words[1]
-            Mask = words[2]
-            Gateway = words[3]
-            Names = words[4]
+        .Some(Home {
+            Address = address.Address {
+                High = words[1]
+                Low = words[2]
+            }
+            Near = words[3]
+            Gateway = address.Address {
+                High = words[4]
+                Low = words[5]
+            }
+        })
+    }
+
+    /// The servers that know the addresses of names, beginning with 0.
+    fn NameServer(self, index usize) Option<address.Address> {
+        const words = self.Ask(About, AboutNames, index, address.Nobody()) else error {
+            discard error
+            return .None
         }
+        .Some(address.Address {
+            High = words[1]
+            Low = words[2]
+        })
     }
 
     // A free place with empty streams.
@@ -209,10 +238,10 @@ methods Net {
         place
     }
 
-    fn open(&self, what usize, first usize, second usize) Result<usize, usize> {
+    fn open(&self, what usize, first usize, one address.Address) Result<usize, usize> {
         const place = self.takePlace()
         if place == MostPlaces return .Err(Full)
-        match self.Ask(what, place, first, second) {
+        match self.Ask(what, place, first, one) {
             Ok(words): {
                 discard words
                 .Ok(place)
@@ -224,53 +253,50 @@ methods Net {
         }
     }
 
-    /// Calls a port of another address. The place tells when it is open.
-    fn Connect(&self, address usize, port usize) Result<usize, usize> { self.open(Connect, address, port) }
+    /// Calls a port of an address. The place tells when it is open.
+    fn Connect(&self, to Peer) Result<usize, usize> { self.open(Connect, to.Port, to.Address) }
 
-    /// Lets others call a port. Gives a number for `Post`.
-    fn Listen(self, port usize) Result<usize, usize> {
-        const words = self.Ask(Listen, port, 0, 0) else error { return .Err(error) }
+    /// Lets others call a port of an address of this machine. `::` stands for all of them, and 0.0.0.0 for all old ones.
+    /// Gives a number for `Post`.
+    fn Listen(self, mine Peer) Result<usize, usize> {
+        const words = self.Ask(Listen, 0, mine.Port, mine.Address) else error { return .Err(error) }
         .Ok(words[1])
     }
 
     /// Nobody can call any more.
-    fn Unlisten(self, listener usize) void { discard self.Ask(Unlisten, listener, 0, 0) }
+    fn Unlisten(self, listener usize) void { self.tell(Unlisten, listener, 0) }
 
     /// Gives a place for the next one who calls. It is open as soon as somebody did.
-    fn Post(&self, listener usize) Result<usize, usize> { self.open(Post, listener, 0) }
+    fn Post(&self, listener usize) Result<usize, usize> { self.open(Post, listener, address.Nobody()) }
 
-    /// Opens a port for messages, or with 0 any free one. `Peer` tells which.
-    fn OpenPort(&self, port usize) Result<usize, usize> { self.open(OpenPort, port, 0) }
+    /// Opens a port for messages to an address of this machine, as with `Listen`, or with port 0 any free one. `Mine`
+    /// tells which.
+    fn OpenPort(&self, mine Peer) Result<usize, usize> { self.open(OpenPort, mine.Port, mine.Address) }
 
     /// Small packets do not wait for others any more.
-    fn SetEager(self, place usize) void { discard self.Ask(SetEager, place, 1, 0) }
+    fn SetEager(self, place usize) void { self.tell(SetEager, place, 1) }
 
     /// This side gives no more bytes. Those that it gave still arrive.
-    fn End(self, place usize) void { discard self.Ask(End, place, 0, 0) }
+    fn End(self, place usize) void { self.tell(End, place, 0) }
 
     /// This program does not need the place any more. Bytes that it gave still arrive, and the place is free later.
-    fn LetGo(self, place usize) void { discard self.Ask(LetGo, place, 0, 0) }
+    fn LetGo(self, place usize) void { self.tell(LetGo, place, 0) }
 
     /// What the place is now.
-    fn State(self, place usize) usize { Read(self.Ground, place, State) }
+    fn State(self, place usize) usize { StateOf(self.Ground, place) }
 
     /// Why a connection is over.
-    fn Reason(self, place usize) usize { Read(self.Ground, place, Reason) }
+    fn Reason(self, place usize) usize { ReadLine(self.Ground, place).Reason }
 
-    /// Who is at the other side, or the own port of a place for messages.
-    fn Peer(self, place usize) Peer {
-        Peer {
-            Address = Read(self.Ground, place, PeerAddress)
-            Port = Read(self.Ground, place, PeerPort)
-        }
-    }
+    /// Who is at the other side of a connection.
+    fn Peer(self, place usize) Peer { ReadLine(self.Ground, place).Other }
 
-    /// The own port.
-    fn Port(self, place usize) usize { Read(self.Ground, place, OwnPort) }
+    /// The own side: the address that a connection has here, and the port.
+    fn Mine(self, place usize) Peer { ReadLine(self.Ground, place).Mine }
 
     /// Whether the other side gives no more bytes, and this one took all.
     fn IsAtEnd(self, place usize) bool {
-        const isOver = Read(self.Ground, place, HasEnded) != 0 || self.State(place) == Over
+        const isOver = ReadLine(self.Ground, place).HasEnded || self.State(place) == Over
         isOver && self.Waiting(place) == 0
     }
 
@@ -317,7 +343,7 @@ methods Net {
         unsafe {
             const end = self.endAt(place, true)
             if (*end).Room() < MarkSize + piece.Size return false
-            var mark [2]usize = [piece.Size | to.Port << 32, to.Address]
+            var mark [3]usize = [piece.Size | to.Port << 32, to.Address.High, to.Address.Low]
             const head = store.Piece {
                 From = pointerAddress(addressOf(mark[0]))
                 Size = MarkSize
@@ -338,7 +364,7 @@ methods Net {
         unsafe {
             const end = self.endAt(place, false)
             if (*end).Waiting() < MarkSize return .None
-            var mark [2]usize = [none; 2]
+            var mark [3]usize = [none; 3]
             (*end).Read((*end).Count, pointerAddress(addressOf(mark[0])), MarkSize)
             const whole = mark[0] & 0xffffffff
             if (*end).Waiting() < MarkSize + whole return .None
@@ -346,7 +372,10 @@ methods Net {
             (*end).Read((*end).Count + MarkSize, into, size)
             (*end).Advance(MarkSize + whole)
             from.Port = mark[0] >> 32
-            from.Address = mark[1]
+            from.Address = address.Address {
+                High = mark[1]
+                Low = mark[2]
+            }
             return .Some(size)
         }
     }
@@ -363,13 +392,18 @@ methods Net {
         .Some(place)
     }
 
+    fn mark(self) usize {
+        const one usize = 1
+        one << self.bit
+    }
+
     /// Wakes the other side if it sleeps, after bytes were given or taken.
     fn Wake(&self) void {
         const gate = self.Bell()
-        if gate != call.None { discard call.Note(gate, Awake) }
+        if gate != call.None { discard call.Note(gate, self.mark()) }
     }
 
-    /// The gate where `Awake` has to be left to wake the other side, or none when it is awake or has nothing to do.
+    /// The gate that wakes the other side, or none when it is awake or has nothing to do.
     fn Bell(&self) usize {
         if self.toServe.Waiting() != 0 && DoesSleep(self.Ground, ServerSleeps) { self.Gate } else { call.None }
     }
@@ -387,7 +421,7 @@ methods Net {
     fn Sleep(&self, door usize, &message call.Message) Result<usize, call.Refusal> {
         const gate = self.Bell()
         if gate == call.None { call.Listen(door, &message) } else {
-            call.NoteAndListen(gate, Awake, door, &message)
+            call.NoteAndListen(gate, self.mark(), door, &message)
         }
     }
 

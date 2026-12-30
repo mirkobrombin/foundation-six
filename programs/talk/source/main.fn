@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.talk
 
+import six.address
 import six.alone
 import six.call
 import six.chance
@@ -14,6 +15,7 @@ import six.talks
 //        ends the test. Port 7 also sends messages back.
 //     2  calls port 7 of the gateway as often as the next 24 bits say and looks at every byte that comes back
 //     4  asks for as many names as the next 24 bits say, with a second gate to the program that knows them
+//     5  calls itself as often as the next 24 bits say, at all addresses of this machine
 //     3  measures: bytes to port 9 and from port 19 of the gateway, small ones to port 7 and back, and calls
 //
 // It begins with a purse and a gate to the program that knows the internet.
@@ -111,7 +113,23 @@ fn scratch(size usize) store.Piece {
 
 fn letter(which usize, at usize) usize { at * 7 + at / 251 + which * 31 & 255 }
 
+// A port of all addresses of this machine.
+fn anyAt(port usize) talks.Peer {
+    talks.Peer {
+        Address = address.Nobody()
+        Port = port
+    }
+}
+
 methods Test {
+    fn gatewayAt(self, port usize) talks.Peer {
+        const home = self.net.Home(0) else { panic("there is no address") }
+        talks.Peer {
+            Address = home.Gateway
+            Port = port
+        }
+    }
+
     // Sleeps until something happens, at most a second. Gives false when nothing did.
     fn sleep(&self) bool {
         var isAwake = true
@@ -148,10 +166,7 @@ methods Test {
         const job = self.jobs[place]
         const state = self.net.State(place)
         if state == talks.Messages {
-            var from = talks.Peer {
-                Address = 0
-                Port = 0
-            }
+            var from = talks.NoPeer()
             while true {
                 const size = self.net.Hear(place, scratchAt, scratchSize, &from) else { break }
                 discard self.net.Send(place, from, scratch(size))
@@ -192,14 +207,14 @@ methods Test {
         while true {
             const before = self.deaths
             for port in [echoPort, sinkPort, sourcePort, endPort] {
-                const listener = need(self.net.Listen(port), "to listen")
+                const listener = need(self.net.Listen(anyAt(port)), "to listen")
                 const count = if port == echoPort { places / 2 } else if port == endPort { 1 } else { 4 }
                 for turn in none..count {
                     discard turn
                     self.post(listener, port)
                 }
             }
-            discard need(self.net.OpenPort(echoPort), "to open a port")
+            discard need(self.net.OpenPort(anyAt(echoPort)), "to open a port")
             call.Say("talk: answers\n")
             while before == self.deaths {
                 match self.net.Next() {
@@ -255,14 +270,20 @@ methods Test {
         // The address comes from the network after a moment.
         for turn in none..200 {
             discard turn
-            if self.net.Home().Address != 0 return true
+            match self.net.Home(0) {
+                Some(home): {
+                    discard home
+                    return true
+                }
+                None: {}
+            }
             call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 50)
         }
         false
     }
 
     fn callAll(&self, count usize) void {
-        const to = self.net.Home().Gateway
+        const to = self.gatewayAt(echoPort)
         var begun usize = 0
         var ended usize = 0
         var bytes usize = 0
@@ -270,7 +291,7 @@ methods Test {
         while ended < count {
             const deaths = self.deaths
             while begun < count && begun - ended < 16 {
-                const place = self.net.Connect(to, echoPort) else error {
+                const place = self.net.Connect(to) else error {
                     // The service failed, and the door tells it soon.
                     if error == talks.Unknown { break }
                     panic("a call is refused")
@@ -303,7 +324,7 @@ methods Test {
 
     // Opens a call and waits until it stands.
     fn open(&self, port usize) usize {
-        const place = need(self.net.Connect(self.net.Home().Gateway, port), "to call")
+        const place = need(self.net.Connect(self.gatewayAt(port)), "to call")
         while self.net.State(place) == talks.Asking {
             match self.net.Next() {
                 Some(other): { discard other }
@@ -437,7 +458,9 @@ extern c fn begin(number usize) never as _start {
         quiet = 0
     }
     if !test.wait() { panic("there is no address") }
-    if what == 1 { test.serve() } else if what == 2 { test.callAll(number >> 8) } else { test.measure(number >> 8) }
+    if what == 1 { test.serve() } else if what == 2 { test.callAll(number >> 8) } else if what == 5 {
+        test.testLocal(number >> 8)
+    } else { test.measure(number >> 8) }
     call.Say("talk: done\n")
     call.Leave()
 }

@@ -2,6 +2,7 @@
 package six.talks
 
 import std.atomic
+import six.address
 import six.flow
 import six.ring
 import six.store
@@ -35,14 +36,48 @@ const countersAt usize = page * 7
 const lineSize usize = 64
 const countersOfOne usize = 256
 
-/// Numbers in the line of a place.
-const State usize = 0
-const Reason usize = 1
-const PeerAddress usize = 2
-const PeerPort usize = 3
-const OwnPort usize = 4
-/// The other side sends no more bytes.
-const HasEnded usize = 5
+// Numbers in the line of a place. The state is written last.
+const stateAt usize = 0
+const reasonAt usize = 1
+// The own port, and above it the other one and whether the other side has ended.
+const portsAt usize = 2
+const otherAt usize = 3
+const mineAt usize = 5
+
+/// An address with a port.
+struct Peer {
+    Address address.Address
+    Port usize
+}
+
+/// Nobody at port 0.
+fn NoPeer() Peer {
+    Peer {
+        Address = address.Nobody()
+        Port = 0
+    }
+}
+
+/// How a place is.
+struct Line {
+    Mine Peer
+    Other Peer
+    /// The other side sends no more bytes.
+    HasEnded bool
+    Reason usize
+    State usize
+}
+
+/// The line of a place that is free.
+fn NoLine() Line {
+    Line {
+        Mine = NoPeer()
+        Other = NoPeer()
+        HasEnded = false
+        Reason = Ended
+        State = Free
+    }
+}
 
 /// What a place is. The numbers are those of the package `inet`, but for the last ones.
 const Free usize = 0
@@ -59,7 +94,7 @@ const Messages usize = 7
 const Ended usize = 0
 const Broken usize = 1
 const Silent usize = 2
-const NoWay usize = 3
+const Lost usize = 3
 /// The program that knows the internet began anew.
 const Forgotten usize = 4
 
@@ -93,17 +128,57 @@ fn ClearStreams(ground usize, place usize) void {
     store.Clear(ground + countersAt + place * countersOfOne, countersOfOne)
 }
 
-/// Reads a number from the line of a place.
-fn Read(ground usize, place usize, what usize) usize {
+// Reads a number from the line of a place.
+fn read(ground usize, place usize, what usize) usize {
     // SAFETY: bounds: the callers name one of the places.
     unsafe {
         return volatileRead(pointerFromAddress<*const usize>(ground + linesAt + place * lineSize + what * 8))
     }
 }
 
-fn Write(ground usize, place usize, what usize, value usize) void {
+fn write(ground usize, place usize, what usize, value usize) void {
     // SAFETY: bounds: the callers name one of the places.
     unsafe { volatileWrite(pointerFromAddress<*usize>(ground + linesAt + place * lineSize + what * 8), value) }
+}
+
+/// Writes down how a place is.
+fn WriteLine(ground usize, place usize, line Line) void {
+    const end usize = if line.HasEnded { 1 } else { 0 }
+    write(ground, place, reasonAt, line.Reason)
+    write(ground, place, portsAt, line.Mine.Port | line.Other.Port << 16 | end << 32)
+    write(ground, place, otherAt, line.Other.Address.High)
+    write(ground, place, otherAt + 1, line.Other.Address.Low)
+    write(ground, place, mineAt, line.Mine.Address.High)
+    write(ground, place, mineAt + 1, line.Mine.Address.Low)
+    write(ground, place, stateAt, line.State)
+}
+
+/// What a place is.
+fn StateOf(ground usize, place usize) usize { read(ground, place, stateAt) }
+
+/// Reads how a place is.
+fn ReadLine(ground usize, place usize) Line {
+    const state = read(ground, place, stateAt)
+    const ports = read(ground, place, portsAt)
+    Line {
+        Mine = Peer {
+            Address = address.Address {
+                High = read(ground, place, mineAt)
+                Low = read(ground, place, mineAt + 1)
+            }
+            Port = ports & 0xffff
+        }
+        Other = Peer {
+            Address = address.Address {
+                High = read(ground, place, otherAt)
+                Low = read(ground, place, otherAt + 1)
+            }
+            Port = ports >> 16 & 0xffff
+        }
+        HasEnded = ports >> 32 != 0
+        Reason = read(ground, place, reasonAt)
+        State = state
+    }
 }
 
 /// Puts a place into a ring, unless it stands there already.

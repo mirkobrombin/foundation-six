@@ -19,7 +19,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `files`, `store`, `tree`, `blocks`, `paths` | What both file systems share, the page cache, and how programs reach disks and files |
 | `pci`, `virtio`, `queue` | Finding devices and talking to those of a virtual machine |
 | `ring`, `flow` | Passing numbers and bytes between programs through shared memory |
-| `inet`, `talks`, `links`, `echoes` | TCP, UDP, ICMP, ARP and DHCP, and how programs reach the network and its card |
+| `inet`, `talks`, `links`, `echoes`, `names`, `address` | TCP, UDP, ICMP, ARP, DHCP and DNS, and how programs reach the network and its card |
 | `house` | What `sinit` and its services agree on, and the time of day |
 | `boot`, `release`, `sign` | The UEFI loader and the check of signatures |
 | `linux` | Programs that run the same file system and network code on Linux, to test it there |

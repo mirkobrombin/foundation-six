@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.nettool
 
+import six.address
 import six.chance
 import six.flow
 import six.inet
@@ -170,7 +171,7 @@ fn serveTap(file usize, loss usize, seed usize) void {
     }; 32]
     var listeners [3]usize = [0; 3]
     for which in none..3 {
-        match stack.Listen([echoPort, sinkPort, sourcePort][which]) {
+        match stack.Listen(address.Nobody(), [echoPort, sinkPort, sourcePort][which]) {
             Some(index): { listeners[which] = index }
             None: { fail("nobody can listen", which, none, none) }
         }
@@ -188,11 +189,10 @@ fn serveTap(file usize, loss usize, seed usize) void {
     const counters = system.Memory(4096)
     var mine = ends(words, counters, true)
     const other = ends(words, counters, false)
-    const port = stack.OpenPort(echoPort, other[0], other[1]) else {
+    const port = stack.OpenPort(address.Nobody(), echoPort, other[0], other[1]) else {
         fail("there is no port", none, none, none)
         return
     }
-    discard port
     var owner [128]usize = [0; 128]
     while true {
         const didSome = tap.pump(&stack)
@@ -207,12 +207,19 @@ fn serveTap(file usize, loss usize, seed usize) void {
                 None: { isMore = false }
             }
         }
-        if stack.TakeChangedPorts() != 0 {
+        var didHear = false
+        while true {
+            const one = stack.NextChangedPort() else { break }
+            discard one
+            didHear = true
+        }
+        if didHear {
             while mine[1].Waiting() != 0 && mine[0].Room() > 4096 {
                 discard mine[1].Take(scratch, inet.MessageMark)
                 const size = load(scratch) & 0xffff
                 discard mine[1].Take(scratch + inet.MessageMark, size)
                 discard mine[0].Put(store.Piece { From = scratch Size = size + inet.MessageMark })
+                stack.TouchPort(port)
             }
         }
         if !didSome { tap.sleep(stack) }
@@ -243,7 +250,7 @@ fn callTap(file usize, loss usize, seed usize, port usize, count usize, size usi
                 one.out = mine[0]
                 one.into = mine[1]
                 one.total = chance.Below(&tap.dice, size)
-                match stack.Connect(0x0a090001, port, other[0], other[1], now()) {
+                match stack.Connect(address.Old(0x0a090001), port, other[0], other[1], now()) {
                     Some(index): { one.index = index + 1 }
                     None: { continue }
                 }

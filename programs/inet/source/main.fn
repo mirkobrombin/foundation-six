@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.internet
 
+import six.address
 import six.alone
 import six.call
 import six.flow
 import six.house
 import six.inet
 import six.links
-import six.ring
 import six.store
 import six.talks
 
@@ -42,10 +42,7 @@ const stackAt usize = 2 << 40
 // Streams whose program is gone.
 const orphansAt usize = 3 << 40
 const orphanStep usize = 1 << 27
-const clientsAt usize = 16 << 40
-const clientStep usize = 1 << 36
-const mostClients usize = 64
-const connections usize = 1024
+const connections usize = 8192
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
     match outcome {
@@ -108,33 +105,6 @@ fn ticksOf(time usize) usize {
     time / 1000 * each + time % 1000 * each / 1000
 }
 
-struct Client {
-    IsHere bool
-    // Its gate is gone, and what it has goes away.
-    IsLeaving bool
-    Mark usize
-    Memory usize
-    Places usize
-    Size usize
-    Bell usize
-    toServe ring.Ring
-    toLook ring.Ring
-}
-
-fn noClient() Client {
-    Client {
-        IsHere = false
-        IsLeaving = false
-        Mark = 0
-        Memory = call.None
-        Places = 0
-        Size = 0
-        Bell = call.None
-        toServe = ring.Taker(linkAt, linkAt, 1)
-        toLook = ring.Taker(linkAt, linkAt, 1)
-    }
-}
-
 // What a place of a client is: nothing, a connection, or a port for messages. The index follows above.
 const isNothing usize = 0
 const isTalk usize = 1
@@ -154,7 +124,10 @@ fn portOwnerAt(index usize) usize { ownerAt(connections) + index * 8 }
 
 fn listenerOwnerAt(index usize) usize { portOwnerAt(inet.MostPorts) + index * 8 }
 
-const ownPages usize = 40
+const ownPages usize = (ownSize + page - 1) / page
+const ownSize usize = (mostClients * talks.MostPlaces + connections + inet.MostPorts + inet.MostListeners) * 8
+// A round that is not the last one hears new requests after so many.
+const busyRounds usize = 16
 
 struct Server {
     gate usize
@@ -167,12 +140,12 @@ struct Server {
     // The last packet that came has more pieces.
     isInside bool
     stack inet.Stack
-    clients [64]Client
-    // One more than the highest client.
+    // How many places of clients were ever used, the free ones among them, and how long the two lists are.
     clientCount usize
+    freeClient usize
+    warmCount usize
+    toldCount usize
 }
-
-fn groundOf(client usize) usize { clientsAt + client * clientStep }
 
 methods Server {
     // A place for a packet that has to go out, kept until it is used.
@@ -227,38 +200,33 @@ methods Server {
         self.largeSpare = .None
     }
 
-    fn findClient(self, mark usize) usize {
-        for at in none..self.clientCount {
-            const one = self.clients[at]
-            if one.IsHere && !one.IsLeaving && one.Mark == mark return at + 1
-        }
-        0
-    }
-
     // Its connections that ended well go on until all bytes are out, and the others break.
     fn leave(&self, mark usize) void {
         const found = self.findClient(mark)
         if found == 0 return
         const client = found - 1
-        self.clients[client].IsLeaving = true
-        if self.clients[client].Bell != call.None {
-            discard call.Drop(self.clients[client].Bell)
-            self.clients[client].Bell = call.None
+        // SAFETY: bounds: the place is one of the table.
+        unsafe {
+            const one = clientOf(client)
+            (*one).IsLeaving = true
+            self.hideClient(client)
+            if (*one).Bell != call.None { discard call.Drop((*one).Bell) }
+            (*one).Bell = call.None
+            for at in none..inet.MostListeners {
+                if wordAt(listenerOwnerAt(at)) != found { continue }
+                self.stack.Unlisten(at)
+                setWord(listenerOwnerAt(at), 0)
+            }
+            for place in none..(*one).Places {
+                self.letGo(client, place)
+                self.adopt(client, place)
+            }
+            self.cool(client)
+            const pages = talks.PagesFor((*one).Places, (*one).Size)
+            discard call.TakeAway(call.None, groundOf(client), groundOf(client) + pages * page)
+            discard call.Drop((*one).Memory)
         }
-        for at in none..inet.MostListeners {
-            if wordAt(listenerOwnerAt(at)) != found { continue }
-            self.stack.Unlisten(at)
-            setWord(listenerOwnerAt(at), 0)
-        }
-        for place in none..self.clients[client].Places {
-            self.letGo(client, place)
-            self.adopt(client, place)
-        }
-        const pages = talks.PagesFor(self.clients[client].Places, self.clients[client].Size)
-        discard call.TakeAway(call.None, groundOf(client), groundOf(client) + pages * page)
-        discard call.Drop(self.clients[client].Memory)
-        self.clients[client] = noClient()
-        while self.clientCount != 0 && !self.clients[self.clientCount - 1].IsHere { self.clientCount -= 1 }
+        self.dropClient(client)
     }
 
     // Keeps what a program gave before it ended, so that its memory can go at once.
@@ -291,14 +259,9 @@ methods Server {
         const pages = talks.PagesFor(count, size)
         if has < pages || pages * page > clientStep return talks.Refused
         self.leave(mark)
-        var index = mostClients
-        for at in none..mostClients {
-            if !self.clients[at].IsHere {
-                index = at
-                break
-            }
-        }
-        if index == mostClients return talks.Full
+        const found = self.enterClient(mark)
+        if found == 0 return talks.Full
+        const index = found - 1
         const ground = groundOf(index)
         match call.Map(call.None, call.Stretch {
             Memory = memory Offset = 0 From = ground End = ground + pages * page
@@ -307,20 +270,22 @@ methods Server {
             Ok(value): { discard value }
             Err(error): {
                 discard error
+                self.hideClient(index)
+                self.dropClient(index)
                 return talks.Refused
             }
         }
-        var client = noClient()
-        client.IsHere = true
-        client.Mark = mark
-        client.Memory = memory
-        client.Places = count
-        client.Size = size
-        client.toServe = talks.RingIn(ground, talks.ToServe, false)
-        client.toLook = talks.RingIn(ground, talks.ToLook, true)
-        self.clients[index] = client
-        if index >= self.clientCount { self.clientCount = index + 1 }
+        // SAFETY: bounds: the place is one of the table.
+        unsafe {
+            const one = clientOf(index)
+            (*one).Memory = memory
+            (*one).Places = count
+            (*one).Size = size
+            (*one).toServe = talks.RingIn(ground, talks.ToServe, false)
+            (*one).toLook = talks.RingIn(ground, talks.ToLook, true)
+        }
         for place in none..count { setWord(placeAt(index, place), isNothing) }
+        self.warm(index)
         talks.Done
     }
 
@@ -331,24 +296,35 @@ methods Server {
         const index = what >> 8
         if (what & isTalk) != 0 {
             const sight = self.stack.Look(index)
-            talks.Write(ground, place, talks.Reason, sight.Reason)
-            talks.Write(ground, place, talks.PeerAddress, sight.Peer)
-            talks.Write(ground, place, talks.PeerPort, sight.PeerPort)
-            talks.Write(ground, place, talks.OwnPort, sight.Port)
-            talks.Write(ground, place, talks.HasEnded, if sight.HasPeerEnded { 1 } else { 0 })
-            talks.Write(ground, place, talks.State, sight.State)
-        } else if (what & isPort) != 0 {
-            talks.Write(ground, place, talks.OwnPort, self.stack.NumberOf(index))
-            talks.Write(ground, place, talks.State, talks.Messages)
+            talks.WriteLine(ground, place, talks.Line {
+                Mine = talks.Peer {
+                    Address = sight.Mine
+                    Port = sight.Port
+                }
+                Other = talks.Peer {
+                    Address = sight.Peer
+                    Port = sight.PeerPort
+                }
+                HasEnded = sight.HasPeerEnded
+                Reason = sight.Reason
+                State = sight.State
+            })
         } else {
-            talks.Write(ground, place, talks.State, talks.Free)
+            var line = talks.NoLine()
+            if (what & isPort) != 0 {
+                line.Mine.Port = self.stack.NumberOf(index)
+                line.State = talks.Messages
+            }
+            talks.WriteLine(ground, place, line)
         }
-        talks.Tell(ground, talks.ToLook, &self.clients[client].toLook, place)
+        self.tellPlace(client, place)
     }
 
     fn setFree(&self, client usize, place usize) void {
         setWord(placeAt(client, place), isNothing)
-        if !self.clients[client].IsLeaving { self.tell(client, place) }
+        // SAFETY: bounds: the place is one of the table.
+        unsafe { if (*clientOf(client)).IsLeaving return }
+        self.tell(client, place)
     }
 
     // The program does not need a place any more. What it gave still goes out if the other side takes it.
@@ -389,13 +365,25 @@ methods Server {
 
     fn open(&self, client usize, what usize, words [8]usize) usize {
         const place = words[1]
-        const has = self.clients[client]
-        if place >= has.Places || wordAt(placeAt(client, place)) != isNothing return talks.Refused
-        const out = talks.StreamIn(groundOf(client), has.Places, has.Size, place, true, false)
-        const into = talks.StreamIn(groundOf(client), has.Places, has.Size, place, false, true)
+        var places usize = 0
+        var size usize = 0
+        // SAFETY: bounds: the place is one of the table.
+        unsafe {
+            places = (*clientOf(client)).Places
+            size = (*clientOf(client)).Size
+        }
+        if place >= places || wordAt(placeAt(client, place)) != isNothing return talks.Refused
+        const out = talks.StreamIn(groundOf(client), places, size, place, true, false)
+        const into = talks.StreamIn(groundOf(client), places, size, place, false, true)
         const owner = client << 32 | place + 1
+        const port = words[2] & 0xffff
+        const one = address.Address {
+            High = words[3]
+            Low = words[4]
+        }
         if what == talks.OpenPort {
-            const index = self.stack.OpenPort(words[2], out, into) else { return talks.Taken }
+            if !self.canBeMine(one) return talks.NoWay
+            const index = self.stack.OpenPort(one, port, out, into) else { return talks.Taken }
             setWord(placeAt(client, place), isPort | index << 8)
             setWord(portOwnerAt(index), owner)
             self.tell(client, place)
@@ -403,16 +391,38 @@ methods Server {
         }
         if what == talks.Post {
             if words[2] >= inet.MostListeners || wordAt(listenerOwnerAt(words[2])) != client + 1 return talks.Refused
+        } else if !self.stack.CanReach(one) {
+            return talks.NoWay
         }
         const time = now()
         const found = if what == talks.Post { self.stack.Post(words[2], out, into) } else {
-            self.stack.Connect(words[2], words[3] & 0xffff, out, into, time)
+            self.stack.Connect(one, port, out, into, time)
         }
         const index = found else { return talks.Full }
         setWord(placeAt(client, place), isTalk | index << 8)
         setWord(ownerAt(index), owner)
         self.tell(client, place)
         talks.Done
+    }
+
+    // Whether a program can wait at an address: one of this machine, or all of a kind.
+    fn canBeMine(self, one address.Address) bool { one.IsNobody() || self.stack.IsOwn(one) }
+
+    // One of the addresses of this machine, or one of the servers for names, in their order.
+    fn about(self, words [8]usize, &message call.Message) void {
+        const stack = self.stack
+        const at = words[2]
+        if words[1] == talks.AboutNames && at < stack.NameCount {
+            message.Words = [talks.Done, stack.Names[at].High, stack.Names[at].Low, 0, 0, 0, 0, 0]
+        } else if words[1] == talks.AboutHome && at == 0 && stack.Address != 0 {
+            const mine = address.Old(stack.Address)
+            const gateway = if stack.Gateway == 0 { address.Nobody() } else { address.Old(stack.Gateway) }
+            var size usize = 32
+            while size != 0 && (stack.Mask >> 32 - size & 1) == 0 { size -= 1 }
+            message.Words = [talks.Done, mine.High, mine.Low, 96 + size, gateway.High, gateway.Low, 0, 0]
+        } else {
+            message.Words[0] = talks.Refused
+        }
     }
 
     fn serve(&self, mark usize, &message call.Message) void {
@@ -428,8 +438,13 @@ methods Server {
         }
         const found = self.findClient(mark)
         if found != 0 && what == talks.Bell && attached != call.None {
-            if self.clients[found - 1].Bell != call.None { discard call.Drop(self.clients[found - 1].Bell) }
-            self.clients[found - 1].Bell = attached
+            // SAFETY: bounds: the place is one of the table.
+            unsafe {
+                const one = clientOf(found - 1)
+                if (*one).Bell != call.None { discard call.Drop((*one).Bell) }
+                (*one).Bell = attached
+            }
+            message.Words[1] = bitOf(found - 1)
             return
         }
         if attached != call.None { discard call.Drop(attached) }
@@ -439,12 +454,19 @@ methods Server {
         }
         const client = found - 1
         if what == talks.About {
-            const stack = self.stack
-            message.Words = [talks.Done, stack.Address, stack.Mask, stack.Gateway, stack.Names, 0, 0, 0]
+            self.about(words, &message)
             return
         }
         if what == talks.Listen {
-            const index = self.stack.Listen(words[1]) else {
+            const one = address.Address {
+                High = words[3]
+                Low = words[4]
+            }
+            if words[2] == 0 || words[2] > 0xffff || !self.canBeMine(one) {
+                message.Words[0] = if words[2] == 0 || words[2] > 0xffff { talks.Refused } else { talks.NoWay }
+                return
+            }
+            const index = self.stack.Listen(one, words[2]) else {
                 message.Words[0] = talks.Taken
                 return
             }
@@ -463,7 +485,9 @@ methods Server {
             message.Words[0] = self.open(client, what, words)
             return
         }
-        const isPlace = words[1] < self.clients[client].Places
+        var isPlace = false
+        // SAFETY: bounds: the place is one of the table.
+        unsafe { isPlace = words[1] < (*clientOf(client)).Places }
         const kind = if isPlace { wordAt(placeAt(client, words[1])) } else { none }
         if kind == isNothing || (kind & isLetGo) != 0 {
             message.Words[0] = talks.Refused
@@ -478,23 +502,6 @@ methods Server {
         } else {
             message.Words[0] = talks.Refused
         }
-    }
-
-    // What the clients did since the last look.
-    fn hearClients(&self) bool {
-        var isNews = false
-        for client in none..self.clientCount {
-            if !self.clients[client].IsHere { continue }
-            while true {
-                const ground = groundOf(client)
-                const place = talks.NextTold(ground, talks.ToServe, &self.clients[client].toServe) else { break }
-                isNews = true
-                if place >= self.clients[client].Places { continue }
-                const what = wordAt(placeAt(client, place))
-                if (what & isTalk) != 0 { self.stack.Touch(what >> 8) }
-            }
-        }
-        isNews
     }
 
     // Tells the clients what happened to their connections.
@@ -518,32 +525,12 @@ methods Server {
                 self.tell(client, place)
             }
         }
-        var ports = self.stack.TakeChangedPorts()
-        for index in none..inet.MostPorts {
-            if ports == 0 { break }
-            if (ports & 1) != 0 && self.stack.NumberOf(index) != 0 {
-                const owner = wordAt(portOwnerAt(index))
-                self.tell(owner >> 32, (owner & 0xffffffff) - 1)
-            }
-            ports = ports >> 1
+        while true {
+            const index = self.stack.NextChangedPort() else { break }
+            if self.stack.NumberOf(index) == 0 { continue }
+            const owner = wordAt(portOwnerAt(index))
+            self.tell(owner >> 32, (owner & 0xffffffff) - 1)
         }
-    }
-
-    // Wakes everybody who sleeps and has something to do. The last one can be left for the request that waits, and
-    // this gives its gate, or none.
-    fn wakeAll(&self, keepsLast bool) usize {
-        var last = self.link.Bell()
-        for client in none..self.clientCount {
-            const one = self.clients[client]
-            if !one.IsHere || one.Bell == call.None { continue }
-            if self.clients[client].toLook.Waiting() == 0 { continue }
-            if !talks.DoesSleep(groundOf(client), talks.ClientSleeps) { continue }
-            if last != call.None { discard call.Note(last, talks.Awake) }
-            last = one.Bell
-        }
-        if keepsLast || last == call.None return last
-        discard call.Note(last, talks.Awake)
-        call.None
     }
 
     // Moves everything that can be moved. Gives whether there was something.
@@ -580,6 +567,7 @@ methods Server {
             if at == 0 { break }
             const large = self.largeRoom()
             const out = self.stack.Fill(at, large, time)
+            if out.HasLocal { isNews = true }
             if out.Size == 0 { break }
             isNews = true
             if out.IsLarge { self.sendLarge(out) } else { self.send(out.Size) }
@@ -596,25 +584,6 @@ methods Server {
         discard must(call.SetTimer(self.timer, if date == 0 { none } else { ticksOf(date) + 1 }, 0), "to set a timer")
     }
 
-    // Whether nothing is left to do.
-    fn rest(&self) bool {
-        const isQuiet = self.link.Rest()
-        var areQuiet = true
-        for client in none..self.clientCount {
-            if !self.clients[client].IsHere { continue }
-            talks.SetSleeps(groundOf(client), talks.ServerSleeps, 1)
-            if self.clients[client].toServe.Waiting() != 0 { areQuiet = false }
-        }
-        isQuiet && areQuiet
-    }
-
-    fn rise(&self) void {
-        self.link.Rise()
-        for client in none..self.clientCount {
-            if self.clients[client].IsHere { talks.SetSleeps(groundOf(client), talks.ServerSleeps, 0) }
-        }
-    }
-
     // The program with the card failed. Another one is at the same door soon, and the connections go on.
     fn openCard(&self) void {
         self.cardCount += 1
@@ -629,13 +598,16 @@ methods Server {
         var message = call.Empty()
         var isAnswer = false
         var isBusy = false
+        var rounds usize = 0
         while true {
             // The others wait for the end of a round only when it is the last one before this program sleeps.
             if self.pump() || !self.rest() {
                 self.rise()
                 if isBusy { discard self.wakeAll(false) }
                 isBusy = true
-                if !isAnswer { continue }
+                rounds += 1
+                // Those who ring at the door have to be heard as well.
+                if !isAnswer && rounds % busyRounds != 0 { continue }
                 discard call.Note(self.gate, goesOn)
             }
             isBusy = false
@@ -657,7 +629,10 @@ methods Server {
                         if mark == house.End { call.Leave() }
                         if mark == cardMark + self.cardCount { self.openCard() } else { self.leave(mark) }
                     }
-                    Noted: { if (message.Words[0] & late) != 0 { self.date = none } }
+                    Noted: {
+                        if (message.Words[0] & late) != 0 { self.date = none }
+                        self.heed(message.Words[0])
+                    }
                     _: { call.Leave() }
                 }
             }
@@ -688,30 +663,35 @@ fn openLink(count usize, isFirst bool) links.Link {
 }
 
 // The card counts its first byte as the lowest one, and the internet as the highest.
-fn turnedCard(address usize) usize {
+fn turnedCard(wire usize) usize {
     var card usize = 0
-    for at in none..6 { card = card << 8 | address >> at * 8 & 255 }
+    for at in none..6 { card = card << 8 | wire >> at * 8 & 255 }
     card
 }
 
 extern c fn begin(number usize) never as _start {
     const link = openLink(0, true)
+    if sizeOf<Client>() > clientSize { panic("a client does not fit into its place") }
     discard give(ownAt, ownPages)
+    discard give(tableAt, (tableSize + page - 1) / page)
     const size = (inet.SizeFor(connections) + page - 1) / page
     discard give(stackAt, size)
     var stack = inet.NewStack(stackAt, connections, turnedCard(link.Address), link.Carries, house.Random(), house.Random(), now())
     stack.LeavesSums = (link.Abilities & links.CanSum) != 0
-    const address = number & 0xffffffff
-    if address == 0 {
+    const mine = number & 0xffffffff
+    if mine == 0 {
         stack.AskForAddress(now())
     } else {
         const near = low >> (number >> 32 & 31)
         const gateway = number >> 40 & 255
-        stack.Address = address
+        stack.Address = mine
         stack.Mask = low - near
-        stack.Gateway = if gateway == 0 { none } else { (address & stack.Mask) + gateway }
+        stack.Gateway = if gateway == 0 { none } else { (mine & stack.Mask) + gateway }
         // Nobody said who knows the names. The gateway of a small network does.
-        stack.Names = stack.Gateway + 0
+        if stack.Gateway != 0 {
+            stack.Names[0] = address.Old(stack.Gateway)
+            stack.NameCount = 1
+        }
     }
     const gate = must(call.NewGate(door, cardMark - 1), "a gate")
     var server = Server {
@@ -724,8 +704,10 @@ extern c fn begin(number usize) never as _start {
         largeSpare = .None
         isInside = false
         stack = stack
-        clients = [noClient(); 64]
         clientCount = 0
+        freeClient = 0
+        warmCount = 0
+        toldCount = 0
     }
     call.Say("inet: ready\n")
     server.run()

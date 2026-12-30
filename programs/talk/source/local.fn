@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.talk
+
+import six.address
+import six.call
+import six.chance
+import six.store
+import six.talks
+
+// Connections and messages of a machine to itself: at the addresses that only it has, and at its own in the network.
+
+const localPort usize = 4000
+const closedPort usize = 4001
+const farPort usize = 4002
+
+fn at(one address.Address, port usize) talks.Peer {
+    talks.Peer {
+        Address = one
+        Port = port
+    }
+}
+
+fn answerOf(outcome Result<usize, usize>) usize {
+    match outcome {
+        Ok(value): {
+            discard value
+            talks.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn check(isRight bool, what String) void {
+    if !isRight { panic(what) }
+}
+
+methods Test {
+    // Waits until a call is open or over, and gives how it is.
+    fn settled(&self, place usize) usize {
+        while self.net.State(place) == talks.Asking { self.waitFor(place) }
+        self.net.State(place)
+    }
+
+    fn message(&self, from usize, to usize, goal talks.Peer, size usize) void {
+        for index in none..size { store.PutByte(scratchAt + index, letter(size, index)) }
+        while !self.net.Send(from, goal, scratch(size)) { self.waitFor(from) }
+        var peer = talks.NoPeer()
+        while true {
+            match self.net.Hear(to, scratchAt, scratchSize, &peer) {
+                Some(got): {
+                    check(got == size, "a message has another size")
+                    for index in none..size {
+                        if scratch(size).Byte(index) != letter(size, index) { panic("a message is wrong") }
+                    }
+                    break
+                }
+                None: { self.waitFor(to) }
+            }
+        }
+        check(peer.Port == self.net.Mine(from).Port, "a message comes from another port")
+        check(peer.Address.Same(goal.Address), "a message comes from another address")
+    }
+
+    fn testRules(&self, home address.Address) void {
+        const loop = address.Loop(true)
+        const all = need(self.net.Listen(anyAt(closedPort)), "to listen")
+        check(answerOf(self.net.Listen(at(loop, closedPort))) == talks.Taken, "a port has two owners")
+        check(answerOf(self.net.Listen(at(home, closedPort))) == talks.Taken, "a port has two owners")
+        self.net.Unlisten(all)
+        const strange = address.Old(0x0a636363)
+        check(answerOf(self.net.Listen(at(strange, closedPort))) == talks.NoWay, "a strange address is mine")
+        check(answerOf(self.net.OpenPort(at(strange, 0))) == talks.NoWay, "a strange address is mine")
+        const closed = need(self.net.Connect(at(loop, closedPort)), "to call")
+        check(self.settled(closed) == talks.Over, "a closed port answers")
+        check(self.net.Reason(closed) == talks.Broken, "a closed port says nothing")
+        self.net.LetGo(closed)
+        // What waits at one address cannot be called at another one.
+        const listener = need(self.net.Listen(at(loop, closedPort)), "to listen")
+        const waiting = need(self.net.Post(listener), "to post")
+        for goal in [home, address.Loop(false)] {
+            const outside = need(self.net.Connect(at(goal, closedPort)), "to call")
+            check(self.settled(outside) == talks.Over, "a port of one address answers at another")
+            self.net.LetGo(outside)
+        }
+        const inside = need(self.net.Connect(at(address.Old(0x7f000001), closedPort)), "to call")
+        check(self.settled(inside) == talks.Open, "a port does not answer")
+        while self.net.State(waiting) != talks.Open { self.waitFor(waiting) }
+        const caller = self.net.Peer(waiting)
+        const called = self.net.Mine(inside)
+        check(caller.Address.Same(called.Address) && caller.Port == called.Port, "both ends see another caller")
+        check(self.net.Mine(waiting).Address.Same(loop), "the called end has another address")
+        self.net.LetGo(waiting)
+        while !self.net.IsAtEnd(inside) { self.waitFor(inside) }
+        self.net.LetGo(inside)
+        self.net.Unlisten(listener)
+    }
+
+    fn testMessages(&self, home address.Address) void {
+        const open = need(self.net.OpenPort(anyAt(farPort)), "a port")
+        const loop = need(self.net.OpenPort(at(address.Loop(true), 0)), "a port")
+        check(answerOf(self.net.OpenPort(at(home, farPort))) == talks.Taken, "a port has two owners")
+        const sizes [6]usize = [0, 1, 1000, 1473, 9000, 60000]
+        for bytes in sizes {
+            for goal in [home, address.Loop(true), address.Loop(false)] {
+                self.message(open, open, at(goal, farPort), bytes)
+            }
+            self.message(loop, open, at(address.Loop(true), farPort), bytes)
+            self.message(open, loop, at(address.Loop(true), self.net.Mine(loop).Port), bytes)
+        }
+        self.net.LetGo(open)
+        self.net.LetGo(loop)
+    }
+
+    fn testLocal(&self, count usize) void {
+        const home = self.net.Home(0) else { panic("there is no address") }
+        self.testRules(home.Address)
+        self.testMessages(home.Address)
+        call.Say("talk: messages to itself are right\n")
+        const listener = need(self.net.Listen(anyAt(localPort)), "to listen")
+        for turn in none..16 {
+            discard turn
+            self.post(listener, echoPort)
+        }
+        var begun usize = 0
+        var ended usize = 0
+        var bytes usize = 0
+        while ended < count {
+            while begun < count && begun - ended < 12 {
+                const goal = match begun % 3 {
+                    0: address.Loop(true)
+                    1: address.Loop(false)
+                    _: home.Address
+                }
+                const place = self.net.Connect(at(goal, localPort)) else error {
+                    if error == talks.Full { break }
+                    panic("a call to itself is refused")
+                }
+                self.jobs[place] = noJob()
+                self.jobs[place].total = chance.Below(&self.dice, 600000)
+                bytes += self.jobs[place].total
+                begun += 1
+            }
+            match self.net.Next() {
+                Some(place): {
+                    if self.jobs[place].port != 0 { discard self.answer(place) } else if self.step(place) { ended += 1 }
+                }
+                None: { discard self.sleep() }
+            }
+        }
+        check(self.broken == 0, "a call to itself broke")
+        call.Say("talk: ")
+        call.SayNumber(count)
+        call.Say(" calls to itself, ")
+        call.SayNumber(bytes)
+        call.Say(" bytes there and back, all right\n")
+    }
+}

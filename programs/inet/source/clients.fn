@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.internet
+
+import six.call
+import six.ring
+import six.store
+import six.talks
+
+// The programs that use the internet. Each is known by the mark of its gate, and found by it in one step.
+//
+// A client that does something again and again is warm: this program looks at its ring in each round. After some rounds
+// without news it is cold, which its memory says, and then it rings with a bit of its own when it has something. So the
+// work of a round depends on those who do something, and not on how many there are.
+
+const clientsAt usize = 16 << 40
+const clientStep usize = 1 << 36
+const mostClients usize = 1024
+const clientChains usize = 2048
+const clientSize usize = 256
+const quietRounds usize = 32
+// Several clients can share a bit, and then all of them are looked at.
+const firstBit usize = 16
+const bitCount usize = 48
+
+@layout(c)
+struct Client {
+    IsHere bool
+    // Its gate is gone, and what it has goes away.
+    IsLeaving bool
+    IsWarm bool
+    // It has to look at something and was not woken yet.
+    IsTold bool
+    Mark usize
+    Memory usize
+    Places usize
+    Size usize
+    Bell usize
+    // For how many rounds it did nothing.
+    Quiet usize
+    // The next one of the same chain, or of those that are free, plus one.
+    Next usize
+    toServe ring.Ring
+    toLook ring.Ring
+}
+
+fn noClient() Client {
+    Client {
+        IsHere = false
+        IsLeaving = false
+        IsWarm = false
+        IsTold = false
+        Mark = 0
+        Memory = call.None
+        Places = 0
+        Size = 0
+        Bell = call.None
+        Quiet = 0
+        Next = 0
+        toServe = ring.Taker(linkAt, linkAt, 1)
+        toLook = ring.Taker(linkAt, linkAt, 1)
+    }
+}
+
+const tableAt usize = ownAt + (16 << 20)
+const chainsAt usize = tableAt + mostClients * clientSize
+const warmAt usize = chainsAt + clientChains * 8
+const toldAt usize = warmAt + mostClients * 8
+const tableSize usize = mostClients * clientSize + (clientChains + 2 * mostClients) * 8
+
+fn clientOf(client usize) *Client {
+    // SAFETY: bounds: the callers stay below the count of clients.
+    unsafe { return pointerFromAddress<*Client>(tableAt + client * clientSize) }
+}
+
+fn groundOf(client usize) usize { clientsAt + client * clientStep }
+
+fn chainOf(mark usize) usize { chainsAt + (mark ^ mark >> 13 ^ mark >> 33) % clientChains * 8 }
+
+// The bit that a client leaves at the door when this program does not look at its ring.
+fn bitOf(client usize) usize { firstBit + client % bitCount }
+
+methods Server {
+    // The place of a client plus one, or 0.
+    fn findClient(self, mark usize) usize {
+        var place = wordAt(chainOf(mark))
+        // SAFETY: bounds: the chains hold only places of the table.
+        unsafe {
+            while place != 0 {
+                const one = clientOf(place - 1)
+                if (*one).Mark == mark return place
+                place = (*one).Next
+            }
+        }
+        0
+    }
+
+    fn enterClient(&self, mark usize) usize {
+        var place = self.freeClient + 0
+        // SAFETY: bounds: the lists hold only places of the table.
+        unsafe {
+            if place != 0 {
+                self.freeClient = (*clientOf(place - 1)).Next
+            } else {
+                if self.clientCount == mostClients return 0
+                self.clientCount += 1
+                place = self.clientCount + 0
+            }
+            var one = noClient()
+            one.IsHere = true
+            one.Mark = mark
+            one.Next = wordAt(chainOf(mark))
+            *clientOf(place - 1) = one
+        }
+        setWord(chainOf(mark), place)
+        place
+    }
+
+    // Takes a client out of its chain, so that nobody finds it any more.
+    fn hideClient(self, client usize) void {
+        // SAFETY: bounds: the lists hold only places of the table.
+        unsafe {
+            const one = clientOf(client)
+            const chain = chainOf((*one).Mark)
+            var place = wordAt(chain)
+            if place == client + 1 {
+                setWord(chain, (*one).Next)
+                return
+            }
+            while place != 0 {
+                const other = clientOf(place - 1)
+                if (*other).Next == client + 1 {
+                    (*other).Next = (*one).Next
+                    return
+                }
+                place = (*other).Next
+            }
+        }
+    }
+
+    fn dropClient(&self, client usize) void {
+        self.cool(client)
+        // SAFETY: bounds: the place is one of the table. The list of those that were told forgets it by itself.
+        unsafe {
+            const wasTold = (*clientOf(client)).IsTold
+            *clientOf(client) = noClient()
+            (*clientOf(client)).IsTold = wasTold
+            (*clientOf(client)).Next = self.freeClient
+        }
+        self.freeClient = client + 1
+    }
+
+    // From now on every round looks at the ring of this client.
+    fn warm(&self, client usize) void {
+        // SAFETY: bounds: the place is one of the table.
+        unsafe {
+            const one = clientOf(client)
+            if (*one).IsWarm || !(*one).IsHere return
+            (*one).IsWarm = true
+            (*one).Quiet = 0
+        }
+        setWord(warmAt + self.warmCount * 8, client)
+        self.warmCount += 1
+        talks.SetSleeps(groundOf(client), talks.ServerSleeps, 0)
+    }
+
+    fn cool(&self, client usize) void {
+        // SAFETY: bounds: the place is one of the table.
+        unsafe {
+            const one = clientOf(client)
+            if !(*one).IsWarm return
+            (*one).IsWarm = false
+        }
+        for at in none..self.warmCount {
+            if wordAt(warmAt + at * 8) != client { continue }
+            self.warmCount -= 1
+            setWord(warmAt + at * 8, wordAt(warmAt + self.warmCount * 8))
+            return
+        }
+    }
+
+    // Warms those who left these bits at the door.
+    fn heed(&self, bits usize) void {
+        for bit in none..bitCount {
+            if (bits >> firstBit + bit & 1) == 0 { continue }
+            var client = bit
+            while client < self.clientCount {
+                self.warm(client)
+                client += bitCount
+            }
+        }
+    }
+
+    // What the warm clients did since the last look.
+    fn hearClients(&self) bool {
+        var isNews = false
+        var at usize = 0
+        while at < self.warmCount {
+            const client = wordAt(warmAt + at * 8)
+            const ground = groundOf(client)
+            var count usize = 0
+            // SAFETY: bounds: the list holds only places of the table.
+            unsafe {
+                const one = clientOf(client)
+                while true {
+                    const place = talks.NextTold(ground, talks.ToServe, &(*one).toServe) else { break }
+                    count += 1
+                    if place >= (*one).Places { continue }
+                    const what = wordAt(placeAt(client, place))
+                    if (what & isTalk) != 0 { self.stack.Touch(what >> 8) }
+                    if (what & isPort) != 0 { self.stack.TouchPort(what >> 8) }
+                }
+                if count != 0 {
+                    isNews = true
+                    (*one).Quiet = 0
+                    at += 1
+                    continue
+                }
+                (*one).Quiet += 1
+                if (*one).Quiet < quietRounds {
+                    at += 1
+                    continue
+                }
+                (*one).Quiet = 0
+                talks.SetSleeps(ground, talks.ServerSleeps, 1)
+                if (*one).toServe.Waiting() != 0 {
+                    talks.SetSleeps(ground, talks.ServerSleeps, 0)
+                    continue
+                }
+            }
+            // The last one of the list takes this place, and is looked at next.
+            self.cool(client)
+        }
+        isNews
+    }
+
+    // Lets a client look at one of its places. It is woken at the end of the round if it sleeps.
+    fn tellPlace(&self, client usize, place usize) void {
+        // SAFETY: bounds: the place is one of the table.
+        unsafe {
+            const one = clientOf(client)
+            talks.Tell(groundOf(client), talks.ToLook, &(*one).toLook, place)
+            if (*one).IsTold return
+            (*one).IsTold = true
+        }
+        setWord(toldAt + self.toldCount * 8, client)
+        self.toldCount += 1
+    }
+
+    // Wakes everybody who sleeps and has something to do. The last one can be left for the request that waits, and
+    // this gives its gate, or none.
+    fn wakeAll(&self, keepsLast bool) usize {
+        var last = self.link.Bell()
+        for at in none..self.toldCount {
+            const client = wordAt(toldAt + at * 8)
+            // SAFETY: bounds: the list holds only places of the table.
+            unsafe {
+                const one = clientOf(client)
+                (*one).IsTold = false
+                if !(*one).IsHere || (*one).Bell == call.None { continue }
+                // Who does not sleep yet looks at the ring once more before.
+                if !talks.DoesSleep(groundOf(client), talks.ClientSleeps) { continue }
+                if last != call.None { discard call.Note(last, talks.Awake) }
+                last = (*one).Bell
+            }
+        }
+        self.toldCount = 0
+        if keepsLast || last == call.None return last
+        discard call.Note(last, talks.Awake)
+        call.None
+    }
+
+    // Whether nothing is left to do. All clients have to ring from now on.
+    fn rest(&self) bool {
+        const isQuiet = self.link.Rest()
+        var areQuiet = true
+        for at in none..self.warmCount {
+            const client = wordAt(warmAt + at * 8)
+            talks.SetSleeps(groundOf(client), talks.ServerSleeps, 1)
+            // SAFETY: bounds: the list holds only places of the table.
+            unsafe { if (*clientOf(client)).toServe.Waiting() != 0 { areQuiet = false } }
+        }
+        isQuiet && areQuiet
+    }
+
+    fn rise(&self) void {
+        self.link.Rise()
+        for at in none..self.warmCount {
+            talks.SetSleeps(groundOf(wordAt(warmAt + at * 8)), talks.ServerSleeps, 0)
+        }
+    }
+}

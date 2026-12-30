@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.inet
 
+import six.address
 import six.flow
 import six.store
 
@@ -9,6 +10,8 @@ import six.store
 const lookPort usize = 68
 const givePort usize = 67
 const leaseSize usize = 300
+/// The most bytes of a message.
+const MostMessage usize = 65507
 const cookie usize = 0x63825363
 
 const idle usize = 0
@@ -147,17 +150,33 @@ methods Stack {
             self.lease.tries = 0
             self.lease.endDate = now + seconds * second
             self.lease.date = now + seconds * second / 2
+            if self.Address != 0 && offered != self.Address { self.breakOld() }
             self.Address = offered
             const mask = wordIn(optionIn(options, 1), 0)
             self.Mask = if mask == 0 { 0xffffff00 } else { mask }
             self.Gateway = wordIn(optionIn(options, 3), 0)
-            self.Names = wordIn(optionIn(options, 6), 0)
+            const names = optionIn(options, 6)
+            self.NameCount = smaller(names.Size / 4, MostNames)
+            for at in none..self.NameCount { self.Names[at] = address.Old(wordIn(names, at * 4)) }
             for index in none..self.highest {
                 if self.Look(index).State != Free { self.Touch(index) }
             }
         } else if kind == 6 {
             self.Address = 0
             self.AskForAddress(now)
+        }
+    }
+
+    // This machine has another address now. Nobody finds the ends at the old one any more.
+    fn breakOld(&self) void {
+        const old = address.Old(self.Address)
+        for index in none..self.highest {
+            const sight = self.Look(index)
+            const isAlive = sight.State != Free && sight.State != Posted && sight.State != Over
+            if !isAlive || !sight.Mine.Same(old) { continue }
+            // SAFETY: bounds: the index is below the number of connections.
+            unsafe { (*self.here(index)).end(NoWay) }
+            self.settle(index, sight.State)
         }
     }
 
@@ -190,98 +209,235 @@ methods Stack {
             self.takeLease(bytes, now)
             return
         }
-        if self.Address == 0 || to != self.Address return
-        for index in none..MostPorts {
-            if self.ports[index].Number != port || port == 0 { continue }
-            var into = self.ports[index].Into
-            // A message for which there is no room is lost, as on the way.
-            if into.Room() >= MessageMark + bytes.Size {
-                var mark [2]usize = [bytes.Size | halfIn(inner, 0) << 32, from]
-                // SAFETY: the mark lives as long as the call.
-                unsafe { into.Write(into.Count, pieceAt(pointerAddress(addressOf(mark[0])), MessageMark)) }
-                into.Write(into.Count + MessageMark, bytes)
-                into.Advance(MessageMark + bytes.Size)
-            }
-            self.ports[index].Into = into
-            self.changedPorts = self.changedPorts | unit << index
-            return
-        }
+        const isForAll = to == everybody || to == (self.Address | low - self.Mask)
+        if self.Address == 0 || to != self.Address && !isForAll || from == self.Address || from >> 24 == 127 return
+        self.hear(address.Old(from), halfIn(inner, 0), address.Old(if isForAll { self.Address } else { to }), port, bytes)
     }
 
-    fn fillMessage(&self, at usize, now usize) usize {
-        for index in none..MostPorts {
-            if self.ports[index].Number == 0 { continue }
-            var out = self.ports[index].Out
-            if out.Waiting() < MessageMark { continue }
-            var mark [2]usize = [0; 2]
-            // SAFETY: the mark lives as long as the call.
-            unsafe { out.Read(out.Count, pointerAddress(addressOf(mark[0])), MessageMark) }
-            const size = mark[0] & low
-            const port = mark[0] >> 32 & 0xffff
-            const to = mark[1] & low
-            const whole = size + packetHead + messageHead
-            const isFine = whole <= PacketRoom - cardHead && whole <= self.Carries
-            if out.Waiting() < MessageMark + size && isFine { continue }
-            const card = if isFine { self.cardOf(if to == everybody { to } else { self.wayTo(to) }, now) } else { 0 }
-            if card == 0 && isFine && self.neighborOf(self.wayTo(to)).Tries < 3 {
-                self.park(now)
-                if self.question == 0 { continue }
-                const address = self.question + 0
-                self.question = 0
-                return self.putAsk(at, 1, allCards, 0, address)
+    // Puts a message into the stream of the port that it goes to.
+    fn hear(&self, from address.Address, fromPort usize, to address.Address, port usize, bytes store.Piece) void {
+        const index = self.portFor(to, port) else { return }
+        // SAFETY: bounds: the index is one of an open port, and the mark lives as long as the calls.
+        unsafe {
+            const one = self.portHere(index)
+            // A message for which there is no room is lost, as on the way.
+            if (*one).Into.Room() >= MessageMark + bytes.Size {
+                var mark [3]usize = [bytes.Size | fromPort << 32, from.High, from.Low]
+                (*one).Into.Write((*one).Into.Count, pieceAt(pointerAddress(addressOf(mark[0])), MessageMark))
+                (*one).Into.Write((*one).Into.Count + MessageMark, bytes)
+                (*one).Into.Advance(MessageMark + bytes.Size)
             }
-            if isFine && card != 0 { out.Read(out.Count + MessageMark, at + cardHead + packetHead + messageHead, size) }
-            // One that is too large breaks the stream, and its end is the end of what is there.
-            out.Advance(if isFine { MessageMark + size } else { out.Waiting() })
-            self.ports[index].Out = out
-            self.changedPorts = self.changedPorts | unit << index
-            if !isFine || card == 0 { continue }
-            return self.wrapMessage(at, card, self.Address, self.ports[index].Number, to, port, size)
+        }
+        self.noteHeard(index)
+    }
+
+    // The next message that has to go out. Those for this machine itself move at once.
+    fn fillMessage(&self, at usize, now usize, &out Outgoing) usize {
+        var local usize = 0
+        while self.sendingFirst != self.sendingNext {
+            if local == mostLocal {
+                out.HasLocal = true
+                return 0
+            }
+            const index = small(self.portListAt(1, self.sendingFirst))
+            self.sendingFirst += 1
+            setSmall(self.portListAt(3, index), small(self.portListAt(3, index)) & 2)
+            // SAFETY: bounds: the list holds only indexes of ports, and the mark lives as long as the calls.
+            unsafe {
+                const one = self.portHere(index)
+                if (*one).Number == 0 || (*one).Out.Waiting() < MessageMark { continue }
+                const place = (*one).Out.Count
+                var mark [3]usize = [0; 3]
+                (*one).Out.Read(place, pointerAddress(addressOf(mark[0])), MessageMark)
+                const size = mark[0] & low
+                const port = mark[0] >> 32 & 0xffff
+                const asked = address.Address {
+                    High = mark[1]
+                    Low = mark[2]
+                }
+                const to = if asked.IsNobody() { address.Loop(true) } else { asked }
+                if size > MostMessage {
+                    // One that is too large breaks the stream, and its end is the end of what is there.
+                    (*one).Out.Advance((*one).Out.Waiting())
+                    continue
+                }
+                if (*one).Out.Waiting() < MessageMark + size { continue }
+                const isLocal = self.IsOwn(to)
+                const whole = size + packetHead + messageHead
+                const isFine = isLocal || whole <= PacketRoom - cardHead && whole <= self.Carries
+                const mine = if takes((*one).Mine, address.Loop(true)) || takes((*one).Mine, address.Loop(false)) {
+                    self.mineFor(to)
+                } else { .Some((*one).Mine) }
+                const from = match mine {
+                    Some(value): if isFine { value } else { address.Nobody() }
+                    None: address.Nobody()
+                }
+                if from.IsNobody() {
+                    self.passMessage(index, size)
+                    continue
+                }
+                if isLocal {
+                    const room = self.localAt() + 2 * localPlace
+                    (*one).Out.Read(place + MessageMark, room, size)
+                    self.passMessage(index, size)
+                    self.hear(from, (*one).Number, to, port, pieceAt(room, size))
+                    local += 1
+                    continue
+                }
+                const goal = to.Number()
+                const isForAll = goal == everybody || goal == (self.Address | low - self.Mask)
+                const way = self.wayTo(goal)
+                const card = self.cardOf(if isForAll { everybody } else { way }, now)
+                if card == 0 {
+                    if self.neighborOf(way).Tries < 3 { self.park(now) } else { self.passMessage(index, size) }
+                    if self.question == 0 { continue }
+                    const wanted = self.question + 0
+                    self.question = 0
+                    return self.putAsk(at, 1, allCards, 0, wanted)
+                }
+                (*one).Out.Read(place + MessageMark, at + cardHead + packetHead + messageHead, size)
+                self.passMessage(index, size)
+                return self.wrapMessage(at, card, from.Number(), (*one).Number, goal, port, size)
+            }
         }
         0
     }
 
-    /// Opens a port for messages, or with 0 any that is free. Gives its place in the list.
-    fn OpenPort(&self, number usize, out flow.Flow, into flow.Flow) Option<usize> {
+    // One message is out, or cannot go. The next one has its turn after the other ports.
+    fn passMessage(&self, index usize, size usize) void {
+        // SAFETY: bounds: the index is one of an open port.
+        unsafe { (*self.portHere(index)).Out.Advance(MessageMark + size) }
+        self.TouchPort(index)
+        self.noteHeard(index)
+    }
+
+    fn portHere(self, index usize) *Port {
+        // SAFETY: bounds: the callers give an index of the table.
+        unsafe { return pointerFromAddress<*Port>(self.portAt(index)) }
+    }
+
+    // The port that takes a message to an address: one for this very address comes before one for all.
+    fn portFor(self, to address.Address, number usize) Option<usize> {
+        var found = MostPorts
+        var at = small(self.portListAt(0, number))
+        // SAFETY: bounds: the chains hold only indexes of the table.
+        unsafe {
+            while at != 0 {
+                const one = self.portHere(at - 1)
+                const isExact = (*one).Mine.Same(to)
+                if (*one).Number == number && (isExact || found == MostPorts && takes((*one).Mine, to)) {
+                    found = at - 1
+                    if isExact { break }
+                }
+                at = (*one).next
+            }
+        }
+        if found == MostPorts { .None } else { .Some(found) }
+    }
+
+    fn isPortTaken(self, mine address.Address, number usize) bool {
+        var at = small(self.portListAt(0, number))
+        // SAFETY: bounds: the chains hold only indexes of the table.
+        unsafe {
+            while at != 0 {
+                const one = self.portHere(at - 1)
+                if (*one).Number == number && (takes((*one).Mine, mine) || takes(mine, (*one).Mine)) return true
+                at = (*one).next
+            }
+        }
+        number == lookPort
+    }
+
+    /// Opens a port for messages to an address, or to every one when it is nobody. With 0 it is any port that is free.
+    /// Gives its place in the list.
+    fn OpenPort(&self, mine address.Address, number usize, out flow.Flow, into flow.Flow) Option<usize> {
         var wanted = number
-        while wanted == 0 || number == 0 && self.isPortTaken(wanted) {
+        while wanted == 0 || number == 0 && self.isPortTaken(mine, wanted) {
             self.lastPort = self.somePort(number, self.lastPort + 1)
             wanted = self.lastPort + 49152
         }
-        if self.isPortTaken(wanted) || wanted == lookPort return .None
-        for index in none..MostPorts {
-            if self.ports[index].Number != 0 { continue }
-            self.ports[index] = Port {
+        if self.isPortTaken(mine, wanted) return .None
+        var index = self.freePort + 0
+        if index != 0 {
+            // SAFETY: bounds: the list holds only indexes of the table.
+            unsafe { self.freePort = (*self.portHere(index - 1)).next }
+        } else {
+            if self.highestPort == MostPorts return .None
+            self.highestPort += 1
+            index = self.highestPort + 0
+        }
+        const chain = self.portListAt(0, wanted)
+        // SAFETY: bounds: the index is one of the table, and nobody has it.
+        unsafe {
+            *self.portHere(index - 1) = Port {
                 Number = wanted
+                Mine = mine
+                next = small(chain)
                 Out = out
                 Into = into
             }
-            return .Some(index)
         }
-        .None
+        setSmall(chain, index)
+        .Some(index - 1)
     }
 
     // The next number above 49152 for a port. Nobody who sees the ones before can tell it.
-    fn somePort(self, address usize, last usize) usize {
-        mixed(self.secret1, self.secret0, address, last) % 16384
-    }
-
-    fn isPortTaken(self, number usize) bool {
-        for index in none..MostPorts { if self.ports[index].Number == number { return true } }
-        false
+    fn somePort(self, near usize, last usize) usize {
+        mixed(self.secret1, self.secret0, near, last) % 16384
     }
 
     fn ClosePort(&self, index usize) void {
-        if index < MostPorts { self.ports[index].Number = 0 }
+        const number = self.NumberOf(index)
+        if number == 0 return
+        const chain = self.portListAt(0, number)
+        // SAFETY: bounds: the chains hold only indexes of the table, and this one is in its chain.
+        unsafe {
+            const one = self.portHere(index)
+            if small(chain) == index + 1 { setSmall(chain, (*one).next) } else {
+                var before = small(chain)
+                while (*self.portHere(before - 1)).next != index + 1 { before = (*self.portHere(before - 1)).next }
+                (*self.portHere(before - 1)).next = (*one).next
+            }
+            (*one).Number = 0
+            (*one).Out = noFlow()
+            (*one).Into = noFlow()
+            (*one).next = self.freePort
+        }
+        self.freePort = index + 1
     }
 
     /// The number of an open port, or 0.
-    fn NumberOf(self, index usize) usize { self.ports[index].Number }
+    fn NumberOf(self, index usize) usize {
+        if index >= MostPorts return 0
+        // SAFETY: bounds: the index was looked at.
+        unsafe { return (*self.portHere(index)).Number }
+    }
 
-    /// The ports whose programs should look, one bit for each. The next time they are others.
-    fn TakeChangedPorts(&self) usize {
-        const all = self.changedPorts + 0
-        self.changedPorts = 0
-        all
+    /// Says that a port may have a message to send.
+    fn TouchPort(&self, index usize) void {
+        const at = self.portListAt(3, index)
+        const flags = small(at)
+        if (flags & 1) != 0 return
+        setSmall(at, flags | 1)
+        setSmall(self.portListAt(1, self.sendingNext), index)
+        self.sendingNext += 1
+    }
+
+    fn noteHeard(&self, index usize) void {
+        const at = self.portListAt(3, index)
+        const flags = small(at)
+        if (flags & 2) != 0 return
+        setSmall(at, flags | 2)
+        setSmall(self.portListAt(2, self.heardNext), index)
+        self.heardNext += 1
+    }
+
+    /// The next port whose program should look at it: a message came, or one left.
+    fn NextChangedPort(&self) Option<usize> {
+        if self.heardFirst == self.heardNext return .None
+        const index = small(self.portListAt(2, self.heardFirst))
+        self.heardFirst += 1
+        setSmall(self.portListAt(3, index), small(self.portListAt(3, index)) & 1)
+        .Some(index)
     }
 }

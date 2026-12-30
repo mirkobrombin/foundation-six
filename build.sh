@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 # Builds the core and the first programs into build/, or only what changed since the last time. Another
 # compiler builds everything anew.
-# FOUNDATIONC names the compiler, KEEP=1 keeps what the last build left.
+# FOUNDATIONC names the compiler, KEEP=1 keeps what the last build left. JOBS says how many images are made at the
+# same time, all of them without it.
 set -eu
 cd "$(dirname "$0")"
 compiler=${FOUNDATIONC:-foundationc}
@@ -69,16 +70,28 @@ if [ "$made" != "$(cat build/compiler 2> /dev/null)" ]; then
     echo "$made" > build/compiler
 fi
 jobs=
+# Waits for the oldest job when there are as many as allowed.
+room() {
+    set -- $jobs
+    [ $# -ge "${JOBS:-100}" ] || return 0
+    wait "$1"
+    shift
+    jobs="$*"
+}
+
 for program in $programs $services; do lock "programs/$program"; done
 lock personality
 lock core
 for program in $programs $services; do
+    room
     image "build/bundle/$program" "programs/$program" programs/program.ld &
     jobs="$jobs $!"
 done
+room
 image build/bundle/personality personality personality/personality.ld --kernel \
     --native personality/entry.S --native personality/shared.S &
 jobs="$jobs $!"
+room
 image build/six core core/core.ld --kernel --native core/start.S
 for job in $jobs; do wait "$job"; done
 (cd build/bundle && printf '%s\n' $programs | cpio -o -H newc --quiet --reproducible) > build/bundle.cpio
