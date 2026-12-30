@@ -122,6 +122,9 @@ early_segments_pointer:
 .balign 16
     .skip 64
 early_stack:
+
+// The first tables of pages. The loader empties them, as it does with all that the file only names.
+.section .boot.tables, "aw", @nobits
 .balign 4096
 top_table: .skip 4096
 low_table: .skip 4096

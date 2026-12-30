@@ -17,6 +17,7 @@ SECTIONS {
     six_boot_start = .;
     .note.six : { KEEP(*(.note.six)) } :boot :note
     .boot : { KEEP(*(.boot)) } :boot
+    .tables (NOLOAD) : { *(.boot.tables) } :boot
     . = ALIGN(4096);
 
     . += OFFSET;
