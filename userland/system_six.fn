@@ -97,7 +97,7 @@ extern c fn askHide(rights u32) u32 as six_hide_rights
 @target(six)
 extern c fn askStart(plan *const Plan) isize as six_start
 @target(six)
-extern c fn askWait(number usize, waits bool, into *Ended) isize as six_wait
+extern c fn askWait(number usize, waits bool, into *Finish) isize as six_wait
 @target(six)
 extern c fn askExit(code i32) void as six_exit
 @target(six)
@@ -128,7 +128,7 @@ struct Plan {
 
 @target(six)
 @layout(c)
-struct Ended {
+struct Finish {
     Code u32
     How u32
 }
@@ -161,31 +161,34 @@ fn AddName(from i32, name Block, folder i32, other Block, follow bool) Result<vo
 }
 
 @target(six)
-fn Rename(from i32, name Block, folder i32, other Block) Result<void, i32> {
+fn RenameAs(from i32, name Block, folder i32, other Block, way u32) Result<void, i32> {
+    const how = i32.From(way) else { return .Err(Invalid) }
     // SAFETY: bounds: both sizes are those of the names.
     unsafe {
-        return quiet(outcome(askRename(from, name.items, name.count, folder, other.items, other.count, 0)))
+        return quiet(outcome(askRename(from, name.items, name.count, folder, other.items, other.count, how)))
     }
 }
 
+// Puts what a symbolic link holds in place of what a block held. Returns the number of an error, or 0.
 @target(six)
-fn LinkTarget(folder i32, name Block) Result<Block, i32> {
-    var room usize = 256
+fn LinkInto(folder i32, name Block, &text Block) i32 {
+    text.count = 0
+    text.Reserve(255)
     while true {
-        var text = WithRoom(room)
         // SAFETY: bounds: the block has that much room.
         unsafe {
-            const size = outcome(askLinkTarget(folder, name.items, name.count, text.items, room)) else code {
-                return .Err(code)
+            const size = outcome(askLinkTarget(folder, name.items, name.count, text.items, text.room)) else code {
+                return code
             }
-            if size < room {
+            if size < text.room {
                 text.count = size
-                return .Ok($text)
+                return 0
             }
         }
-        room *= 2
+        const more = text.room * 2
+        text.Reserve(more)
     }
-    .Err(Invalid)
+    0
 }
 
 // What a change is about.
@@ -283,6 +286,17 @@ fn SetNameTimes(folder i32, name Block, read Moment, written Moment) Result<void
     if name.IsEmpty() return .Err(NoEntry)
     changeTimes(folder, name, true, read, written)
 }
+
+// Changes the times of a name, or of what it leads to when it is a link.
+@target(six)
+fn SetTargetTimes(folder i32, name Block, read Moment, written Moment) Result<void, i32> {
+    if name.IsEmpty() return .Err(NoEntry)
+    changeTimes(folder, name, false, read, written)
+}
+
+// No program sets the clock of the machine yet.
+@target(six)
+fn SetClock(moment Moment) Result<void, i32> { .Err(noSuchCall) }
 
 @target(six)
 fn Clone(to i32, from i32) Result<void, i32> { .Err(Unsupported) }
@@ -415,6 +429,19 @@ fn FactsAt(folder i32, names Block, start usize, follow bool, &found Facts) i32 
         match outcome(askFactsOf(folder, names.items + start, size, !follow, addressOf(found))) {
             Ok(_): { return 0 }
             Err(code): { return code }
+        }
+    }
+}
+
+// The facts of an open file.
+@target(six)
+fn About(file i32) Result<Facts, i32> {
+    var found = NoFacts()
+    // SAFETY: abi: Facts has the layout of the runtime.
+    unsafe {
+        match outcome(askFacts(file, addressOf(found))) {
+            Ok(_): { return .Ok(found) }
+            Err(code): { return .Err(code) }
         }
     }
 }
@@ -610,7 +637,7 @@ fn started(path Block, words array.Array<Block>, variables array.Array<Block>) R
 @target(six)
 fn Execute(path Block, words array.Array<Block>, variables array.Array<Block>) i32 {
     const number = started(path, words, variables) else code { return code }
-    var ended = Ended { Code = 0 How = 0 }
+    var ended = Finish { Code = 0 How = 0 }
     // SAFETY: abi: the runtime writes how the program ended.
     unsafe { if askWait(number, true, addressOf(ended)) < 0 return Invalid }
     // A program that something else ended has the code that a shell shows for a killed one.
@@ -622,7 +649,7 @@ fn Execute(path Block, words array.Array<Block>, variables array.Array<Block>) i
 @target(six)
 fn waited(process i32, &state i32) Result<usize, i32> {
     const number = usize.From(process) else { return .Err(noChild) }
-    var ended = Ended { Code = 0 How = 0 }
+    var ended = Finish { Code = 0 How = 0 }
     // SAFETY: abi: the runtime writes how the program ended.
     unsafe {
         const found = outcome(askWait(number, true, addressOf(ended))) else code { return .Err(code) }

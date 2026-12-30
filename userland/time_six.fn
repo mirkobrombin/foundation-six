@@ -58,21 +58,42 @@ fn worldTime() Rule {
     }
 }
 
-// Set once by OpenZone, before a command starts threads.
+// Set by OpenZone and SetZone, while a command has one thread.
 @target(six)
 export c var zone Zone as userland_zone = Zone {}
 
 @target(six)
 fn readZone() void {
+    if HasVariable("TZ") { readZoneOf(VariableBytes("TZ")) } else { readOwnZone() }
+}
+
+@target(six)
+fn readOwnZone() void {
+    // SAFETY: only one thread runs when the zone is read.
+    unsafe {
+        zone.IsKnown = false
+        zone.Last = worldTime()
+    }
+    discard takeZone(FromText("/etc/localtime"))
+}
+
+// Makes a place the time zone of this process, with a word like Europe/Rome or CET-1CEST. None stands for the
+// zone of the system.
+@target(six)
+fn SetZone(name Option<Block>) void {
+    match name {
+        Some(word): { readZoneOf(word) }
+        None: { readOwnZone() }
+    }
+}
+
+@target(six)
+fn readZoneOf(word Block) void {
     // SAFETY: only one thread runs when the zone is read, and what it points to stays until the program ends.
     unsafe {
         zone.IsKnown = false
         zone.Last = worldTime()
-        if !HasVariable("TZ") {
-            discard takeZone(FromText("/etc/localtime"))
-            return
-        }
-        var asked = VariableBytes("TZ")
+        var asked = word.Copy()
         if asked.IsEmpty() return
         if asked[0] == 58 { asked = asked.Part(1, len(asked)) }
         if !asked.IsEmpty() {
@@ -360,10 +381,11 @@ fn putDay(into *Day, seconds i64, ahead i64) bool {
     while daysUntil(month + 1, leap) <= yearDay { month += 1 }
     // SAFETY: the caller has room for a day.
     unsafe {
+        const noName = null<*const u8>()
         *into = Day {
             Second = few(rest % 60) Minute = few(rest / 60 % 60) Hour = few(rest / 3600)
             Date = few(yearDay - daysUntil(month, leap) + 1) Month = few(month) Year = counted
-            WeekDay = few(restOf(days + 4, 7)) YearDay = few(yearDay) Summer = 0 Spare = 0 Ahead = ahead Zone = 0
+            WeekDay = few(restOf(days + 4, 7)) YearDay = few(yearDay) Summer = 0 Spare = 0 Ahead = ahead Zone = noName
         }
     }
     true
@@ -387,7 +409,7 @@ fn localTime(seconds *const i64, into *Day) *Day {
             const summer = isSummer(zone.Last, moment)
             if !putDay(into, moment, zone.Last.SummerAhead if summer else zone.Last.Ahead) return null<*Day>()
             (*into).Summer = 1 if summer else 0
-            (*into).Zone = pointerAddress(addressOf(zone.Last.SummerName[0]) if summer else addressOf(zone.Last.Name[0]))
+            (*into).Zone = addressOf(zone.Last.SummerName[0]) if summer else addressOf(zone.Last.Name[0])
             return into
         }
         // The last change that is not after the moment.
@@ -406,9 +428,84 @@ fn localTime(seconds *const i64, into *Day) *Day {
         if !putDay(into, moment, ahead) return null<*Day>()
         (*into).Summer = 1 if *(zoneData() + (place + 4)) != 0 else 0
         const letters = times * 9 + types * 6 + usize.From(*(zoneData() + (place + 5)))
-        (*into).Zone = pointerAddress(zoneData() + letters)
+        (*into).Zone = zoneData() + letters
         return into
     }
+}
+
+// The seconds of a day and hour in the time zone of the user. The day becomes the one that this moment has, so a
+// 31 June is the first of July. Nothing for a year that is too far away.
+@target(six)
+fn SecondsOf(&day Day) Option<i64> {
+    const wanted = day.Summer
+    const plain = plainSeconds(&day)
+    var moment = plain
+    var before = plain
+    var turn i32 = 0
+    while turn < 6 {
+        const here = dayAt(moment) else { return .None }
+        const next = plain - here.Ahead
+        if next == moment { turn = 6 } else {
+            if turn > 0 && next == before {
+                // The clocks skip this hour, so two moments are equally near. The one in summer is taken, or the one
+                // that is not as the day says.
+                const isGood = here.Summer > 0 if wanted < 0 else (here.Summer > 0) != (wanted > 0)
+                return settled(&day, moment if isGood else next)
+            }
+            before = moment
+            moment = next
+            turn += 1
+        }
+    }
+    const found = dayAt(moment) else { return .None }
+    if wanted >= 0 && (found.Summer > 0) != (wanted > 0) { moment = plain - aheadWhen(moment, wanted > 0) }
+    settled(&day, moment)
+}
+
+// The seconds of a day as if it were in UTC, with any number of months, days, and hours.
+@target(six)
+fn plainSeconds(&day Day) i64 {
+    const month = i64.From(day.Month)
+    const years = floorOf(month, 12)
+    const year = i64.From(day.Year) + 1900 + years
+    const days = daysBefore(year) + daysUntil(month - years * 12, isLeap(year)) + i64.From(day.Date) - 1
+    days * dayLength + i64.From(day.Hour) * 3600 + i64.From(day.Minute) * 60 + i64.From(day.Second)
+}
+
+@target(six)
+fn dayAt(moment i64) Option<Day> {
+    var day = NoDay()
+    // SAFETY: abi: both stay as long as the call.
+    unsafe { if isNull(localTime(addressOf(moment), addressOf(day))) return .None }
+    .Some(day)
+}
+
+@target(six)
+fn settled(&day Day, moment i64) Option<i64> {
+    const found = dayAt(moment) else { return .None }
+    day = found
+    .Some(moment)
+}
+
+// How far this place is ahead of UTC in summer or outside it, at the nearest time that has it. A place without summer
+// would be one hour ahead.
+@target(six)
+fn aheadWhen(moment i64, isSummer bool) i64 {
+    const week i64 = 601200
+    var away i64 = 0
+    while away < week * 891 {
+        away += week
+        match dayAt(moment - away) {
+            Some(found): { if (found.Summer > 0) == isSummer return found.Ahead }
+            None: {}
+        }
+        match dayAt(moment + away) {
+            Some(found): { if (found.Summer > 0) == isSummer return found.Ahead }
+            None: {}
+        }
+    }
+    const now = dayAt(moment) else { return 0 }
+    now.Ahead + (3600 if isSummer else -3600)
 }
 
 // A time of 8 bytes in the file, highest byte first.
@@ -645,7 +742,7 @@ fn addPart(&out Block, look Look, letter u8, day Day) bool {
             // SAFETY: abi: the zone keeps the names, each with a zero after it.
             unsafe {
                 var text = New()
-                if day.Zone != 0 { text = textAt(pointerFromAddress<*const u8>(day.Zone)) }
+                if !isNull(day.Zone) { text = textAt(day.Zone) }
                 if look.IsTurned {
                     var low = New()
                     for byte in text { low.Push(byte + 32 if byte >= 65 && byte <= 90 else byte) }
