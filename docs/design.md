@@ -117,3 +117,6 @@ shared at the same address. Three things differ from Linux:
 - A processor in a child after `fork` answers with an error, as on Linux, and so does the machine.
 - The state of the vector registers cannot be read or set, so a guest cannot be saved and moved.
 - The marks of written pages name exactly the pages that the guest wrote. Linux may name more.
+
+Guests with Linux run on processors of Intel. For those of AMD only the tests of the core pass so far, in the emulator
+of QEMU: a guest with Linux does not come to the end of its start there, and no real processor of AMD was tried.
