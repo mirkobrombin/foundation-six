@@ -1,0 +1,795 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import six.virtual
+
+// Instructions that reach for something outside of the memory of the guest: a register of a chip or a port. The
+// processor stops the guest before it does anything, so this finds out what the instruction is, asks for the value
+// or gives it, and finishes the instruction. Those are the ones that systems use for such places.
+
+@layout(c)
+struct Access {
+    Kind usize
+    // What an instruction with two numbers does with them.
+    Operation usize
+    // The bytes of the instruction, of the memory that it uses, and of the register.
+    Length usize
+    Size usize
+    Into usize
+    Signed usize
+    // 16 more for the second byte of one of the first four.
+    Register usize
+    Operand usize
+    Repeats usize
+    // The bits that an address of it has, and the segment that it names, or 8.
+    Reach usize
+    Segment usize
+    // Where a string goes that comes from outside.
+    To usize
+}
+
+const isUnknown usize = 0
+const loads usize = 1
+const stores usize = 2
+const changes usize = 3
+const compares usize = 4
+const combines usize = 5
+const movesString usize = 6
+const storesString usize = 7
+const loadsString usize = 8
+const readsPort usize = 9
+const writesPort usize = 10
+const readsPortString usize = 11
+const writesPortString usize = 12
+
+// The first eight have the numbers that the instructions have for them.
+const opAdd usize = 0
+const opOr usize = 1
+const opAdc usize = 2
+const opSbb usize = 3
+const opAnd usize = 4
+const opSub usize = 5
+const opXor usize = 6
+const opCompare usize = 7
+const opTest usize = 8
+const opNot usize = 9
+const opNegate usize = 10
+const opIncrease usize = 11
+const opDecrease usize = 12
+const opBit usize = 13
+const opSetBit usize = 14
+const opClearBit usize = 15
+const opTurnBit usize = 16
+const opExchange usize = 17
+const opExchangeIf usize = 18
+const opExchangeAdd usize = 19
+
+// What to do next with a processor.
+const goesOn usize = 0
+const asks usize = 1
+const fails usize = 2
+
+fn noAccess() Access {
+    Access {
+        Kind = isUnknown Operation = 0 Length = 0 Size = 0 Into = 0 Signed = 0 Register = 0 Operand = 0 Repeats = 0
+        Reach = nothing Segment = 8 To = 0
+    }
+}
+
+fn registerOf(state *virtual.State, register usize, size usize) usize {
+    // SAFETY: bounds: a register is below 32. The guest does not run.
+    unsafe {
+        if register >= 16 return (*state).Registers[register & 3] >> 8 & 255
+        return (*state).Registers[register & 15] & maskOf(size)
+    }
+}
+
+fn setRegister(state *virtual.State, register usize, size usize, value usize) void {
+    // SAFETY: bounds: a register is below 32. The guest does not run.
+    unsafe {
+        if register >= 16 {
+            const before = (*state).Registers[register & 3]
+            (*state).Registers[register & 3] = without(before, 0xff00) | (value & 255) << 8
+            return
+        }
+        const before = (*state).Registers[register & 15]
+        (*state).Registers[register & 15] = match size {
+            8: value
+            4: value & 0xffffffff
+            _: without(before, maskOf(size)) | value & maskOf(size)
+        }
+    }
+}
+
+// The bytes of an instruction, one after the other.
+struct Reader {
+    Bytes [16]usize
+    Count usize
+    At usize
+}
+
+fn nextByte(&reader Reader) usize {
+    if reader.At >= reader.Count {
+        // The instruction is longer than what is there, so its length says that it is none.
+        reader.At = 16
+        return 0
+    }
+    const value = reader.Bytes[reader.At]
+    reader.At += 1
+    value
+}
+
+fn nextNumber(&reader Reader, size usize) usize {
+    var value usize = 0
+    for at in none..size { value = value | nextByte(&reader) << at * 8 }
+    value
+}
+
+// The prefixes of an instruction, and what they change.
+struct Prefixes {
+    Small bool
+    Repeats usize
+    Other bool
+    Rex usize
+    Segment usize
+}
+
+fn nextPrefixes(&reader Reader, wide bool) Prefixes {
+    var found = Prefixes { Small = false Repeats = 0 Other = false Rex = 0 Segment = 8 }
+    while reader.At < reader.Count {
+        const byte = reader.Bytes[reader.At]
+        match byte {
+            0x66: { found.Small = true }
+            0x67: { found.Other = true }
+            0xf2: { found.Repeats = 2 }
+            0xf3: { found.Repeats = 1 }
+            0xf0: {}
+            0x26: { found.Segment = 0 }
+            0x2e: { found.Segment = 1 }
+            0x36: { found.Segment = 2 }
+            0x3e: { found.Segment = 3 }
+            0x64: { found.Segment = 4 }
+            0x65: { found.Segment = 5 }
+            _: {
+                if !wide || byte >> 4 != 4 return found
+                // This one has to come last.
+                found.Rex = byte
+                reader.At += 1
+                return found
+            }
+        }
+        reader.At += 1
+    }
+    found
+}
+
+// Steps over the part of an instruction that names a register and memory. Gives the register, or 8 more for one
+// that only a prefix can name. The memory is known already, because the guest stopped there.
+struct Named {
+    Register usize
+    // Whether the other one is a register too, and which.
+    Direct bool
+    Other usize
+}
+
+fn nextNamed(&reader Reader, rex usize, addressSize usize) Named {
+    const byte = nextByte(&reader)
+    const mode = byte >> 6
+    const low = byte & 7
+    const named = Named {
+        Register = byte >> 3 & 7 | (rex >> 2 & 1) << 3 Direct = mode == 3 Other = low | (rex & 1) << 3
+    }
+    if mode == 3 return named
+    if addressSize == 2 {
+        const more usize = match mode {
+            0: if low == 6 { 2 } else { 0 }
+            1: 1
+            _: 2
+        }
+        discard nextNumber(&reader, more)
+        return named
+    }
+    var base = low
+    if low == 4 { base = nextByte(&reader) & 7 }
+    const more usize = match mode {
+        0: if base == 5 { 4 } else { 0 }
+        1: 1
+        _: 4
+    }
+    discard nextNumber(&reader, more)
+    named
+}
+
+// Which byte a register of one byte is.
+fn byteRegister(register usize, rex usize) usize {
+    if rex == 0 && register >= 4 && register < 8 { register + 12 } else { register }
+}
+
+fn readerFor(processor *Processor) Reader {
+    var reader = Reader { Bytes = [0; 16] Count = 0 At = 0 }
+    reader.Count = readCode(processor, &reader.Bytes)
+    reader
+}
+
+// What the instruction at the next address of the guest does with memory or a port.
+fn decode(processor *Processor) Access {
+    var reader = readerFor(processor)
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        const wide = isWide(state)
+        const usual = wide || ((*state).Segments[1].Word >> 30 & 1) != 0
+        const prefixes = nextPrefixes(&reader, wide)
+        const rex = prefixes.Rex
+        const size usize = if (rex & 8) != 0 { 8 } else { if usual != prefixes.Small { 4 } else { 2 } }
+        const addressSize usize = if wide {
+            if prefixes.Other { 4 } else { 8 }
+        } else { if usual != prefixes.Other { 4 } else { 2 } }
+        var made = noAccess()
+        made.Reach = maskOf(addressSize)
+        made.Segment = prefixes.Segment
+        made.Repeats = prefixes.Repeats
+        const first = nextByte(&reader)
+        const isByte = (first & 1) == 0
+        made.Size = if isByte { 1 } else { size }
+        made.Into = made.Size
+        if first == 0x0f {
+            decodeLong(state, &reader, &made, rex, size, addressSize)
+        } else {
+            decodeShort(state, &reader, &made, first, rex, size, addressSize, wide)
+        }
+        made.Length = reader.At
+        if made.Length > 15 { made.Kind = isUnknown }
+        return made
+    }
+}
+
+// The number of an operation in bits 3 to 5, and which side is memory in bit 1.
+fn decodeShort(
+    state *virtual.State, &reader Reader, &made Access, first usize, rex usize, size usize, addressSize usize, wide bool
+) void {
+    const isByte = (first & 1) == 0
+    const immediate usize = if isByte { 1 } else { if size == 2 { 2 } else { 4 } }
+    if first < 0x40 && (first & 7) < 4 {
+        const named = nextNamed(&reader, rex, addressSize)
+        made.Operation = first >> 3
+        made.Register = if isByte { byteRegister(named.Register, rex) } else { named.Register }
+        made.Operand = registerOf(state, made.Register, made.Size)
+        made.Kind = if (first & 2) != 0 { combines } else {
+            if made.Operation == opCompare { compares } else { changes }
+        }
+        if named.Direct { made.Kind = isUnknown }
+        return
+    }
+    const strings = first == 0xa4 || first == 0xa5 || first == 0xaa || first == 0xab || first == 0xac ||
+        first == 0xad || (first >= 0x6c && first < 0x70)
+    if strings {
+        made.Kind = match first >> 1 {
+            0x52: movesString
+            0x55: storesString
+            0x56: loadsString
+            0x36: readsPortString
+            _: writesPortString
+        }
+        if made.Kind >= readsPortString && made.Size == 8 { made.Size = 4 }
+        return
+    }
+    if first >= 0xa0 && first < 0xa4 {
+        discard nextNumber(&reader, addressSize)
+        made.Kind = if first < 0xa2 { loads } else { stores }
+        made.Operand = registerOf(state, 0, made.Size)
+        return
+    }
+    if first == 0x63 && wide {
+        const named = nextNamed(&reader, rex, addressSize)
+        made.Kind = if named.Direct { isUnknown } else { loads }
+        made.Register = named.Register
+        made.Size = 4
+        made.Into = size
+        made.Signed = 1
+        return
+    }
+    const known = first >= 0x80 && first < 0x8c || first == 0xc6 || first == 0xc7 || first == 0xf6 ||
+        first == 0xf7 || first == 0xfe || first == 0xff
+    if !known return
+    const named = nextNamed(&reader, rex, addressSize)
+    if named.Direct return
+    const which = named.Register & 7
+    made.Register = if isByte { byteRegister(named.Register, rex) } else { named.Register }
+    made.Operand = registerOf(state, made.Register, made.Size)
+    match first >> 1 {
+        0x40: {
+            made.Operation = which
+            made.Kind = if which == opCompare { compares } else { changes }
+            made.Operand = widen(nextNumber(&reader, immediate), immediate) & maskOf(made.Size)
+        }
+        0x41: {
+            made.Operation = which
+            made.Kind = if which == opCompare { compares } else { changes }
+            made.Operand = widen(nextNumber(&reader, 1), 1) & maskOf(made.Size)
+        }
+        0x42: {
+            made.Operation = opTest
+            made.Kind = compares
+        }
+        0x43: {
+            made.Operation = opExchange
+            made.Kind = changes
+        }
+        0x44: { made.Kind = stores }
+        0x45: { made.Kind = loads }
+        0x63: {
+            made.Kind = stores
+            made.Operand = widen(nextNumber(&reader, immediate), immediate) & maskOf(made.Size)
+        }
+        0x7b: {
+            made.Kind = match which {
+                0: compares
+                2: changes
+                3: changes
+                _: isUnknown
+            }
+            made.Operation = match which {
+                0: opTest
+                2: opNot
+                _: opNegate
+            }
+            if which == 0 { made.Operand = widen(nextNumber(&reader, immediate), immediate) & maskOf(made.Size) }
+        }
+        0x7f: {
+            made.Kind = if which < 2 { changes } else { isUnknown }
+            made.Operation = if which == 0 { opIncrease } else { opDecrease }
+            made.Operand = 1
+        }
+        _: {}
+    }
+}
+
+fn decodeLong(
+    state *virtual.State, &reader Reader, &made Access, rex usize, size usize, addressSize usize
+) void {
+    const second = nextByte(&reader)
+    const isByte = (second & 1) == 0
+    const named = nextNamed(&reader, rex, addressSize)
+    if named.Direct return
+    made.Register = named.Register
+    match second {
+        0xb6: { made.Size = 1 }
+        0xb7: { made.Size = 2 }
+        0xbe: { made.Size = 1 }
+        0xbf: { made.Size = 2 }
+        _: {}
+    }
+    if second == 0xb6 || second == 0xb7 || second == 0xbe || second == 0xbf {
+        made.Kind = loads
+        made.Into = size
+        made.Signed = if second >= 0xbe { 1 } else { 0 }
+        return
+    }
+    if second == 0xc3 {
+        made.Kind = stores
+        made.Size = size
+        made.Operand = registerOf(state, made.Register, size)
+        return
+    }
+    if second == 0xb0 || second == 0xb1 || second == 0xc0 || second == 0xc1 {
+        made.Size = if isByte { 1 } else { size }
+        made.Into = made.Size
+        if isByte { made.Register = byteRegister(named.Register, rex) }
+        made.Kind = changes
+        made.Operation = if second < 0xc0 { opExchangeIf } else { opExchangeAdd }
+        made.Operand = registerOf(state, made.Register, made.Size)
+        return
+    }
+    // One bit: its place stands in a register or behind the instruction.
+    const which usize = if second == 0xba { named.Register & 7 } else { second >> 3 & 7 }
+    if second != 0xba && second != 0xa3 && second != 0xab && second != 0xb3 && second != 0xbb return
+    if which < 4 return
+    made.Size = size
+    made.Operand = if second == 0xba { nextByte(&reader) } else { registerOf(state, named.Register, size) }
+    made.Operand = made.Operand & (size * 8 - 1)
+    made.Operation = opBit + (which - 4)
+    made.Kind = if which == 4 { compares } else { changes }
+}
+
+/// What comes out of an operation: a number, and the flags of the guest.
+struct Outcome {
+    Value usize
+    Flags usize
+}
+
+const flagCarry usize = 1
+const flagParity usize = 4
+const flagHalf usize = 16
+const flagZero usize = 64
+const flagSign usize = 128
+const flagDown usize = 0x400
+const flagOver usize = 0x800
+
+// What an operation with a number in memory and another one gives.
+fn operate(operation usize, memory usize, operand usize, size usize, flags usize) Outcome {
+    const mask = maskOf(size)
+    const top = size * 8 - 1
+    const carry = flags & flagCarry
+    if operation >= opBit && operation <= opTurnBit {
+        const one = bit(operand)
+        const value = match operation {
+            opSetBit: memory | one
+            opClearBit: without(memory, one)
+            opTurnBit: memory ^ one
+            _: memory
+        }
+        return Outcome { Value = value & mask Flags = without(flags, flagCarry) | memory >> operand & 1 }
+    }
+    if operation == opNot return Outcome { Value = ~memory & mask Flags = flags }
+    if operation == opExchange return Outcome { Value = operand Flags = flags }
+    const adds = operation == opAdd || operation == opAdc || operation == opIncrease || operation == opExchangeAdd
+    const left usize = if operation == opNegate { 0 } else { memory }
+    const right usize = if operation == opNegate { memory } else { operand }
+    const more usize = if operation == opAdc || operation == opSbb { carry } else { 0 }
+    const isPlain = operation == opOr || operation == opAnd || operation == opXor || operation == opTest
+    var value usize = match operation {
+        opOr: left | right
+        opAnd: left & right
+        opTest: left & right
+        opXor: left ^ right
+        _: if adds { sum(sum(left, right), more) } else { less(less(left, right), more) }
+    }
+    value = value & mask
+    var made usize = 0
+    if !isPlain {
+        const turned = if adds { ~(left ^ right) & (left ^ value) } else { (left ^ right) & (left ^ value) }
+        if (turned >> top & 1) != 0 { made = made | flagOver }
+        if ((left ^ right ^ value) >> 4 & 1) != 0 { made = made | flagHalf }
+        const isCarried = if adds { value < left || (more != 0 && value == left) } else {
+            left < right || (more != 0 && left == right)
+        }
+        if isCarried { made = made | flagCarry }
+        // These two leave it as it was.
+        if operation == opIncrease || operation == opDecrease { made = without(made, flagCarry) | carry }
+    }
+    if value == 0 { made = made | flagZero }
+    if (value >> top & 1) != 0 { made = made | flagSign }
+    const folded = value & 255 ^ (value & 255) >> 4
+    const odd usize = 0x9669
+    if (odd >> (folded & 15) & 1) != 0 { made = made | flagParity }
+    const all = flagCarry | flagParity | flagHalf | flagZero | flagSign | flagOver
+    Outcome { Value = value Flags = without(flags, all) | made }
+}
+
+// Goes on behind the instruction.
+fn step(state *virtual.State, length usize) void {
+    // SAFETY: the guest does not run.
+    unsafe {
+        (*state).Rip = sum((*state).Rip, length)
+        // What an instruction holds back ends with the next one.
+        (*state).Shadow = without((*state).Shadow, 3)
+    }
+}
+
+fn segmentBase(state *virtual.State, segment usize) usize {
+    // SAFETY: bounds: a segment is below 8. The guest does not run.
+    unsafe {
+        if isWide(state) && segment != 4 && segment != 5 return 0
+        return (*state).Segments[segment & 7].Base
+    }
+}
+
+// Where a string of the guest goes on, in register 6 or 7.
+fn stringAt(processor *Processor, register usize, writes bool) Found {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        const access = (*processor).Access
+        // The segments of data have bases only without 64 bits.
+        if !isWide(state) || access.Segment == 4 || access.Segment == 5 { look(processor) }
+        const segment usize = if register == 7 { 0 } else { if access.Segment == 8 { 3 } else { access.Segment } }
+        const offset = (*state).Registers[register] & access.Reach
+        var address = sum(segmentBase(state, segment), offset)
+        if !isWide(state) { address = address & 0xffffffff }
+        const found = find(processor, address, writes)
+        if !found.Good {
+            (*state).Cr2 = address
+            fault(state, 14, found.Fault)
+        }
+        return found
+    }
+}
+
+fn moveString(state *virtual.State, access Access, register usize) void {
+    // SAFETY: bounds: the register is 1, 6 or 7. The guest does not run.
+    unsafe {
+        const back = ((*state).Flags & flagDown) != 0
+        const before = (*state).Registers[register]
+        const after = if back { less(before, access.Size) } else { sum(before, access.Size) }
+        (*state).Registers[register] = keepReach(before, after, access.Reach)
+    }
+}
+
+// A register of which an address of this size changes only a part. One with 32 bits clears the rest.
+fn keepReach(before usize, after usize, reach usize) usize {
+    if reach == 0xffff { without(before, reach) | after & reach } else { after & reach }
+}
+
+// One part of a string is done.
+fn stepString(processor *Processor) void {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const state = (*processor).State
+        const access = (*processor).Access
+        if access.Repeats != 0 {
+            const left = less((*state).Registers[1], 1)
+            (*state).Registers[1] = keepReach((*state).Registers[1], left, access.Reach)
+            // The guest does the instruction again for the next part.
+            if (left & access.Reach) != 0 return
+        }
+        step(state, access.Length)
+    }
+}
+
+// Writes into the memory of the guest, as the guest would.
+fn putGuest(machine *Machine, address usize, size usize, value usize) bool {
+    // SAFETY: bounds: the lock guards the pieces, and a mark lies within its piece.
+    unsafe {
+        take((*machine).Lock)
+        const slot = slotAt(machine, address)
+        const good = slot.End != 0 && slot.Fixed == 0 && slot.End - address >= size
+        if good {
+            writeBytes(slot.At + (address - slot.From), size, value)
+            if slot.Written != 0 {
+                const index = (address - slot.From) / page
+                const word = pointerFromAddress<*usize>(slot.Written + index / 64 * 8)
+                *word = *word | bit(index % 64)
+            }
+        }
+        drop((*machine).Lock)
+        return good
+    }
+}
+
+fn takeGuest(machine *Machine, address usize, size usize) Option<usize> {
+    const at = ReachGuest(machine, address) else { return .None }
+    .Some(readBytes(at, size))
+}
+
+// The guest reached for an address where it has no memory.
+fn reachOutside(processor *Processor, address usize) usize {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const machine = (*processor).Machine
+        (*processor).Access = decode(processor)
+        const access = (*processor).Access
+        (*processor).Asked.IsPort = 0
+        (*processor).Asked.Place = address
+        (*processor).Asked.Size = access.Size
+        match access.Kind {
+            isUnknown: { return fails }
+            stores: { return putOutside(processor, access.Operand) }
+            storesString: {
+                const value = registerOf((*processor).State, 0, access.Size)
+                return putOutside(processor, value)
+            }
+            movesString: {
+                const from = stringAt(processor, 6, false)
+                if !from.Good return goesOn
+                const to = stringAt(processor, 7, true)
+                if !to.Good return goesOn
+                (*processor).Access.To = to.Address
+                match takeGuest(machine, from.Address, access.Size) {
+                    Some(value): {
+                        (*processor).Asked.Place = to.Address
+                        return putOutside(processor, value)
+                    }
+                    None: {}
+                }
+                (*processor).Asked.Place = from.Address
+                return getOutside(processor)
+            }
+            _: { return getOutside(processor) }
+        }
+    }
+}
+
+// The guest uses a port. The second number is that of the state.
+fn usePort(processor *Processor, port usize, how usize) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const state = (*processor).State
+        var access = noAccess()
+        const isString = (how & 16) != 0
+        if isString {
+            lookFew(processor)
+            access = decode(processor)
+            if access.Kind != readsPortString && access.Kind != writesPortString return fails
+        } else {
+            access.Size = how & 7
+            access.Into = access.Size
+            access.Length = lengthOf(processor)
+            access.Kind = if (how & 8) != 0 { readsPort } else { writesPort }
+        }
+        (*processor).Access = access
+        (*processor).Asked.IsPort = 1
+        (*processor).Asked.Place = port
+        (*processor).Asked.Size = access.Size
+        if access.Kind == writesPort { return putOutside(processor, registerOf(state, 0, access.Size)) }
+        if access.Kind == writesPortString {
+            const from = stringAt(processor, 6, false)
+            if !from.Good return goesOn
+            const value = takeGuest((*processor).Machine, from.Address, access.Size) else { return fails }
+            return putOutside(processor, value)
+        }
+        if access.Kind == readsPortString {
+            const to = stringAt(processor, 7, true)
+            if !to.Good return goesOn
+            (*processor).Access.To = to.Address
+        }
+        return getOutside(processor)
+    }
+}
+
+const askedToRead usize = 1
+const askedToWrite usize = 2
+
+// Reads what was asked for from a chip, or lets somebody else do that.
+fn getOutside(processor *Processor) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const asked = (*processor).Asked
+        const said = if asked.IsPort != 0 { readChipPort((*processor).Machine, asked) } else {
+            readChip(processor, asked)
+        }
+        match said {
+            Some(value): { return finishRead(processor, value) }
+            None: {}
+        }
+        (*processor).Asked.Writes = 0
+        (*processor).Stage = askedToRead
+    }
+    asks
+}
+
+fn putOutside(processor *Processor, value usize) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        (*processor).Asked.Value = value
+        const asked = (*processor).Asked
+        const known = if asked.IsPort != 0 { writeChipPort((*processor).Machine, asked) } else {
+            writeChip(processor, asked)
+        }
+        if known return finishWrite(processor)
+        (*processor).Asked.Writes = 1
+        (*processor).Stage = askedToWrite
+    }
+    asks
+}
+
+fn finishWrite(processor *Processor) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        (*processor).Stage = 0
+        const state = (*processor).State
+        const access = (*processor).Access
+        match access.Kind {
+            movesString: {
+                moveString(state, access, 6)
+                moveString(state, access, 7)
+                stepString(processor)
+            }
+            storesString: {
+                moveString(state, access, 7)
+                stepString(processor)
+            }
+            writesPortString: {
+                moveString(state, access, 6)
+                stepString(processor)
+            }
+            _: { step(state, access.Length) }
+        }
+    }
+    goesOn
+}
+
+fn finishRead(processor *Processor, value usize) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        (*processor).Stage = 0
+        const state = (*processor).State
+        const access = (*processor).Access
+        const got = value & maskOf(access.Size)
+        match access.Kind {
+            loads: {
+                const whole = if access.Signed != 0 { widen(got, access.Size) } else { got }
+                setRegister(state, registerInto(access), access.Into, whole)
+            }
+            readsPort: { setRegister(state, 0, access.Size, got) }
+            compares: {
+                (*state).Flags = operate(access.Operation, got, access.Operand, access.Size, (*state).Flags).Flags
+            }
+            combines: {
+                const made = operate(access.Operation, registerOf(state, access.Register, access.Size), got,
+                    access.Size, (*state).Flags)
+                (*state).Flags = made.Flags
+                if access.Operation != opCompare { setRegister(state, access.Register, access.Size, made.Value) }
+            }
+            changes: { return finishChange(processor, got) }
+            loadsString: {
+                setRegister(state, 0, access.Size, got)
+                moveString(state, access, 6)
+                stepString(processor)
+                return goesOn
+            }
+            readsPortString: {
+                if !putGuest((*processor).Machine, access.To, access.Size, got) return fails
+                moveString(state, access, 7)
+                stepString(processor)
+                return goesOn
+            }
+            movesString: {
+                if putGuest((*processor).Machine, access.To, access.Size, got) return finishWrite(processor)
+                (*processor).Asked.Place = access.To
+                return putOutside(processor, got)
+            }
+            _: { return fails }
+        }
+        step(state, access.Length)
+    }
+    goesOn
+}
+
+fn registerInto(access Access) usize {
+    // One of a byte that is read into a byte may be the second one of its register.
+    if access.Into == 1 && access.Register >= 16 { access.Register } else { access.Register & 15 }
+}
+
+fn finishChange(processor *Processor, got usize) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const state = (*processor).State
+        const access = (*processor).Access
+        const size = access.Size
+        if access.Operation == opExchangeIf {
+            const expected = registerOf(state, 0, size)
+            (*state).Flags = operate(opCompare, expected, got, size, (*state).Flags).Flags
+            if expected != got {
+                setRegister(state, 0, size, got)
+                return putOutside(processor, got)
+            }
+            return putOutside(processor, access.Operand)
+        }
+        const made = operate(access.Operation, got, access.Operand, size, (*state).Flags)
+        (*state).Flags = made.Flags
+        if access.Operation == opExchange || access.Operation == opExchangeAdd {
+            setRegister(state, access.Register, size, got)
+        }
+        return putOutside(processor, made.Value)
+    }
+}
+
+// The bytes of an instruction that has no memory in it, when the processor did not tell.
+fn lengthOf(processor *Processor) usize {
+    // SAFETY: the guest does not run.
+    unsafe {
+        if (*(*processor).State).Length != 0 return (*(*processor).State).Length
+        lookFew(processor)
+        var reader = readerFor(processor)
+        discard nextPrefixes(&reader, isWide((*processor).State))
+        const first = nextByte(&reader)
+        if first == 0x0f {
+            const second = nextByte(&reader)
+            // Control registers, and the few whose third byte is a part of the name.
+            if second == 1 || (second >= 0x20 && second < 0x24) { discard nextByte(&reader) }
+        }
+        return reader.At
+    }
+}
+
+// Gives the guest a fault.
+fn fault(state *virtual.State, number usize, code usize) void {
+    const has usize = if number == 8 || (number >= 10 && number <= 14) || number == 17 { 0x800 } else { 0 }
+    // SAFETY: the guest does not run.
+    unsafe {
+        (*state).Event = 0x80000300 | has | number
+        (*state).EventCode = if has != 0 { code } else { 0 }
+        (*state).EventLength = 0
+    }
+}

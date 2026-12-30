@@ -11,7 +11,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | --- | --- |
 | `core` | The kernel. `start.S` holds the entry and exit, everything else is Foundation |
 | `call` | The system calls, for programs written for SIX |
-| `programs` | Programs: `sinit` starts the services, `disk`, `nvme` and `net` are drivers, `cage` runs a driver of Linux, `files`, `inet` and `linux` are services, `compositor` is the desktop. `first`, `ask`, `many`, `rules`, `stray` and `device` test the kernel |
+| `programs` | Programs: `sinit` starts the services, `disk`, `nvme` and `net` are drivers, `cage` runs a driver of Linux, `files`, `inet` and `linux` are services, `compositor` is the desktop. `first`, `ask`, `many`, `rules`, `stray`, `device` and `guest` test the kernel. `host` starts Linux as a guest |
 | `library` | What `std.fs`, `std.io` and `std.time` of Foundation need from the system, for programs written for SIX |
 | `personality` | The Linux system calls. It is mapped into each Linux process and answers most calls there |
 | `session` | What `personality` and the service `linux` share: processes, open files, terminals |
@@ -22,6 +22,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `drives` | What the drivers of disks share: their clients, the requests of these, and what happens when a driver fails |
 | `container` | What makes Linux itself a program that lends SIX one of its drivers: settings and one module |
 | `desktop`, `wayland`, `lines`, `glass` | Windows, menus, pointer and keyboard after the protocols of Wayland, and how programs and the screen reach them |
+| `virtual`, `chips` | Virtual machines: what the kernel and a program share about a processor of a guest, and the chips around it |
 | `ring`, `flow` | Passing numbers and bytes between programs through shared memory |
 | `pairs` | Two programs that talk both ways through shared memory, as a stream or in messages, and hand each other files |
 | `inet`, `talks`, `links`, `echoes`, `names`, `address` | TCP, UDP, ICMP, ARP, DHCP and DNS, and how programs reach the network and its card |

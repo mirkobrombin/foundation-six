@@ -91,3 +91,19 @@ in small steps between other work, like every end that can take long.
 A device belongs to one program. The core gives that program the registers of the device as memory, its
 interrupts as notes, and an address space of its own behind the IOMMU. Without an IOMMU the core says so
 at the start, and marks the program as one that can reach all memory.
+
+## Guests
+
+A guest is a whole machine with processors and memory of its own, for systems that need one. The core does
+only what takes the rights of the core, with two kinds of objects. The first is the memory of a guest:
+tables that the processor goes through after those of the guest, with no page in them that the program did
+not have and pay for. The second is a processor of a guest. A thread of the program enters it with
+`RunVirtual` and comes back when the guest needs something, at a date, or when somebody alerts it.
+
+Both sides share a page with the registers of the guest (`virtual`). The core reads each number there once
+and checks those that it loads by itself. What the processor may let the guest do is decided by the core
+alone: every port, every model register but six, and every interrupt stops the guest.
+
+What a stop means is the business of the program. The package `chips` has what most systems expect around
+a processor: interrupt chips, clocks, model registers, and the instructions that reach for them. `host`
+starts Linux with it.

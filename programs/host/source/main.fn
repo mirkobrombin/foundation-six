@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.host
+
+import std.atomic
+import six.alone
+import six.archive
+import six.call
+import six.chips
+import six.virtual
+
+// Starts a whole system of another kind as a guest and shows what it writes to its serial line. This is a first
+// program of its own: the archive has the system as `kernel`, its first files as `files`, and its words as `words`.
+// It ends when the guest wants to start again.
+
+const files usize = 1
+const none usize = 0
+const page usize = 4096
+const place usize = 1 << 40
+const memoryAt usize = 2 << 40
+const statesAt usize = 3 << 40
+const stacksAt usize = 4 << 40
+const machineAt usize = 5 << 40
+const processorsAt usize = 6 << 40
+const memorySize usize = 384 << 20
+const processors usize = 2
+const stackPages usize = 8
+const processorPages usize = 4
+
+// Where the first memory of the guest has what the system finds at its start.
+const tablesAt usize = 0x500
+const settingsAt usize = 0x7000
+const topAt usize = 0x9000
+const wordsAt usize = 0x20000
+const listAt usize = 0xf0000
+const kernelAt usize = 0x100000
+
+@layout(c)
+struct Shared {
+    Lock atomic.Atomic<u32>
+    // The serial line: what it may interrupt for, and whether it is ready for more and has said so.
+    Allowed usize
+    Ready usize
+    Control usize
+    Modem usize
+    Scratch usize
+    Divisor usize
+    Text [128]u8
+    Length usize
+}
+
+export c var shared Shared as six_host_shared = Shared {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("host: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn machine() *chips.Machine {
+    // SAFETY: the memory is shown before anybody asks, and stays.
+    unsafe { return pointerFromAddress<*chips.Machine>(machineAt) }
+}
+
+fn processorAt(index usize) *chips.Processor {
+    // SAFETY: the memory is shown before anybody asks, and stays.
+    unsafe { return pointerFromAddress<*chips.Processor>(processorsAt + index * processorPages * page) }
+}
+
+fn wide(high usize, low usize) usize { high << 32 | low }
+
+fn put(at usize, size usize, value usize) void {
+    // SAFETY: the callers name memory of the guest.
+    unsafe {
+        for byte in none..size {
+            volatileWrite(pointerFromAddress<*u8>(memoryAt + at + byte), letter(value >> byte * 8 & 255))
+        }
+    }
+}
+
+fn letter(value usize) u8 {
+    const byte = u8.From(value) else { return 0 }
+    byte
+}
+
+fn copy(from usize, to usize, size usize) void {
+    // SAFETY: the callers name memory of this program that does not overlap.
+    unsafe { asm("rep movsb", "{rsi},{rdi},{rcx},~rsi,~rdi,~rcx,~memory", from, to, size) }
+}
+
+fn numberIn(file archive.Bytes, at usize, size usize) usize {
+    archive.Number(file, at, size)
+}
+
+fn show(memory usize, at usize, pages usize) void {
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = at End = at + pages * page Rights = call.Read | call.Write Private = false
+    }), "to see memory")
+}
+
+// Puts the system into the memory of the guest, after the text "The Linux/x86 Boot Protocol".
+fn loadSystem(kernel archive.Bytes, first archive.Bytes, words archive.Bytes) void {
+    if numberIn(kernel, 0x202, 4) != 0x53726448 { panic("this is no kernel") }
+    const parts = numberIn(kernel, 0x1f1, 1)
+    const begin = (parts + 1) * 512
+    copy(kernel.From + begin, memoryAt + kernelAt, kernel.Size - begin)
+    // The settings begin with those of the file.
+    copy(kernel.From + 0x1f1, memoryAt + settingsAt + 0x1f1, 0x202 + numberIn(kernel, 0x201, 1) - 0x1f1)
+    const filesAt = (memorySize - first.Size) / page * page - page
+    copy(first.From, memoryAt + filesAt, first.Size)
+    copy(words.From, memoryAt + wordsAt, words.Size)
+    put(settingsAt + 0x210, 1, 0xff)
+    put(settingsAt + 0x211, 1, numberIn(kernel, 0x211, 1) | 0x81)
+    put(settingsAt + 0x218, 4, filesAt)
+    put(settingsAt + 0x21c, 4, first.Size)
+    put(settingsAt + 0x224, 2, 0xfe00)
+    put(settingsAt + 0x228, 4, wordsAt)
+    // The map of the memory.
+    put(settingsAt + 0x1e8, 1, 2)
+    putPiece(0, 0, 0x9fc00)
+    putPiece(1, kernelAt, memorySize - kernelAt)
+    putList()
+}
+
+fn putPiece(index usize, from usize, size usize) void {
+    const at = settingsAt + 0x2d0 + index * 20
+    put(at, 8, from)
+    put(at + 8, 8, size)
+    put(at + 16, 4, 1)
+}
+
+// The list of processors and pins, after the MultiProcessor Specification 1.4.
+fn putList() void {
+    const table = listAt + 16
+    var at = table + 44
+    for index in none..processors {
+        put(at, 1, 0)
+        put(at + 1, 1, index)
+        put(at + 2, 1, 0x14)
+        put(at + 3, 1, if index == 0 { 3 } else { 1 })
+        put(at + 4, 4, 0x600)
+        put(at + 8, 4, 0x201)
+        at += 20
+    }
+    put(at, 8, wide(0x20202041, 0x53490001))
+    put(at + 1, 1, 0)
+    at += 8
+    put(at, 1, 2)
+    put(at + 1, 1, processors)
+    put(at + 2, 1, 0x11)
+    put(at + 3, 1, 1)
+    put(at + 4, 4, 0xfec00000)
+    at += 8
+    for line in none..16 {
+        put(at, 1, 3)
+        put(at + 5, 1, line)
+        put(at + 6, 1, processors)
+        put(at + 7, 1, line)
+        at += 8
+    }
+    for line in none..2 {
+        put(at, 1, 4)
+        put(at + 1, 1, if line == 0 { 3 } else { 1 })
+        put(at + 6, 1, 0xff)
+        put(at + 7, 1, line)
+        at += 8
+    }
+    put(table, 4, 0x504d4350)
+    put(table + 4, 2, at - table)
+    put(table + 6, 1, 4)
+    put(table + 34, 2, processors + 1 + 1 + 16 + 2)
+    put(table + 36, 4, 0xfee00000)
+    put(table + 7, 1, sumOf(table, at - table))
+    put(listAt, 4, 0x5f504d5f)
+    put(listAt + 4, 4, table)
+    put(listAt + 8, 1, 1)
+    put(listAt + 9, 1, 4)
+    put(listAt + 10, 1, sumOf(listAt, 16))
+}
+
+// What is missing to a sum of 0.
+fn sumOf(from usize, size usize) usize {
+    var sum usize = 0
+    // SAFETY: the callers name memory of the guest.
+    unsafe {
+        for at in none..size { sum += usize.From(volatileRead(pointerFromAddress<*u8>(memoryAt + from + at))) }
+    }
+    (256 - sum % 256) % 256
+}
+
+// The first processor begins with 64 bits and sees the first 4 gigabytes where they are.
+fn begin(processor *chips.Processor) void {
+    put(tablesAt + 16, 8, wide(0xaf9b00, 0xffff))
+    put(tablesAt + 24, 8, wide(0xcf9300, 0xffff))
+    put(tablesAt + 32, 8, wide(0x8f8b00, 0xffff))
+    put(topAt, 8, topAt + page | 3)
+    for part in none..4 {
+        put(topAt + page + part * 8, 8, topAt + (part + 2) * page | 3)
+        for entry in none..512 { put(topAt + (part + 2) * page + entry * 8, 8, (part * 512 + entry) << 21 | 0x83) }
+    }
+    chips.Look(processor)
+    // SAFETY: bounds: the state has eight segments. The guest does not run yet.
+    unsafe {
+        const state = (*processor).State
+        (*state).Cr0 = 0x80000011
+        (*state).Cr3 = topAt
+        (*state).Cr4 = 0x20
+        (*state).Efer = 0x500
+        for at in none..8 {
+            const word usize = match at {
+                1: 0xa09b0010
+                6: wide(1, 0x820000)
+                7: 0x8b0020
+                _: 0xc0930018
+            }
+            (*state).Segments[at] = virtual.Segment { Base = 0 Limit = if at == 7 { 0xffff } else { 0xffffffff } Word = word }
+        }
+        (*state).TableBase = tablesAt
+        (*state).TableLimit = 39
+        (*state).VectorBase = 0
+        (*state).VectorLimit = 0
+        (*state).Rip = kernelAt + 0x200
+        (*state).Flags = 2
+        (*state).Registers[6] = settingsAt
+    }
+    chips.Changed(processor)
+}
+
+fn take(lock atomic.Atomic<u32>) void {
+    while lock.Swap(1, .Acquire) != 0 { discard call.Wait(lock, 1, call.Ticks() + 100000) }
+}
+
+fn drop(lock atomic.Atomic<u32>) void {
+    lock.Store(0, .Release)
+    discard call.Wake(lock, 1)
+}
+
+// The serial line, a 16550 without a store for more than one letter.
+
+fn readSerial(register usize) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        const shows = (shared.Control & 0x80) != 0
+        return match register {
+            0: if shows { shared.Divisor & 255 } else { 0 }
+            1: if shows { shared.Divisor >> 8 } else { shared.Allowed }
+            2: {
+                const wants = (shared.Allowed & 2) != 0 && shared.Ready != 0
+                if wants {
+                    shared.Ready = 0
+                    tellLine()
+                    2
+                } else { 1 }
+            }
+            3: shared.Control
+            4: shared.Modem
+            5: 0x60
+            6: if (shared.Modem & 16) != 0 { shared.Modem << 4 & 0xf0 } else { 0xb0 }
+            _: shared.Scratch
+        }
+    }
+}
+
+fn tellLine() void {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        chips.SetLine(machine(), 4, (shared.Allowed & 2) != 0 && shared.Ready != 0 && (shared.Modem & 8) != 0)
+    }
+}
+
+fn writeSerial(register usize, value usize) void {
+    // SAFETY: bounds: the text goes out when it is full. The caller holds the lock.
+    unsafe {
+        const shows = (shared.Control & 0x80) != 0
+        match register {
+            0: {
+                if shows {
+                    shared.Divisor = shared.Divisor & 0xff00 | value
+                    return
+                }
+                shared.Text[shared.Length] = letter(value)
+                shared.Length += 1
+                if value == 10 || shared.Length == 128 { sayText() }
+                shared.Ready = 0
+                tellLine()
+                shared.Ready = 1
+            }
+            1: {
+                if shows {
+                    shared.Divisor = shared.Divisor & 255 | value << 8
+                    return
+                }
+                if (value & 2) != 0 && (shared.Allowed & 2) == 0 { shared.Ready = 1 }
+                shared.Allowed = value & 15
+            }
+            3: { shared.Control = value }
+            4: { shared.Modem = value & 31 }
+            7: { shared.Scratch = value }
+            _: {}
+        }
+        tellLine()
+    }
+}
+
+fn sayText() void {
+    // SAFETY: bounds: the length is at most that of the text. The caller holds the lock.
+    unsafe {
+        call.Send(pointerAddress(addressOf(shared.Text[0])), shared.Length)
+        shared.Length = 0
+    }
+}
+
+fn end(what String) never {
+    // SAFETY: nobody else ends the program at the same time.
+    unsafe { if shared.Length != 0 { sayText() } }
+    call.Say("\nhost: ")
+    call.Say(what)
+    call.Say("\n")
+    call.Leave()
+}
+
+// The guest asks for something outside. What nobody has reads as all ones.
+fn serve(processor *chips.Processor) void {
+    const nothing usize = 0
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const asked = (*processor).Asked
+        const isSerial = asked.IsPort != 0 && asked.Place >= 0x3f8 && asked.Place < 0x400 && asked.Size == 1
+        if asked.IsPort != 0 && asked.Place == 0x64 && asked.Writes != 0 && (asked.Value & 255) == 0xfe {
+            end("the guest started again")
+        }
+        take(shared.Lock)
+        if asked.Writes == 0 {
+            (*processor).Asked.Value = if isSerial { readSerial(asked.Place - 0x3f8) } else {
+                // There is no clock with the date, but it is not busy either.
+                if asked.Place == 0x71 { 0 } else { ~nothing }
+            }
+        } else { if isSerial { writeSerial(asked.Place - 0x3f8, asked.Value & 255) } }
+        drop(shared.Lock)
+    }
+}
+
+fn sayRegister(name String, value usize) void {
+    call.Say(name)
+    call.SayNumber(value)
+    call.Say(" ")
+}
+
+fn tell(processor *chips.Processor, what String) never {
+    chips.Look(processor)
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const state = (*processor).State
+        sayRegister("\nhost: processor ", (*processor).Index)
+        sayRegister("kind ", (*state).Kind)
+        sayRegister("first ", (*state).First)
+        sayRegister("second ", (*state).Second)
+        sayRegister("rip ", (*state).Rip)
+        sayRegister("cs ", (*state).Segments[1].Base)
+        sayRegister("word ", (*state).Segments[1].Word)
+        sayRegister("cr0 ", (*state).Cr0)
+        sayRegister("cr2 ", (*state).Cr2)
+        sayRegister("cr3 ", (*state).Cr3)
+        sayRegister("cr4 ", (*state).Cr4)
+        sayRegister("efer ", (*state).Efer)
+        sayRegister("place ", (*processor).Asked.Place)
+        for at in none..16 { sayRegister("r ", (*state).Registers[at]) }
+    }
+    end(what)
+}
+
+extern c fn run(number usize) never as six_host_run {
+    const processor = processorAt(number)
+    while true {
+        match chips.Run(processor) {
+            Asks: serve(processor)
+            Alerted: {}
+            Rests: {}
+            Ended: tell(processor, "the guest failed three times at once")
+            Broken: tell(processor, "the state makes no sense")
+            Unknown: tell(processor, "an instruction that nobody here knows")
+        }
+    }
+    call.LeaveThread()
+}
+
+extern c fn start(size usize) never as _start {
+    const end = place + (size + page - 1) / page * page
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = files Offset = 0 From = place End = end Rights = call.Read Private = false
+    }), "to see the archive")
+    const all = archive.Bytes { From = place Size = size }
+    const memory = must(call.NewMemory(memorySize / page), "memory for the guest")
+    show(memory, memoryAt, memorySize / page)
+    show(must(call.NewMemory(processorPages), "a machine"), machineAt, processorPages)
+    show(must(call.NewMemory(processors * processorPages), "processors"), processorsAt, processors * processorPages)
+    show(must(call.NewMemory(processors * stackPages), "stacks"), stacksAt, processors * stackPages)
+    loadSystem(archive.Find(all, "kernel"), archive.Find(all, "files"), archive.Find(all, "words"))
+    const guest = must(call.NewGuest(), "a guest")
+    chips.BeginMachine(machine(), guest)
+    chips.AddChips(machine())
+    if !chips.SetSlot(machine(), 0, slotFor(memory, 0, 0xa0000)) || !chips.SetSlot(machine(), 1,
+        slotFor(memory, listAt, memorySize)) { panic("the memory does not fit") }
+    // SAFETY: bounds: each processor has memory of its own, and there is room for all answers.
+    unsafe {
+        for index in none..processors {
+            const paper = must(call.NewMemory(1), "memory for a state")
+            show(paper, statesAt + index * page, 1)
+            const handle = must(call.NewVirtual(guest, paper), "a processor of a guest")
+            const processor = processorAt(index)
+            chips.BeginProcessor(machine(), processor, index, handle, statesAt + index * page)
+            // The first one is the thread that began with the size of the archive.
+            (*processor).Thread = if index == 0 { size } else { index }
+            const count = chips.Supported(addressOf((*processor).Features[0]), chips.MostFeatures)
+            for at in none..count {
+                const feature = addressOf((*processor).Features[at])
+                if (*feature).Words[0] == 1 { (*feature).Words[4] = (*feature).Words[4] & 0xffffff | shifted(index) }
+            }
+            (*processor).FeatureCount = count
+        }
+        begin(processorAt(0))
+        for index in 1..processors {
+            discard must(call.Start(run, stacksAt + (index + 1) * stackPages * page, index), "a thread")
+        }
+    }
+    call.Say("host: the guest starts\n")
+    run(0)
+}
+
+fn shifted(index usize) u32 {
+    const value = u32.From(index << 24) else { return 0 }
+    value
+}
+
+fn slotFor(memory usize, from usize, end usize) chips.Slot {
+    chips.Slot {
+        From = from End = end At = memoryAt + from Memory = memory Offset = from / page Fixed = 0 Written = 0
+    }
+}

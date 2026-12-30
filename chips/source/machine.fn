@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import std.atomic
+import six.call
+import six.virtual
+
+// What stands around the processors of a guest: memory, the chips that interrupt them, clocks, and the answers to
+// what they ask about themselves. The core runs the guest and stops it, and this decides what a stop means. What is
+// not here goes to whoever built the machine.
+
+const none usize = 0
+const page usize = 4096
+const nothing usize = (1 << 63) - 1 << 1 | 1
+
+/// How many processors and pieces of memory a machine can have.
+const MostProcessors usize = 32
+const MostSlots usize = 64
+// How many pages a guest gets when it uses one of them for the first time.
+const ahead usize = 128
+
+/// A piece of the memory of a guest. The program sees it as well.
+@layout(c)
+struct Slot {
+    // Where the guest finds it.
+    From usize
+    End usize
+    // Where the program sees it, and what it is a part of, from which page on.
+    At usize
+    Memory usize
+    Offset usize
+    // Whether the guest may only read it.
+    Fixed usize
+    // A bit for each page that the guest wrote to, or 0 when nobody wants to know.
+    Written usize
+}
+
+/// A machine.
+@layout(c)
+struct Machine {
+    Guest usize
+    // Guards the pieces of memory.
+    Lock atomic.Atomic<u32>
+    Slots [64]Slot
+    Processors [32]*Processor
+    // Guards the chips that all processors share.
+    ChipLock atomic.Atomic<u32>
+    HasChips usize
+    Pins PinChip
+    Old [2]OldChip
+    Timer OldTimer
+}
+
+/// A processor of a machine with what belongs to it alone.
+@layout(c)
+struct Processor {
+    Machine *Machine
+    Index usize
+    Handle usize
+    // Its first page is the state that the core knows.
+    State *virtual.State
+    // The number of the thread that runs it, for those who alert it.
+    Thread usize
+    // 0 when its thread looks at everything before the guest goes on, 1 when it may not.
+    Away atomic.Atomic<u32>
+    // One of the states below.
+    Life usize
+    // Whether the state has the few numbers of the guest that say how it uses memory (1), or all (2).
+    Told usize
+    Chip OwnChip
+    // Orders of the others: an NMI, a new beginning, and the page where to begin.
+    Orders atomic.Atomic<usize>
+    // What a program that waits for an answer has to go on with.
+    Access Access
+    Stage usize
+    // What the guest asked for.
+    Asked Asked
+    // The answers to the question what the processor can do.
+    Features [80]Feature
+    FeatureCount usize
+    Models ModelSet
+}
+
+const lives usize = 0
+const rests usize = 1
+/// It waits until another processor starts it.
+const waits usize = 2
+
+const orderNmi usize = 1
+const orderReset usize = 2
+const orderStart usize = 4
+
+/// Why a processor came back to whoever runs it.
+enum Reason {
+    /// Its thread was alerted, for a reason that nobody here knows.
+    Alerted
+    /// It uses a port or memory that nobody here has. `Asked` says what.
+    Asks
+    /// It waits, and there are no chips that could wake it.
+    Rests
+    /// It has stopped for good after too many faults.
+    Ended
+    /// Its state makes no sense to the processor.
+    Broken
+    /// It uses an instruction that nobody here knows for something outside of its memory.
+    Unknown
+}
+
+/// What a guest asks from outside.
+@layout(c)
+struct Asked {
+    IsPort usize
+    Writes usize
+    // The port, or the address.
+    Place usize
+    Size usize
+    Value usize
+}
+
+/// Prepares a machine without memory and processors. All its bytes are 0 before.
+fn BeginMachine(machine *Machine, guest usize) void {
+    // SAFETY: the caller made the machine and is alone with it.
+    unsafe { (*machine).Guest = guest }
+}
+
+/// Prepares a processor whose state lies at an address. All its bytes are 0 before.
+fn BeginProcessor(machine *Machine, processor *Processor, index usize, handle usize, stateAt usize) void {
+    // SAFETY: the caller made the processor and is alone with it. The others look for it only once it is there.
+    unsafe {
+        (*processor).Machine = machine
+        (*processor).Index = index
+        (*processor).Handle = handle
+        (*processor).State = pointerFromAddress<*virtual.State>(stateAt)
+        beginChip(processor)
+        resetState(processor)
+        (*processor).Life = if index == 0 || (*machine).HasChips == 0 { lives } else { waits }
+        take((*machine).ChipLock)
+        (*machine).Processors[index] = processor
+        drop((*machine).ChipLock)
+    }
+}
+
+// The registers after the machine was switched on.
+fn resetState(processor *Processor) void {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const state = (*processor).State
+        virtual.Begin(state, 0xfff0)
+        (*state).Segments[1].Base = 0xffff0000
+        (*state).Segments[1].Word = (*state).Segments[1].Word | 0xf000
+        (*state).Registers[2] = 0x600
+        (*state).Name = 0
+        (*processor).Told = 2
+        (*processor).Stage = 0
+        beginModels(processor)
+    }
+}
+
+fn take(lock atomic.Atomic<u32>) void {
+    var seen = lock.CompareExchange(0, 1, .Acquire)
+    while seen != 0 {
+        // The number 2 says that somebody waits.
+        if seen == 2 || lock.Swap(2, .Acquire) != 0 { discard call.Wait(lock, 2, 0) } else { return }
+        seen = lock.Swap(2, .Acquire)
+        if seen == 0 return
+    }
+}
+
+fn drop(lock atomic.Atomic<u32>) void {
+    if lock.Swap(0, .Release) == 2 { discard call.Wake(lock, 1) }
+}
+
+/// Gives the guest a piece of memory, in the place of the one with this number. A size of 0 takes it away. Says
+/// whether that is possible.
+fn SetSlot(machine *Machine, number usize, wanted Slot) bool {
+    if number >= MostSlots return false
+    // SAFETY: bounds: the number is below the count, and the lock guards the pieces.
+    unsafe {
+        take((*machine).Lock)
+        var good = true
+        for at in none..MostSlots {
+            const other = (*machine).Slots[at]
+            if at != number && other.End != 0 && wanted.From < other.End && other.From < wanted.End { good = false }
+        }
+        if good {
+            const before = (*machine).Slots[number]
+            (*machine).Slots[number].End = 0
+            hide(machine, before.From, before.End)
+            (*machine).Slots[number] = wanted
+        }
+        drop((*machine).Lock)
+        return good
+    }
+}
+
+fn hide(machine *Machine, from usize, end usize) void {
+    var at = from
+    while at < end {
+        const next = if end - at > 512 * page { at + 512 * page } else { end }
+        // SAFETY: the machine stays as long as the caller uses it.
+        unsafe { discard call.HideGuest((*machine).Guest, at, next) }
+        at = next
+    }
+}
+
+/// Copies the marks of the pages that the guest wrote to since the last time. Says whether somebody wanted to know
+/// about this piece.
+fn TakeWritten(machine *Machine, number usize, to usize) bool {
+    if number >= MostSlots return false
+    // SAFETY: bounds: a piece has one bit for each page, in whole words. The lock guards them.
+    unsafe {
+        take((*machine).Lock)
+        const slot = (*machine).Slots[number]
+        const good = slot.End != 0 && slot.Written != 0
+        if good {
+            const words = ((slot.End - slot.From) / page + 63) / 64
+            for at in none..words {
+                const word = pointerFromAddress<*usize>(slot.Written + at * 8)
+                const marks = *word
+                *pointerFromAddress<*usize>(to + at * 8) = marks
+                *word = 0
+                if marks == 0 continue
+                // The next write has to stop the guest again.
+                const from = slot.From + at * 64 * page
+                const end = if from + 64 * page < slot.End { from + 64 * page } else { slot.End }
+                discard call.HideGuest((*machine).Guest, from, end)
+            }
+        }
+        drop((*machine).Lock)
+        return good
+    }
+}
+
+// The piece with an address, or one that ends at 0.
+fn slotAt(machine *Machine, address usize) Slot {
+    // SAFETY: bounds: there are as many pieces. One that changes meanwhile is the business of the program.
+    unsafe {
+        for at in none..MostSlots {
+            const slot = (*machine).Slots[at]
+            if address >= slot.From && address < slot.End return slot
+        }
+    }
+    Slot { From = 0 End = 0 At = 0 Memory = 0 Offset = 0 Fixed = 0 Written = 0 }
+}
+
+/// Where the program sees an address of the guest, with the bytes from there on that lie together, or None.
+fn ReachGuest(machine *Machine, address usize) Option<usize> {
+    const slot = slotAt(machine, address)
+    if slot.End == 0 return .None
+    .Some(slot.At + (address - slot.From))
+}
+
+// Gives the guest the memory that it reached for. Says whether it has any there that allows this.
+fn giveMemory(machine *Machine, address usize, writes bool) bool {
+    // SAFETY: bounds: the lock guards the pieces, and a mark lies within its piece.
+    unsafe {
+        take((*machine).Lock)
+        const slot = slotAt(machine, address)
+        if slot.End == 0 || (writes && slot.Fixed != 0) {
+            drop((*machine).Lock)
+            return false
+        }
+        const whole = slot.Written == 0
+        var from = address / page * page
+        var end = from + page
+        if whole {
+            from = address / (ahead * page) * (ahead * page)
+            if from < slot.From { from = slot.From }
+            end = address / (ahead * page) * (ahead * page) + ahead * page
+            if end > slot.End { end = slot.End }
+        }
+        if !whole && writes {
+            const index = (from - slot.From) / page
+            const word = pointerFromAddress<*usize>(slot.Written + index / 64 * 8)
+            *word = *word | bit(index % 64)
+            // It is there already, but only for reading.
+            discard call.HideGuest((*machine).Guest, from, end)
+        }
+        const rights = call.Read | if slot.Fixed != 0 || (!whole && !writes) { 0 } else { call.Write }
+        const said = call.ShowGuest((*machine).Guest, call.Stretch {
+            Memory = slot.Memory Offset = slot.Offset + (from - slot.From) / page From = from End = end
+            Rights = rights Private = false
+        })
+        drop((*machine).Lock)
+        return isFine(said)
+    }
+}
+
+fn isFine(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn bit(at usize) usize {
+    const one usize = 1
+    one << at % 64
+}
+
+fn without(value usize, bits usize) usize {
+    value & ~bits
+}
+
+// The sum without what does not fit, as processors count.
+fn sum(left usize, right usize) usize {
+    // SAFETY: the instruction only counts.
+    unsafe { return asm<usize>("lea (%1, %2), %0", "=r,r,r", left, right) }
+}
+
+fn less(left usize, right usize) usize {
+    sum(left, sum(~right, 1))
+}
+
+// The bits that a number of so many bytes has.
+fn maskOf(size usize) usize {
+    if size >= 8 { nothing } else { bit(size * 8) - 1 }
+}
+
+// A number of so many bytes with its sign in all bits above.
+fn widen(value usize, size usize) usize {
+    if size >= 8 || (value >> size * 8 - 1 & 1) == 0 { value } else { value | ~maskOf(size) }
+}
+
+fn readBytes(at usize, size usize) usize {
+    // SAFETY: the callers name memory of the guest that the program sees.
+    unsafe {
+        return match size {
+            1: usize.From(volatileRead(pointerFromAddress<*const u8>(at)))
+            2: usize.From(volatileRead(pointerFromAddress<*const u16>(at)))
+            4: usize.From(volatileRead(pointerFromAddress<*const u32>(at)))
+            _: volatileRead(pointerFromAddress<*const usize>(at))
+        }
+    }
+}
+
+fn writeBytes(at usize, size usize, value usize) void {
+    // SAFETY: the callers name memory of the guest that the program sees.
+    unsafe {
+        match size {
+            1: asm("movb %%al, (%1)", "{rax},r,~memory", value, at)
+            2: asm("movw %%ax, (%1)", "{rax},r,~memory", value, at)
+            4: asm("movl %%eax, (%1)", "{rax},r,~memory", value, at)
+            _: asm("movq %%rax, (%1)", "{rax},r,~memory", value, at)
+        }
+    }
+}

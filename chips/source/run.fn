@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import six.call
+import six.virtual
+
+// The thread of a processor of a guest: it gives the guest its interrupts, lets it run, and does what the guest
+// cannot do alone.
+
+// Lets the core write down all numbers of the guest, unless they are there already.
+fn look(processor *Processor) void { lookAt(processor, 2) }
+
+// The same for the few that say how the guest uses memory.
+fn lookFew(processor *Processor) void { lookAt(processor, 1) }
+
+fn lookAt(processor *Processor, how usize) void {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        if (*processor).Told >= how return
+        const state = (*processor).State
+        (*state).Wants = (*state).Wants | virtual.Look | if how == 1 { virtual.Few } else { 0 }
+        // Nothing but a date or an alert ends this early, and it takes neither.
+        discard isFine(call.RunVirtual((*processor).Handle, 0))
+        (*processor).Told = how
+    }
+}
+
+/// Makes all numbers of a processor readable. Its thread must not run it meanwhile.
+fn Look(processor *Processor) void { look(processor) }
+
+/// Says that whoever runs the processor changed some of its numbers. `Look` comes before.
+fn Changed(processor *Processor) void {
+    // SAFETY: the guest does not run.
+    unsafe { change((*processor).State) }
+}
+
+fn change(state *virtual.State) void {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe { (*state).Wants = (*state).Wants | virtual.Changed }
+}
+
+// Does what other processors ordered.
+fn obey(processor *Processor) void {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const orders = (*processor).Orders.And(orderNmi, .SequentiallyConsistent)
+        if (orders & orderReset) != 0 {
+            const ahead = (*(*processor).State).Ahead
+            look(processor)
+            beginChip(processor)
+            resetState(processor)
+            (*(*processor).State).Ahead = ahead
+            (*processor).Life = if (*processor).Index == 0 { lives } else { waits }
+        }
+        if (orders & orderStart) != 0 && (*processor).Life == waits {
+            const first = orders >> 8 & 255
+            const state = (*processor).State
+            look(processor)
+            (*state).Segments[1].Base = first << 12
+            (*state).Segments[1].Word = without((*state).Segments[1].Word, 0xffff) | first << 8
+            (*state).Rip = 0
+            change(state)
+            (*processor).Life = lives
+        }
+    }
+}
+
+const isEvent usize = 0x80000000
+
+// Chooses what the guest gets before its next instruction, or when it should come back for that.
+fn prepareEvent(processor *Processor) void {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const state = (*processor).State
+        const isFree = ((*state).Event & isEvent) == 0
+        var wants = (*state).Wants & virtual.Changed
+        const holds = (*state).Shadow
+        var isGiven = !isFree
+        if ((*processor).Orders.Load(.SequentiallyConsistent) & orderNmi) != 0 {
+            if isGiven || (holds & 11) != 0 { wants = wants | virtual.LastWindow } else {
+                discard (*processor).Orders.And(~orderNmi, .SequentiallyConsistent)
+                (*state).Event = isEvent | 0x202
+                isGiven = true
+            }
+        }
+        var vector = nextFor(processor)
+        const isOld = vector == 0
+        if isOld { vector = askOld(processor, false) }
+        if (isOld && vector != 256) || (!isOld && vector != 0) {
+            if isGiven || (holds & 3) != 0 || ((*state).Flags & 0x200) == 0 { wants = wants | virtual.Window } else {
+                if isOld { vector = askOld(processor, true) } else { serve(processor, vector) }
+                if vector < 256 {
+                    (*state).Event = isEvent | vector
+                    isGiven = true
+                }
+            }
+        }
+        if isGiven { (*processor).Life = lives }
+        (*state).Wants = wants
+    }
+}
+
+/// Runs a processor until whoever runs it has to do something. When the guest reads something from outside, the
+/// value has to stand in `Asked` before this is called again. Only one thread at a time may do this, and it began
+/// with the number that stands in `Thread`.
+fn Run(processor *Processor) Reason {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const state = (*processor).State
+        const stage = (*processor).Stage
+        if stage != 0 {
+            const value = (*processor).Asked.Value
+            const next = if stage == askedToRead { finishRead(processor, value) } else { finishWrite(processor) }
+            if next == asks return .Asks
+            if next == fails return .Unknown
+        }
+        while true {
+            (*state).Stop.Store(0, .SequentiallyConsistent)
+            obey(processor)
+            const now = call.Ticks()
+            ringClock(processor, now)
+            var until = (*processor).Chip.Next
+            if (*processor).Index == 0 {
+                const other = ringOld((*processor).Machine, now)
+                if other != 0 && (until == 0 || other < until) { until = other }
+            }
+            prepareEvent(processor)
+            if (*processor).Life != lives {
+                match call.Wait((*state).Stop, 0, until) {
+                    Ok(value): { discard value }
+                    Err(error): match error {
+                        Alerted: { if (*state).Stop.Load(.SequentiallyConsistent) == 0 return .Alerted }
+                        _: {}
+                    }
+                }
+                continue
+            }
+            (*processor).Told = 0
+            match call.RunVirtual((*processor).Handle, until) {
+                Ok(value): { discard value }
+                Err(error): {
+                    match error {
+                        Late: {}
+                        Alerted: { if (*state).Stop.Load(.SequentiallyConsistent) == 0 return .Alerted }
+                        _: { return .Broken }
+                    }
+                    continue
+                }
+            }
+            match stopped(processor) {
+                goesOn: {}
+                asks: { return .Asks }
+                fails: { return .Unknown }
+                rested: { return .Rests }
+                ended: { return .Ended }
+                _: { return .Broken }
+            }
+        }
+    }
+    .Broken
+}
+
+const rested usize = 3
+const ended usize = 4
+const isBroken usize = 5
+
+// The guest stopped, and the state says why.
+fn stopped(processor *Processor) usize {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const state = (*processor).State
+        const first = (*state).First
+        const second = (*state).Second
+        match (*state).Kind {
+            virtual.Memory: {
+                if giveMemory((*processor).Machine, first, (second & 2) != 0) return goesOn
+                if (second & 4) != 0 return fails
+                lookFew(processor)
+                return reachOutside(processor, first)
+            }
+            virtual.Port: { return usePort(processor, first, second) }
+            virtual.Halt: {
+                step(state, lengthOf(processor))
+                if (*(*processor).Machine).HasChips == 0 return rested
+                (*processor).Life = rests
+            }
+            virtual.Features: { tellFeatures(processor) }
+            virtual.ReadModel: { useModel(processor, false) }
+            virtual.WriteModel: { useModel(processor, true) }
+            virtual.Control: { useControl(processor, first, second != 0, false) }
+            virtual.Debug: { useControl(processor, first, second != 0, true) }
+            virtual.SetVectors: { setVectors(processor) }
+            virtual.Open: {}
+            virtual.Shutdown: { return ended }
+            virtual.Broken: { return isBroken }
+            virtual.Other: {
+                // Emptying the caches changes nothing that anybody could see.
+                if first == 13 || first == 54 || first == 0x76 || first == 0x89 {
+                    step(state, lengthOf(processor))
+                } else { fault(state, 6, 0) }
+            }
+            _: { fault(state, 6, 0) }
+        }
+    }
+    goesOn
+}

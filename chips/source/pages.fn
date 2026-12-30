@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import six.virtual
+
+// Addresses as the instructions of a guest use them. The processor goes through the tables of the guest by itself,
+// but an instruction that this program finishes for it needs them here.
+
+/// Where something lies in the memory of the guest, or the number that goes with the page fault.
+struct Found {
+    Good bool
+    Address usize
+    Fault usize
+}
+
+fn isLong(state *virtual.State) bool {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe { return ((*state).Efer & 0x400) != 0 }
+}
+
+// Whether the code that runs has 64 bits.
+fn isWide(state *virtual.State) bool {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe { return isLong(state) && ((*state).Segments[1].Word >> 29 & 1) != 0 }
+}
+
+fn isPaged(state *virtual.State) bool {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe { return ((*state).Cr0 >> 31 & 1) != 0 }
+}
+
+// The entry of a table of the guest, or 0 when the table lies nowhere.
+fn entryIn(machine *Machine, at usize, size usize) usize {
+    match ReachGuest(machine, at) {
+        Some(place): readBytes(place, size)
+        None: 0
+    }
+}
+
+const present usize = 1
+const mayWrite usize = 2
+const isUser usize = 4
+const isLarge usize = 0x80
+const frameBits usize = (1 << 52) - 4096
+
+// Goes through the tables of the guest. The rights are those of the page alone, since the instruction was allowed
+// by the processor or stops here only once more.
+fn find(processor *Processor, address usize, writes bool) Found {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        const machine = (*processor).Machine
+        if !isPaged(state) return Found { Good = true Address = address & 0xffffffff Fault = 0 }
+        const user usize = if ((*state).Segments[2].Word >> 21 & 3) == 3 { isUser } else { 0 }
+        const asked = user | if writes { mayWrite } else { 0 }
+        const missing = Found { Good = false Address = 0 Fault = asked }
+        const denied = Found { Good = false Address = 0 Fault = asked | present }
+        const strict = user != 0 || ((*state).Cr0 >> 16 & 1) != 0
+        if ((*state).Cr4 & 0x20) == 0 {
+            const above = entryIn(machine, ((*state).Cr3 & 0xfffff000) + (address >> 22 & 1023) * 4, 4)
+            if (above & present) == 0 return missing
+            if writes && strict && (above & mayWrite) == 0 return denied
+            if (above & isLarge) != 0 && ((*state).Cr4 & 0x10) != 0 {
+                return Found { Good = true Address = above & 0xffc00000 | address & 0x3fffff Fault = 0 }
+            }
+            const entry = entryIn(machine, (above & 0xfffff000) + (address >> 12 & 1023) * 4, 4)
+            if (entry & present) == 0 return missing
+            if writes && strict && (entry & mayWrite) == 0 return denied
+            return Found { Good = true Address = entry & 0xfffff000 | address & 0xfff Fault = 0 }
+        }
+        var table = (*state).Cr3 & frameBits
+        var level usize = if isLong(state) { 4 } else { 3 }
+        while level != 0 {
+            level -= 1
+            const shift usize = 12 + level * 9
+            var entry usize = 0
+            if level == 2 && !isLong(state) {
+                entry = entryIn(machine, ((*state).Cr3 & 0xffffffe0) + (address >> 30 & 3) * 8, 8)
+                if (entry & present) == 0 return missing
+            } else {
+                entry = entryIn(machine, table + (address >> shift & 511) * 8, 8)
+                if (entry & present) == 0 return missing
+                if writes && strict && (entry & mayWrite) == 0 return denied
+            }
+            table = entry & frameBits
+            if level != 0 && (entry & isLarge) != 0 && (level == 1 || isLong(state)) {
+                const inside = bit(shift) - 1
+                return Found { Good = true Address = without(table, inside) | address & inside Fault = 0 }
+            }
+        }
+        return Found { Good = true Address = table | address & 0xfff Fault = 0 }
+    }
+}
+
+// The next bytes of the code of the guest, up to 15, and how many there are.
+fn readCode(processor *Processor, &bytes [16]usize) usize {
+    // SAFETY: bounds: there is room for 16 bytes. The guest does not run.
+    unsafe {
+        const state = (*processor).State
+        const from = if isWide(state) { (*state).Rip } else {
+            sum((*state).Segments[1].Base, (*state).Rip) & 0xffffffff
+        }
+        var count usize = 0
+        var place usize = 0
+        while count < 15 {
+            const at = sum(from, count)
+            if count == 0 || at % page == 0 {
+                const found = find(processor, at, false)
+                if !found.Good return count
+                const next = ReachGuest((*processor).Machine, found.Address) else { return count }
+                place = next
+            } else { place += 1 }
+            bytes[count] = readBytes(place, 1)
+            count += 1
+        }
+        return count
+    }
+}

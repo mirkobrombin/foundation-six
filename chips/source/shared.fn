@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import six.call
+
+// The chips that all processors share: the one with 24 pins (82093AA), the two old ones with eight each (8259A), and
+// the old clock with three counters (8254). The lock of the machine guards them.
+
+const pinPlace usize = 0xfec00000
+
+@layout(c)
+struct PinChip {
+    Select usize
+    Name usize
+    // What each pin does, as the guest wrote it, with the two bits that the chip keeps.
+    Entries [24]usize
+    // The lines as the devices hold them.
+    Levels usize
+}
+
+@layout(c)
+struct OldChip {
+    // Lines, what came, what is on its way, and what is shut.
+    Levels usize
+    Came usize
+    Served usize
+    Shut usize
+    First usize
+    // The number of the word that the guest has to write next, or 0.
+    Step usize
+    Needs usize
+    Rotates usize
+    Lowest usize
+    ReadsServed usize
+    EndsAlone usize
+    // Which lines stay until they are over.
+    Stays usize
+}
+
+@layout(c)
+struct Counter {
+    Mode usize
+    Access usize
+    Reload usize
+    // When it began, in ticks of this machine.
+    Start usize
+    Latched usize
+    HasLatched usize
+    WritesHigh usize
+    ReadsHigh usize
+    Low usize
+}
+
+@layout(c)
+struct OldTimer {
+    Counters [3]Counter
+    // The next ring of the first counter, or 0.
+    Next usize
+    Period usize
+    // The gate of the third one, and the speaker.
+    Gate usize
+    PerMillisecond usize
+}
+
+const inService usize = 0x4000
+const isWaiting usize = 0x1000
+const byLevel usize = 0x8000
+
+/// Gives the machine the chips that a usual one has.
+fn AddChips(machine *Machine) void {
+    // SAFETY: the caller made the machine, and no processor runs yet.
+    unsafe {
+        (*machine).HasChips = 1
+        for pin in none..24 { (*machine).Pins.Entries[pin] = masked }
+        (*machine).Old[0].Shut = 255
+        (*machine).Old[1].Shut = 255
+        (*machine).Timer.PerMillisecond = call.TicksPerMillisecond()
+    }
+}
+
+/// Raises a line of the machine or lets it go. The first 16 lead to the old chips as well.
+fn SetLine(machine *Machine, line usize, up bool) void {
+    if line >= 24 return
+    // SAFETY: bounds: the line is below 24. The lock guards the chips.
+    unsafe {
+        take((*machine).ChipLock)
+        setLine(machine, line, up)
+        drop((*machine).ChipLock)
+    }
+}
+
+fn setLine(machine *Machine, line usize, up bool) void {
+    // SAFETY: bounds: the line is below 24. The caller holds the lock.
+    unsafe {
+        const pins = addressOf((*machine).Pins)
+        const before = (*pins).Levels
+        const mine = bit(line)
+        (*pins).Levels = if up { before | mine } else { without(before, mine) }
+        const rises = up && (before & mine) == 0
+        const entry = (*pins).Entries[line]
+        if up && (rises || (entry & byLevel) != 0) { firePin(machine, line) }
+        if line < 16 { setOldLine(machine, line, up) }
+    }
+}
+
+// Sends what a pin says, unless it is shut or the last one is not over yet.
+fn firePin(machine *Machine, pin usize) void {
+    // SAFETY: bounds: the pin is below 24. The caller holds the lock.
+    unsafe {
+        const entry = (*machine).Pins.Entries[pin]
+        const isLevel = (entry & byLevel) != 0
+        if (entry & masked) != 0 || (isLevel && (entry & inService) != 0) return
+        if isLevel { (*machine).Pins.Entries[pin] = entry | inService }
+        route(machine, whole(entry >> 56), (entry & 0x800) != 0, entry >> 8 & 7, entry & 255, isLevel)
+    }
+}
+
+// A processor is done with an interrupt that stays. If its line is still up, it comes again.
+fn endPin(machine *Machine, vector usize) void {
+    // SAFETY: the lock guards the chips.
+    unsafe {
+        take((*machine).ChipLock)
+        for pin in none..24 {
+            const entry = (*machine).Pins.Entries[pin]
+            if (entry & 255) != vector || (entry & inService) == 0 continue
+            (*machine).Pins.Entries[pin] = without(entry, inService)
+            if ((*machine).Pins.Levels & bit(pin)) != 0 { firePin(machine, pin) }
+        }
+        drop((*machine).ChipLock)
+    }
+}
+
+fn readPins(machine *Machine, at usize) usize {
+    // SAFETY: bounds: there are 24 entries of two halves. The caller holds the lock.
+    unsafe {
+        const pins = addressOf((*machine).Pins)
+        if at == 0 return (*pins).Select
+        if at != 0x10 return 0
+        const which = (*pins).Select
+        if which == 0 || which == 2 return (*pins).Name
+        if which == 1 return 0x170011
+        if which < 0x10 || which >= 0x40 return 0
+        return (*pins).Entries[(which - 0x10) / 2] >> which % 2 * 32 & 0xffffffff
+    }
+}
+
+fn writePins(machine *Machine, at usize, value usize) void {
+    // SAFETY: bounds: there are 24 entries of two halves. The caller holds the lock.
+    unsafe {
+        const pins = addressOf((*machine).Pins)
+        if at == 0 {
+            (*pins).Select = value & 255
+            return
+        }
+        if at != 0x10 return
+        const which = (*pins).Select
+        if which == 0 { (*pins).Name = value & 0x0f000000 }
+        if which < 0x10 || which >= 0x40 return
+        const pin = (which - 0x10) / 2
+        const before = (*pins).Entries[pin]
+        const low = before & 0xffffffff
+        var after = low | (value & 0xffffffff) << 32
+        if which % 2 == 0 {
+            const kept = inService | isWaiting
+            after = without(before, 0xffffffff) | without(value & 0x1ffff, kept) | before & kept
+            // One that does not stay has nothing to be over.
+            if (after & byLevel) == 0 { after = without(after, inService) }
+        }
+        (*pins).Entries[pin] = after
+        if (after & byLevel) != 0 && ((*pins).Levels & bit(pin)) != 0 { firePin(machine, pin) }
+    }
+}
+
+// The two old chips. The second one hangs on line 2 of the first.
+
+fn setOldLine(machine *Machine, line usize, up bool) void {
+    // SAFETY: bounds: the line is below 16. The caller holds the lock.
+    unsafe {
+        const chip = addressOf((*machine).Old[line / 8])
+        const mine = bit(line % 8)
+        const before = (*chip).Levels
+        if up {
+            (*chip).Levels = before | mine
+            if (before & mine) == 0 || ((*chip).Stays & mine) != 0 { (*chip).Came = (*chip).Came | mine }
+        } else {
+            (*chip).Levels = without(before, mine)
+            if ((*chip).Stays & mine) != 0 { (*chip).Came = without((*chip).Came, mine) }
+        }
+        nudgeOld(machine)
+    }
+}
+
+// The line with the highest place in a set, counted from the one after the lowest, or 8.
+fn firstLine(chip *OldChip, lines usize) usize {
+    if lines == 0 return 8
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        for step in none..8 {
+            if (lines >> ((*chip).Lowest + 1 + step) % 8 & 1) != 0 return step
+        }
+    }
+    8
+}
+
+// The line of one chip that wants an interrupt now, or 8.
+fn oldWish(chip *OldChip) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        if (*chip).Step != 0 return 8
+        const wish = firstLine(chip, without((*chip).Came, (*chip).Shut))
+        if wish >= firstLine(chip, (*chip).Served) return 8
+        return ((*chip).Lowest + 1 + wish) % 8
+    }
+}
+
+fn joinOld(machine *Machine) usize {
+    // SAFETY: bounds: there are two chips. The caller holds the lock.
+    unsafe {
+        const first = addressOf((*machine).Old[0])
+        const second = oldWish(addressOf((*machine).Old[1])) != 8
+        (*first).Came = without((*first).Came, 4) | if second { 4 } else { 0 }
+        return oldWish(first)
+    }
+}
+
+fn nudgeOld(machine *Machine) void {
+    // SAFETY: a place without a processor has a null pointer. The caller holds the lock.
+    unsafe {
+        const first = (*machine).Processors[0]
+        if !isNull(first) && joinOld(machine) != 8 { Nudge(first) }
+    }
+}
+
+fn hearsOld(processor *Processor) bool {
+    // SAFETY: only the thread of the processor asks.
+    unsafe {
+        if (*processor).Index != 0 || (*(*processor).Machine).HasChips == 0 return false
+        const line = (*processor).Chip.Lines[3]
+        return !isChipOn(processor) || ((line & masked) == 0 && (line >> 8 & 7) == 7)
+    }
+}
+
+// The number of the interrupt that the old chips want to give, or 256. When taken, it is on its way.
+fn askOld(processor *Processor, takes bool) usize {
+    if !hearsOld(processor) return 256
+    // SAFETY: bounds: a line is below 8. The lock guards the chips.
+    unsafe {
+        const machine = (*processor).Machine
+        take((*machine).ChipLock)
+        const line = joinOld(machine)
+        var vector usize = 256
+        if line != 8 {
+            vector = (*machine).Old[0].First + line
+            if line == 2 {
+                const second = addressOf((*machine).Old[1])
+                const inner = oldWish(second)
+                vector = (*second).First + inner % 8
+                if takes { serveOld(second, inner % 8) }
+            }
+            if takes { serveOld(addressOf((*machine).Old[0]), line) }
+        }
+        drop((*machine).ChipLock)
+        return vector
+    }
+}
+
+fn serveOld(chip *OldChip, line usize) void {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        const mine = bit(line)
+        if ((*chip).Stays & mine) == 0 { (*chip).Came = without((*chip).Came, mine) }
+        if (*chip).EndsAlone == 0 { (*chip).Served = (*chip).Served | mine }
+    }
+}
+
+fn writeOld(machine *Machine, which usize, isSecondPort bool, value usize) void {
+    // SAFETY: bounds: there are two chips. The caller holds the lock.
+    unsafe {
+        const chip = addressOf((*machine).Old[which])
+        if isSecondPort {
+            match (*chip).Step {
+                0: { (*chip).Shut = value }
+                2: {
+                    (*chip).First = value & 0xf8
+                    (*chip).Step = if ((*chip).Needs & 2) != 0 { if ((*chip).Needs & 1) != 0 { 4 } else { 0 } } else { 3 }
+                }
+                3: { (*chip).Step = if ((*chip).Needs & 1) != 0 { 4 } else { 0 } }
+                _: {
+                    (*chip).EndsAlone = value >> 1 & 1
+                    (*chip).Step = 0
+                }
+            }
+        } else {
+            if (value & 0x10) != 0 {
+                (*chip).Came = 0
+                (*chip).Served = 0
+                (*chip).Shut = 0
+                (*chip).Lowest = 7
+                (*chip).ReadsServed = 0
+                (*chip).EndsAlone = 0
+                (*chip).Needs = value & 3
+                (*chip).Step = 2
+            } else {
+                if (value & 8) != 0 {
+                    if (value & 2) != 0 { (*chip).ReadsServed = value & 1 }
+                } else { endOld(chip, value) }
+            }
+        }
+        nudgeOld(machine)
+    }
+}
+
+fn endOld(chip *OldChip, value usize) void {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        const how = value >> 5
+        const named = value & 7
+        if (how & 1) != 0 {
+            const step = firstLine(chip, (*chip).Served)
+            const line = if (how & 2) != 0 { named } else { ((*chip).Lowest + 1 + step) % 8 }
+            if step != 8 { (*chip).Served = without((*chip).Served, bit(line)) }
+            if (how & 4) != 0 { (*chip).Lowest = line }
+        } else { if how == 6 { (*chip).Lowest = named } }
+    }
+}
+
+fn readOld(machine *Machine, which usize, isSecondPort bool) usize {
+    // SAFETY: bounds: there are two chips. The caller holds the lock.
+    unsafe {
+        const chip = addressOf((*machine).Old[which])
+        discard joinOld(machine)
+        if isSecondPort return (*chip).Shut
+        return if (*chip).ReadsServed != 0 { (*chip).Served } else { (*chip).Came }
+    }
+}
+
+// The old clock counts 1193182 times in a second.
+
+const oldPerSecond usize = 1193182
+
+fn oldCount(timer *OldTimer, ticks usize) usize {
+    // SAFETY: the number changes only at the start.
+    unsafe {
+        const each = (*timer).PerMillisecond * 1000
+        return ticks / each * oldPerSecond + ticks % each * oldPerSecond / each
+    }
+}
+
+fn oldTicks(timer *OldTimer, count usize) usize {
+    // SAFETY: the number changes only at the start.
+    unsafe { return count * ((*timer).PerMillisecond * 1000) / oldPerSecond }
+}
+
+fn reloadOf(counter *Counter) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe { return if (*counter).Reload == 0 { 0x10000 } else { (*counter).Reload } }
+}
+
+fn isRound(counter *Counter) bool {
+    // SAFETY: the caller holds the lock.
+    unsafe { return ((*counter).Mode & 3) >= 2 }
+}
+
+fn countNow(timer *OldTimer, which usize) usize {
+    // SAFETY: bounds: there are three counters. The caller holds the lock.
+    unsafe {
+        const counter = addressOf((*timer).Counters[which])
+        if (*counter).Start == 0 return 0
+        const gone = oldCount(timer, call.Ticks() - (*counter).Start)
+        const all = reloadOf(counter)
+        if isRound(counter) {
+            // One of a square wave goes down by two.
+            if ((*counter).Mode & 3) == 3 return all - without(gone * 2 % all, 1)
+            return all - gone % all
+        }
+        return less(all, gone) & 0xffff
+    }
+}
+
+fn outOf(timer *OldTimer, which usize) usize {
+    // SAFETY: bounds: there are three counters. The caller holds the lock.
+    unsafe {
+        const counter = addressOf((*timer).Counters[which])
+        if (*counter).Start == 0 return if (*counter).Mode == 0 { 0 } else { 1 }
+        const gone = oldCount(timer, call.Ticks() - (*counter).Start)
+        const all = reloadOf(counter)
+        return match (*counter).Mode & 3 {
+            2: if gone % all == all - 1 { 0 } else { 1 }
+            3: if gone % all < (all + 1) / 2 { 1 } else { 0 }
+            _: if gone >= all { 1 } else { 0 }
+        }
+    }
+}
+
+fn beginCounter(machine *Machine, which usize) void {
+    // SAFETY: bounds: there are three counters. The caller holds the lock.
+    unsafe {
+        const timer = addressOf((*machine).Timer)
+        const counter = addressOf((*timer).Counters[which])
+        const now = call.Ticks()
+        (*counter).Start = now
+        if which != 0 return
+        const whole = oldTicks(timer, reloadOf(counter))
+        (*timer).Next = now + whole
+        (*timer).Period = if !isRound(counter) { 0 } else { if whole < leastPeriod { leastPeriod } else { whole } }
+        // The first processor watches the date.
+        const first = (*machine).Processors[0]
+        if !isNull(first) { Nudge(first) }
+    }
+}
+
+fn writeTimer(machine *Machine, at usize, value usize) void {
+    // SAFETY: bounds: there are three counters. The caller holds the lock.
+    unsafe {
+        const timer = addressOf((*machine).Timer)
+        if at == 3 {
+            const which = value >> 6
+            if which == 3 {
+                for index in none..3 {
+                    if (value >> index + 1 & 1) != 0 && (value & 0x20) == 0 { latch(timer, index) }
+                }
+                return
+            }
+            if (value >> 4 & 3) == 0 {
+                latch(timer, which)
+                return
+            }
+            const counter = addressOf((*timer).Counters[which])
+            const mode = value >> 1 & 7
+            (*counter).Mode = if mode > 5 { mode - 4 } else { mode }
+            (*counter).Access = value >> 4 & 3
+            (*counter).Start = 0
+            (*counter).HasLatched = 0
+            (*counter).WritesHigh = 0
+            (*counter).ReadsHigh = 0
+            if which == 0 { (*timer).Next = 0 }
+            return
+        }
+        const counter = addressOf((*timer).Counters[at])
+        match (*counter).Access {
+            1: { (*counter).Reload = value }
+            2: { (*counter).Reload = value << 8 }
+            _: {
+                if (*counter).WritesHigh == 0 {
+                    (*counter).Low = value
+                    (*counter).WritesHigh = 1
+                    return
+                }
+                (*counter).WritesHigh = 0
+                (*counter).Reload = (*counter).Low | value << 8
+            }
+        }
+        beginCounter(machine, at)
+    }
+}
+
+fn latch(timer *OldTimer, which usize) void {
+    // SAFETY: bounds: there are three counters. The caller holds the lock.
+    unsafe {
+        if (*timer).Counters[which].HasLatched != 0 return
+        (*timer).Counters[which].Latched = countNow(timer, which)
+        (*timer).Counters[which].HasLatched = 1
+    }
+}
+
+fn readTimer(machine *Machine, at usize) usize {
+    if at == 3 return 0
+    // SAFETY: bounds: there are three counters. The caller holds the lock.
+    unsafe {
+        const timer = addressOf((*machine).Timer)
+        const counter = addressOf((*timer).Counters[at])
+        const count = if (*counter).HasLatched != 0 { (*counter).Latched } else { countNow(timer, at) }
+        if (*counter).Access == 3 && (*counter).ReadsHigh == 0 {
+            (*counter).ReadsHigh = 1
+            return count & 255
+        }
+        (*counter).ReadsHigh = 0
+        (*counter).HasLatched = 0
+        return if (*counter).Access == 1 { count & 255 } else { count >> 8 & 255 }
+    }
+}
+
+// Rings if it is time. Only the first processor does this.
+fn ringOld(machine *Machine, now usize) usize {
+    // SAFETY: the lock guards the chips.
+    unsafe {
+        if (*machine).HasChips == 0 return 0
+        take((*machine).ChipLock)
+        const timer = addressOf((*machine).Timer)
+        const next = (*timer).Next
+        if next != 0 && next <= now {
+            const period = (*timer).Period
+            (*timer).Next = if period == 0 { 0 } else { now + period - (now - next) % period }
+            setLine(machine, 0, false)
+            setLine(machine, 0, true)
+        }
+        const later = (*timer).Next
+        drop((*machine).ChipLock)
+        return later
+    }
+}
+
+// What the guest reaches of all that. Nothing means that it belongs to somebody else.
+
+fn readChipPort(machine *Machine, asked Asked) Option<usize> {
+    const port = asked.Place
+    // SAFETY: the lock guards the chips.
+    unsafe {
+        if (*machine).HasChips == 0 || !isChipPort(port) return .None
+        take((*machine).ChipLock)
+        const value = match port {
+            0x20: readOld(machine, 0, false)
+            0x21: readOld(machine, 0, true)
+            0xa0: readOld(machine, 1, false)
+            0xa1: readOld(machine, 1, true)
+            0x4d0: (*machine).Old[0].Stays
+            0x4d1: (*machine).Old[1].Stays
+            0x61: {
+                const timer = addressOf((*machine).Timer)
+                // The bit that goes back and forth shows that memory is kept alive.
+                const beat = oldCount(timer, call.Ticks()) / 18 & 1
+                (*timer).Gate | outOf(timer, 2) << 5 | beat << 4
+            }
+            _: readTimer(machine, port - 0x40)
+        }
+        drop((*machine).ChipLock)
+        return .Some(value)
+    }
+}
+
+fn isChipPort(port usize) bool {
+    port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 || port == 0x4d0 || port == 0x4d1 ||
+        port == 0x61 || (port >= 0x40 && port < 0x44)
+}
+
+fn writeChipPort(machine *Machine, asked Asked) bool {
+    const port = asked.Place
+    const value = asked.Value & 255
+    // SAFETY: the lock guards the chips.
+    unsafe {
+        if (*machine).HasChips == 0 || !isChipPort(port) return false
+        take((*machine).ChipLock)
+        match port {
+            0x20: writeOld(machine, 0, false, value)
+            0x21: writeOld(machine, 0, true, value)
+            0xa0: writeOld(machine, 1, false, value)
+            0xa1: writeOld(machine, 1, true, value)
+            0x4d0: { (*machine).Old[0].Stays = value & 0xf8 }
+            0x4d1: { (*machine).Old[1].Stays = value & 0xde }
+            0x61: {
+                const timer = addressOf((*machine).Timer)
+                const opens = (value & 1) != 0 && ((*timer).Gate & 1) == 0
+                (*timer).Gate = value & 3
+                if opens { beginCounter(machine, 2) }
+            }
+            _: writeTimer(machine, port - 0x40, value)
+        }
+        drop((*machine).ChipLock)
+    }
+    true
+}
+
+fn isOldWay(processor *Processor) bool {
+    // SAFETY: only the thread of the processor asks.
+    unsafe { return ((*processor).Chip.Base & 0xc00) == 0x800 }
+}
+
+fn readChip(processor *Processor, asked Asked) Option<usize> {
+    // SAFETY: the guest does not run, and the lock guards the shared chips.
+    unsafe {
+        const machine = (*processor).Machine
+        if (*machine).HasChips == 0 return .None
+        const place = asked.Place / page * page
+        const inside = asked.Place % page
+        if isOldWay(processor) && place == (*processor).Chip.Base / page * page {
+            return .Some(readOwn(processor, inside) >> inside % 4 * 8)
+        }
+        if place != pinPlace return .None
+        take((*machine).ChipLock)
+        const value = readPins(machine, inside & 0xfc) >> inside % 4 * 8
+        drop((*machine).ChipLock)
+        return .Some(value)
+    }
+}
+
+fn writeChip(processor *Processor, asked Asked) bool {
+    // SAFETY: the guest does not run, and the lock guards the shared chips.
+    unsafe {
+        const machine = (*processor).Machine
+        if (*machine).HasChips == 0 return false
+        const place = asked.Place / page * page
+        const inside = asked.Place % page
+        if isOldWay(processor) && place == (*processor).Chip.Base / page * page {
+            if inside % 16 == 0 { writeOwn(processor, inside, asked.Value & 0xffffffff) }
+            return true
+        }
+        if place != pinPlace return false
+        take((*machine).ChipLock)
+        writePins(machine, inside & 0xfc, asked.Value & 0xffffffff)
+        drop((*machine).ChipLock)
+    }
+    true
+}

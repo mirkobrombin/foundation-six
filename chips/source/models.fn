@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import six.call
+import six.virtual
+
+// What a processor of a guest says about itself, and the registers that only a system uses. The answers are those
+// of the processor below, without what the core does not give to a guest.
+
+/// An answer to the question what the processor can do, in ten numbers of 32 bits: the question, its second part,
+/// 1 when that part matters, the four answers, and three that are 0.
+@layout(c)
+struct Feature {
+    Words [10]u32
+}
+
+/// How many answers a processor of a guest can have.
+const MostFeatures usize = 80
+
+@layout(c)
+struct ModelSet {
+    // Which kinds of caching the guest wants where. It gets the usual one whatever it says.
+    Kinds usize
+    Fixed [11]usize
+    Places [16]usize
+    Enabled usize
+}
+
+const two usize = 2
+const seven usize = 7
+
+struct Answers {
+    A usize
+    B usize
+    C usize
+    D usize
+}
+
+fn askProcessor(question usize, part usize) Answers {
+    var words [4]usize = [0; 4]
+    // SAFETY: the question changes nothing. The register that programs keep for themselves is put back.
+    unsafe {
+        asm("push %%rbx; cpuid; mov %%rax, (%%rsi); mov %%rbx, 8(%%rsi); mov %%rcx, 16(%%rsi); mov %%rdx, 24(%%rsi); pop %%rbx",
+            "{rax},{rcx},{rsi},~rax,~rcx,~rdx,~memory", question, part, addressOf(words[0]))
+    }
+    Answers {
+        A = words[0] & 0xffffffff B = words[1] & 0xffffffff C = words[2] & 0xffffffff D = words[3] & 0xffffffff
+    }
+}
+
+// The kinds of vector registers that programs of this machine have.
+fn vectorKinds() usize {
+    if (askProcessor(1, 0).C >> 27 & 1) == 0 return 1
+    // SAFETY: the instruction only reads.
+    unsafe { return asm<usize>("xgetbv", "={rax},{rcx},~rdx", none) & 0xe7 }
+}
+
+const intelName usize = 0x756e6547
+
+fn isIntel() bool {
+    askProcessor(0, 0).B == intelName
+}
+
+/// Writes down what a guest can get, and says how many answers that are.
+fn Supported(to *Feature, most usize) usize {
+    var count usize = 0
+    const all = askProcessor(0, 0)
+    const last = if all.A < 0x16 { all.A } else { 0x16 }
+    const kinds = vectorKinds()
+    const fromIntel = all.B == intelName
+    put(to, most, &count, 0, 0, false, Answers { A = if fromIntel { 0x16 } else { last } B = all.B C = all.C D = all.D })
+    const one = askProcessor(1, 0)
+    // Not: watching one's own work, virtual machines, power, and waiting for memory. But the newer way to use the
+    // interrupt chip, the third one to set the clock, and that this is a guest.
+    // How a guest finds out who runs it, and that nothing of its own is needed for that.
+    put(to, most, &count, 0x40000000, 0, false, Answers { A = 0x40000001 B = 0x4b4d564b C = 0x564b4d56 D = 0x4d })
+    put(to, most, &count, 0x40000001, 0, false, Answers { A = 2 B = 0 C = 0 D = 0 })
+    const lost usize = if kinds < 4 { 0x30001000 } else { 0 }
+    put(to, most, &count, 1, 0, false, Answers {
+        A = one.A B = one.B & 0xffff C = without(one.C, 0x0824cdfc | lost) | 0x81200000
+        D = without(one.D, 0xb0600000) | 0x200
+    })
+    if fromIntel {
+        put(to, most, &count, 2, 0, false, askProcessor(2, 0))
+        var part usize = 0
+        while part < 8 {
+            const cache = askProcessor(4, part)
+            // No processor shares anything with another one as far as the guest knows.
+            put(to, most, &count, 4, part, true, Answers { A = cache.A & 0x3fff B = cache.B C = cache.C D = cache.D })
+            if (cache.A & 31) == 0 break
+            part += 1
+        }
+    }
+    put(to, most, &count, 6, 0, false, Answers { A = 4 B = 0 C = 0 D = 0 })
+    if all.A >= 7 {
+        const more = askProcessor(7, 0)
+        const next = askProcessor(7, 1)
+        const wide usize = if (kinds & 0xe0) == 0xe0 { 0xd0230000 } else { 0 }
+        const wideMore usize = if wide != 0 { 0x5842 } else { 0 }
+        const wideLast usize = if wide != 0 { 0x80010c } else { 0 }
+        const usual usize = if kinds >= 4 { 0x20 } else { 0 }
+        const usualMore usize = if kinds >= 4 { 0x600 } else { 0 }
+        put(to, most, &count, 7, 0, true, Answers {
+            A = if more.A == 0 { 0 } else { 1 }
+            B = more.B & (0x219c0789 | wide | usual)
+            C = more.C & (0x00400104 | wideMore | usualMore)
+            D = more.D & (0x410 | wideLast)
+        })
+        if more.A != 0 {
+            const vectors usize = if wide != 0 { 0x30 } else { if kinds >= 4 { 0x10 } else { 0 } }
+            put(to, most, &count, 7, 1, true, Answers { A = next.A & (0x1c00 | vectors) B = 0 C = 0 D = 0 })
+        }
+    }
+    // Whoever runs the guest puts the number of the processor there.
+    put(to, most, &count, 11, 0, true, Answers { A = 0 B = 1 C = 0x100 D = 0 })
+    put(to, most, &count, 11, 1, true, Answers { A = 0 B = 1 C = 0x201 D = 0 })
+    if (one.C >> 26 & 1) != 0 {
+        var size usize = 576
+        for part in two..8 {
+            if (kinds >> part & 1) == 0 continue
+            const place = askProcessor(13, part)
+            if place.A + place.B > size { size = place.A + place.B }
+        }
+        put(to, most, &count, 13, 0, true, Answers { A = kinds B = size C = size D = 0 })
+        put(to, most, &count, 13, 1, true, Answers { A = askProcessor(13, 1).A & 7 B = 0 C = 0 D = 0 })
+        for part in two..8 {
+            if (kinds >> part & 1) != 0 {
+                const place = askProcessor(13, part)
+                put(to, most, &count, 13, part, true, Answers { A = place.A B = place.B C = place.C & 2 D = 0 })
+            }
+        }
+    }
+    if fromIntel {
+        // How fast the counter goes. The clock of the interrupt chip goes as fast.
+        const each = call.TicksPerMillisecond() * 1000
+        const times = (each >> 32) + 1
+        put(to, most, &count, 0x15, 0, false, Answers { A = 1 B = times C = each / times D = 0 })
+        const mega = each / 1000000
+        put(to, most, &count, 0x16, 0, false, Answers { A = mega B = mega C = 100 D = 0 })
+    }
+    putUpper(to, most, &count, fromIntel)
+    count
+}
+
+fn putUpper(to *Feature, most usize, &count usize, fromIntel bool) void {
+    const first usize = 0x80000000
+    const all = askProcessor(first, 0)
+    const last = if all.A < first + 8 { all.A } else { first + 8 }
+    put(to, most, &count, first, 0, false, Answers { A = last B = all.B C = all.C D = all.D })
+    for question in first + 1..last + 1 {
+        const said = askProcessor(question, 0)
+        match question - first {
+            1: {
+                const more usize = if fromIntel { 0x121 } else { 0x1f1 }
+                const old usize = if fromIntel { 0 } else { 0x0193fbff }
+                put(to, most, &count, question, 0, false, Answers {
+                    A = said.A B = said.B C = said.C & more D = said.D & (0x2c100800 | old)
+                })
+            }
+            5: { if !fromIntel { put(to, most, &count, question, 0, false, said) } }
+            7: { put(to, most, &count, question, 0, false, Answers { A = 0 B = 0 C = 0 D = said.D & 0x100 }) }
+            8: { put(to, most, &count, question, 0, false, Answers { A = said.A & 0xffff B = 0 C = 0 D = 0 }) }
+            2: { put(to, most, &count, question, 0, false, said) }
+            3: { put(to, most, &count, question, 0, false, said) }
+            4: { put(to, most, &count, question, 0, false, said) }
+            6: { put(to, most, &count, question, 0, false, said) }
+            _: {}
+        }
+    }
+}
+
+fn put(
+    to *Feature, most usize, &count usize, question usize, part usize, hasPart bool, answers Answers
+) void {
+    if count >= most return
+    // SAFETY: bounds: the caller has room for so many.
+    unsafe {
+        const place = to + count
+        (*place).Words[0] = low(question)
+        (*place).Words[1] = low(part)
+        (*place).Words[2] = if hasPart { 1 } else { 0 }
+        (*place).Words[3] = low(answers.A)
+        (*place).Words[4] = low(answers.B)
+        (*place).Words[5] = low(answers.C)
+        (*place).Words[6] = low(answers.D)
+        for at in seven..10 { (*place).Words[at] = 0 }
+    }
+    count += 1
+}
+
+fn low(value usize) u32 {
+    const half = u32.From(value & 0xffffffff) else { return 0 }
+    half
+}
+
+/// Gives a processor its answers, changed as whoever runs it likes. The core does not allow more than it has.
+fn SetFeatures(processor *Processor, from *const Feature, count usize) bool {
+    if count > MostFeatures return false
+    // SAFETY: bounds: there is room for the most, and the caller has so many.
+    unsafe {
+        for at in none..count { (*processor).Features[at] = *(from + at) }
+        (*processor).FeatureCount = count
+    }
+    true
+}
+
+fn answer(processor *Processor, question usize, part usize) Answers {
+    // SAFETY: bounds: the count stays below the most.
+    unsafe {
+        for at in none..(*processor).FeatureCount {
+            const place = addressOf((*processor).Features[at])
+            if usize.From((*place).Words[0]) != question continue
+            if (*place).Words[2] != 0 && usize.From((*place).Words[1]) != part continue
+            return Answers {
+                A = usize.From((*place).Words[3]) B = usize.From((*place).Words[4])
+                C = usize.From((*place).Words[5]) D = usize.From((*place).Words[6])
+            }
+        }
+    }
+    Answers { A = 0 B = 0 C = 0 D = 0 }
+}
+
+// The room that the vector registers of some kinds take, one behind the other or each at its place.
+fn vectorRoom(processor *Processor, kinds usize, packed bool) usize {
+    var end usize = 576
+    for part in two..8 {
+        if (kinds >> part & 1) == 0 continue
+        const place = answer(processor, 13, part)
+        if packed {
+            if (place.C & 2) != 0 { end = (end + 63) / 64 * 64 }
+            end += place.A & 0xffff
+        } else { if place.A + place.B > end { end = place.A + place.B } }
+    }
+    end
+}
+
+fn tellFeatures(processor *Processor) void {
+    look(processor)
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        const question = (*state).Registers[0] & 0xffffffff
+        const part = (*state).Registers[1] & 0xffffffff
+        var said = answer(processor, question, part)
+        if question == 1 {
+            const isOn = (*state).Cr4 >> 18 & 1
+            said.C = without(said.C, 1 << 27) | isOn << 27
+        }
+        if question == 13 && part == 0 { said.B = vectorRoom(processor, (*state).Vectors, false) }
+        if question == 13 && part == 1 { said.B = vectorRoom(processor, (*state).Vectors, true) }
+        (*state).Registers[0] = said.A
+        (*state).Registers[3] = said.B
+        (*state).Registers[1] = said.C
+        (*state).Registers[2] = said.D
+        step(state, lengthOf(processor))
+    }
+}
+
+// The registers with numbers.
+
+fn beginModels(processor *Processor) void {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const set = addressOf((*processor).Models)
+        (*set).Kinds = 0
+        (*set).Enabled = 1
+        for at in none..11 { (*set).Fixed[at] = 0 }
+        for at in none..16 { (*set).Places[at] = 0 }
+    }
+}
+
+// Which of the eleven for the first megabyte this one is, or 11.
+fn fixedPlace(number usize) usize {
+    match number {
+        0x250: 0
+        0x258: 1
+        0x259: 2
+        _: if number >= 0x268 && number < 0x270 { number - 0x268 + 3 } else { 11 }
+    }
+}
+
+fn readModel(processor *Processor, number usize) Option<usize> {
+    // SAFETY: bounds: each index is below the size of its list. The guest does not run, and the state has all.
+    unsafe {
+        const state = (*processor).State
+        const set = addressOf((*processor).Models)
+        const fixed = fixedPlace(number)
+        if number >= 0x800 && number < 0x900 return readNew(processor, number)
+        if fixed < 11 return .Some((*set).Fixed[fixed])
+        if number >= 0x200 && number < 0x210 return .Some((*set).Places[number - 0x200])
+        return match number {
+            0x10: .Some(sum(call.Ticks(), (*state).Ahead))
+            0x17: .Some(0)
+            0x1b: .Some((*processor).Chip.Base)
+            0x8b: .Some(bit(32))
+            0xfe: .Some(0x508)
+            0x174: .Some((*state).SystemCode)
+            0x175: .Some((*state).SystemStack)
+            0x176: .Some((*state).SystemEntry)
+            0x179: .Some(0)
+            0x17a: .Some(0)
+            0x1a0: .Some((*set).Enabled)
+            0x1d9: .Some(0)
+            0x277: .Some((*state).Pages)
+            0x2ff: .Some((*set).Kinds)
+            0x6e0: .Some((*processor).Chip.Deadline)
+            0xc0000080: .Some((*state).Efer)
+            0xc0000081: .Some((*state).Star)
+            0xc0000082: .Some((*state).LongStar)
+            0xc0000083: .Some((*state).CompatibleStar)
+            0xc0000084: .Some((*state).StarMask)
+            0xc0000100: .Some((*state).Segments[4].Base)
+            0xc0000101: .Some((*state).Segments[5].Base)
+            0xc0000102: .Some((*state).OtherPlace)
+            0xc0000103: .Some((*state).Name)
+            // Systems on AMD look whether this instruction keeps the order.
+            0xc0011029: if isIntel() { .None } else { .Some(2) }
+            _: if number >= 0xc0010000 && number < 0xc0012000 && !isIntel() { .Some(0) } else { .None }
+        }
+    }
+}
+
+fn isFar(value usize) bool {
+    const rest = value >> 47
+    rest != 0 && rest != 0x1ffff
+}
+
+// Says whether the guest may write that.
+fn writeModel(processor *Processor, number usize, value usize) bool {
+    // SAFETY: bounds: each index is below the size of its list. The guest does not run, and the state has all.
+    unsafe {
+        const state = (*processor).State
+        const set = addressOf((*processor).Models)
+        const fixed = fixedPlace(number)
+        if fixed < 11 {
+            (*set).Fixed[fixed] = value
+            return true
+        }
+        if number >= 0x200 && number < 0x210 {
+            (*set).Places[number - 0x200] = value
+            return true
+        }
+        match number {
+            0x10: { (*state).Ahead = less(value, call.Ticks()) }
+            0x1b: { if !setBase(processor, value) return false }
+            0x174: { (*state).SystemCode = value & 0xffff }
+            0x175: {
+                if isFar(value) return false
+                (*state).SystemStack = value
+            }
+            0x176: {
+                if isFar(value) return false
+                (*state).SystemEntry = value
+            }
+            0x277: {
+                for at in none..8 {
+                    const kind = value >> at * 8 & 255
+                    if kind > 7 || kind == 2 || kind == 3 return false
+                }
+                (*state).Pages = value
+            }
+            0x2ff: { (*set).Kinds = value }
+            0x1a0: { (*set).Enabled = value }
+            0xc0000080: {
+                const before = (*state).Efer
+                if without(value, 0xd01) != 0 || (isPaged(state) && ((before ^ value) & 0x100) != 0) return false
+                (*state).Efer = value & 0x901 | before & 0x400
+            }
+            0xc0000081: { (*state).Star = value }
+            0xc0000082: {
+                if isFar(value) return false
+                (*state).LongStar = value
+            }
+            0xc0000083: {
+                if isFar(value) return false
+                (*state).CompatibleStar = value
+            }
+            0xc0000084: { (*state).StarMask = value & 0xffffffff }
+            0xc0000100: {
+                if isFar(value) return false
+                (*state).Segments[4].Base = value
+            }
+            0xc0000101: {
+                if isFar(value) return false
+                (*state).Segments[5].Base = value
+            }
+            0xc0000102: {
+                if isFar(value) return false
+                (*state).OtherPlace = value
+            }
+            0xc0000103: { (*state).Name = value & 0xffffffff }
+            // These take what they already have, and one that counts errors that never happen.
+            0x8b: {}
+            0x17: { return false }
+            0x79: {}
+            0x17a: {}
+            0x1d9: {}
+            _: { return number >= 0xc0010000 && number < 0xc0012000 && !isIntel() }
+        }
+        change(state)
+    }
+    true
+}
+
+fn useModel(processor *Processor, writes bool) void {
+    // SAFETY: the guest does not run, and the state has all its numbers where they are needed.
+    unsafe {
+        const state = (*processor).State
+        const number = (*state).Registers[1] & 0xffffffff
+        const length = lengthOf(processor)
+        const value = (*state).Registers[0] & 0xffffffff | ((*state).Registers[2] & 0xffffffff) << 32
+        const isChip = number >= 0x800 && number < 0x900
+        // These come thousands of times in a second.
+        if writes && (isChip || number == 0x6e0) {
+            var good = true
+            if isChip { good = writeNew(processor, number, value) } else { setDeadline(processor, value) }
+            if good { step(state, length) } else { fault(state, 13, 0) }
+            return
+        }
+        if !isChip && number != 0x10 && number != 0x6e0 { look(processor) }
+        if writes {
+            look(processor)
+            if writeModel(processor, number, value) { step(state, length) } else { fault(state, 13, 0) }
+            return
+        }
+        match readModel(processor, number) {
+            Some(value): {
+                (*state).Registers[0] = value & 0xffffffff
+                (*state).Registers[2] = value >> 32
+                step(state, length)
+            }
+            None: fault(state, 13, 0)
+        }
+    }
+}
+
+// The control registers.
+
+fn setFirst(processor *Processor, wanted usize) bool {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        if wanted >> 32 != 0 return false
+        const value = wanted & 0xe005003f | 0x10
+        const isPagedNow = (value >> 31 & 1) != 0
+        if (isPagedNow && (value & 1) == 0) || (value >> 29 & 3) == 1 return false
+        if isPagedNow && !isPaged(state) {
+            if ((*state).Efer & 0x100) != 0 {
+                if ((*state).Cr4 & 0x20) == 0 || ((*state).Segments[1].Word >> 29 & 1) != 0 return false
+                (*state).Efer = (*state).Efer | 0x400
+            } else { if ((*state).Cr4 & 0x20) != 0 { loadPointers(processor) } }
+        }
+        if !isPagedNow && isPaged(state) {
+            if isWide(state) return false
+            (*state).Efer = without((*state).Efer, 0x400)
+        }
+        (*state).Cr0 = value
+        change(state)
+    }
+    true
+}
+
+fn loadPointers(processor *Processor) void {
+    // SAFETY: bounds: there are four entries. The guest does not run.
+    unsafe {
+        const state = (*processor).State
+        for at in none..4 {
+            (*state).Pointers[at] = entryIn((*processor).Machine, ((*state).Cr3 & 0xffffffe0) + at * 8, 8)
+        }
+    }
+}
+
+fn setFourth(processor *Processor, value usize) bool {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        var allowed usize = 0x6ff
+        const one = answer(processor, 1, 0)
+        const more = answer(processor, 7, 0)
+        if (one.C >> 17 & 1) != 0 { allowed = allowed | 1 << 17 }
+        if (one.C >> 26 & 1) != 0 { allowed = allowed | 1 << 18 }
+        if (more.C >> 2 & 1) != 0 { allowed = allowed | 1 << 11 }
+        if (more.B & 1) != 0 { allowed = allowed | 1 << 16 }
+        if (more.B >> 7 & 1) != 0 { allowed = allowed | 1 << 20 }
+        if (more.B >> 20 & 1) != 0 { allowed = allowed | 1 << 21 }
+        if without(value, allowed) != 0 || (isLong(state) && (value & 0x20) == 0) return false
+        if (value & 0x20000) != 0 && ((*state).Cr4 & 0x20000) == 0 &&
+            (!isLong(state) || ((*state).Cr3 & 0xfff) != 0) return false
+        (*state).Cr4 = value
+        if isPaged(state) && !isLong(state) && (value & 0x20) != 0 { loadPointers(processor) }
+        change(state)
+    }
+    true
+}
+
+// The guest moves a number to or from one of these registers, or one that watches addresses.
+fn useControl(processor *Processor, detail usize, isKnown bool, watches bool) void {
+    look(processor)
+    // SAFETY: bounds: a register is below 16. The guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        var which = detail & if watches { 7 } else { 15 }
+        var how = if watches { detail >> 4 & 1 } else { detail >> 4 & 3 }
+        var register = detail >> 8 & 15
+        var word = detail >> 16 & 0xffff
+        const length = lengthOf(processor)
+        if !isKnown {
+            var reader = readerFor(processor)
+            const prefixes = nextPrefixes(&reader, isWide(state))
+            if nextByte(&reader) != 0x0f {
+                fault(state, 6, 0)
+                return
+            }
+            const second = nextByte(&reader)
+            const named = nextByte(&reader)
+            which = named >> 3 & 7 | (prefixes.Rex >> 2 & 1) << 3
+            register = named & 7 | (prefixes.Rex & 1) << 3
+            // The first form of the last prefix names the eighth one in code without 64 bits.
+            how = match second {
+                0x20: 1
+                0x21: 1
+                0x22: 0
+                0x23: 0
+                0x06: 2
+                _: 3
+            }
+            word = (*state).Registers[register] & 0xffff
+            if how == 3 && named >> 6 != 3 {
+                // The number of this old form lies in memory, and nobody writes it like that any more.
+                fault(state, 6, 0)
+                return
+            }
+        }
+        const mask usize = if isWide(state) { nothing } else { 0xffffffff }
+        if how == 1 {
+            const value = if watches { readWatch(state, which) } else { readControl(processor, which) }
+            (*state).Registers[register] = value & mask
+            step(state, length)
+            return
+        }
+        const value = (*state).Registers[register] & mask
+        const good = if watches { writeWatch(state, which, value) } else {
+            match how {
+                0: writeControl(processor, which, value)
+                2: setFirst(processor, without((*state).Cr0, 8))
+                _: setFirst(processor, without((*state).Cr0, 14) | word & 15)
+            }
+        }
+        if good { step(state, length) } else { fault(state, 13, 0) }
+    }
+}
+
+fn readControl(processor *Processor, which usize) usize {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        return match which {
+            0: (*state).Cr0
+            2: (*state).Cr2
+            3: (*state).Cr3
+            4: (*state).Cr4
+            _: (*processor).Chip.Priority >> 4
+        }
+    }
+}
+
+fn writeControl(processor *Processor, which usize, value usize) bool {
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        match which {
+            0: { return setFirst(processor, value) }
+            2: { (*state).Cr2 = value }
+            3: {
+                (*state).Cr3 = without(value, bit(63))
+                if !isLong(state) && ((*state).Cr4 & 0x20) != 0 { loadPointers(processor) }
+                change(state)
+            }
+            4: { return setFourth(processor, value) }
+            8: {
+                if value >> 4 != 0 return false
+                (*processor).Chip.Priority = value << 4
+            }
+            _: { return false }
+        }
+    }
+    true
+}
+
+fn readWatch(state *virtual.State, which usize) usize {
+    // SAFETY: bounds: there are four addresses. The guest does not run.
+    unsafe {
+        if which < 4 return (*state).Watched[which]
+        return if (which & 1) == 0 { (*state).WatchedWhy } else { (*state).Watching }
+    }
+}
+
+fn writeWatch(state *virtual.State, which usize, value usize) bool {
+    // SAFETY: bounds: there are four addresses. The guest does not run.
+    unsafe {
+        if which < 4 {
+            (*state).Watched[which] = value
+            return true
+        }
+        if value >> 32 != 0 return false
+        if (which & 1) == 0 { (*state).WatchedWhy = value & 0xe00f | 0xffff0ff0 } else {
+            (*state).Watching = value & 0xffff23ff | 0x400
+            change(state)
+        }
+    }
+    true
+}
+
+fn setVectors(processor *Processor) void {
+    look(processor)
+    // SAFETY: the guest does not run, and the state has all its numbers.
+    unsafe {
+        const state = (*processor).State
+        const value = (*state).Registers[0] & 0xffffffff | ((*state).Registers[2] & 0xffffffff) << 32
+        const wide = value & 0xe0
+        const isFine = (value & 1) != 0 && (value & 6) != 4 && without(value, vectorKinds()) == 0 &&
+            (wide == 0 || (wide == 0xe0 && (value & 4) != 0))
+        if ((*state).Registers[1] & 0xffffffff) != 0 || !isFine {
+            fault(state, 13, 0)
+            return
+        }
+        (*state).Vectors = value
+        change(state)
+        step(state, lengthOf(processor))
+    }
+}

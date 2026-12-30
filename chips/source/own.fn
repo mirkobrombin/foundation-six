@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.chips
+
+import std.atomic
+import six.call
+
+// The interrupt chip that each processor has for itself, after volume 3 of the manual of Intel, chapter "Advanced
+// Programmable Interrupt Controller". Its clock runs as fast as the counter of the processor.
+
+const ownPlace usize = 0xfee00000
+const versionWord usize = 0x50014
+
+@layout(c)
+struct OwnChip {
+    // The model register that says where the chip is, and whether it works.
+    Base usize
+    Id usize
+    Priority usize
+    Logical usize
+    Format usize
+    Spurious usize
+    Error usize
+    ErrorSeen usize
+    Order usize
+    OrderTo usize
+    // The clock, two for the health of the processor, the two old lines, and errors.
+    Lines [6]usize
+    Divide usize
+    Initial usize
+    // The date of the next ring in ticks of this machine, or 0, and the time between two.
+    Next usize
+    Period usize
+    // The date in ticks of the guest, for the third way to set the clock.
+    Deadline usize
+    // Interrupts that came, those that are on their way through the guest, and those that stay until they are over.
+    Came [4]atomic.Atomic<usize>
+    Served [4]usize
+    Stays [4]atomic.Atomic<usize>
+}
+
+const masked usize = 0x10000
+// The registers of the chip have numbers instead of addresses.
+const newMode usize = 0x400
+const everybody usize = nothing
+
+fn beginChip(processor *Processor) void {
+    // SAFETY: the guest does not run, and the caller is alone with the processor.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const first usize = if (*processor).Index == 0 { 0x100 } else { 0 }
+        (*chip).Base = ownPlace | 0x800 | first
+        (*chip).Id = (*processor).Index << 24
+        (*chip).Priority = 0
+        (*chip).Logical = 0
+        (*chip).Format = 0xffffffff
+        (*chip).Spurious = 0xff
+        (*chip).Error = 0
+        (*chip).ErrorSeen = 0
+        (*chip).Order = 0
+        (*chip).OrderTo = 0
+        for line in none..6 { (*chip).Lines[line] = masked }
+        // The first processor hears the old chips until somebody says otherwise.
+        if first != 0 {
+            (*chip).Lines[3] = 0x700
+            (*chip).Lines[4] = 0x400
+        }
+        (*chip).Divide = 0
+        (*chip).Initial = 0
+        (*chip).Next = 0
+        (*chip).Period = 0
+        (*chip).Deadline = 0
+        for word in none..4 {
+            (*chip).Came[word].Store(0, .Relaxed)
+            (*chip).Stays[word].Store(0, .Relaxed)
+            (*chip).Served[word] = 0
+        }
+    }
+}
+
+fn isChipOn(processor *Processor) bool {
+    // SAFETY: a number that others may read at any time.
+    unsafe { return ((*processor).Chip.Base & 0x800) != 0 }
+}
+
+// The highest interrupt in a list, or 0.
+fn highest(words [4]usize) usize {
+    var at usize = 4
+    while at != 0 {
+        at -= 1
+        if words[at] != 0 return at * 64 + highestBit(words[at])
+    }
+    0
+}
+
+fn highestBit(word usize) usize {
+    // SAFETY: the instruction only counts, and the word is not 0.
+    unsafe { return asm<usize>("bsr %1, %0", "=r,r", word) }
+}
+
+fn cameNow(chip *OwnChip) [4]usize {
+    var words [4]usize = [0; 4]
+    // SAFETY: bounds: there are four words.
+    unsafe { for word in none..4 { words[word] = (*chip).Came[word].Load(.SequentiallyConsistent) } }
+    words
+}
+
+// Below this no interrupt comes through.
+fn threshold(chip *OwnChip) usize {
+    // SAFETY: only the thread of the processor changes these.
+    unsafe {
+        const served = highest((*chip).Served) & 0xf0
+        const wanted = (*chip).Priority & 255
+        return if (wanted & 0xf0) >= served { wanted } else { served }
+    }
+}
+
+// The interrupt that the guest should get next, or 0.
+fn nextFor(processor *Processor) usize {
+    // SAFETY: only the thread of the processor asks.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        if !isChipOn(processor) || ((*chip).Spurious & 0x100) == 0 return 0
+        const vector = highest(cameNow(chip))
+        return if vector >> 4 > threshold(chip) >> 4 { vector } else { 0 }
+    }
+}
+
+// The guest gets it now.
+fn serve(processor *Processor, vector usize) void {
+    // SAFETY: bounds: a vector is below 256. Only the thread of the processor does this.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        discard (*chip).Came[vector / 64].And(~bit(vector), .SequentiallyConsistent)
+        (*chip).Served[vector / 64] = (*chip).Served[vector / 64] | bit(vector)
+    }
+}
+
+// The guest is done with the last one.
+fn endOne(processor *Processor) void {
+    // SAFETY: bounds: a vector is below 256. Only the thread of the processor does this.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const vector = highest((*chip).Served)
+        if vector == 0 return
+        (*chip).Served[vector / 64] = without((*chip).Served[vector / 64], bit(vector))
+        if ((*chip).Stays[vector / 64].Load(.Acquire) & bit(vector)) != 0 {
+            endPin((*processor).Machine, vector)
+        }
+    }
+}
+
+// Gives a processor an interrupt. Everybody may do this. A thread that runs or waits looks at it at once.
+fn hand(processor *Processor, vector usize, stays bool) void {
+    if note(processor, vector, stays) { Nudge(processor) }
+}
+
+// The same without a word to its thread, for that thread itself. Says whether it is new.
+fn note(processor *Processor, vector usize, stays bool) bool {
+    // SAFETY: bounds: a vector is below 256, and the words are atomic.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        if vector < 16 || !isChipOn(processor) || ((*chip).Spurious & 0x100) == 0 return false
+        const mine = bit(vector)
+        if stays { discard (*chip).Stays[vector / 64].Or(mine, .Release) } else {
+            discard (*chip).Stays[vector / 64].And(~mine, .Release)
+        }
+        return ((*chip).Came[vector / 64].Or(mine, .SequentiallyConsistent) & mine) == 0
+    }
+}
+
+/// Makes the thread of a processor look at what is new. Everybody may do this.
+fn Nudge(processor *Processor) void {
+    // SAFETY: the state stays as long as the machine.
+    unsafe {
+        const state = (*processor).State
+        if (*state).Stop.Swap(1, .SequentiallyConsistent) != 0 return
+        discard call.Alert(call.None, (*processor).Thread)
+        discard call.Wake((*state).Stop, 1)
+    }
+}
+
+// Sends an interrupt of one of the kinds that messages have: to the lowest one, to stop, an NMI, a new beginning.
+fn deliver(processor *Processor, kind usize, vector usize, stays bool) void {
+    // SAFETY: the orders are atomic.
+    unsafe {
+        match kind {
+            0: hand(processor, vector, stays)
+            1: hand(processor, vector, stays)
+            4: order(processor, orderNmi, 0)
+            5: order(processor, orderReset, 0)
+            6: order(processor, orderStart, vector << 8)
+            // An interrupt of the old chips has its number there.
+            7: Nudge(processor)
+            _: {}
+        }
+    }
+}
+
+fn order(processor *Processor, what usize, value usize) void {
+    // SAFETY: the orders are atomic.
+    unsafe {
+        if what == orderReset {
+            // What was ordered before does not count any more.
+            (*processor).Orders.Store(orderReset, .SequentiallyConsistent)
+        } else { discard (*processor).Orders.Or(what | value, .SequentiallyConsistent) }
+        Nudge(processor)
+    }
+}
+
+// Whether a message is for this processor.
+fn isFor(processor *Processor, to usize, isLogical bool) bool {
+    // SAFETY: numbers that others may read at any time.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const isNew = ((*chip).Base & newMode) != 0
+        if to == everybody return true
+        if !isLogical return (if isNew { (*chip).Id } else { (*chip).Id >> 24 }) == to
+        // In the new way 16 processors make a group, and each one has the bit of its place.
+        if isNew return to >> 16 == (*chip).Id >> 4 && (to >> ((*chip).Id & 15) & 1) != 0
+        const mine = (*chip).Logical >> 24
+        if (*chip).Format >> 28 == 15 return (mine & to) != 0
+        return (to >> 4 == mine >> 4 || to >> 4 == 15) && (mine & to & 15) != 0
+    }
+}
+
+// Gives a message to all processors that it is for, or to one of them.
+fn route(machine *Machine, to usize, isLogical bool, kind usize, vector usize, stays bool) void {
+    // SAFETY: bounds: a place without a processor has a null pointer.
+    unsafe {
+        var best = null<*Processor>()
+        for at in none..MostProcessors {
+            const processor = (*machine).Processors[at]
+            if isNull(processor) || !isFor(processor, to, isLogical) continue
+            if kind != 1 {
+                deliver(processor, kind, vector, stays)
+                continue
+            }
+            if isNull(best) || threshold(addressOf((*processor).Chip)) < threshold(addressOf((*best).Chip)) {
+                best = processor
+            }
+        }
+        if !isNull(best) { deliver(best, 0, vector, stays) }
+    }
+}
+
+// The number of a processor in eight bits.
+fn whole(to usize) usize {
+    if to == 255 { everybody } else { to }
+}
+
+/// Gives the machine an interrupt that a device sends as a message.
+fn SendMessage(machine *Machine, address usize, data usize) void {
+    if address >> 20 != 0xfee return
+    route(machine, whole(address >> 12 & 255), (address >> 2 & 1) != 0, data >> 8 & 7, data & 255, (data >> 15 & 1) != 0)
+}
+
+// Sends what a processor orders for others.
+fn sendOrder(processor *Processor) void {
+    // SAFETY: bounds: a place without a processor has a null pointer.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const what = (*chip).Order
+        const kind = what >> 8 & 7
+        // The end of an old kind of a new beginning means nothing any more.
+        if kind == 5 && (what >> 14 & 1) == 0 return
+        const machine = (*processor).Machine
+        match what >> 18 & 3 {
+            0: route(machine, if ((*chip).Base & newMode) != 0 { newOrderTo(chip) } else { whole((*chip).OrderTo >> 24) }, (what >> 11 & 1) != 0, kind, what & 255, false)
+            1: deliver(processor, kind, what & 255, false)
+            _: {
+                const all = (what >> 18 & 3) == 2
+                for at in none..MostProcessors {
+                    const other = (*machine).Processors[at]
+                    if !isNull(other) && (all || other != processor) { deliver(other, kind, what & 255, false) }
+                }
+            }
+        }
+    }
+}
+
+// The clock.
+
+fn divider(chip *OwnChip) usize {
+    // SAFETY: only the thread of the processor asks.
+    unsafe {
+        const said = (*chip).Divide & 3 | (*chip).Divide >> 1 & 4
+        return if said == 7 { 0 } else { said + 1 }
+    }
+}
+
+fn startClock(chip *OwnChip) void {
+    // SAFETY: only the thread of the processor does this.
+    unsafe {
+        const mode = (*chip).Lines[0] >> 17 & 3
+        (*chip).Next = 0
+        (*chip).Period = 0
+        if mode == 2 || (*chip).Initial == 0 return
+        const whole = (*chip).Initial << divider(chip)
+        (*chip).Next = call.Ticks() + whole
+        // A guest that wants to be woken more often than this gets no other work done.
+        if mode == 1 { (*chip).Period = if whole < leastPeriod { leastPeriod } else { whole } }
+    }
+}
+
+const leastPeriod usize = 50000
+
+fn clockLeft(chip *OwnChip) usize {
+    // SAFETY: only the thread of the processor asks.
+    unsafe {
+        const now = call.Ticks()
+        if (*chip).Next <= now return 0
+        return ((*chip).Next - now) >> divider(chip)
+    }
+}
+
+// Rings if it is time.
+fn ringClock(processor *Processor, now usize) void {
+    // SAFETY: only the thread of the processor does this.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        if (*chip).Next == 0 || (*chip).Next > now return
+        const late = now - (*chip).Next
+        const period = (*chip).Period
+        (*chip).Next = if period == 0 { 0 } else { now + period - late % period }
+        (*chip).Deadline = 0
+        const line = (*chip).Lines[0]
+        if (line & masked) == 0 { discard note(processor, line & 255, false) }
+    }
+}
+
+fn setDeadline(processor *Processor, value usize) void {
+    // SAFETY: only the thread of the processor does this.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        if ((*chip).Lines[0] >> 17 & 3) != 2 return
+        (*chip).Deadline = value
+        const date = less(value, (*(*processor).State).Ahead)
+        const now = call.Ticks()
+        // A date so far away that it looks like one of long ago is never.
+        (*chip).Next = if value == 0 { 0 } else { if date == 0 || date >> 63 != 0 { now } else { date } }
+    }
+}
+
+// Registers, one every 16 bytes. Those who read one that is not there get 0.
+fn readOwn(processor *Processor, at usize) usize {
+    // SAFETY: bounds: a list has eight registers of 32 bits, which are four words.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const register = at >> 4
+        if register >= 0x10 && register < 0x28 {
+            const index = register & 7
+            const word = match register >> 3 {
+                2: (*chip).Served[index / 2]
+                3: (*chip).Stays[index / 2].Load(.Relaxed)
+                _: (*chip).Came[index / 2].Load(.Relaxed)
+            }
+            return word >> index % 2 * 32 & 0xffffffff
+        }
+        if register >= 0x32 && register < 0x38 return (*chip).Lines[register - 0x32]
+        return match register {
+            2: (*chip).Id
+            3: versionWord
+            8: (*chip).Priority
+            10: threshold(chip)
+            13: (*chip).Logical
+            14: (*chip).Format
+            15: (*chip).Spurious
+            0x28: (*chip).ErrorSeen
+            0x30: (*chip).Order
+            0x31: (*chip).OrderTo
+            0x38: (*chip).Initial
+            0x39: clockLeft(chip)
+            0x3e: (*chip).Divide
+            _: 0
+        }
+    }
+}
+
+fn newOrderTo(chip *OwnChip) usize {
+    // SAFETY: only the thread of the processor asks.
+    unsafe { return if (*chip).OrderTo == 0xffffffff { everybody } else { (*chip).OrderTo } }
+}
+
+// The same registers by number, from 0x800 on. Nothing or false means that the guest gets a fault.
+fn readNew(processor *Processor, number usize) Option<usize> {
+    // SAFETY: only the thread of the processor asks.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const register = number - 0x800
+        if ((*chip).Base & newMode) == 0 || !isChipOn(processor) || register == 14 || register == 0x31 return .None
+        if register == 13 return .Some((*chip).Id >> 4 << 16 | bit((*chip).Id & 15))
+        if register == 0x30 return .Some((*chip).OrderTo << 32 | (*chip).Order)
+        return .Some(readOwn(processor, register << 4))
+    }
+}
+
+fn writeNew(processor *Processor, number usize, value usize) bool {
+    // SAFETY: only the thread of the processor does this.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const register = number - 0x800
+        if ((*chip).Base & newMode) == 0 || !isChipOn(processor) return false
+        if register == 0x30 {
+            (*chip).OrderTo = value >> 32
+            (*chip).Order = value & 0xccfff
+            sendOrder(processor)
+            return true
+        }
+        if register == 0x3f {
+            discard note(processor, value & 255, false)
+            return true
+        }
+        if value >> 32 != 0 || register == 2 || register == 3 || register == 13 || register == 14 return false
+        writeOwn(processor, register << 4, value)
+    }
+    true
+}
+
+// Switches the chip on or off, or to the new way, which only ends when it is switched off.
+fn setBase(processor *Processor, value usize) bool {
+    // SAFETY: only the thread of the processor does this.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const before = (*chip).Base
+        const isOn = (value & 0x800) != 0
+        const isNew = (value & newMode) != 0
+        if isNew && !isOn return false
+        if (before & newMode) != 0 && isOn && !isNew return false
+        if isNew && (answer(processor, 1, 0).C >> 21 & 1) == 0 return false
+        (*chip).Base = value & (bit(36) - 2048) | value & newMode | before & 0x100
+        if isNew { (*chip).Id = (*processor).Index }
+        if !isNew && (before & newMode) != 0 { (*chip).Id = (*processor).Index << 24 }
+    }
+    true
+}
+
+fn writeOwn(processor *Processor, at usize, value usize) void {
+    // SAFETY: bounds: there are six lines.
+    unsafe {
+        const chip = addressOf((*processor).Chip)
+        const register = at >> 4
+        if register >= 0x32 && register < 0x38 {
+            const line = register - 0x32
+            const before = (*chip).Lines[line]
+            // One that is switched off keeps all lines shut.
+            const shut usize = if ((*chip).Spurious & 0x100) == 0 { masked } else { 0 }
+            (*chip).Lines[line] = value & 0x7a7ff | shut
+            if line == 0 && ((before ^ value) >> 17 & 3) != 0 {
+                (*chip).Next = 0
+                (*chip).Period = 0
+                (*chip).Deadline = 0
+            }
+            return
+        }
+        match register {
+            2: { (*chip).Id = value & 0xff000000 }
+            8: { (*chip).Priority = value & 255 }
+            11: { endOne(processor) }
+            13: { (*chip).Logical = value & 0xff000000 }
+            14: { (*chip).Format = value | 0x0fffffff }
+            15: {
+                (*chip).Spurious = value & 0x3ff
+                if (value & 0x100) == 0 {
+                    for line in none..6 { (*chip).Lines[line] = (*chip).Lines[line] | masked }
+                }
+            }
+            0x28: {
+                (*chip).ErrorSeen = (*chip).Error
+                (*chip).Error = 0
+            }
+            0x30: {
+                (*chip).Order = value & 0xccfff
+                sendOrder(processor)
+            }
+            0x31: { (*chip).OrderTo = value & 0xff000000 }
+            0x38: {
+                (*chip).Initial = value & 0xffffffff
+                startClock(chip)
+            }
+            0x3e: { (*chip).Divide = value & 11 }
+            _: {}
+        }
+    }
+}
