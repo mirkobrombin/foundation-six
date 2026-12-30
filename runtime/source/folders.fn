@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import six.bytes
+import six.paths
+import six.start
+
+// The folder where names without a slash in front begin, and where a folder is.
+
+// The path of a folder with the number that it has among the files. Gives the size, or an error.
+fn pathOf(folder usize, into usize, room usize) usize {
+    const slot = takeSlot()
+    const at = bytesIn(slot)
+    var outcome usize = 0
+    // SAFETY: bounds: the path has room in the part of the shared memory, and as much as fits is copied.
+    unsafe {
+        match tree().Settle(folder, paths.NoPlace(), 0, at) {
+            Ok(size): {
+                outcome = if size > room || size > nameRoom { isError | range } else { size }
+                if (outcome & isError) == 0 { bytes.Copy(deskAt + at, into, size) }
+            }
+            Err(error): { outcome = isError | nameError(error) }
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// The path of an open folder, or of the one where names begin. Gives its size.
+extern c fn folderPath(folder i32, into *u8, room usize) isize as six_folder_path {
+    const at = pointerAddress(into)
+    if room == 0 return fail(range)
+    const number = folderOf(folder, 0, 0)
+    if number > noFolder return fail(number - noFolder)
+    signed(pathOf(number, at, room))
+}
+
+// Makes another folder the one where names begin, or an open folder when the name is empty. The programs that this one
+// starts begin there too.
+extern c fn goTo(folder i32, name *const u8, size usize) isize as six_go_to {
+    const at = pointerAddress(name)
+    if size > nameRoom return fail(tooLong)
+    const from = folderOf(folder, at, size)
+    if from > noFolder return fail(from - noFolder)
+    const slot = takeSlot()
+    const place = if size == 0 { paths.NoPlace() } else { putName(slot, 0, at, size) }
+    // SAFETY: the tree stays as long as the program.
+    unsafe {
+        const about = tree().Get(from, place.At, place.Size, paths.Hold | paths.ToRun, 0, 0) else error {
+            // A file that is no folder is that first, whether it may be run or not.
+            var why = nameError(error)
+            if error == paths.Denied {
+                match tree().Get(from, place.At, place.Size, 0, 0, 0) {
+                    Ok(found): { if (found.Mode & kindBits) != folderKind { why = notFolder } }
+                    Err(problem): { why = nameError(problem) }
+                }
+            }
+            dropSlot(slot)
+            return fail(why)
+        }
+        dropSlot(slot)
+        if (about.Mode & kindBits) != folderKind {
+            discard withoutValue(tree().LetGo(about.Number))
+            return fail(notFolder)
+        }
+        const old = here.Folder
+        const isOurs = here.HasMoved
+        here.Folder = about.Number
+        here.HasMoved = true
+        if isOurs { discard withoutValue(tree().LetGo(old)) }
+    }
+    0
+}

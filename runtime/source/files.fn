@@ -43,6 +43,7 @@ fn errorOf(why usize) usize {
         3: invalid
         5: noSpace
         7: exists
+        10: denied
         8: filled
         9: fixed
         _: broken
@@ -140,18 +141,25 @@ fn nameOpened(address usize) isize { name(address, 0) }
 fn openNamed(from usize, place paths.Place, wishes usize, rights usize) isize {
     const writes = (wishes & (wantsWrite | wantsBoth)) != 0
     const isMade = (wishes & wantsNew) != 0
+    const read usize = if (wishes & wantsWrite) == 0 { paths.ToRead } else { 0 }
+    const write usize = if writes { paths.ToWrite } else { 0 }
     const stay usize = if (wishes & wantsNoLink) != 0 { paths.Stay } else { 0 }
     const make usize = if isMade { paths.Make } else { 0 }
     const fresh usize = if isMade && (wishes & wantsOnlyNew) != 0 { paths.Fresh } else { 0 }
     const empty usize = if writes && (wishes & wantsEmpty) != 0 { paths.Empty } else { 0 }
     // SAFETY: the tree stays as long as the program.
     unsafe {
-        const about = tree().Open(from, place, paths.Hold | stay | make | fresh | empty, files.About {
-            Mode = fileKind | rights & 0xfff & ~hidden()
+        const about = tree().Open(from, place, paths.Hold | read | write | stay | make | fresh | empty, files.About {
+            Mode = fileKind | rights & 0xfff
             User = (*here.Block).User
             Group = (*here.Block).Group
             Device = 0
-        }, paths.NoPlace()) else error { return fail(nameError(error)) }
+        }, paths.NoPlace()) else error {
+            if error != paths.Wrong || !writes return fail(nameError(error))
+            // Either the name leads to a folder, or it goes through something that is none.
+            const found = tree().Get(from, place.At, place.Size, stay, 0, 0) else problem { return fail(nameError(problem)) }
+            return fail(if (found.Mode & kindBits) == folderKind { isFolder } else { notFolder })
+        }
         const kind = about.Mode & kindBits
         if kind == fileKind && (wishes & wantsFolder) == 0 return openNumber(about.Number, start.Disk, wishes)
         if kind == folderKind && !writes && !isMade return openNumber(about.Number, start.Disk, wishes)
@@ -426,6 +434,21 @@ extern c fn writeAt(file i32, from *const u8, size usize, place usize) isize as 
     }
 }
 
+// How a file was opened: 0 to read, 1 to write, 2 for both, and 1024 when every write goes behind the last byte.
+extern c fn flagsOf(file i32) isize as six_flags {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const flags = (*openAt(address)).Flags
+        used(address)
+        var word usize = 0
+        if (flags & start.MayWrite) != 0 { word = if (flags & start.MayRead) != 0 { wantsBoth } else { wantsWrite } }
+        if (flags & start.Appends) != 0 { word = word | wantsBehind }
+        return toSigned(word)
+    }
+}
+
 // Writes everything to a number, for what the runtime itself says.
 fn writeWhole(file i32, from usize, size usize) bool {
     const address = use(file)
@@ -520,6 +543,21 @@ struct Facts {
     Rest [14]usize
 }
 
+// The rest of what is known about a file on a disk.
+fn putAbout(into *Facts, about paths.About) usize {
+    putFacts(into, about)
+    // SAFETY: the tree stays as long as the program, and the caller has room for the facts.
+    unsafe {
+        const more = tree().Further(about.Number) else error { return errorOf(error) }
+        (*into).Mask = small(0xfff)
+        (*into).Read = Moment { Seconds = more.UseSeconds Nanoseconds = more.UseNanoseconds }
+        (*into).Changed = Moment { Seconds = more.ChangeSeconds Nanoseconds = more.ChangeNanoseconds }
+        (*into).Born = Moment { Seconds = more.BirthSeconds Nanoseconds = more.BirthNanoseconds }
+        (*into).HomeMinor = small(more.Disk & 0xfffff)
+    }
+    0
+}
+
 fn putFacts(into *Facts, about paths.About) void {
     const time = Moment { Seconds = about.Seconds Nanoseconds = about.Nanoseconds }
     const kind = about.Mode & kindBits
@@ -588,9 +626,9 @@ extern c fn factsOf(file i32, into *Facts) isize as six_facts {
             return 0
         }
         const about = tree().Get(number, 0, 0, 0, 0, 0) else error { return fail(errorOf(error)) }
-        putFacts(into, about)
+        const problem = putAbout(into, about)
+        return if problem == 0 { 0 } else { fail(problem) }
     }
-    0
 }
 
 // The facts of a file by its name. With `stays` a link is looked at itself.
@@ -598,8 +636,12 @@ extern c fn factsNamed(folder i32, name *const u8, size usize, stays bool, into 
     var why usize = 0
     const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
     if why != 0 return fail(why)
-    putFacts(into, about)
-    0
+    if deviceNamed(pointerAddress(name), size) != start.Nothing {
+        putFacts(into, about)
+        return 0
+    }
+    why = putAbout(into, about)
+    if why == 0 { 0 } else { fail(why) }
 }
 
 fn lookNamed(folder i32, name usize, size usize, stays bool, &why usize) paths.About {

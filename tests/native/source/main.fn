@@ -47,6 +47,7 @@ extern c fn begin(count i32, words *void) i32 as foundation_main {
     if isWord(what, "stay") {
         while true { sleepUntil(timeOf(1) + 1000000000) }
     }
+    if isWord(what, "folder") return if isFolderAt(read(list + 16)) { 0 } else { 1 }
     if isWord(what, "say") {
         print("said by a child")
         return 0
@@ -175,6 +176,27 @@ fn checkThreads() void {
     print("native: 8 threads took and gave memory, 20 times")
 }
 
+// Whether names begin in the folder with a path.
+fn isFolder(path String) bool {
+    // SAFETY: the text stays until the next use of its place.
+    unsafe { return isFolderAt(pointerAddress(put(14, path))) }
+}
+
+fn isFolderAt(path usize) bool {
+    const room = take(4096)
+    var isSame = false
+    // SAFETY: bounds: the room has the size that the call gets, and the path ends in a zero.
+    unsafe {
+        const size = good(folderPath(here, pointerFromAddress<*u8>(room), 4095), "to get a path")
+        writeByte(room + size, 0)
+        var index usize = 0
+        while byteAt(path + index) != 0 && byteAt(path + index) == byteAt(room + index) { index += 1 }
+        isSame = index == size && byteAt(path + index) == 0
+    }
+    give(room)
+    isSame
+}
+
 const wantsBoth u32 = 2
 const wantsNew u32 = 64
 const wantsOnlyNew u32 = 128
@@ -253,6 +275,23 @@ fn checkFiles() void {
             at += byteAt(room + at + 16) | byteAt(room + at + 17) << 8
         }
         expect(found && listFolder(folder, bytes, 4096) == 0, "a folder does not list its file")
+        // Times and folders.
+        const times [4]usize = [1000000007, 123456789, 1100000009, 987654321]
+        expect(setTimes(here, put(0, "/new/other"), 10, false, 3, addressOf(times[0])) == 0, "a file kept its times")
+        expect(factsNamed(here, put(0, "/new/other"), 10, false, addressOf(facts)) == 0, "a file has no facts")
+        const known = pointerAddress(addressOf(facts))
+        expect(read(known + 64) == times[2] && read(known + 72) == times[3], "the time of the last use is wrong")
+        expect(read(known + 112) == times[0] && read(known + 120) == times[1], "the time of the last change is wrong")
+        expect(flagsOf(folder) == 0, "a folder has other flags")
+        expect(isFolder("/"), "a program begins elsewhere")
+        expect(goTo(here, put(0, "/text"), 5) == -20 && goTo(here, put(0, "/missing"), 8) == -2, "no folder was one")
+        expect(goTo(here, put(0, "/folder/below"), 13) == 0 && isFolder("/folder/below"), "no way to a folder")
+        expect(goTo(here, put(0, ".."), 2) == 0 && isFolder("/folder"), "no way up")
+        expect(goTo(folder, put(0, ""), 0) == 0 && isFolder("/new"), "no way to an open folder")
+        expect(factsNamed(here, put(0, "other"), 5, false, addressOf(facts)) == 0, "names begin elsewhere")
+        const inside = child("folder", "/new", "", 0, 1)
+        expect(ending(good(inside, "to start a child")).Code == 0, "a child begins elsewhere")
+        expect(goTo(here, put(0, "/"), 1) == 0 && isFolder("/"), "no way back")
         close(folder)
         expect(removeFile(here, put(0, "/new/other"), 10, false) == 0, "a file stayed")
         expect(removeFile(here, put(0, "/new"), 4, true) == 0, "a folder stayed")

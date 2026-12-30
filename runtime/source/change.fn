@@ -54,7 +54,7 @@ extern c fn make(folder i32, name *const u8, size usize, mode u32, device usize)
         // SAFETY: the tree stays as long as the program.
         unsafe {
             outcome = answerWithout(tree().Create(named.Folder, named.Place, files.About {
-                Mode = kind | wanted & 0xfff & ~hidden()
+                Mode = kind | wanted & 0xfff
                 User = (*here.Block).User
                 Group = (*here.Block).Group
                 Device = device
@@ -181,36 +181,62 @@ extern c fn linkTarget(folder i32, name *const u8, size usize, into *u8, room us
     }
 }
 
-// Changes what the bits of `which` name: 1 the rights, 2 the user, 4 the group, 8 the time of the last change of
-// the bytes. The file is an open one when the name is empty.
-extern c fn changeFacts(folder i32, name *const u8, size usize, stays bool, which u32, mode u32, user u32,
-    group u32, seconds usize, nanos usize) isize as six_change {
-    var number usize = 0
+// The number of an open file when the name is empty, or of the one with that name.
+fn numberOf(folder i32, name *const u8, size usize, stays bool, &why usize) usize {
     if size == 0 {
+        var number = noFolder
         const address = use(folder)
-        if address == 0 return fail(badFile)
-        // SAFETY: the open file stays until `used`.
-        unsafe {
-            const open = openAt(address)
-            number = if (*open).Kind == start.Disk { (*open).File } else { noFolder }
+        if address == 0 {
+            why = badFile
+            return number
         }
+        // SAFETY: the open file stays until `used`.
+        unsafe { if (*openAt(address)).Kind == start.Disk { number = (*openAt(address)).File } }
         used(address)
-        if number == noFolder return fail(invalid)
-    } else {
-        var why usize = 0
-        const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
-        if why != 0 return fail(why)
-        number = about.Number
+        if number == noFolder { why = invalid }
+        return number
     }
+    const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
+    about.Number
+}
+
+// Whoever may not change what belongs to somebody else hears that, and not that a file is closed to them.
+fn answerToChange(outcome Result<void, usize>) isize {
+    match outcome {
+        Ok: 0
+        Err(why): fail(if why == paths.Denied { notAllowed } else { nameError(why) })
+    }
+}
+
+// Changes what the bits of `which` name: 1 the rights, 2 the user, 4 the group. The file is an open one when the name
+// is empty.
+extern c fn changeFacts(folder i32, name *const u8, size usize, stays bool, which u32, mode u32, user u32,
+    group u32) isize as six_change {
+    var why usize = 0
+    const number = numberOf(folder, name, size, stays, &why)
+    if why != 0 return fail(why)
     // SAFETY: the tree stays as long as the program.
     unsafe {
-        return answerTo(tree().Change(number, numberFrom(which) & 15, files.About {
+        return answerToChange(tree().Change(number, numberFrom(which) & 7, files.About {
             Mode = numberFrom(mode) & 0xfff
             User = numberFrom(user)
             Group = numberFrom(group)
             Device = 0
-        }, seconds, nanos))
+        }, 0, 0))
     }
+}
+
+// Gives a file times: with 1 that of its bytes, and with 2 that of its last use. With 4 both are this moment.
+extern c fn setTimes(folder i32, name *const u8, size usize, stays bool, which u32,
+    times *const files.Times) isize as six_set_times {
+    var why usize = 0
+    const number = numberOf(folder, name, size, stays, &why)
+    if why != 0 return fail(why)
+    const wanted = numberFrom(which)
+    const bits = (if (wanted & 1) != 0 { files.NewTime } else { 0 }) |
+        (if (wanted & 2) != 0 { files.NewUse } else { 0 }) | (if (wanted & 4) != 0 { paths.Now } else { 0 })
+    // SAFETY: the tree stays as long as the program, and the caller has the times.
+    unsafe { return answerToChange(tree().SetTimes(number, bits, *times)) }
 }
 
 // Gives a file another size.
@@ -261,16 +287,5 @@ extern c fn may(folder i32, name *const u8, size usize, what u32) isize as six_m
         }
         const shift usize = if user == about.User { 6 } else { if group == about.Group { 3 } else { 0 } }
         return if (about.Mode >> shift & asked) == asked { 0 } else { fail(denied) }
-    }
-}
-
-// The folder where names without a slash in front begin, as a path. Gives its size.
-extern c fn folderPath(into *u8, room usize) isize as six_folder {
-    // SAFETY: bounds: the path is part of the block.
-    unsafe {
-        const size = (*here.Block).FolderSize
-        if size > room return fail(range)
-        bytes.Copy(pointerAddress(here.Block) + (*here.Block).FolderPath, pointerAddress(into), size)
-        return toSigned(size)
     }
 }

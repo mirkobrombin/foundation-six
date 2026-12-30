@@ -153,6 +153,17 @@ fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
     if archive.Parts(file) == 0 return isError | notProgram
     // SAFETY: the lock is taken, and the plan stays.
     unsafe {
+        var folder = store.Piece {
+            From = pointerAddress(here.Block) + (*here.Block).FolderPath
+            Size = (*here.Block).FolderSize
+        }
+        var room [4096]u8 = [0; 4096]
+        if here.HasMoved {
+            const at = pointerAddress(addressOf(room[0]))
+            const size = pathOf(here.Folder, at, 4096)
+            if (size & isError) != 0 return size
+            folder = store.Piece { From = at Size = size }
+        }
         const above = start.Find(here.Block, "purse")
         const limit = if (*plan).Limit != 0 { (*plan).Limit } else { valueOr(call.LookLimit(above), 0) }
         const purse = valueOr(call.NewPurse(above, limit, 0), call.None)
@@ -174,7 +185,7 @@ fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
             discard call.Drop(purse)
             return isError | again
         }
-        if !furnish(plan, number, program, purse) || !load.Run(loaded, blockAt) {
+        if !furnish(plan, number, program, purse, folder) || !load.Run(loaded, blockAt) {
             forgetChild(number)
             return isError | noMemory
         }
@@ -228,7 +239,7 @@ fn pieceAt(text usize) store.Piece {
 }
 
 // Writes the block of a new program and gives it all its handles.
-fn furnish(plan *const Plan, number usize, program usize, purse usize) bool {
+fn furnish(plan *const Plan, number usize, program usize, purse usize, folder store.Piece) bool {
     // The size of the block is known only when it is written, so there is a second turn when the first one was
     // too small. The handles go in once.
     var making = Making { Program = program IsGood = true }
@@ -241,8 +252,8 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize) bool {
         const purseThere = making.give(purse, call.Control | call.Give)
         const deskMemory = valueOr(call.NewMemory(deskSize / page), call.None)
         if deskMemory == call.None return false
-        const gate = tree().Share(deskMemory, deskSize) else error {
-            discard error
+        const gate = shareFiles(plan, deskMemory)
+        if gate == call.None {
             discard call.Drop(deskMemory)
             return false
         }
@@ -251,7 +262,7 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize) bool {
         const clock = start.Find(here.Block, "clock")
         // This program may be the only one that is meant to know the time.
         const clockThere = valueOr(call.GiveTo(program, clock, call.Read | call.Give), start.None)
-        var room = blockSize(plan)
+        const room = blockSize(plan, folder.Size)
         if room > mostBlock return false
         const memory = valueOr(call.NewMemory(pagesUp(room) / page), call.None)
         if memory == call.None return false
@@ -262,10 +273,7 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize) bool {
         var writer = start.Begin(blockAt, room)
         writer.SetReport(reportThere, 0)
         writer.SetUser((*here.Block).User, (*here.Block).Group, here.Hidden)
-        writer.SetFolder(here.Folder, store.Piece {
-            From = pointerAddress(here.Block) + (*here.Block).FolderPath
-            Size = (*here.Block).FolderSize
-        })
+        writer.SetFolder(here.Folder, folder)
         var at = pointerAddress((*plan).Words)
         while load(at) != 0 {
             writer.AddWord(pieceAt(load(at)))
@@ -292,6 +300,44 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize) bool {
     }
 }
 
+// The gate to the files for a new program. It holds its folder and the open files that it gets from the start.
+fn shareFiles(plan *const Plan, memory usize) usize {
+    const slot = takeSlot()
+    const at = bytesIn(slot)
+    var count usize = 0
+    // SAFETY: bounds: there is room for as many entries of 16 bytes as there are numbers, and one more.
+    unsafe {
+        if here.Folder != paths.Root {
+            store(deskAt + at, here.Folder)
+            store(deskAt + at + 8, paths.Right(paths.ToRun))
+            count = 1
+        }
+        const pairs usize = if isNull((*plan).Opens) { 3 } else { (*plan).OpenCount }
+        for index in none..pairs {
+            if count > mostNumbers break
+            const small = i32.From(index) else { 0 }
+            const address = keep(if isNull((*plan).Opens) { small } else { *((*plan).Opens + (index * 2 + 1)) })
+            if address == 0 continue
+            const open = openAt(address)
+            if (*open).Kind == start.Disk {
+                const read = if ((*open).Flags & start.MayRead) != 0 { paths.ToRead } else { 0 }
+                const write = if ((*open).Flags & start.MayWrite) != 0 { paths.ToWrite } else { 0 }
+                store(deskAt + at + count * 16, (*open).File)
+                store(deskAt + at + count * 16 + 8, paths.Right(read | write))
+                count += 1
+            }
+            letGoOpen(address)
+        }
+        const gate = tree().ShareFor(memory, deskSize, .None, paths.Place { At = at Size = count * 16 }, true) else error {
+            discard error
+            dropSlot(slot)
+            return call.None
+        }
+        dropSlot(slot)
+        return gate
+    }
+}
+
 fn textsSize(list usize) usize {
     var size usize = 0
     var at = list
@@ -303,12 +349,12 @@ fn textsSize(list usize) usize {
 }
 
 // How large the block of a new program becomes at most.
-fn blockSize(plan *const Plan) usize {
+fn blockSize(plan *const Plan, folder usize) usize {
     // SAFETY: the plan stays as long as the call.
     unsafe {
         const variables = if isNull((*plan).Variables) { here.Variables } else { pointerAddress((*plan).Variables) }
         const count = if isNull((*plan).Opens) { opens.End } else { (*plan).OpenCount }
-        return sizeOf<start.Block>() + (*here.Block).FolderSize + 1 +
+        return sizeOf<start.Block>() + folder + 1 +
             textsSize(pointerAddress((*plan).Words)) + textsSize(variables) +
             8 * sizeOf<start.Thing>() + count * sizeOf<start.Open>() + 64
     }
