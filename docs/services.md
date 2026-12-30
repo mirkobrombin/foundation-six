@@ -228,7 +228,18 @@ In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile.
 
 The package `window` is for a program with the runtime that has one window. `Open` waits for the desktop, `Show` takes a
 picture from the memory of the program, and `Next` gives what happens: keys, the pointer, another size, the wish to
-close. The program draws its borders itself.
+close. The program draws its borders itself. `Copy` offers a text to other programs, and after `Paste` the text of another
+one comes as something that happened, up to 16 MB of it. Nobody waits meanwhile, also when the other program is slow.
+
+The bytes go through a way that has a writer and a reader, in memory that both see (package `flows`). `tests/clipboard` and
+`wl-copy` and `wl-paste` copy words and two megabytes in both directions:
+
+    tests/compositor/build.sh
+    tests/clipboard/build.sh
+    tests/clipboard/box.sh ROOT box WL-COPY WL-PASTE
+    system/make.sh clipboard.cpio KEYS system/clipboard.services box
+    tests/compositor/disk.sh DISK
+    tests/clipboard/watch.py clipboard.cpio DISK
 
 `about` is such a program. It shows the release that `sinit` checked, which it gets with the thing `release`.
 `tests/about` compares it on the screen with the same drawing on Linux, while the pointer moves it, presses its button,
@@ -247,8 +258,7 @@ writes letters. `interface` shows a program of `foundation.ui` in a window:
     interface.Run<State>(interface.Place { Socket = "/desktop" Fonts = files }, "Title", 720, 560, $state, draw)
 
 The program is the same as for `foundation.ui.window`, and its boxes follow the same formulas. It needs the package
-`foundation.ui` of 1.8. These things are missing: the clipboard goes only as far as the program, letters are those of a
-keyboard of the USA, and the pointer is always an arrow. `tests/interface` uses a form with buttons, a switch, a bar, a
+`foundation.ui` of 1.8. These things are missing: letters are those of a keyboard of the USA, and the pointer is always an arrow. `tests/interface` uses a form with buttons, a switch, a bar, a
 field, and the wheel, and compares each picture with the one of Linux:
 
     tests/interface/build.sh DRAWING
