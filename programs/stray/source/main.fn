@@ -22,6 +22,7 @@ const stacks usize = 3 << 40
 const field usize = 4 << 40
 const threads usize = 6
 const rounds usize = 10
+const leastAsked usize = 1000
 
 @layout(c)
 struct Known {
@@ -197,15 +198,20 @@ extern c fn start() never as _start {
             discard must(call.StartIn(program, address(ask), stackOf(number), seed),
                 "a thread")
         }
-        discard must(call.SetTimer(timer, call.Ticks() + call.TicksPerMillisecond() * 50, 0),
-            "to set a timer")
-        var message = call.Empty()
-        match call.Listen(door, &message) {
-            Ok(mark): {
-                discard mark
-                panic("somebody called")
+        // A slow machine gets more time, so that the copies ask for enough there as well.
+        var turns usize = 0
+        while turns == 0 || turns < 40 && counted() < (round + 1) * leastAsked {
+            turns += 1
+            discard must(call.SetTimer(timer, call.Ticks() + call.TicksPerMillisecond() * 50, 0),
+                "to set a timer")
+            var message = call.Empty()
+            match call.Listen(door, &message) {
+                Ok(mark): {
+                    discard mark
+                    panic("somebody called")
+                }
+                Err(error): { discard error }
             }
-            Err(error): { discard error }
         }
         // Programs that name each other stay until somebody takes the purse back.
         discard must(call.TakeBack(from), "to end a copy and all its programs")
@@ -221,7 +227,7 @@ extern c fn start() never as _start {
     call.Say("speed: stray: requests by chance ")
     call.SayNumber(asked)
     call.Say("\n")
-    if asked < rounds * 1000 { panic("the copies hardly asked for anything") }
+    if asked < rounds * leastAsked { panic("the copies hardly asked for anything") }
     call.Say("stray: 10 copies asked for anything, and all their memory came back\n")
     call.Leave()
 }
