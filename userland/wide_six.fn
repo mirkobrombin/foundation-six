@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MPL-2.0
+package userland.kernel
+
+import std.atomic
+
+// Characters beyond ASCII in a language whose text is UTF-8. The language C has none. The runs of letters_six.fn are
+// unpacked when a command meets the first such character, which most never do.
+
+@target(six)
+const mostRuns usize = 4096
+@target(six)
+const mostForms usize = 256
+@target(six)
+const firstDigit u8 = 35
+@target(six)
+const digitBase usize = 40
+
+// Characters whose other form is equally far away.
+@target(six)
+@layout(c)
+struct Forms {
+    First u32
+    Last u32
+    Step u32
+    To u32
+}
+
+@target(six)
+@layout(c)
+struct Alphabet {
+    Runs usize
+    Starts [4096]u32
+    Kinds [4096]u32
+    UpperCount usize
+    Upper [256]Forms
+    LowerCount usize
+    Lower [256]Forms
+}
+
+@target(six)
+@layout(c)
+struct Wide {
+    Name [8]u8
+    Alphabet atomic.Atomic<usize>
+}
+
+// The memory belongs to the language and not to the program, which may end without closing it.
+@target(six)
+extern c fn newZeros(count usize, size usize) *void as calloc
+
+@target(six)
+extern c fn dropZeros(block *void) void as free
+
+@target(six)
+fn newWide() *void {
+    // SAFETY: initialization: the block is new, and has room for the name and a null address.
+    unsafe {
+        const made = newZeros(1, sizeOf<Wide>())
+        if isNull(made) return made
+        (*pointerCast<*Wide>(made)).Name = [67, 46, 85, 84, 70, 45, 56, 0]
+        return made
+    }
+}
+
+@target(six)
+fn dropWide(language *void) void {
+    // SAFETY: ownership: the caller gives the language up.
+    unsafe {
+        const letters = (*pointerCast<*Wide>(language)).Alphabet.Load(.Acquire)
+        if letters != 0 { dropZeros(pointerFromAddress<*void>(letters)) }
+        dropZeros(language)
+    }
+}
+
+// Reads a number and leaves the place behind it.
+@target(six)
+fn packedNumber(text Block, &at usize) usize {
+    var value usize = 0
+    while at < len(text) && text[at] >= firstDigit && usize.From(text[at] - firstDigit) < digitBase {
+        value = value * digitBase + usize.From(text[at] - firstDigit)
+        at += 1
+    }
+    value
+}
+
+@target(six)
+fn joinedText(parts [String]) Block {
+    var whole = New()
+    for part in parts { whole.Add(FromText(part)) }
+    whole
+}
+
+@target(six)
+fn addRun(letters *Alphabet, code usize, kind u32) void {
+    // SAFETY: bounds: letters.py counts the runs.
+    unsafe {
+        const place = (*letters).Runs
+        (*letters).Starts[place] = lowWord(code)
+        (*letters).Kinds[place] = kind
+        (*letters).Runs = place + 1
+    }
+}
+
+@target(six)
+fn lowWord(value usize) u32 {
+    const word = u32.From(value) else 0
+    word
+}
+
+@target(six)
+fn unpackKinds(letters *Alphabet) void {
+    const text = joinedText(kindRuns())
+    const kinds = meanings()
+    var code usize = 0
+    var at usize = 0
+    while at < len(text) {
+        const isPair = text[at] == 122
+        if isPair { at += 1 }
+        const first = kinds[usize.From(text[at] - 97)]
+        at += 1
+        if isPair {
+            const second = kinds[usize.From(text[at] - 97)]
+            at += 1
+            for turn in 0..packedNumber(text, &at) {
+                discard turn
+                addRun(letters, code, first)
+                addRun(letters, code + 1, second)
+                code += 2
+            }
+            continue
+        }
+        addRun(letters, code, first)
+        const size = packedNumber(text, &at)
+        code += 1 if size == 0 else size
+    }
+}
+
+// Fills a list with the forms of a text, and gives how many there are.
+@target(six)
+fn unpackForms(text Block, forms *Forms) usize {
+    var count usize = 0
+    var last usize = 0
+    var at usize = 0
+    while at < len(text) {
+        const how = usize.From(text[at] - 97)
+        at += 1
+        const first = last + packedNumber(text, &at)
+        var many usize = 1
+        if text[at] == 120 {
+            at += 1
+            many = packedNumber(text, &at)
+        }
+        at += 1
+        const away = packedNumber(text, &at)
+        const step = how % 2 + 1
+        last = first + (many - 1) * step
+        const target = first + away if how < 2 else first - away
+        // SAFETY: bounds: letters.py counts the forms.
+        unsafe {
+            *(forms + count) = Forms {
+                First = lowWord(first) Last = lowWord(last) Step = lowWord(step) To = lowWord(target)
+            }
+        }
+        count += 1
+    }
+    count
+}
+
+// The unpacked letters of a language, or null for the language C or without memory for them.
+@target(six)
+fn alphabetOf(language *void) *Alphabet {
+    // SAFETY: lifetime: the letters stay until the language is closed. When two threads unpack them, one of both wins.
+    unsafe {
+        if !isWide(language) return null<*Alphabet>()
+        const wide = pointerCast<*Wide>(language)
+        const there = (*wide).Alphabet.Load(.Acquire)
+        if there != 0 return pointerFromAddress<*Alphabet>(there)
+        const block = newZeros(1, sizeOf<Alphabet>())
+        if isNull(block) return null<*Alphabet>()
+        const letters = pointerCast<*Alphabet>(block)
+        unpackKinds(letters)
+        (*letters).UpperCount = unpackForms(joinedText(upperRuns()), addressOf((*letters).Upper[0]))
+        (*letters).LowerCount = unpackForms(joinedText(lowerRuns()), addressOf((*letters).Lower[0]))
+        const old = (*wide).Alphabet.CompareExchange(0, pointerAddress(letters), .AcquireRelease)
+        if old == 0 return letters
+        dropZeros(block)
+        return pointerFromAddress<*Alphabet>(old)
+    }
+}
+
+// The kinds of a character as bits, and its columns plus one.
+@target(six)
+fn meaningOf(code u32, language *void) u32 {
+    const letters = alphabetOf(language)
+    if isNull(letters) || code > 0x10ffff return 0
+    // SAFETY: bounds: both places stay between the first run, which begins at 0, and the last one.
+    unsafe {
+        var low usize = 0
+        var high = (*letters).Runs
+        while high - low > 1 {
+            const middle = low + (high - low) / 2
+            if (*letters).Starts[middle] <= code { low = middle } else { high = middle }
+        }
+        return (*letters).Kinds[low]
+    }
+}
+
+@target(six)
+fn hasKind(code u32, bit u32, language *void) i32 {
+    const kinds = meaningOf(code, language) >> bit
+    1 if kinds % 2 == 1 else 0
+}
+
+@target(six)
+const printBit u32 = 9
+@target(six)
+const spaceBit u32 = 11
+
+@target(six)
+fn printsIn(code u32, language *void) i32 { hasKind(code, printBit, language) }
+
+@target(six)
+fn spaceIn(code u32, language *void) i32 { hasKind(code, spaceBit, language) }
+
+@target(six)
+fn columnsOf(code u32, language *void) i32 {
+    const columns = i32.From(meaningOf(code, language) & 3) else 0
+    columns - 1
+}
+
+// The bit of a kind, or 0 for a name that is none.
+@target(six)
+fn kindOf(name *const u8, language *void) usize {
+    const wanted = textAt(name)
+    var bit usize = 2
+    for kind in ["alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"] {
+        if wanted.Same(FromText(kind)) return bit
+        bit += 1
+    }
+    0
+}
+
+@target(six)
+fn isOfKind(code u32, kind usize, language *void) i32 {
+    0 if kind == 0 else hasKind(code, lowWord(kind), language)
+}
+
+@target(six)
+fn otherForm(code u32, forms *const Forms, count usize) u32 {
+    var low usize = 0
+    var high = count
+    // SAFETY: bounds: the places stay below the count.
+    unsafe {
+        while low < high {
+            const middle = low + (high - low) / 2
+            const form = *(forms + middle)
+            if code < form.First { high = middle } else if code > form.Last { low = middle + 1 } else {
+                const place = code - form.First
+                return form.To + place if place % form.Step == 0 else code
+            }
+        }
+    }
+    code
+}
+
+@target(six)
+fn upperOf(code u32, language *void) u32 {
+    const letters = alphabetOf(language)
+    if isNull(letters) return code
+    // SAFETY: bounds: the count is the one of the list.
+    unsafe { return otherForm(code, addressOf((*letters).Upper[0]), (*letters).UpperCount) }
+}
+
+@target(six)
+fn lowerOf(code u32, language *void) u32 {
+    const letters = alphabetOf(language)
+    if isNull(letters) return code
+    // SAFETY: bounds: the count is the one of the list.
+    unsafe { return otherForm(code, addressOf((*letters).Lower[0]), (*letters).LowerCount) }
+}
