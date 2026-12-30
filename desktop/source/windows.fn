@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Windows and their menus, after xdg-shell. The desktop says which size a window gets, the program agrees with it and
+// shows a picture, and from then on the window is on the screen.
+
+struct Window {
+    IsUsed bool = false
+    Client usize = 0
+    Surface usize = 0
+    // The objects: the shell that made it, its general part, and the window or menu itself.
+    Shell usize = 0
+    General usize = 0
+    Id usize = 0
+    IsMenu bool = false
+    // The last size that was told, and whether the program agreed with one.
+    Told usize = 0
+    IsAgreed bool = false
+    IsShown bool = false
+    IsLarge bool = false
+    IsWhole bool = false
+    // The part of the surface that counts as the window, without shadows.
+    Inner Area = Area {}
+    NextInner Area = Area {}
+    HasInner bool = false
+    // Where it was before it got large.
+    Before Area = Area {}
+    LeastWidth isize = 0
+    LeastHeight isize = 0
+    Title array.Array<u8> = array.New<u8>()
+    // For a menu: the window below, one more than its place, and where it wants to be.
+    Parent usize = 0
+    Place Placing = Placing {}
+    IsGrabbing bool = false
+}
+
+// Where a menu wants to be.
+struct Placing {
+    IsUsed bool = false
+    Width isize = 0
+    Height isize = 0
+    Anchor Area = Area {}
+    Edge usize = 0
+    Gravity usize = 0
+    Adjusts usize = 0
+    Across isize = 0
+    Down isize = 0
+}
+
+const shellErrorRole usize = 0
+const shellErrorPlacing usize = 5
+const generalErrorNotMade usize = 1
+const generalErrorMade usize = 2
+const generalErrorPicture usize = 3
+
+const stateLarge usize = 1
+const stateWhole usize = 2
+const stateActive usize = 4
+
+// The edges that a number names: 1 top, 2 bottom, 3 left, 4 right, and the corners, each as -1, 0, or 1.
+fn acrossOf(edge usize) isize {
+    match edge {
+        3: -1
+        5: -1
+        6: -1
+        4: 1
+        7: 1
+        8: 1
+        _: 0
+    }
+}
+
+fn downOf(edge usize) isize {
+    match edge {
+        1: -1
+        5: -1
+        7: -1
+        2: 1
+        6: 1
+        8: 1
+        _: 0
+    }
+}
+
+// One side of a menu: from the anchor, the edge, the gravity, and the distance.
+fn sideAt(from isize, to isize, edge isize, gravity isize, size isize, distance isize) isize {
+    const point = if edge < 0 { from } else if edge > 0 { to } else { (from + to) / 2 }
+    const start = if gravity < 0 { point - size } else if gravity > 0 { point } else { point - size / 2 }
+    start + distance
+}
+
+// The same within the screen: turned around when the program allows it, and else moved.
+fn sideWithin(from isize, to isize, edge isize, gravity isize, size isize, distance isize, end isize, turns bool, slides bool) isize {
+    const first = sideAt(from, to, edge, gravity, size, distance)
+    if first >= 0 && first + size <= end return first
+    if turns {
+        const other = sideAt(from, to, 0 - edge, 0 - gravity, size, 0 - distance)
+        if other >= 0 && other + size <= end return other
+    }
+    if slides return most(least(first, end - size), 0)
+    first
+}
+
+methods Desktop {
+    fn askWindow(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const kind = object.Kind
+        if kind == wayland.XdgWmBase {
+            self.askShell(client, id, object, request)
+        } else if kind == wayland.XdgPositioner {
+            self.askPlacing(client, id, object, request)
+        } else if kind == wayland.XdgSurface {
+            self.askGeneral(client, id, object, request)
+        } else if kind == wayland.XdgToplevel {
+            self.askFrame(client, id, object, request)
+        } else if kind == wayland.XdgPopup {
+            self.askMenu(client, id, object, request)
+        } else { self.fail(client, id, wrongMethod, "nobody answers this") }
+    }
+
+    fn askShell(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if request.Code == wayland.XdgWmBaseCreatePositioner {
+            var place = len(self.places)
+            for at in none..len(self.places) { if !self.places[at].IsUsed { place = at } }
+            if !self.add(client, request.Number(0), wayland.XdgPositioner, object.Version, place) return
+            const made = Placing { IsUsed = true }
+            if place == len(self.places) { self.places.Push(made) } else { self.places[place] = made }
+        } else if request.Code == wayland.XdgWmBaseGetXdgSurface {
+            const surface = self.find(client, request.Number(1))
+            if surface.Kind != wayland.Surface {
+                self.fail(client, 1, wrongObject, "this is no surface")
+                return
+            }
+            if self.surfaces[surface.At].Role > rolePopup || self.surfaces[surface.At].Window != 0 {
+                self.fail(client, id, shellErrorRole, "the surface is there for something else")
+                return
+            }
+            if self.surfaces[surface.At].Line != 0 || self.surfaces[surface.At].Next.Buffer != 0 {
+                self.fail(client, id, 4, "the surface has a picture already")
+                return
+            }
+            var place = len(self.windows)
+            for at in none..len(self.windows) { if !self.windows[at].IsUsed { place = at } }
+            const made = request.Number(0)
+            if !self.add(client, made, wayland.XdgSurface, object.Version, place) return
+            const window = Window { IsUsed = true Client = client Surface = surface.At Shell = id General = made }
+            if place == len(self.windows) { self.windows.Push($window) } else { self.windows[place] = window }
+            self.surfaces[surface.At].Window = place + 1
+        } else if request.Code == wayland.XdgWmBaseDestroy {
+            for at in none..len(self.windows) {
+                if self.windows[at].IsUsed && self.windows[at].Client == client && self.windows[at].Shell == id {
+                    self.fail(client, id, 1, "the shell goes before its windows")
+                    return
+                }
+            }
+            self.remove(client, id)
+        }
+    }
+
+    fn askPlacing(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const code = request.Code
+        if code == wayland.XdgPositionerDestroy {
+            self.places[at] = Placing {}
+            self.remove(client, id)
+        } else if code == wayland.XdgPositionerSetSize {
+            if request.Signed(0) <= 0 || request.Signed(1) <= 0 {
+                self.fail(client, id, 0, "a menu has a size above zero")
+                return
+            }
+            self.places[at].Width = request.Signed(0)
+            self.places[at].Height = request.Signed(1)
+        } else if code == wayland.XdgPositionerSetAnchorRect {
+            if request.Signed(2) < 0 || request.Signed(3) < 0 {
+                self.fail(client, id, 0, "an anchor has no size below zero")
+                return
+            }
+            self.places[at].Anchor = self.areaOf(request)
+        } else if code == wayland.XdgPositionerSetAnchor {
+            self.places[at].Edge = request.Number(0)
+        } else if code == wayland.XdgPositionerSetGravity {
+            self.places[at].Gravity = request.Number(0)
+        } else if code == wayland.XdgPositionerSetConstraintAdjustment {
+            self.places[at].Adjusts = request.Number(0)
+        } else if code == wayland.XdgPositionerSetOffset {
+            self.places[at].Across = request.Signed(0)
+            self.places[at].Down = request.Signed(1)
+        }
+    }
+
+    fn askGeneral(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const surface = self.windows[at].Surface
+        const code = request.Code
+        if code == wayland.XdgSurfaceDestroy {
+            if self.windows[at].Id != 0 {
+                self.fail(client, id, shellErrorRole, "a window goes before its surface")
+                return
+            }
+            self.surfaces[surface].Window = 0
+            self.windows[at] = Window {}
+            self.remove(client, id)
+        } else if code == wayland.XdgSurfaceGetToplevel || code == wayland.XdgSurfaceGetPopup {
+            const isMenu = code == wayland.XdgSurfaceGetPopup
+            if self.windows[at].Id != 0 {
+                self.fail(client, id, generalErrorMade, "the surface has a window already")
+                return
+            }
+            if isMenu && !self.fitsMenu(client, at, request) return
+            if !self.setRole(client, self.windows[at].Shell, surface, if isMenu { rolePopup } else { roleWindow }) return
+            const kind = if isMenu { wayland.XdgPopup } else { wayland.XdgToplevel }
+            if !self.add(client, request.Number(0), kind, object.Version, at) return
+            self.windows[at].Id = request.Number(0)
+            self.windows[at].IsMenu = isMenu
+        } else if code == wayland.XdgSurfaceSetWindowGeometry {
+            const area = self.areaOf(request)
+            if area.IsEmpty() {
+                self.fail(client, id, 5, "a window has a size above zero")
+                return
+            }
+            self.windows[at].NextInner = area
+            self.windows[at].HasInner = true
+        } else if code == wayland.XdgSurfaceAckConfigure {
+            if self.windows[at].Id == 0 || self.windows[at].Told == 0 {
+                self.fail(client, id, generalErrorNotMade, "nobody told a size")
+                return
+            }
+            self.windows[at].IsAgreed = true
+        }
+    }
+
+    // Takes the wishes for the place of a menu.
+    fn fitsMenu(&self, client usize, at usize, request wayland.Request) bool {
+        const place = self.find(client, request.Number(2))
+        if place.Kind != wayland.XdgPositioner || self.places[place.At].Width == 0 || self.places[place.At].Anchor.IsEmpty() &&
+            self.places[place.At].Anchor.Width() < 0 {
+            self.fail(client, self.windows[at].Shell, shellErrorPlacing, "a menu has no place")
+            return false
+        }
+        const parent = self.find(client, request.Number(1))
+        if parent.Kind != wayland.XdgSurface || parent.At == at {
+            self.fail(client, self.windows[at].Shell, 3, "a menu needs a window")
+            return false
+        }
+        self.windows[at].Parent = parent.At + 1
+        self.windows[at].Place = self.places[place.At]
+        true
+    }
+
+    // Before a picture shows, the program has to agree with a size.
+    fn maySwitch(&self, client usize, at usize) bool {
+        const window = self.surfaces[at].Window
+        if window == 0 || self.surfaces[at].Next.Buffer == 0 return true
+        if self.windows[window - 1].Id != 0 && self.windows[window - 1].IsAgreed return true
+        const code = if self.windows[window - 1].Id == 0 { generalErrorNotMade } else { generalErrorPicture }
+        self.fail(client, self.windows[window - 1].General, code, "a picture comes before the program agreed with a size")
+        false
+    }
+
+    // After a commit: tells the first size, or shows or hides the window.
+    fn committed(&self, client usize, at usize) void {
+        if self.surfaces[at].Window == 0 return
+        const window = self.surfaces[at].Window - 1
+        if self.windows[window].Id == 0 {
+            self.fail(client, self.windows[window].General, generalErrorNotMade, "the surface has no window yet")
+            return
+        }
+        if self.windows[window].HasInner {
+            self.windows[window].Inner = self.windows[window].NextInner
+            self.windows[window].HasInner = false
+        }
+        const hasPicture = self.surfaces[at].Width != 0
+        if !hasPicture {
+            if self.windows[window].IsShown { self.hideWindow(window) }
+            if self.windows[window].Told == 0 { self.tellFirst(window) }
+            return
+        }
+        if !self.windows[window].IsShown { self.showWindow(window) }
+    }
+
+    fn innerOf(self, window usize) Area {
+        const surface = self.windows[window].Surface
+        const whole = areaAt(0, 0, self.surfaces[surface].Width, self.surfaces[surface].Height)
+        if self.windows[window].Inner.IsEmpty() { whole } else { self.windows[window].Inner.Within(whole) }
+    }
+
+    fn tellFirst(&self, window usize) void {
+        if self.windows[window].IsMenu { self.tellMenu(window) } else { self.tellSize(window, 0, 0) }
+    }
+
+    // Tells a window its size, or that it chooses itself when both are 0.
+    fn tellSize(&self, window usize, width isize, height isize) void {
+        const client = self.windows[window].Client
+        const id = self.windows[window].Id
+        self.begin(client, id, wayland.OnXdgToplevelConfigure)
+        self.signed(client, width)
+        self.signed(client, height)
+        var states = array.New<usize>()
+        if self.windows[window].IsLarge { states.Push(stateLarge) }
+        if self.windows[window].IsWhole { states.Push(stateWhole) }
+        if self.seat.Active == self.windows[window].Surface + 1 { states.Push(stateActive) }
+        self.clients[client].Out.Words(states)
+        self.end(client)
+        self.tellSerial(window)
+    }
+
+    fn tellSerial(&self, window usize) void {
+        const client = self.windows[window].Client
+        const serial = self.nextSerial()
+        self.begin(client, self.windows[window].General, wayland.OnXdgSurfaceConfigure)
+        self.word(client, serial)
+        self.end(client)
+        self.windows[window].Told = serial
+    }
+
+    // The size that the window has now, told again because something else about it changed.
+    fn tellAgain(&self, window usize) void {
+        if self.windows[window].IsMenu || self.windows[window].Told == 0 return
+        const inner = self.innerOf(window)
+        if self.windows[window].IsLarge || self.windows[window].IsWhole {
+            self.tellSize(window, toSigned(self.Width), toSigned(self.Height))
+        } else { self.tellSize(window, inner.Width(), inner.Height()) }
+    }
+
+    // Where a menu goes: at its window, and within the screen if it may be moved.
+    fn placeMenu(self, window usize) Area {
+        const place = self.windows[window].Place
+        const parent = self.windows[window].Parent
+        if parent == 0 || !self.windows[parent - 1].IsUsed return areaAt(0, 0, place.Width, place.Height)
+        const inner = self.innerOf(parent - 1)
+        const below = self.windows[parent - 1].Surface
+        const anchor = place.Anchor.Moved(self.surfaces[below].X + inner.Left, self.surfaces[below].Y + inner.Top)
+        const x = sideWithin(anchor.Left, anchor.Right, acrossOf(place.Edge), acrossOf(place.Gravity), place.Width,
+            place.Across, toSigned(self.Width), (place.Adjusts & 4) != 0, (place.Adjusts & 1) != 0)
+        const y = sideWithin(anchor.Top, anchor.Bottom, downOf(place.Edge), downOf(place.Gravity), place.Height,
+            place.Down, toSigned(self.Height), (place.Adjusts & 8) != 0, (place.Adjusts & 2) != 0)
+        areaAt(x, y, place.Width, place.Height)
+    }
+
+    fn tellMenu(&self, window usize) void {
+        const client = self.windows[window].Client
+        const area = self.placeMenu(window)
+        const parent = self.windows[window].Parent
+        var x = area.Left
+        var y = area.Top
+        if parent != 0 {
+            const inner = self.innerOf(parent - 1)
+            x -= self.surfaces[self.windows[parent - 1].Surface].X + inner.Left
+            y -= self.surfaces[self.windows[parent - 1].Surface].Y + inner.Top
+        }
+        self.begin(client, self.windows[window].Id, wayland.OnXdgPopupConfigure)
+        for value in [x, y, area.Width(), area.Height()] { self.signed(client, value) }
+        self.end(client)
+        self.tellSerial(window)
+    }
+
+    // Puts a window on the screen, above all others.
+    fn showWindow(&self, window usize) void {
+        const surface = self.windows[window].Surface
+        const inner = self.innerOf(window)
+        var area = Area {}
+        if self.windows[window].IsMenu { area = self.placeMenu(window) } else if !self.isFixed(window) {
+            // The next ones lie a little lower and to the right, so that all can be seen.
+            const step = toSigned(len(self.stack) % 8) * 32
+            area.Left = most((toSigned(self.Width) - inner.Width()) / 2 + step - 64, 0)
+            area.Top = most((toSigned(self.Height) - inner.Height()) / 2 + step - 64, 0)
+        }
+        self.surfaces[surface].X = area.Left - inner.Left
+        self.surfaces[surface].Y = area.Top - inner.Top
+        self.windows[window].IsShown = true
+        self.stack.Push(surface)
+        self.change(self.coveredBy(surface))
+        self.tellEntered(surface)
+        if !self.windows[window].IsMenu || self.windows[window].IsGrabbing { self.activate(surface) }
+        self.point()
+    }
+
+    fn isFixed(self, window usize) bool { self.windows[window].IsLarge || self.windows[window].IsWhole }
+
+    fn tellEntered(&self, surface usize) void {
+        const client = self.surfaces[surface].Client
+        for at in none..len(self.clients[client].Objects) {
+            if self.clients[client].Objects[at].Kind != wayland.Output continue
+            self.begin(client, self.surfaces[surface].Id, wayland.OnSurfaceEnter)
+            self.word(client, at + 1)
+            self.end(client)
+        }
+    }
+
+    fn hideWindow(&self, window usize) void {
+        const surface = self.windows[window].Surface
+        self.closeMenus(window)
+        self.windows[window].IsShown = false
+        self.windows[window].IsAgreed = false
+        self.windows[window].Told = 0
+        // The size is 0 already when the program took its picture away.
+        self.change(self.screen())
+        for at in none..len(self.stack) {
+            if self.stack[at] == surface {
+                discard self.stack.Remove(at)
+                break
+            }
+        }
+        self.forgetFocus(surface)
+        self.activateHighest()
+        self.point()
+    }
+
+    // Tells the menus above a window that they are over.
+    fn closeMenus(&self, window usize) void {
+        for at in none..len(self.windows) {
+            if self.windows[at].IsUsed && self.windows[at].IsMenu && self.windows[at].Parent == window + 1 {
+                self.windows[at].Parent = 0
+                self.closeMenu(at)
+            }
+        }
+    }
+
+    fn closeMenu(&self, window usize) void {
+        if !self.windows[window].IsShown return
+        const client = self.windows[window].Client
+        self.begin(client, self.windows[window].Id, wayland.OnXdgPopupPopupDone)
+        self.end(client)
+        self.hideWindow(window)
+    }
+
+    fn endWindow(&self, window usize) void {
+        if self.windows[window].IsShown { self.hideWindow(window) }
+        for at in none..len(self.windows) { if self.windows[at].Parent == window + 1 { self.windows[at].Parent = 0 } }
+        self.windows[window].Id = 0
+        self.windows[window].Told = 0
+        self.windows[window].IsAgreed = false
+        self.windows[window].IsLarge = false
+        self.windows[window].IsWhole = false
+    }
+
+    fn askFrame(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const code = request.Code
+        if code == wayland.XdgToplevelDestroy {
+            self.endWindow(at)
+            self.remove(client, id)
+        } else if code == wayland.XdgToplevelSetTitle {
+            self.windows[at].Title = request.Text(self.clients[client].Bytes, 0)
+        } else if code == wayland.XdgToplevelMove {
+            if self.windows[at].IsShown && !self.isFixed(at) { self.beginMove(self.windows[at].Surface, 0) }
+        } else if code == wayland.XdgToplevelResize {
+            const edge = request.Number(2)
+            if edge > 10 || (edge & 3) == 3 {
+                self.fail(client, id, 0, "a window has no such edge")
+                return
+            }
+            if self.windows[at].IsShown && !self.isFixed(at) && edge != 0 { self.beginMove(self.windows[at].Surface, edge) }
+        } else if code == wayland.XdgToplevelSetMinSize {
+            if request.Signed(0) < 0 || request.Signed(1) < 0 {
+                self.fail(client, id, 2, "a size is not below zero")
+                return
+            }
+            self.windows[at].LeastWidth = request.Signed(0)
+            self.windows[at].LeastHeight = request.Signed(1)
+        } else if code == wayland.XdgToplevelSetMaximized {
+            self.fix(at, true, self.windows[at].IsWhole)
+        } else if code == wayland.XdgToplevelUnsetMaximized {
+            self.fix(at, false, self.windows[at].IsWhole)
+        } else if code == wayland.XdgToplevelSetFullscreen {
+            self.fix(at, self.windows[at].IsLarge, true)
+        } else if code == wayland.XdgToplevelUnsetFullscreen { self.fix(at, self.windows[at].IsLarge, false) }
+    }
+
+    // Lets a window fill the screen, or go back to where it was.
+    fn fix(&self, window usize, isLarge bool, isWhole bool) void {
+        const was = self.isFixed(window)
+        self.windows[window].IsLarge = isLarge
+        self.windows[window].IsWhole = isWhole
+        const surface = self.windows[window].Surface
+        const inner = self.innerOf(window)
+        if self.isFixed(window) {
+            if !was && self.windows[window].IsShown {
+                self.windows[window].Before = areaAt(self.surfaces[surface].X, self.surfaces[surface].Y, inner.Width(), inner.Height())
+            }
+            self.moveTo(surface, 0 - inner.Left, 0 - inner.Top)
+            self.tellSize(window, toSigned(self.Width), toSigned(self.Height))
+            return
+        }
+        const before = self.windows[window].Before
+        if was && !before.IsEmpty() { self.moveTo(surface, before.Left, before.Top) }
+        self.tellSize(window, most(before.Width(), 0), most(before.Height(), 0))
+    }
+
+    fn moveTo(&self, surface usize, x isize, y isize) void {
+        self.change(self.coveredBy(surface))
+        self.surfaces[surface].X = x
+        self.surfaces[surface].Y = y
+        self.change(self.coveredBy(surface))
+    }
+
+    // Windows that fill the screen get its new size.
+    fn fitWindows(&self) void {
+        for at in none..len(self.windows) {
+            if !self.windows[at].IsUsed || self.windows[at].IsMenu || !self.windows[at].IsShown continue
+            const surface = self.windows[at].Surface
+            if self.isFixed(at) {
+                self.tellAgain(at)
+                continue
+            }
+            // A part of each window stays in reach.
+            self.moveTo(surface, least(self.surfaces[surface].X, toSigned(self.Width) - 64), least(self.surfaces[surface].Y,
+                toSigned(self.Height) - 32))
+        }
+        self.seat.X = least(self.seat.X, toSigned(self.Width) - 1)
+        self.seat.Y = least(self.seat.Y, toSigned(self.Height) - 1)
+        self.point()
+    }
+
+    fn askMenu(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        if request.Code == wayland.XdgPopupDestroy {
+            self.endWindow(at)
+            self.remove(client, id)
+        } else if request.Code == wayland.XdgPopupGrab {
+            self.windows[at].IsGrabbing = true
+        } else if request.Code == wayland.XdgPopupReposition {
+            const place = self.find(client, request.Number(0))
+            if place.Kind != wayland.XdgPositioner || self.places[place.At].Width == 0 {
+                self.fail(client, id, 0, "a menu has no place")
+                return
+            }
+            self.windows[at].Place = self.places[place.At]
+            self.begin(client, id, wayland.OnXdgPopupRepositioned)
+            self.word(client, request.Number(1))
+            self.end(client)
+            self.tellMenu(at)
+            if self.windows[at].IsShown {
+                const area = self.placeMenu(at)
+                const inner = self.innerOf(at)
+                self.moveTo(self.windows[at].Surface, area.Left - inner.Left, area.Top - inner.Top)
+            }
+        }
+    }
+
+    // Everything that a program leaves behind.
+    fn forgetClient(&self, client usize) void {
+        for at in none..len(self.windows) {
+            if self.windows[at].IsUsed && self.windows[at].Client == client {
+                self.endWindow(at)
+                self.surfaces[self.windows[at].Surface].Window = 0
+                self.windows[at] = Window {}
+            }
+        }
+        for at in none..len(self.surfaces) {
+            if self.surfaces[at].IsUsed && self.surfaces[at].Client == client { self.endSurface(at) }
+        }
+        for at in none..len(self.clients[client].Objects) {
+            const object = self.clients[client].Objects[at]
+            if object.Kind == wayland.Buffer { self.leaveBuffer(object.At) }
+            if object.Kind == wayland.ShmPool { self.leavePool(object.At) }
+            if object.Kind == wayland.Region { self.regions[object.At] = Region {} }
+            if object.Kind == wayland.XdgPositioner { self.places[object.At] = Placing {} }
+        }
+    }
+}

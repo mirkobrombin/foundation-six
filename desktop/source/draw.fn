@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+
+// Puts the surfaces on the screen, one line after the other.
+
+const arrowWidth isize = 12
+const arrowHeight isize = 19
+const background u32 = 0xff262c3c
+
+// The arrow of the desktop, a number for each row: the points that are drawn, and from bit 16 on those that are white.
+fn arrowRows() [19]usize {
+    [
+        0x1, 0x3, 0x20007, 0x6000f, 0xe001f,
+        0x1e003f, 0x3e007f, 0x7e00ff, 0xfe01ff, 0x1fe03ff,
+        0x3fe07ff, 0x7e0fff, 0x7600ff, 0x6200f7, 0xe001f3,
+        0xc001e1, 0x1c003e0, 0x18003c0, 0x180
+    ]
+}
+
+/// The points of the screen: where they are, and how many bytes lie between two lines.
+struct Target {
+    From usize
+    Line usize
+}
+
+fn put(target Target, x isize, y isize, color u32) void {
+    const at = target.From + toPlain(y) * target.Line + toPlain(x) * 4
+    // SAFETY: bounds: the callers stay within the screen, and the program around the desktop gave its memory.
+    unsafe { *pointerFromAddress<*u32>(at) = color }
+}
+
+fn get(target Target, x isize, y isize) u32 {
+    const at = target.From + toPlain(y) * target.Line + toPlain(x) * 4
+    // SAFETY: bounds: the same as in `put`.
+    unsafe { return *pointerFromAddress<*const u32>(at) }
+}
+
+methods Desktop {
+    /// Draws a part of the screen. The points lie as red, green, and blue from the third byte on.
+    ///
+    /// SAFETY: the target has all lines of the screen.
+    fn Draw(self, target Target, area Area) void {
+        const part = area.Within(self.screen())
+        if part.IsEmpty() return
+        for y in part.Top..part.Bottom {
+            for x in part.Left..part.Right { put(target, x, y, background) }
+        }
+        for at in none..len(self.stack) {
+            const surface = self.stack[at]
+            self.drawSurface(target, part, surface, self.surfaces[surface].X, self.surfaces[surface].Y)
+        }
+        if self.seat.IsHidden return
+        if self.seat.Pointer != 0 {
+            self.drawSurface(target, part, self.seat.Pointer - 1, self.seat.X - self.seat.HotX, self.seat.Y - self.seat.HotY)
+            return
+        }
+        const arrow = self.pointerArea().Within(part)
+        const rows = arrowRows()
+        for y in arrow.Top..arrow.Bottom {
+            const row = rows[toPlain(y - self.seat.Y)]
+            for x in arrow.Left..arrow.Right {
+                const bit = toPlain(x - self.seat.X)
+                if (row >> bit & 1) != 0 { put(target, x, y, if (row >> 16 + bit & 1) != 0 { 0xffffffff } else { 0xff000000 }) }
+            }
+        }
+    }
+
+    fn drawSurface(self, target Target, area Area, at usize, x isize, y isize) void {
+        if self.surfaces[at].Width == 0 return
+        for part in none..len(self.surfaces[at].Parts) {
+            const child = self.surfaces[at].Parts[part]
+            if child == at { self.drawPoints(target, area, at, x, y) } else {
+                self.drawSurface(target, area, child, x + self.surfaces[child].X, y + self.surfaces[child].Y)
+            }
+        }
+    }
+
+    // Draws the points of one surface. Each point of the screen takes the one of the picture at its middle.
+    fn drawPoints(self, target Target, area Area, at usize, x isize, y isize) void {
+        const width = self.surfaces[at].Width
+        const height = self.surfaces[at].Height
+        const part = areaAt(x, y, width, height).Within(area)
+        if part.IsEmpty() return
+        const line = self.surfaces[at].Line
+        const last = toSigned(line) - 1
+        const lastRow = toSigned(self.surfaces[at].Rows) - 1
+        for down in part.Top..part.Bottom {
+            const row = least((self.surfaces[at].FromTop + ((down - y) * 2 + 1) * self.surfaces[at].FromHeight / (height * 2)) / wide, lastRow)
+            const from = toPlain(row) * line
+            for across in part.Left..part.Right {
+                const column = least((self.surfaces[at].FromLeft + ((across - x) * 2 + 1) * self.surfaces[at].FromWidth / (width * 2)) / wide, last)
+                const color = self.surfaces[at].Points[from + toPlain(column)]
+                if color >> 24 == 255 { put(target, across, down, color) } else if color != 0 {
+                    put(target, across, down, over(get(target, across, down), color))
+                }
+            }
+        }
+    }
+
+    /// Says that what was drawn is on the screen, so that the programs draw their next pictures.
+    fn Shown(&self, time usize) void {
+        for at in none..len(self.surfaces) {
+            if !self.surfaces[at].IsUsed || len(self.surfaces[at].Frames) == 0 || !self.placeOf(at).IsShown continue
+            const client = self.surfaces[at].Client
+            for frame in none..len(self.surfaces[at].Frames) { self.answer(client, self.surfaces[at].Frames[frame], time) }
+            self.surfaces[at].Frames.Clear()
+        }
+    }
+
+    /// Whether a program waits for `Shown`.
+    fn IsAwaited(self) bool {
+        for at in none..len(self.surfaces) {
+            if self.surfaces[at].IsUsed && len(self.surfaces[at].Frames) != 0 && self.placeOf(at).IsShown return true
+        }
+        false
+    }
+}

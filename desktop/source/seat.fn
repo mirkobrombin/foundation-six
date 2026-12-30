@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Who gets the keys and the pointer. The keys go to the active window, the pointer to the surface below it, and as long
+// as a button is down to the one where it went down.
+
+struct Seat {
+    X isize = 0
+    Y isize = 0
+    // The surfaces, one more than their places, or 0.
+    Active usize = 0
+    Under usize = 0
+    // The picture of the pointer, 0 for that of the desktop, and which point of it points.
+    Pointer usize = 0
+    HotX isize = 0
+    HotY isize = 0
+    IsHidden bool = false
+    Buttons array.Array<usize> = array.New<usize>()
+    Keys array.Array<usize> = array.New<usize>()
+    // The keys that change others: those that are down, and those that stay on.
+    Held usize = 0
+    Locked usize = 0
+    // A window that goes with the pointer, one more than its surface, and from which edge its size changes.
+    Moving usize = 0
+    Edge usize = 0
+    GrabX isize = 0
+    GrabY isize = 0
+    Start Area = Area {}
+}
+
+const buttonLeft usize = 0x110
+
+const modShift usize = 1
+const modLock usize = 2
+const modControl usize = 4
+const modAlt usize = 8
+const modSystem usize = 64
+
+fn modifierOf(key usize) usize {
+    match key {
+        42: modShift
+        54: modShift
+        29: modControl
+        97: modControl
+        56: modAlt
+        100: 128
+        125: modSystem
+        126: modSystem
+        _: 0
+    }
+}
+
+methods Desktop {
+    fn askSeat(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const kind = object.Kind
+        const code = request.Code
+        if kind == wayland.Seat && code != wayland.SeatRelease {
+            if code == wayland.SeatGetTouch {
+                discard self.add(client, request.Number(0), wayland.Touch, object.Version, 0)
+                return
+            }
+            const isKeyboard = code == wayland.SeatGetKeyboard
+            const made = if isKeyboard { wayland.Keyboard } else { wayland.Pointer }
+            if !self.add(client, request.Number(0), made, object.Version, 0) return
+            if isKeyboard { self.tellKeyboard(client, request.Number(0), object.Version) } else { self.enterAgain(client, request.Number(0)) }
+            return
+        }
+        if kind == wayland.Pointer && code == wayland.PointerSetCursor {
+            self.setPointer(client, id, request)
+            return
+        }
+        if kind == wayland.WpCursorShapeManager && code != wayland.WpCursorShapeManagerDestroy {
+            discard self.add(client, request.Number(0), wayland.WpCursorShapeDevice, object.Version, 0)
+            return
+        }
+        if kind == wayland.WpCursorShapeDevice && code == wayland.WpCursorShapeDeviceSetShape {
+            // The desktop has one shape of its own.
+            if self.hasPointer(client) { self.showPointer(0, 0, 0, false) }
+            return
+        }
+        self.remove(client, id)
+    }
+
+    fn hasPointer(self, client usize) bool {
+        self.seat.Under != 0 && self.surfaces[self.seat.Under - 1].Client == client
+    }
+
+    fn setPointer(&self, client usize, id usize, request wayland.Request) void {
+        const surface = self.find(client, request.Number(1))
+        if request.Number(1) != 0 {
+            if surface.Kind != wayland.Surface {
+                self.fail(client, 1, wrongObject, "this is no surface")
+                return
+            }
+            if !self.setRole(client, id, surface.At, rolePointer) return
+        }
+        if !self.hasPointer(client) return
+        self.showPointer(if request.Number(1) == 0 { 0 } else { surface.At + 1 }, request.Signed(2), request.Signed(3),
+            request.Number(1) == 0)
+    }
+
+    fn showPointer(&self, surface usize, x isize, y isize, isHidden bool) void {
+        self.change(self.pointerArea())
+        self.seat.Pointer = surface
+        self.seat.HotX = x
+        self.seat.HotY = y
+        self.seat.IsHidden = isHidden
+        self.change(self.pointerArea())
+    }
+
+    fn pointerArea(self) Area {
+        if self.seat.IsHidden return Area {}
+        if self.seat.Pointer != 0 return self.coveredBy(self.seat.Pointer - 1)
+        areaAt(self.seat.X, self.seat.Y, arrowWidth, arrowHeight)
+    }
+
+    fn tellKeyboard(&self, client usize, id usize, version usize) void {
+        self.begin(client, id, wayland.OnKeyboardKeymap)
+        self.word(client, if self.Keys.Size == 0 { 0 } else { 1 })
+        self.word(client, self.Keys.Size)
+        self.end(client)
+        self.clients[client].Gives.Push(self.Keys.Name)
+        if version >= 4 {
+            self.begin(client, id, wayland.OnKeyboardRepeatInfo)
+            self.word(client, 25)
+            self.word(client, 400)
+            self.end(client)
+        }
+        if self.seat.Active != 0 && self.surfaces[self.seat.Active - 1].Client == client { self.enterKeys(client, id) }
+    }
+
+    fn enterKeys(&self, client usize, id usize) void {
+        const serial = self.nextSerial()
+        self.begin(client, id, wayland.OnKeyboardEnter)
+        self.word(client, serial)
+        self.word(client, self.surfaces[self.seat.Active - 1].Id)
+        var keys = array.New<usize>()
+        for at in none..len(self.seat.Keys) { keys.Push(self.seat.Keys[at]) }
+        self.clients[client].Out.Words(keys)
+        self.end(client)
+        self.tellModifiers(client, id)
+    }
+
+    fn tellModifiers(&self, client usize, id usize) void {
+        const serial = self.nextSerial()
+        self.begin(client, id, wayland.OnKeyboardModifiers)
+        self.word(client, serial)
+        self.word(client, self.seat.Held)
+        self.word(client, 0)
+        self.word(client, self.seat.Locked)
+        self.word(client, 0)
+        self.end(client)
+    }
+
+    // The objects of one kind that a program has.
+    fn all(self, client usize, kind usize) array.Array<usize> {
+        var found = array.New<usize>()
+        for at in none..len(self.clients[client].Objects) {
+            if self.clients[client].Objects[at].Kind == kind { found.Push(at + 1) }
+        }
+        found
+    }
+
+    fn versionOf(self, client usize, id usize) usize { self.clients[client].Objects[id - 1].Version }
+
+    // Gives the keys to a window.
+    fn activate(&self, surface usize) void {
+        if self.seat.Active == surface + 1 return
+        self.leaveKeys()
+        self.seat.Active = surface + 1
+        const client = self.surfaces[surface].Client
+        const keyboards = self.all(client, wayland.Keyboard)
+        for at in none..len(keyboards) { self.enterKeys(client, keyboards[at]) }
+        if self.surfaces[surface].Window != 0 { self.tellAgain(self.surfaces[surface].Window - 1) }
+    }
+
+    fn leaveKeys(&self) void {
+        if self.seat.Active == 0 return
+        const surface = self.seat.Active - 1
+        self.seat.Active = 0
+        const client = self.surfaces[surface].Client
+        const keyboards = self.all(client, wayland.Keyboard)
+        for at in none..len(keyboards) {
+            const serial = self.nextSerial()
+            self.begin(client, keyboards[at], wayland.OnKeyboardLeave)
+            self.word(client, serial)
+            self.word(client, self.surfaces[surface].Id)
+            self.end(client)
+        }
+        if self.surfaces[surface].Window != 0 { self.tellAgain(self.surfaces[surface].Window - 1) }
+    }
+
+    fn activateHighest(&self) void {
+        if self.seat.Active != 0 || len(self.stack) == 0 return
+        var at = len(self.stack)
+        while at > 0 {
+            at -= 1
+            const window = self.surfaces[self.stack[at]].Window
+            if window != 0 && (!self.windows[window - 1].IsMenu || self.windows[window - 1].IsGrabbing) {
+                self.activate(self.stack[at])
+                return
+            }
+        }
+    }
+
+    // A surface that goes away has no keys and no pointer any more.
+    fn forgetFocus(&self, surface usize) void {
+        if self.seat.Active == surface + 1 { self.leaveKeys() }
+        if self.seat.Under == surface + 1 { self.leaveSurface() }
+        if self.seat.Moving == surface + 1 { self.seat.Moving = 0 }
+        if self.seat.Pointer == surface + 1 {
+            self.change(self.pointerArea())
+            self.seat.Pointer = 0
+            self.change(self.pointerArea())
+        }
+    }
+
+    // The highest surface that takes input at a point of the screen, one more than its place, or 0.
+    fn surfaceAt(self, x isize, y isize) usize {
+        var at = len(self.stack)
+        while at > 0 {
+            at -= 1
+            const surface = self.stack[at]
+            const found = self.partAt(surface, x - self.surfaces[surface].X, y - self.surfaces[surface].Y)
+            if found != 0 return found
+        }
+        0
+    }
+
+    fn partAt(self, surface usize, x isize, y isize) usize {
+        if self.surfaces[surface].Width == 0 return 0
+        var at = len(self.surfaces[surface].Parts)
+        while at > 0 {
+            at -= 1
+            const part = self.surfaces[surface].Parts[at]
+            if part == surface {
+                const isIn = areaAt(0, 0, self.surfaces[part].Width, self.surfaces[part].Height).Has(x, y)
+                if isIn && (!self.surfaces[part].Takes.IsUsed || self.surfaces[part].Takes.Has(x, y)) return part + 1
+                continue
+            }
+            const found = self.partAt(part, x - self.surfaces[part].X, y - self.surfaces[part].Y)
+            if found != 0 return found
+        }
+        0
+    }
+
+    // Tells the surfaces where the pointer is now, after it or they moved.
+    fn point(&self) void {
+        if self.seat.Moving != 0 return
+        const isHeld = len(self.seat.Buttons) != 0 && self.seat.Under != 0
+        const under = if isHeld { self.seat.Under } else { self.surfaceAt(self.seat.X, self.seat.Y) }
+        if under == self.seat.Under return
+        self.leaveSurface()
+        self.seat.Under = under
+        if under == 0 return
+        const client = self.surfaces[under - 1].Client
+        const pointers = self.all(client, wayland.Pointer)
+        for at in none..len(pointers) { self.enterSurface(client, pointers[at]) }
+    }
+
+    fn enterSurface(&self, client usize, id usize) void {
+        const serial = self.nextSerial()
+        const surface = self.seat.Under - 1
+        const place = self.placeOf(surface)
+        self.begin(client, id, wayland.OnPointerEnter)
+        self.word(client, serial)
+        self.word(client, self.surfaces[surface].Id)
+        self.signed(client, (self.seat.X - place.X) * wide)
+        self.signed(client, (self.seat.Y - place.Y) * wide)
+        self.end(client)
+        self.endPointer(client, id)
+    }
+
+    // A program that asks for a pointer while it is above it.
+    fn enterAgain(&self, client usize, id usize) void { if self.hasPointer(client) { self.enterSurface(client, id) } }
+
+    fn endPointer(&self, client usize, id usize) void {
+        if self.versionOf(client, id) < 5 return
+        self.begin(client, id, wayland.OnPointerFrame)
+        self.end(client)
+    }
+
+    fn leaveSurface(&self) void {
+        if self.seat.Under == 0 return
+        const surface = self.seat.Under - 1
+        self.seat.Under = 0
+        const client = self.surfaces[surface].Client
+        const pointers = self.all(client, wayland.Pointer)
+        for at in none..len(pointers) {
+            const serial = self.nextSerial()
+            self.begin(client, pointers[at], wayland.OnPointerLeave)
+            self.word(client, serial)
+            self.word(client, self.surfaces[surface].Id)
+            self.end(client)
+            self.endPointer(client, pointers[at])
+        }
+        self.showPointer(0, 0, 0, false)
+    }
+
+    fn beginMove(&self, surface usize, edge usize) void {
+        if len(self.seat.Buttons) == 0 return
+        const inner = self.innerOf(self.surfaces[surface].Window - 1)
+        self.seat.Buttons.Clear()
+        self.leaveSurface()
+        self.seat.Moving = surface + 1
+        self.seat.Edge = edge
+        self.seat.GrabX = self.seat.X
+        self.seat.GrabY = self.seat.Y
+        self.seat.Start = areaAt(self.surfaces[surface].X, self.surfaces[surface].Y, inner.Width(), inner.Height())
+    }
+
+    fn moveOn(&self) void {
+        const surface = self.seat.Moving - 1
+        const across = self.seat.X - self.seat.GrabX
+        const down = self.seat.Y - self.seat.GrabY
+        const edge = self.seat.Edge
+        const start = self.seat.Start
+        if edge == 0 {
+            self.moveTo(surface, start.Left + across, start.Top + down)
+            return
+        }
+        const window = self.surfaces[surface].Window - 1
+        // 1 top, 2 bottom, 4 left, 8 right.
+        var width = start.Width()
+        var height = start.Height()
+        if (edge & 8) != 0 { width += across }
+        if (edge & 2) != 0 { height += down }
+        if (edge & 4) != 0 { width -= across }
+        if (edge & 1) != 0 { height -= down }
+        width = most(width, most(self.windows[window].LeastWidth, 64))
+        height = most(height, most(self.windows[window].LeastHeight, 32))
+        self.tellSize(window, width, height)
+        self.moveTo(surface, if (edge & 4) != 0 { start.Right - width } else { start.Left },
+            if (edge & 1) != 0 { start.Bottom - height } else { start.Top })
+    }
+
+    /// The pointer is at another place of the screen. The time counts milliseconds.
+    fn Point(&self, x usize, y usize, time usize) void {
+        self.change(self.pointerArea())
+        self.seat.X = least(toSigned(x), toSigned(self.Width) - 1)
+        self.seat.Y = least(toSigned(y), toSigned(self.Height) - 1)
+        self.change(self.pointerArea())
+        if self.seat.Moving != 0 {
+            self.moveOn()
+            return
+        }
+        const before = self.seat.Under
+        self.point()
+        if self.seat.Under == 0 || self.seat.Under != before return
+        const surface = self.seat.Under - 1
+        const client = self.surfaces[surface].Client
+        const place = self.placeOf(surface)
+        const pointers = self.all(client, wayland.Pointer)
+        for at in none..len(pointers) {
+            self.begin(client, pointers[at], wayland.OnPointerMotion)
+            self.word(client, time)
+            self.signed(client, (self.seat.X - place.X) * wide)
+            self.signed(client, (self.seat.Y - place.Y) * wide)
+            self.end(client)
+            self.endPointer(client, pointers[at])
+        }
+    }
+
+    /// A button of the mouse went down or up, by its number on Linux.
+    fn Press(&self, button usize, isDown bool, time usize) void {
+        var place = len(self.seat.Buttons)
+        for at in none..len(self.seat.Buttons) { if self.seat.Buttons[at] == button { place = at } }
+        if !isDown && self.seat.Moving != 0 {
+            self.seat.Moving = 0
+            self.point()
+            return
+        }
+        // A button whose beginning went elsewhere is nothing for this window.
+        if isDown == (place != len(self.seat.Buttons)) return
+        if isDown {
+            if len(self.seat.Buttons) == 0 { self.choose() }
+            self.seat.Buttons.Push(button)
+        } else { discard self.seat.Buttons.Remove(place) }
+        if self.seat.Under != 0 {
+            const client = self.surfaces[self.seat.Under - 1].Client
+            const pointers = self.all(client, wayland.Pointer)
+            for at in none..len(pointers) {
+                const serial = self.nextSerial()
+                self.begin(client, pointers[at], wayland.OnPointerButton)
+                for value in [serial, time, button, if isDown { 1 } else { 0 }] { self.word(client, value) }
+                self.end(client)
+                self.endPointer(client, pointers[at])
+            }
+        }
+        if !isDown { self.point() }
+    }
+
+    // A window comes to the front when somebody presses into it, and the menus of others go.
+    fn choose(&self) void {
+        var top usize = 0
+        if self.seat.Under != 0 {
+            top = self.seat.Under
+            while self.surfaces[top - 1].Role == rolePart && self.surfaces[top - 1].Parent != 0 { top = self.surfaces[top - 1].Parent }
+        }
+        const client = if top == 0 { mostClients } else { self.surfaces[top - 1].Client }
+        for at in none..len(self.windows) {
+            if self.windows[at].IsUsed && self.windows[at].IsGrabbing && self.windows[at].Client != client { self.closeMenu(at) }
+        }
+        if top == 0 {
+            self.leaveKeys()
+            return
+        }
+        const window = self.surfaces[top - 1].Window
+        if window == 0 || self.windows[window - 1].IsMenu return
+        self.raise(top - 1)
+        self.activate(top - 1)
+    }
+
+    fn raise(&self, surface usize) void {
+        if len(self.stack) == 0 || self.stack[len(self.stack) - 1] == surface return
+        for at in none..len(self.stack) {
+            if self.stack[at] == surface {
+                discard self.stack.Remove(at)
+                self.stack.Push(surface)
+                self.change(self.coveredBy(surface))
+                return
+            }
+        }
+    }
+
+    /// The wheel turned by so many steps of 120 parts, down when it is above zero.
+    fn Turn(&self, steps isize, isAcross bool, time usize) void {
+        if self.seat.Under == 0 || steps == 0 return
+        const client = self.surfaces[self.seat.Under - 1].Client
+        const axis usize = if isAcross { 1 } else { 0 }
+        const pointers = self.all(client, wayland.Pointer)
+        for at in none..len(pointers) {
+            const version = self.versionOf(client, pointers[at])
+            if version >= 5 {
+                self.begin(client, pointers[at], wayland.OnPointerAxisSource)
+                self.word(client, 0)
+                self.end(client)
+                self.begin(client, pointers[at], wayland.OnPointerAxisDiscrete)
+                self.word(client, axis)
+                self.signed(client, steps)
+                self.end(client)
+            }
+            self.begin(client, pointers[at], wayland.OnPointerAxis)
+            self.word(client, time)
+            self.word(client, axis)
+            self.signed(client, steps * 15 * wide)
+            self.end(client)
+            self.endPointer(client, pointers[at])
+        }
+    }
+
+    /// A key went down or up, by its number on Linux.
+    fn Type(&self, key usize, isDown bool, time usize) void {
+        var place = len(self.seat.Keys)
+        for at in none..len(self.seat.Keys) { if self.seat.Keys[at] == key { place = at } }
+        if isDown == (place != len(self.seat.Keys)) return
+        if isDown { self.seat.Keys.Push(key) } else { discard self.seat.Keys.Remove(place) }
+        const before = self.seat.Held | self.seat.Locked << 16
+        var held usize = 0
+        for at in none..len(self.seat.Keys) { held = held | modifierOf(self.seat.Keys[at]) }
+        self.seat.Held = held
+        if key == 58 && isDown { self.seat.Locked = self.seat.Locked ^ modLock }
+        if self.seat.Active == 0 return
+        const client = self.surfaces[self.seat.Active - 1].Client
+        const keyboards = self.all(client, wayland.Keyboard)
+        for at in none..len(keyboards) {
+            const serial = self.nextSerial()
+            self.begin(client, keyboards[at], wayland.OnKeyboardKey)
+            for value in [serial, time, key, if isDown { 1 } else { 0 }] { self.word(client, value) }
+            self.end(client)
+            if before != (self.seat.Held | self.seat.Locked << 16) { self.tellModifiers(client, keyboards[at]) }
+        }
+    }
+}

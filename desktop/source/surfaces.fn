@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Memory, pictures, and surfaces. A surface keeps points of its own: what a program shows is copied when it commits, so
+// a program that ends or changes its memory later changes nothing on the screen.
+
+/// What a surface is for. It never gets another role.
+const roleNone usize = 0
+const roleWindow usize = 1
+const rolePopup usize = 2
+const rolePointer usize = 3
+const rolePart usize = 4
+
+// What a program asked for since the last commit.
+struct Pending {
+    // The picture, one more than its place, or 0 to hide the surface.
+    Buffer usize = 0
+    HasBuffer bool = false
+    Across isize = 0
+    Down isize = 0
+    // In points of the surface, and in those of the picture.
+    Damage Area = Area {}
+    Points Area = Area {}
+    Scale usize = 1
+    HasRegion bool = false
+    Frames array.Array<usize> = array.New<usize>()
+    // The part of the picture that shows, and the size that it gets, or -1.
+    FromLeft isize = -1
+    FromTop isize = -1
+    FromWidth isize = -1
+    FromHeight isize = -1
+    Wide isize = -1
+    High isize = -1
+}
+
+struct Surface {
+    IsUsed bool = false
+    Client usize = 0
+    Id usize = 0
+    Role usize = 0
+    // The window of the surface, one more than its place.
+    Window usize = 0
+    Next Pending = Pending {}
+    // Its points, with the size that the picture had.
+    Points array.Array<u32> = array.New<u32>()
+    Line usize = 0
+    Rows usize = 0
+    IsSolid bool = false
+    // What it covers now, 0 while it is hidden.
+    Width isize = 0
+    Height isize = 0
+    // The same as in `Pending`, in points of the picture and 256 times as much.
+    FromLeft isize = 0
+    FromTop isize = 0
+    FromWidth isize = 0
+    FromHeight isize = 0
+    Takes Region = Region {}
+    Taken Region = Region {}
+    Frames array.Array<usize> = array.New<usize>()
+    // Where it lies: in its parent, or on the screen.
+    X isize = 0
+    Y isize = 0
+    NextX isize = 0
+    NextY isize = 0
+    // The surface that it is a part of, one more than its place.
+    Parent usize = 0
+    // Its parts from the lowest to the highest, and itself among them.
+    Parts array.Array<usize> = array.New<usize>()
+    // The same from its next commit on.
+    NextParts array.Array<usize> = array.New<usize>()
+    // A part that waits for its parent, and whether it has something for it.
+    Waits bool = false
+    Has bool = false
+}
+
+const wide isize = 256
+
+const surfaceErrorScale usize = 0
+const surfaceErrorSize usize = 2
+const surfaceErrorOffset usize = 3
+const shmErrorFormat usize = 0
+const shmErrorLine usize = 1
+const shmErrorMemory usize = 2
+
+// Points of a program, which may change them at any time. The place was looked at before.
+fn pointAt(from usize) u32 {
+    // SAFETY: bounds: the callers name points within memory that is shown.
+    unsafe { return volatileRead(pointerFromAddress<*const u32>(from)) }
+}
+
+methods Desktop {
+    fn makePool(&self, client usize, id usize, request wayland.Request) void {
+        const size = request.Number(2)
+        if request.Code != wayland.ShmCreatePool {
+            self.remove(client, id)
+            return
+        }
+        const memory = self.clients[client].Memories.Remove(0)
+        if size == 0 || size >> 31 != 0 || size > memory.Size {
+            self.Gone.Push(memory.Name)
+            self.fail(client, id, shmErrorMemory, "the memory is smaller than the pool")
+            return
+        }
+        var place = len(self.pools)
+        for at in none..len(self.pools) { if !self.pools[at].IsUsed { place = at } }
+        const pool = Pool { IsUsed = true Memory = memory Size = size Users = 1 }
+        if place == len(self.pools) { self.pools.Push(pool) } else { self.pools[place] = pool }
+        if !self.add(client, request.Number(0), wayland.ShmPool, 1, place) { self.leavePool(place) }
+    }
+
+    fn leavePool(&self, place usize) void {
+        self.pools[place].Users -= 1
+        if self.pools[place].Users != 0 return
+        self.pools[place].IsUsed = false
+        self.Gone.Push(self.pools[place].Memory.Name)
+    }
+
+    fn askPool(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if request.Code == wayland.ShmPoolDestroy {
+            self.leavePool(object.At)
+            self.remove(client, id)
+            return
+        }
+        if request.Code == wayland.ShmPoolResize {
+            const size = request.Number(0)
+            if size < self.pools[object.At].Size || size > self.pools[object.At].Memory.Size {
+                self.fail(client, id, shmErrorMemory, "a pool only grows, and within its memory")
+                return
+            }
+            self.pools[object.At].Size = size
+            return
+        }
+        const offset = request.Number(1)
+        const width = request.Number(2)
+        const height = request.Number(3)
+        const line = request.Number(4)
+        const format = request.Number(5)
+        if format > 1 {
+            self.fail(client, id, shmErrorFormat, "nobody offers this format")
+            return
+        }
+        const isSmall = width != 0 && height != 0 && width <= mostSide && height <= mostSide
+        // The numbers have 32 bits, so nothing here gets too large.
+        if !isSmall || line < width * 4 || line % 4 != 0 || offset % 4 != 0 || line >> 31 != 0 ||
+            offset + line * height > self.pools[object.At].Size {
+            self.fail(client, id, shmErrorLine, "the picture does not fit the pool")
+            return
+        }
+        var place = len(self.buffers)
+        for at in none..len(self.buffers) { if !self.buffers[at].IsUsed { place = at } }
+        const buffer = Buffer {
+            IsUsed = true Pool = object.At Offset = offset Width = width Height = height Line = line
+            IsSolid = format == 1
+        }
+        if !self.add(client, request.Number(0), wayland.Buffer, 1, place) return
+        self.pools[object.At].Users += 1
+        if place == len(self.buffers) { self.buffers.Push(buffer) } else { self.buffers[place] = buffer }
+    }
+
+    fn leaveBuffer(&self, place usize) void {
+        self.buffers[place].IsUsed = false
+        self.leavePool(self.buffers[place].Pool)
+        for at in none..len(self.surfaces) {
+            if self.surfaces[at].IsUsed && self.surfaces[at].Next.Buffer == place + 1 { self.surfaces[at].Next.Buffer = 0 }
+        }
+    }
+
+    fn makeSurface(&self, client usize, object Object, request wayland.Request) void {
+        const id = request.Number(0)
+        if request.Code == wayland.CompositorCreateRegion {
+            var free = len(self.regions)
+            for at in none..len(self.regions) { if !self.regions[at].IsUsed { free = at } }
+            if !self.add(client, id, wayland.Region, 1, free) return
+            const region = Region { IsUsed = true }
+            if free == len(self.regions) { self.regions.Push($region) } else { self.regions[free] = region }
+            return
+        }
+        var place = len(self.surfaces)
+        for at in none..len(self.surfaces) { if !self.surfaces[at].IsUsed { place = at } }
+        if !self.add(client, id, wayland.Surface, object.Version, place) return
+        var surface = Surface { IsUsed = true Client = client Id = id }
+        surface.Parts.Push(place)
+        surface.NextParts.Push(place)
+        if place == len(self.surfaces) { self.surfaces.Push($surface) } else { self.surfaces[place] = surface }
+    }
+
+    fn askRegion(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if request.Code == wayland.RegionDestroy {
+            self.regions[object.At] = Region {}
+            self.remove(client, id)
+            return
+        }
+        const area = self.areaOf(request)
+        if area.IsEmpty() return
+        self.regions[object.At].Pieces.Push(Piece { Area = area IsIn = request.Code == wayland.RegionAdd })
+    }
+
+    // The rectangle in the first four parts of a request.
+    fn areaOf(self, request wayland.Request) Area {
+        areaAt(request.Signed(0), request.Signed(1), request.Signed(2), request.Signed(3))
+    }
+
+    fn askSurface(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const code = request.Code
+        if code == wayland.SurfaceDestroy {
+            if self.surfaces[at].Window != 0 {
+                self.fail(client, id, 4, "a surface goes before its window")
+                return
+            }
+            self.endSurface(at)
+            self.remove(client, id)
+        } else if code == wayland.SurfaceAttach {
+            if object.Version >= 5 && (request.Number(1) | request.Number(2)) != 0 {
+                self.fail(client, id, surfaceErrorOffset, "a picture is moved with offset")
+                return
+            }
+            const buffer = self.find(client, request.Number(0))
+            if request.Number(0) != 0 && buffer.Kind != wayland.Buffer {
+                self.fail(client, 1, wrongObject, "this is no picture")
+                return
+            }
+            self.surfaces[at].Next.Buffer = if request.Number(0) == 0 { 0 } else { buffer.At + 1 }
+            self.surfaces[at].Next.HasBuffer = true
+            self.surfaces[at].Next.Across = request.Signed(1)
+            self.surfaces[at].Next.Down = request.Signed(2)
+        } else if code == wayland.SurfaceDamage {
+            self.surfaces[at].Next.Damage = self.surfaces[at].Next.Damage.Joined(self.areaOf(request))
+        } else if code == wayland.SurfaceDamageBuffer {
+            self.surfaces[at].Next.Points = self.surfaces[at].Next.Points.Joined(self.areaOf(request))
+        } else if code == wayland.SurfaceFrame {
+            if self.add(client, request.Number(0), wayland.Callback, 1, 0) {
+                self.surfaces[at].Next.Frames.Push(request.Number(0))
+            }
+        } else if code == wayland.SurfaceSetInputRegion {
+            self.setRegion(client, at, request.Number(0))
+        } else if code == wayland.SurfaceSetBufferScale {
+            const scale = request.Signed(0)
+            if scale < 1 || scale > 16 {
+                self.fail(client, id, surfaceErrorScale, "a scale is above zero")
+                return
+            }
+            self.surfaces[at].Next.Scale = toPlain(scale)
+        } else if code == wayland.SurfaceSetBufferTransform {
+            if request.Number(0) != 0 { self.fail(client, id, 1, "the screen does not turn") }
+        } else if code == wayland.SurfaceOffset {
+            self.surfaces[at].Next.Across = request.Signed(0)
+            self.surfaces[at].Next.Down = request.Signed(1)
+        } else if code == wayland.SurfaceCommit { self.commit(client, id, at) }
+    }
+
+    fn setRegion(&self, client usize, at usize, id usize) void {
+        const region = self.find(client, id)
+        if id != 0 && region.Kind != wayland.Region {
+            self.fail(client, 1, wrongObject, "this is no region")
+            return
+        }
+        // The region can go before the commit, so its rectangles are taken now.
+        self.surfaces[at].Next.HasRegion = true
+        self.surfaces[at].Taken = if id == 0 { Region {} } else { self.regions[region.At].Copy() }
+    }
+
+    // Whether a part waits for its parent: itself says so, or one above it.
+    fn isHeld(self, at usize) bool {
+        var place = at
+        while self.surfaces[place].Role == rolePart && self.surfaces[place].Parent != 0 {
+            if self.surfaces[place].Waits return true
+            place = self.surfaces[place].Parent - 1
+        }
+        false
+    }
+
+    fn commit(&self, client usize, id usize, at usize) void {
+        if self.surfaces[at].Next.HasBuffer && !self.maySwitch(client, at) return
+        if self.isHeld(at) {
+            // The program gets its picture back when the parent commits.
+            self.surfaces[at].Has = true
+            return
+        }
+        if !self.apply(client, id, at) return
+        self.committed(client, at)
+    }
+
+    // Does what was asked for since the last commit, and the same for the parts that waited for it.
+    fn apply(&self, client usize, id usize, at usize) bool {
+        const before = self.coveredBy(at)
+        const was = self.sightOf(at)
+        var isNew = self.surfaces[at].Next.HasBuffer && self.fitPicture(at)
+        if !self.measure(client, id, at) return false
+        const now = self.sightOf(at)
+        for part in none..6 { if was[part] != now[part] { isNew = true } }
+        if self.surfaces[at].Role == rolePointer && self.surfaces[at].Next.HasBuffer {
+            const across = self.surfaces[at].Next.Across
+            const down = self.surfaces[at].Next.Down
+            if self.seat.Pointer == at + 1 {
+                self.seat.HotX -= across
+                self.seat.HotY -= down
+            }
+            if (across | down) != 0 { isNew = true }
+        }
+        if self.surfaces[at].Next.HasBuffer { self.copyPicture(at, isNew) }
+        if isNew {
+            self.change(before)
+            self.change(self.coveredBy(at))
+        }
+        if self.surfaces[at].Next.HasRegion {
+            self.surfaces[at].Takes = self.surfaces[at].Taken.Copy()
+            self.surfaces[at].Takes.IsUsed = self.surfaces[at].Taken.IsUsed
+            self.surfaces[at].Next.HasRegion = false
+        }
+        for frame in none..len(self.surfaces[at].Next.Frames) {
+            self.surfaces[at].Frames.Push(self.surfaces[at].Next.Frames[frame])
+        }
+        self.surfaces[at].Next.Frames.Clear()
+        self.surfaces[at].Next.HasBuffer = false
+        self.surfaces[at].Next.Damage = Area {}
+        self.surfaces[at].Next.Points = Area {}
+        self.orderParts(at)
+        for part in none..len(self.surfaces[at].Parts) {
+            const child = self.surfaces[at].Parts[part]
+            if child == at continue
+            const isMoved = self.surfaces[child].X != self.surfaces[child].NextX ||
+                self.surfaces[child].Y != self.surfaces[child].NextY
+            if isMoved {
+                self.change(self.coveredBy(child))
+                self.surfaces[child].X = self.surfaces[child].NextX
+                self.surfaces[child].Y = self.surfaces[child].NextY
+                self.change(self.coveredBy(child))
+            }
+            if self.surfaces[child].Has {
+                self.surfaces[child].Has = false
+                if !self.apply(client, self.surfaces[child].Id, child) return false
+            }
+        }
+        true
+    }
+
+    // Takes the parts and their order that were asked for since the last commit.
+    fn orderParts(&self, at usize) void {
+        const count = len(self.surfaces[at].NextParts)
+        var isSame = count == len(self.surfaces[at].Parts)
+        for part in none..count {
+            if isSame && self.surfaces[at].Parts[part] != self.surfaces[at].NextParts[part] { isSame = false }
+        }
+        if isSame return
+        self.surfaces[at].Parts.Clear()
+        for part in none..count {
+            const child = self.surfaces[at].NextParts[part]
+            self.surfaces[at].Parts.Push(child)
+        }
+        self.change(self.coveredBy(at))
+    }
+
+    // The size of a surface, and which points of its picture it shows.
+    fn sightOf(self, at usize) [6]isize {
+        [self.surfaces[at].Width, self.surfaces[at].Height, self.surfaces[at].FromLeft, self.surfaces[at].FromTop,
+            self.surfaces[at].FromWidth, self.surfaces[at].FromHeight]
+    }
+
+    // Makes room for the points of the next picture. Gives false when the last one was of the same kind.
+    fn fitPicture(&self, at usize) bool {
+        const place = self.surfaces[at].Next.Buffer
+        var line usize = 0
+        var rows usize = 0
+        var isSolid = false
+        if place != 0 {
+            line = self.buffers[place - 1].Width
+            rows = self.buffers[place - 1].Height
+            isSolid = self.buffers[place - 1].IsSolid
+        }
+        if self.surfaces[at].Line == line && self.surfaces[at].Rows == rows && self.surfaces[at].IsSolid == isSolid return false
+        if len(self.surfaces[at].Points) > line * rows { self.surfaces[at].Points.Truncate(line * rows) }
+        while len(self.surfaces[at].Points) < line * rows { self.surfaces[at].Points.Push(0) }
+        self.surfaces[at].Line = line
+        self.surfaces[at].Rows = rows
+        self.surfaces[at].IsSolid = isSolid
+        true
+    }
+
+    // How many points of the picture lie along one of the surface, or 0 when the picture is cut or stretched.
+    fn stepOf(self, at usize) isize {
+        const across = self.surfaces[at].Width * wide
+        const down = self.surfaces[at].Height * wide
+        if across == 0 || (self.surfaces[at].FromLeft | self.surfaces[at].FromTop) != 0 return 0
+        const step = self.surfaces[at].FromWidth / across
+        if self.surfaces[at].FromWidth != across * step || self.surfaces[at].FromHeight != down * step { 0 } else { step }
+    }
+
+    // Copies what changed in the picture, all of it for a new one, and gives the picture back to the program at once. The
+    // same part is drawn again, so that the screen always shows what is here.
+    fn copyPicture(&self, at usize, isNew bool) void {
+        const place = self.surfaces[at].Next.Buffer
+        if place == 0 return
+        const buffer = self.buffers[place - 1]
+        const from = self.pools[buffer.Pool].Memory.From + buffer.Offset
+        const whole = areaAt(0, 0, toSigned(buffer.Width), toSigned(buffer.Height))
+        const step = self.stepOf(at)
+        var part = whole
+        if !isNew {
+            const told = self.surfaces[at].Next.Damage
+            const points = self.surfaces[at].Next.Points
+            const covered = areaAt(0, 0, self.surfaces[at].Width, self.surfaces[at].Height)
+            var shown = covered
+            if step != 0 {
+                // Whole points of the surface, so that both parts are the same.
+                const within = Area {
+                    Left = points.Left / step Top = points.Top / step
+                    Right = (points.Right + step - 1) / step Bottom = (points.Bottom + step - 1) / step
+                }
+                shown = told.Joined(if points.IsEmpty() { Area {} } else { within }).Within(covered)
+                part = Area {
+                    Left = shown.Left * step Top = shown.Top * step Right = shown.Right * step Bottom = shown.Bottom * step
+                }
+            } else if told.IsEmpty() && points.IsEmpty() {
+                shown = Area {}
+                part = Area {}
+            }
+            const where = self.placeOf(at)
+            if where.IsShown { self.change(shown.Moved(where.X, where.Y)) }
+        }
+        const solid u32 = if buffer.IsSolid { 0xff000000 } else { 0 }
+        if !part.IsEmpty() {
+            for y in toPlain(part.Top)..toPlain(part.Bottom) {
+                for x in toPlain(part.Left)..toPlain(part.Right) {
+                    self.surfaces[at].Points[y * buffer.Width + x] = pointAt(from + y * buffer.Line + x * 4) | solid
+                }
+            }
+        }
+        const client = self.surfaces[at].Client
+        const id = self.idOf(client, wayland.Buffer, place - 1)
+        if id != 0 {
+            self.begin(client, id, wayland.OnBufferRelease)
+            self.end(client)
+        }
+        self.surfaces[at].Next.Buffer = 0
+    }
+
+    // The number that a program has for an object, or 0.
+    fn idOf(self, client usize, kind usize, at usize) usize {
+        for place in none..len(self.clients[client].Objects) {
+            const object = self.clients[client].Objects[place]
+            if object.Kind == kind && object.At == at return place + 1
+        }
+        0
+    }
+
+    // Finds out how large the surface is, and which points of the picture it shows.
+    fn measure(&self, client usize, id usize, at usize) bool {
+        const scale = toSigned(self.surfaces[at].Next.Scale)
+        const line = toSigned(self.surfaces[at].Line)
+        const rows = toSigned(self.surfaces[at].Rows)
+        if line == 0 {
+            self.surfaces[at].Width = 0
+            self.surfaces[at].Height = 0
+            return true
+        }
+        if line % scale != 0 || rows % scale != 0 {
+            self.fail(client, id, surfaceErrorSize, "the size of the picture does not fit its scale")
+            return false
+        }
+        const hasPart = self.surfaces[at].Next.FromWidth > 0
+        const left = if hasPart { self.surfaces[at].Next.FromLeft } else { zero }
+        const top = if hasPart { self.surfaces[at].Next.FromTop } else { zero }
+        const width = if hasPart { self.surfaces[at].Next.FromWidth } else { line / scale * wide }
+        const height = if hasPart { self.surfaces[at].Next.FromHeight } else { rows / scale * wide }
+        if left + width > line / scale * wide || top + height > rows / scale * wide {
+            self.fail(client, id, 2, "a part lies outside of its picture")
+            return false
+        }
+        if self.surfaces[at].Next.Wide <= 0 && (width % wide != 0 || height % wide != 0) {
+            self.fail(client, id, 1, "a surface has no whole size")
+            return false
+        }
+        self.surfaces[at].FromLeft = left * scale
+        self.surfaces[at].FromTop = top * scale
+        self.surfaces[at].FromWidth = width * scale
+        self.surfaces[at].FromHeight = height * scale
+        self.surfaces[at].Width = if self.surfaces[at].Next.Wide > 0 { self.surfaces[at].Next.Wide } else { width / wide }
+        self.surfaces[at].Height = if self.surfaces[at].Next.Wide > 0 { self.surfaces[at].Next.High } else { height / wide }
+        true
+    }
+
+    // Where a surface lies on the screen, and whether somebody can see it.
+    fn placeOf(self, at usize) Shown {
+        var x = zero
+        var y = zero
+        var place = at
+        while self.surfaces[place].Role == rolePart {
+            if self.surfaces[place].Width == 0 || self.surfaces[place].Parent == 0 return Shown { IsShown = false X = 0 Y = 0 }
+            x += self.surfaces[place].X
+            y += self.surfaces[place].Y
+            place = self.surfaces[place].Parent - 1
+        }
+        const role = self.surfaces[place].Role
+        const isShown = role == rolePointer && self.seat.Pointer == place + 1 || self.surfaces[place].Window != 0 &&
+            self.isInStack(place)
+        if role == rolePointer {
+            return Shown { IsShown = isShown X = x + self.seat.X - self.seat.HotX Y = y + self.seat.Y - self.seat.HotY }
+        }
+        Shown { IsShown = isShown X = x + self.surfaces[place].X Y = y + self.surfaces[place].Y }
+    }
+
+    fn isInStack(self, at usize) bool {
+        for place in none..len(self.stack) { if self.stack[place] == at return true }
+        false
+    }
+
+    // What a surface and its parts cover on the screen.
+    fn coveredBy(self, at usize) Area {
+        const place = self.placeOf(at)
+        if !place.IsShown return Area {}
+        self.coveredFrom(at, place.X, place.Y)
+    }
+
+    fn coveredFrom(self, at usize, x isize, y isize) Area {
+        if self.surfaces[at].Width == 0 return Area {}
+        var area = areaAt(x, y, self.surfaces[at].Width, self.surfaces[at].Height)
+        for part in none..len(self.surfaces[at].Parts) {
+            const child = self.surfaces[at].Parts[part]
+            if child == at continue
+            area = area.Joined(self.coveredFrom(child, x + self.surfaces[child].X, y + self.surfaces[child].Y))
+        }
+        area
+    }
+
+    // Takes a surface away. Its parts stay without a place.
+    fn endSurface(&self, at usize) void {
+        self.change(self.coveredBy(at))
+        self.forgetFocus(at)
+        for part in none..len(self.surfaces[at].Parts) {
+            const child = self.surfaces[at].Parts[part]
+            if child != at { self.surfaces[child].Parent = 0 }
+        }
+        for part in none..len(self.surfaces[at].NextParts) {
+            const child = self.surfaces[at].NextParts[part]
+            if child != at { self.surfaces[child].Parent = 0 }
+        }
+        self.leaveParent(at)
+        self.surfaces[at] = Surface {}
+    }
+
+    fn leaveParent(&self, at usize) void {
+        if self.surfaces[at].Parent == 0 return
+        const parent = self.surfaces[at].Parent - 1
+        for part in none..len(self.surfaces[parent].Parts) {
+            if self.surfaces[parent].Parts[part] == at {
+                discard self.surfaces[parent].Parts.Remove(part)
+                break
+            }
+        }
+        for part in none..len(self.surfaces[parent].NextParts) {
+            if self.surfaces[parent].NextParts[part] == at {
+                discard self.surfaces[parent].NextParts.Remove(part)
+                break
+            }
+        }
+        self.surfaces[at].Parent = 0
+    }
+
+    // Gives a surface what it is for, unless it is for something else.
+    fn setRole(&self, client usize, id usize, at usize, role usize) bool {
+        if self.surfaces[at].Role != roleNone && self.surfaces[at].Role != role {
+            self.fail(client, id, 0, "the surface is there for something else")
+            return false
+        }
+        self.surfaces[at].Role = role
+        true
+    }
+
+    fn makeSub(&self, client usize, id usize, request wayland.Request) void {
+        if request.Code == wayland.SubcompositorDestroy {
+            self.remove(client, id)
+            return
+        }
+        const surface = self.find(client, request.Number(1))
+        const parent = self.find(client, request.Number(2))
+        if surface.Kind != wayland.Surface || parent.Kind != wayland.Surface {
+            self.fail(client, 1, wrongObject, "this is no surface")
+            return
+        }
+        var above = parent.At
+        while self.surfaces[above].Parent != 0 && above != surface.At { above = self.surfaces[above].Parent - 1 }
+        if above == surface.At || self.surfaces[surface.At].Parent != 0 {
+            self.fail(client, id, 1, "a surface is no part of itself, and of one other only")
+            return
+        }
+        if !self.setRole(client, id, surface.At, rolePart) return
+        if !self.add(client, request.Number(0), wayland.Subsurface, 1, surface.At) return
+        self.surfaces[surface.At].Parent = parent.At + 1
+        self.surfaces[surface.At].Waits = true
+        self.surfaces[surface.At].NextX = 0
+        self.surfaces[surface.At].NextY = 0
+        self.surfaces[parent.At].NextParts.Push(surface.At)
+    }
+
+    fn askSub(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const code = request.Code
+        if code == wayland.SubsurfaceDestroy {
+            if self.surfaces[at].IsUsed && self.surfaces[at].Client == client && self.surfaces[at].Parent != 0 {
+                self.change(self.coveredBy(at))
+                self.leaveParent(at)
+            }
+            self.remove(client, id)
+            return
+        }
+        if !self.surfaces[at].IsUsed || self.surfaces[at].Parent == 0 return
+        const parent = self.surfaces[at].Parent - 1
+        if code == wayland.SubsurfaceSetPosition {
+            self.surfaces[at].NextX = request.Signed(0)
+            self.surfaces[at].NextY = request.Signed(1)
+        } else if code == wayland.SubsurfaceSetSync {
+            self.surfaces[at].Waits = true
+        } else if code == wayland.SubsurfaceSetDesync {
+            self.surfaces[at].Waits = false
+            if self.surfaces[at].Has && !self.isHeld(at) {
+                self.surfaces[at].Has = false
+                discard self.apply(client, self.surfaces[at].Id, at)
+            }
+        } else {
+            const other = self.find(client, request.Number(0))
+            var place = len(self.surfaces[parent].NextParts)
+            for part in none..len(self.surfaces[parent].NextParts) {
+                if other.Kind == wayland.Surface && self.surfaces[parent].NextParts[part] == other.At { place = part }
+            }
+            if place == len(self.surfaces[parent].NextParts) || other.At == at {
+                self.fail(client, id, 0, "the other surface is no part of the same one")
+                return
+            }
+            for part in none..len(self.surfaces[parent].NextParts) {
+                if self.surfaces[parent].NextParts[part] != at continue
+                discard self.surfaces[parent].NextParts.Remove(part)
+                if part < place { place -= 1 }
+                break
+            }
+            self.surfaces[parent].NextParts.Insert(if code == wayland.SubsurfacePlaceAbove { place + 1 } else { place }, at)
+        }
+    }
+
+    fn makeView(&self, client usize, id usize, request wayland.Request) void {
+        if request.Code == wayland.WpViewporterDestroy {
+            self.remove(client, id)
+            return
+        }
+        const surface = self.find(client, request.Number(1))
+        if surface.Kind != wayland.Surface {
+            self.fail(client, 1, wrongObject, "this is no surface")
+            return
+        }
+        if self.idOf(client, wayland.WpViewport, surface.At) != 0 {
+            self.fail(client, id, 0, "the surface has a view already")
+            return
+        }
+        discard self.add(client, request.Number(0), wayland.WpViewport, 1, surface.At)
+    }
+
+    fn askView(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const isThere = self.surfaces[at].IsUsed && self.surfaces[at].Client == client
+        if request.Code == wayland.WpViewportDestroy {
+            if isThere {
+                self.surfaces[at].Next.FromWidth = -1
+                self.surfaces[at].Next.Wide = -1
+            }
+            self.remove(client, id)
+            return
+        }
+        if !isThere {
+            self.fail(client, id, 3, "the surface is gone")
+            return
+        }
+        const isDrop = request.Signed(0) == -1 && request.Signed(1) == -1
+        if request.Code == wayland.WpViewportSetDestination {
+            if !isDrop && (request.Signed(0) <= 0 || request.Signed(1) <= 0 || request.Signed(0) > 16384 || request.Signed(1) > 16384) {
+                self.fail(client, id, 0, "a size is above zero")
+                return
+            }
+            self.surfaces[at].Next.Wide = request.Signed(0)
+            self.surfaces[at].Next.High = request.Signed(1)
+            return
+        }
+        // The numbers have 256 parts.
+        const isNone = request.Signed(0) == 0 - wide && request.Signed(1) == 0 - wide && request.Signed(2) == 0 - wide &&
+            request.Signed(3) == 0 - wide
+        if !isNone && (request.Signed(0) < 0 || request.Signed(1) < 0 || request.Signed(2) <= 0 || request.Signed(3) <= 0) {
+            self.fail(client, id, 0, "a part has a size above zero")
+            return
+        }
+        self.surfaces[at].Next.FromLeft = request.Signed(0)
+        self.surfaces[at].Next.FromTop = request.Signed(1)
+        self.surfaces[at].Next.FromWidth = if isNone { -1 } else { request.Signed(2) }
+        self.surfaces[at].Next.FromHeight = request.Signed(3)
+    }
+}
+
+/// Where a surface is, if anybody can see it.
+struct Shown {
+    IsShown bool
+    X isize
+    Y isize
+}

@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+
+// Rectangles and the pictures of surfaces. Everything here counts in points of the screen.
+
+const none usize = 0
+const zero isize = 0
+
+/// A number that fits both kinds. What does not fit becomes 0.
+fn toSigned(value usize) isize {
+    const number = isize.From(value) else { return 0 }
+    number
+}
+
+fn toPlain(value isize) usize {
+    const number = usize.From(value) else { return 0 }
+    number
+}
+
+fn least(one isize, other isize) isize { if one < other { one } else { other } }
+
+fn most(one isize, other isize) isize { if one > other { one } else { other } }
+
+/// A rectangle from its left and top up to its right and bottom, which it does not have.
+struct Area {
+    Left isize = 0
+    Top isize = 0
+    Right isize = 0
+    Bottom isize = 0
+}
+
+fn areaAt(left isize, top isize, width isize, height isize) Area {
+    Area { Left = left Top = top Right = left + width Bottom = top + height }
+}
+
+methods Area {
+    fn IsEmpty(self) bool { self.Left >= self.Right || self.Top >= self.Bottom }
+
+    fn Width(self) isize { self.Right - self.Left }
+
+    fn Height(self) isize { self.Bottom - self.Top }
+
+    /// What two have in common.
+    fn Within(self, other Area) Area {
+        Area {
+            Left = most(self.Left, other.Left)
+            Top = most(self.Top, other.Top)
+            Right = least(self.Right, other.Right)
+            Bottom = least(self.Bottom, other.Bottom)
+        }
+    }
+
+    /// The smallest one with both.
+    fn Joined(self, other Area) Area {
+        if self.IsEmpty() return other
+        if other.IsEmpty() return Area { Left = self.Left Top = self.Top Right = self.Right Bottom = self.Bottom }
+        Area {
+            Left = least(self.Left, other.Left)
+            Top = least(self.Top, other.Top)
+            Right = most(self.Right, other.Right)
+            Bottom = most(self.Bottom, other.Bottom)
+        }
+    }
+
+    fn Moved(self, across isize, down isize) Area {
+        Area {
+            Left = self.Left + across
+            Top = self.Top + down
+            Right = self.Right + across
+            Bottom = self.Bottom + down
+        }
+    }
+
+    fn Has(self, x isize, y isize) bool {
+        x >= self.Left && x < self.Right && y >= self.Top && y < self.Bottom
+    }
+}
+
+// Where a surface takes input: rectangles that are added and taken away, the last one that has a point counts.
+struct Piece {
+    Area Area
+    IsIn bool
+}
+
+struct Region {
+    Pieces array.Array<Piece> = array.New<Piece>()
+    IsUsed bool = false
+}
+
+methods Region {
+    fn Has(self, x isize, y isize) bool {
+        var at = len(self.Pieces)
+        while at > 0 {
+            at -= 1
+            const piece = self.Pieces[at]
+            if piece.Area.Has(x, y) return piece.IsIn
+        }
+        false
+    }
+
+    fn Copy(self) Region {
+        var other = Region { IsUsed = true }
+        for at in none..len(self.Pieces) { other.Pieces.Push(self.Pieces[at]) }
+        other
+    }
+}
+
+/// Puts one point over another. Both have their colors multiplied by how much they cover, as programs send them.
+fn over(below u32, above u32) u32 {
+    const covers = above >> 24
+    if covers == 255 return above
+    if above == 0 return below
+    const all u32 = 255
+    const left = all - covers
+    // Two colors at a time, each with room for 16 bits, divided by 255 and rounded.
+    const odd = (below & 0xff00ff) * left + 0x800080
+    const even = (below >> 8 & 0xff00ff) * left + 0x800080
+    const lower = odd + (odd >> 8 & 0xff00ff) >> 8 & 0xff00ff
+    const upper = even + (even >> 8 & 0xff00ff) & 0xff00ff00
+    const sum = lower | upper
+    // A program can send colors that are too bright for what they cover. They stay below the top.
+    var whole u32 = 0
+    for part in none..4 {
+        const at = u32.From(part * 8) else { return above }
+        const value = (sum >> at & 255) + (above >> at & 255)
+        whole = whole | (if value > 255 { 255 } else { value }) << at
+    }
+    whole
+}

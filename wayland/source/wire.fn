@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.wayland
+
+import std.array
+import std.text
+
+// How requests and events lie in the bytes between a program and the desktop: the object, the size and the number of
+// the request, and then its parts, each from a multiple of 4 bytes on. Memory travels beside the bytes.
+
+/// The most parts of one request.
+const MostParts usize = 12
+/// The most bytes of one request.
+const MostBytes usize = 4096
+const none usize = 0
+const headSize usize = 8
+const signBit usize = 1 << 31
+
+// The kinds of parts, as `ShapeOf` has them.
+const partText usize = 4
+const partObject usize = 5
+const partNew usize = 6
+const partBytes usize = 7
+const partMemory usize = 8
+const partMaybeText usize = 9
+
+/// The first bytes of a request.
+struct Head {
+    Object usize
+    Code usize
+    Size usize
+}
+
+/// A request whose parts were checked. A number has its value, a text its place in the bytes, and memory its place
+/// among what came with the request.
+struct Request {
+    Code usize
+    Parts [12]u32
+    Sizes [12]u32
+    /// How much memory came with it.
+    Memories usize
+}
+
+fn wordAt(data array.Array<u8>, at usize) usize {
+    usize.From(data[at]) | usize.From(data[at + 1]) << 8 | usize.From(data[at + 2]) << 16 | usize.From(data[at + 3]) << 24
+}
+
+fn small(value usize) u32 {
+    match u32.From(value & 0xffffffff) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn byteOf(value usize) u8 {
+    match u8.From(value & 255) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn kindOf(shape u64) usize { usize.From(shape & 15) }
+
+// A byte of a text that has it.
+fn byteIn(value String, at usize) u8 {
+    const number = text.ByteAt(value, u64.From(at)) else error {
+        discard error
+        return 0
+    }
+    byteOf(usize.From(number))
+}
+
+/// The head of the request at a place, or nothing when more bytes have to come. A size that no request has ends the
+/// talk: it is 0 in the head then.
+fn Peek(data array.Array<u8>, at usize) Option<Head> {
+    if len(data) - at < headSize return .None
+    const word = wordAt(data, at + 4)
+    const size = word >> 16
+    if size < headSize || size > MostBytes || size % 4 != 0 {
+        return .Some(Head { Object = wordAt(data, at) Code = 0 Size = 0 })
+    }
+    if len(data) - at < size return .None
+    .Some(Head { Object = wordAt(data, at) Code = word & 0xffff Size = size })
+}
+
+/// Checks the parts of a request against its shape. Gives nothing when they do not fit it.
+fn Read(data array.Array<u8>, at usize, head Head, shape u64) Option<Request> {
+    var request = Request { Code = head.Code Parts = [0; 12] Sizes = [0; 12] Memories = 0 }
+    const end = at + head.Size
+    var place = at + headSize
+    var left = shape & 0xffffffffffff
+    var number usize = 0
+    while left != 0 {
+        const kind = kindOf(left)
+        left = left >> 4
+        if kind == partMemory {
+            request.Parts[number] = small(request.Memories)
+            request.Memories += 1
+            number += 1
+            continue
+        }
+        if end - place < 4 return .None
+        const value = wordAt(data, place)
+        place += 4
+        request.Parts[number] = small(value)
+        if kind == partText || kind == partMaybeText || kind == partBytes {
+            if value > end - place return .None
+            request.Parts[number] = small(place)
+            if kind != partBytes {
+                // A text ends with a zero, which counts. No text at all has no byte.
+                if value == 0 && kind == partText return .None
+                if value != 0 && data[place + value - 1] != 0 return .None
+            }
+            request.Sizes[number] = small(value)
+            place += (value + 3) / 4 * 4
+            if place > end return .None
+        } else if (kind == partObject || kind == partNew) && value == 0 { return .None }
+        number += 1
+    }
+    if place != end return .None
+    .Some(request)
+}
+
+methods Request {
+    /// A part as a number.
+    fn Number(self, part usize) usize { usize.From(self.Parts[part]) }
+
+    /// A part as a number that can be below zero.
+    fn Signed(self, part usize) isize {
+        const value = usize.From(self.Parts[part])
+        const isBelow = value >= signBit
+        const size = isize.From(if isBelow { (signBit << 1) - value } else { value }) else { return 0 }
+        if isBelow { 0 - size } else { size }
+    }
+
+    /// Whether a text is the expected one.
+    fn IsText(self, data array.Array<u8>, part usize, expected String) bool {
+        const size = usize.From(self.Sizes[part])
+        const from = usize.From(self.Parts[part])
+        if size == 0 || size - 1 != usize.From(text.ByteLen(expected)) return false
+        for at in 0..size - 1 {
+            if data[from + at] != byteIn(expected, at) return false
+        }
+        true
+    }
+
+    /// The bytes of a text without its end.
+    fn Text(self, data array.Array<u8>, part usize) array.Array<u8> {
+        var bytes = array.New<u8>()
+        const from = usize.From(self.Parts[part])
+        for at in 1..usize.From(self.Sizes[part]) { bytes.Push(data[from + at - 1]) }
+        bytes
+    }
+}
+
+/// Events on their way to a program.
+struct Events {
+    Bytes array.Array<u8> = array.New<u8>()
+    // Where the event that is written now begins.
+    start usize = 0
+}
+
+methods Events {
+    /// Begins an event. Its parts follow, and then `End`.
+    fn Begin(&self, object usize, code usize) void {
+        self.start = len(self.Bytes)
+        self.Word(object)
+        self.Word(code)
+    }
+
+    /// Adds a number.
+    fn Word(&self, value usize) void {
+        for at in none..4 { self.Bytes.Push(byteOf(value >> at * 8)) }
+    }
+
+    /// Adds a number that can be below zero.
+    fn Signed(&self, value isize) void {
+        var above = value
+        if value < 0 { above = 0 - value }
+        const size = usize.From(above) else { return }
+        self.Word(if value < 0 { (signBit << 1) - size } else { size })
+    }
+
+    /// Adds a text.
+    fn Text(&self, value String) void {
+        self.Word(usize.From(text.ByteLen(value)) + 1)
+        for at in 0..usize.From(text.ByteLen(value)) { self.Bytes.Push(byteIn(value, at)) }
+        self.Bytes.Push(0)
+        self.fill()
+    }
+
+    /// Adds a list of numbers.
+    fn Words(&self, values array.Array<usize>) void {
+        self.Word(len(values) * 4)
+        for at in 0..len(values) { self.Word(values[at]) }
+    }
+
+    /// Gives the bytes away, and begins with none.
+    fn Take(&self) array.Array<u8> {
+        var bytes = array.New<u8>()
+        for at in none..len(self.Bytes) { bytes.Push(self.Bytes[at]) }
+        self.Bytes.Clear()
+        bytes
+    }
+
+    fn fill(&self) void {
+        while len(self.Bytes) % 4 != 0 { self.Bytes.Push(0) }
+    }
+
+    /// Ends the event.
+    fn End(&self) void {
+        const size = len(self.Bytes) - self.start
+        self.Bytes[self.start + 6] = byteOf(size)
+        self.Bytes[self.start + 7] = byteOf(size >> 8)
+    }
+}

@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// What a desktop does with its programs: it reads their requests, keeps their surfaces and windows, says who has the
+// keyboard and the pointer, and draws. It knows nothing about the system below. Bytes, memory, keys, and the time come from
+// the program around it, and events and points go back there.
+
+/// Memory that came from a program, as the program around the desktop sees it.
+struct Memory {
+    /// What the desktop calls it when it needs it no more.
+    Name usize
+    From usize
+    Size usize
+}
+
+struct Object {
+    Kind usize = 0
+    Version usize = 0
+    // The place in the list for its kind.
+    At usize = 0
+}
+
+struct Client {
+    IsHere bool = false
+    // A program that broke the rules hears why, and then it is over.
+    IsOver bool = false
+    Objects array.Array<Object> = array.New<Object>()
+    Bytes array.Array<u8> = array.New<u8>()
+    Memories array.Array<Memory> = array.New<Memory>()
+    Out wayland.Events = wayland.Events {}
+    // The names of memory that go with the events.
+    Gives array.Array<usize> = array.New<usize>()
+}
+
+/// One kind of object that every program can ask for.
+struct Global {
+    Kind usize
+    Version usize
+}
+
+struct Pool {
+    IsUsed bool
+    Memory Memory
+    Size usize
+    // The object and all pictures in it keep it.
+    Users usize
+}
+
+struct Buffer {
+    IsUsed bool
+    Pool usize
+    Offset usize
+    Width usize
+    Height usize
+    Line usize
+    // Whether the points cover what is below.
+    IsSolid bool
+}
+
+/// A desktop with one screen.
+struct Desktop {
+    Width usize
+    Height usize
+    /// Memory that nobody needs any more.
+    Gone array.Array<usize> = array.New<usize>()
+    /// The map of the keys for the programs, or 0 when they get numbers of keys alone.
+    Keys Memory = Memory { Name = 0 From = 0 Size = 0 }
+    clients array.Array<Client> = array.New<Client>()
+    pools array.Array<Pool> = array.New<Pool>()
+    buffers array.Array<Buffer> = array.New<Buffer>()
+    regions array.Array<Region> = array.New<Region>()
+    surfaces array.Array<Surface> = array.New<Surface>()
+    windows array.Array<Window> = array.New<Window>()
+    places array.Array<Placing> = array.New<Placing>()
+    // The surfaces with windows, from the lowest to the highest.
+    stack array.Array<usize> = array.New<usize>()
+    changed Area = Area {}
+    serial usize = 0
+    seat Seat = Seat {}
+}
+
+const mostObjects usize = 1 << 16
+const mostClients usize = 64
+const mostSide usize = 16384
+/// The first number that the desktop gives to an object of its own.
+const firstOwn usize = 0xff000000
+
+// Errors that every object can have.
+const wrongObject usize = 0
+const wrongMethod usize = 1
+const noMemory usize = 2
+
+fn globals() [9]Global {
+    [
+        Global { Kind = wayland.Compositor Version = 5 },
+        Global { Kind = wayland.Subcompositor Version = 1 },
+        Global { Kind = wayland.Shm Version = 1 },
+        Global { Kind = wayland.Seat Version = 7 },
+        Global { Kind = wayland.Output Version = 4 },
+        Global { Kind = wayland.XdgWmBase Version = 5 },
+        Global { Kind = wayland.WpViewporter Version = 1 },
+        Global { Kind = wayland.WpCursorShapeManager Version = 1 },
+        Global { Kind = wayland.XdgDecorationManager Version = 1 }
+    ]
+}
+
+/// A desktop for a screen of this size.
+fn New(width usize, height usize) Desktop {
+    var made = Desktop { Width = width Height = height }
+    made.changed = made.screen()
+    made
+}
+
+methods Desktop {
+    fn screen(self) Area { areaAt(0, 0, toSigned(self.Width), toSigned(self.Height)) }
+
+    fn nextSerial(&self) usize {
+        self.serial = self.serial + 1 & 0xffffffff
+        self.serial
+    }
+
+    /// A new program, or nothing when there are too many.
+    fn Join(&self) Option<usize> {
+        var place = len(self.clients)
+        for at in none..len(self.clients) {
+            if !self.clients[at].IsHere {
+                place = at
+                break
+            }
+        }
+        if place == mostClients return .None
+        var client = Client { IsHere = true }
+        client.Objects.Push(Object { Kind = wayland.Display Version = 1 At = 0 })
+        if place == len(self.clients) { self.clients.Push($client) } else { self.clients[place] = client }
+        .Some(place)
+    }
+
+    /// Whether the talk with a program is over. It gets the last events before its line ends.
+    fn IsOver(self, client usize) bool { self.clients[client].IsOver }
+
+    /// Forgets a program and all that it had.
+    fn Leave(&self, client usize) void {
+        if !self.clients[client].IsHere return
+        self.forgetClient(client)
+        for at in none..len(self.clients[client].Memories) { self.Gone.Push(self.clients[client].Memories[at].Name) }
+        self.clients[client] = Client {}
+    }
+
+    /// Memory from a program. It comes before the bytes that need it.
+    fn Arrive(&self, client usize, memory Memory) void { self.clients[client].Memories.Push(memory) }
+
+    /// Bytes from a program.
+    fn Hear(&self, client usize, data array.Array<u8>) void {
+        for at in none..len(data) { self.clients[client].Bytes.Push(data[at]) }
+        var from usize = 0
+        while !self.clients[client].IsOver {
+            const head = wayland.Peek(self.clients[client].Bytes, from) else { break }
+            if head.Size == 0 {
+                self.fail(client, 1, wrongMethod, "a request has a wrong size")
+                break
+            }
+            self.take(client, from, head)
+            from += head.Size
+        }
+        if from == 0 return
+        var rest = array.New<u8>()
+        for at in from..len(self.clients[client].Bytes) { rest.Push(self.clients[client].Bytes[at]) }
+        self.clients[client].Bytes = rest
+    }
+
+    /// The events for a program since the last time.
+    fn TakeEvents(&self, client usize) array.Array<u8> {
+        const bytes = self.clients[client].Out.Take()
+        bytes
+    }
+
+    /// The names of the memory that goes with them.
+    fn TakeGifts(&self, client usize) array.Array<usize> {
+        var names = array.New<usize>()
+        for at in none..len(self.clients[client].Gives) { names.Push(self.clients[client].Gives[at]) }
+        self.clients[client].Gives.Clear()
+        names
+    }
+
+    fn find(self, client usize, id usize) Object {
+        if id == 0 || id > len(self.clients[client].Objects) return Object {}
+        self.clients[client].Objects[id - 1]
+    }
+
+    // Ends the talk with a program that broke a rule.
+    fn fail(&self, client usize, id usize, code usize, why String) void {
+        if self.clients[client].IsOver return
+        self.begin(client, 1, wayland.OnDisplayError)
+        self.word(client, id)
+        self.word(client, code)
+        self.clients[client].Out.Text(why)
+        self.end(client)
+        self.clients[client].IsOver = true
+    }
+
+    fn begin(&self, client usize, id usize, code usize) void { self.clients[client].Out.Begin(id, code) }
+
+    fn word(&self, client usize, value usize) void { self.clients[client].Out.Word(value) }
+
+    fn signed(&self, client usize, value isize) void { self.clients[client].Out.Signed(value) }
+
+    fn end(&self, client usize) void { self.clients[client].Out.End() }
+
+    // Gives a number of the program to a new object. The number is the next one, or one that is free again.
+    fn add(&self, client usize, id usize, kind usize, version usize, at usize) bool {
+        const count = len(self.clients[client].Objects)
+        if id == 0 || id > count + 1 || id > mostObjects || id <= count && self.clients[client].Objects[id - 1].Kind != 0 {
+            self.fail(client, 1, wrongObject, "a new object has a wrong number")
+            return false
+        }
+        const made = Object { Kind = kind Version = version At = at }
+        if id == count + 1 { self.clients[client].Objects.Push(made) } else { self.clients[client].Objects[id - 1] = made }
+        true
+    }
+
+    // Takes an object away, and tells the program that its number is free.
+    fn remove(&self, client usize, id usize) void {
+        if id == 0 || id > len(self.clients[client].Objects) return
+        self.clients[client].Objects[id - 1] = Object {}
+        self.begin(client, 1, wayland.OnDisplayDeleteId)
+        self.word(client, id)
+        self.end(client)
+    }
+
+    // Reads one request, and does it.
+    fn take(&self, client usize, from usize, head wayland.Head) void {
+        const object = self.find(client, head.Object)
+        if object.Kind == 0 {
+            self.fail(client, 1, wrongObject, "a request goes to no object")
+            return
+        }
+        const shape = wayland.ShapeOf(object.Kind, head.Code)
+        const since = usize.From(shape >> 56)
+        if shape == 0 || since > object.Version {
+            self.fail(client, head.Object, wrongMethod, "an object does not know a request")
+            return
+        }
+        const request = wayland.Read(self.clients[client].Bytes, from, head, shape) else {
+            self.fail(client, head.Object, wrongMethod, "the parts of a request are wrong")
+            return
+        }
+        if request.Memories > len(self.clients[client].Memories) {
+            self.fail(client, head.Object, wrongMethod, "the memory of a request is missing")
+            return
+        }
+        self.do(client, head.Object, object, request)
+    }
+
+    fn do(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const kind = object.Kind
+        if kind == wayland.Display {
+            self.askDisplay(client, request)
+        } else if kind == wayland.Registry {
+            self.bind(client, id, request)
+        } else if kind == wayland.Compositor {
+            self.makeSurface(client, object, request)
+        } else if kind == wayland.Shm {
+            self.makePool(client, id, request)
+        } else if kind == wayland.ShmPool {
+            self.askPool(client, id, object, request)
+        } else if kind == wayland.Buffer {
+            self.leaveBuffer(object.At)
+            self.remove(client, id)
+        } else if kind == wayland.Region {
+            self.askRegion(client, id, object, request)
+        } else if kind == wayland.Surface {
+            self.askSurface(client, id, object, request)
+        } else if kind == wayland.Subcompositor {
+            self.makeSub(client, id, request)
+        } else if kind == wayland.Subsurface {
+            self.askSub(client, id, object, request)
+        } else if kind == wayland.WpViewporter {
+            self.makeView(client, id, request)
+        } else if kind == wayland.WpViewport {
+            self.askView(client, id, object, request)
+        } else if kind == wayland.Seat || kind == wayland.Pointer || kind == wayland.Keyboard ||
+            kind == wayland.Touch || kind == wayland.WpCursorShapeManager || kind == wayland.WpCursorShapeDevice {
+            self.askSeat(client, id, object, request)
+        } else if kind == wayland.Output || kind == wayland.XdgToplevelDecoration ||
+            kind == wayland.XdgDecorationManager {
+            self.askSimple(client, id, object, request)
+        } else { self.askWindow(client, id, object, request) }
+    }
+
+    fn askDisplay(&self, client usize, request wayland.Request) void {
+        const id = request.Number(0)
+        if request.Code == wayland.DisplaySync {
+            if !self.add(client, id, wayland.Callback, 1, 0) return
+            self.answer(client, id, self.serial)
+            return
+        }
+        if !self.add(client, id, wayland.Registry, 1, 0) return
+        const all = globals()
+        for at in none..9 {
+            self.begin(client, id, wayland.OnRegistryGlobal)
+            self.word(client, at + 1)
+            self.clients[client].Out.Text(wayland.NameOf(all[at].Kind))
+            self.word(client, all[at].Version)
+            self.end(client)
+        }
+    }
+
+    // A callback says one thing once.
+    fn answer(&self, client usize, id usize, value usize) void {
+        self.begin(client, id, wayland.OnCallbackDone)
+        self.word(client, value)
+        self.end(client)
+        self.remove(client, id)
+    }
+
+    fn bind(&self, client usize, id usize, request wayland.Request) void {
+        const name = request.Number(0)
+        const version = request.Number(2)
+        const all = globals()
+        if name == 0 || name > 9 || version == 0 {
+            self.fail(client, id, wrongObject, "nobody offers this")
+            return
+        }
+        const global = all[name - 1]
+        const isRight = request.IsText(self.clients[client].Bytes, 1, wayland.NameOf(global.Kind))
+        if !isRight || version > global.Version {
+            self.fail(client, id, wrongObject, "nobody offers this")
+            return
+        }
+        const made = request.Number(3)
+        if !self.add(client, made, global.Kind, version, 0) return
+        if global.Kind == wayland.Shm {
+            for format in none..2 {
+                self.begin(client, made, wayland.OnShmFormat)
+                self.word(client, format)
+                self.end(client)
+            }
+        }
+        if global.Kind == wayland.Output { self.tellOutput(client, made, version) }
+        if global.Kind == wayland.Seat {
+            self.begin(client, made, wayland.OnSeatCapabilities)
+            self.word(client, 3)
+            self.end(client)
+            if version >= 2 {
+                self.begin(client, made, wayland.OnSeatName)
+                self.clients[client].Out.Text("seat0")
+                self.end(client)
+            }
+        }
+    }
+
+    fn tellOutput(&self, client usize, id usize, version usize) void {
+        self.begin(client, id, wayland.OnOutputGeometry)
+        // Its place, and its size in millimetres, for 96 points in an inch.
+        for value in [none, none, self.Width * 254 / 960, self.Height * 254 / 960, none] { self.word(client, value) }
+        self.clients[client].Out.Text("SIX")
+        self.clients[client].Out.Text("screen")
+        self.word(client, 0)
+        self.end(client)
+        self.begin(client, id, wayland.OnOutputMode)
+        self.word(client, 3)
+        self.word(client, self.Width)
+        self.word(client, self.Height)
+        self.word(client, 60000)
+        self.end(client)
+        if version >= 4 {
+            self.begin(client, id, wayland.OnOutputName)
+            self.clients[client].Out.Text("SIX-1")
+            self.end(client)
+        }
+        if version >= 2 {
+            self.begin(client, id, wayland.OnOutputScale)
+            self.word(client, 1)
+            self.end(client)
+            self.begin(client, id, wayland.OnOutputDone)
+            self.end(client)
+        }
+    }
+
+    // Objects without a life of their own.
+    fn askSimple(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.XdgDecorationManager && request.Code == wayland.XdgDecorationManagerGetToplevelDecoration {
+            const made = request.Number(0)
+            if !self.add(client, made, wayland.XdgToplevelDecoration, object.Version, 0) return
+            self.tellBorder(client, made)
+            return
+        }
+        if object.Kind == wayland.XdgToplevelDecoration && request.Code != wayland.XdgToplevelDecorationDestroy {
+            self.tellBorder(client, id)
+            return
+        }
+        self.remove(client, id)
+    }
+
+    // Every program draws its own border.
+    fn tellBorder(&self, client usize, id usize) void {
+        self.begin(client, id, wayland.OnXdgToplevelDecorationConfigure)
+        self.word(client, 1)
+        self.end(client)
+    }
+
+    /// Another size of the screen.
+    fn Resize(&self, width usize, height usize) void {
+        self.Width = width
+        self.Height = height
+        self.changed = self.screen()
+        for client in none..len(self.clients) {
+            for at in none..len(self.clients[client].Objects) {
+                const object = self.clients[client].Objects[at]
+                if object.Kind == wayland.Output { self.tellOutput(client, at + 1, object.Version) }
+            }
+        }
+        self.fitWindows()
+    }
+
+    /// What has to be drawn again since the last time.
+    fn TakeChanged(&self) Area {
+        const area = self.changed.Within(self.screen())
+        self.changed = Area {}
+        area
+    }
+
+    fn change(&self, area Area) void { self.changed = self.changed.Joined(area) }
+}
