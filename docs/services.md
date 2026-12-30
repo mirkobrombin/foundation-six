@@ -164,6 +164,20 @@ times in a second. It uses no functions of the card for drawing.
 `system/frailpaint.services` the service fails every 1.1 seconds. In `system/lostpaint.services`, with LOST=3, three
 clients fail before the one that is compared.
 
+The package `glass` joins the screen and the input for the one program with the runtime that draws the desktop. That
+program draws a whole frame into memory of its own and says which part changed. `glass` copies this part into a picture
+that the screen does not read right now, brings the pictures back when a service failed, and tells when the screen has
+another size.
+
+`tests/window` has a program with a window and text. It is built for Linux too, and there it writes the pixels that have
+to be on the screen. The test presses keys and moves the pointer by chance:
+
+    tests/window/build.sh DRAWING
+    system/make.sh window.cpio KEYS system/window.services
+    tests/window/watch.py window.cpio DISK FONT SEED ROUNDS
+
+DRAWING is a folder with the packages for fonts and drawing, which are not part of this repository.
+
 ## Input
 
 `input` drives up to 16 keyboards, mice, tablets, and touch screens for one client, the program that decides which

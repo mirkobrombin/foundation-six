@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.glass
+
+import six.bytes
+import six.call
+import six.inputs
+import six.screens
+import six.store
+
+// The first screen and all devices for input, for the one program with the runtime that draws the desktop. It draws
+// into memory of its own and says which part changed. Pictures that the screen reads right now stay as they are,
+// services that fail are asked again, and a new size of the screen arrives as news.
+//
+// The program needs the things `gate:screen` and `gate:input`.
+
+extern c fn thing(name *const u8, size usize) usize as six_thing
+
+const none usize = 0
+const page usize = store.PageSize
+// The runtime uses the addresses below.
+const screensAt usize = 20 << 40
+const inputsAt usize = 21 << 40
+const picturesAt usize = 22 << 40
+const pictureStep usize = 1 << 30
+/// One picture is on the screen, one on its way there, and one is drawn.
+const inTurn usize = 3
+// The pictures of two sizes, while the screen goes from one to the other.
+const all usize = 2 * inTurn
+
+/// What happened.
+enum News {
+    Input(inputs.Event)
+    /// A frame is on the screen, or the screen began anew. `Show` follows, also when nothing changed.
+    Shown
+    /// The screen has another size.
+    Resized
+    /// The date came.
+    Late
+}
+
+// A part of the screen from one corner to the other. Nothing when both are the same.
+struct part {
+    left usize
+    top usize
+    right usize
+    bottom usize
+}
+
+struct picture {
+    memory usize
+    width usize
+    height usize
+    isFree bool
+    // What changed since this picture was drawn.
+    old part
+}
+
+struct Glass {
+    /// The size of the screen in pixels.
+    Width usize
+    Height usize
+    screens screens.Screens
+    inputs inputs.Inputs
+    pictures [6]picture
+    // The first of the pictures of this size.
+    first usize
+    waits part
+}
+
+fn nothing() part {
+    part {
+        left = 0
+        top = 0
+        right = 0
+        bottom = 0
+    }
+}
+
+fn noPicture() picture {
+    picture {
+        memory = call.None
+        width = 0
+        height = 0
+        isFree = true
+        old = nothing()
+    }
+}
+
+methods part {
+    fn isEmpty(self) bool { self.left >= self.right || self.top >= self.bottom }
+
+    // The smallest part with both.
+    fn joined(self, other part) part {
+        if self.isEmpty() return other
+        if other.isEmpty() return part { left = self.left top = self.top right = self.right bottom = self.bottom }
+        part {
+            left = if other.left < self.left { other.left } else { self.left }
+            top = if other.top < self.top { other.top } else { self.top }
+            right = if other.right > self.right { other.right } else { self.right }
+            bottom = if other.bottom > self.bottom { other.bottom } else { self.bottom }
+        }
+    }
+}
+
+fn isDone(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+// New memory that this program sees at an address, or `call.None`.
+fn shared(from usize, pages usize) usize {
+    const memory = call.NewMemory(pages) else error {
+        discard error
+        return call.None
+    }
+    if isDone(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    })) return memory
+    discard call.Drop(memory)
+    call.None
+}
+
+fn handleOf(name [6]u8) usize {
+    // SAFETY: bounds: the name has 6 bytes, or 5 and a zero behind them.
+    unsafe { return thing(addressOf(name[0]), if name[5] == 0 { 5 } else { 6 }) }
+}
+
+fn pagesFor(line usize, height usize) usize { (line * height + page - 1) / page }
+
+/// Begins with the screen and the devices, or gives nothing when one of them is missing.
+fn Open() Option<Glass> {
+    // screen, input
+    const screen = handleOf([115, 99, 114, 101, 101, 110])
+    const input = handleOf([105, 110, 112, 117, 116, 0])
+    if screen == call.None || input == call.None return .None
+    const forScreens = shared(screensAt, screens.Pages)
+    const forInputs = shared(inputsAt, inputs.Pages)
+    if forScreens == call.None || forInputs == call.None return .None
+    const shows = screens.Open(screen, forScreens, screensAt) else { return .None }
+    const hears = inputs.Open(input, forInputs, inputsAt) else { return .None }
+    var glass = Glass {
+        Width = 0
+        Height = 0
+        screens = shows
+        inputs = hears
+        pictures = [noPicture(); 6]
+        first = 0
+        waits = nothing()
+    }
+    if !glass.fit() return .None
+    .Some(glass)
+}
+
+methods Glass {
+    // Makes pictures of the size that the screen has now.
+    fn fit(&self) bool {
+        const screen = self.screens.Get(0)
+        if !screen.IsOn || screen.Width == 0 || screen.Height == 0 return false
+        const next = if self.pictures[self.first].memory == call.None { self.first } else { inTurn - self.first }
+        // The pictures of the size before the last one may still be there.
+        if self.pictures[next].memory != call.None return false
+        const line = self.screens.LineFor(screen.Width)
+        if line * screen.Height > screens.MostBytes return false
+        for number in next..next + inTurn {
+            const memory = shared(picturesAt + number * pictureStep, pagesFor(line, screen.Height))
+            if memory == call.None {
+                for made in next..number { self.forget(made) }
+                return false
+            }
+            self.pictures[number] = picture {
+                memory = memory
+                width = screen.Width
+                height = screen.Height
+                isFree = true
+                old = nothing()
+            }
+            discard self.add(number)
+        }
+        self.first = next
+        self.Width = screen.Width
+        self.Height = screen.Height
+        self.waits = nothing()
+        true
+    }
+
+    fn add(&self, number usize) bool {
+        const one = self.pictures[number]
+        self.screens.Add(number, screens.Picture {
+            Memory = one.memory
+            Offset = 0
+            Width = one.width
+            Height = one.height
+            Line = self.screens.LineFor(one.width)
+            Format = .Rgbx
+        })
+    }
+
+    fn forget(&self, number usize) void {
+        const one = self.pictures[number]
+        const at = picturesAt + number * pictureStep
+        discard call.TakeAway(call.None, at, at + pagesFor(self.screens.LineFor(one.width), one.height) * page)
+        discard call.Drop(one.memory)
+        self.pictures[number] = noPicture()
+    }
+
+    // Gives the pictures of the size before back, as soon as the screen lets them go.
+    fn tidy(&self) void {
+        const last = inTurn - self.first
+        for number in last..last + inTurn {
+            if self.pictures[number].memory == call.None || !self.pictures[number].isFree { continue }
+            if self.screens.Remove(number) { self.forget(number) }
+        }
+    }
+
+    /// Whether `Show` would find a free picture. Otherwise news come once there is one.
+    fn IsReady(self) bool {
+        for number in self.first..self.first + inTurn { if self.pictures[number].isFree return true }
+        false
+    }
+
+    /// Says that a part of the frame changed. `Show` follows after the last one.
+    fn Change(&self, left usize, top usize, width usize, height usize) void {
+        const right = if left + width > self.Width { self.Width } else { left + width }
+        const bottom = if top + height > self.Height { self.Height } else { top + height }
+        self.waits = self.waits.joined(part {
+            left = left
+            top = top
+            right = right
+            bottom = bottom
+        })
+    }
+
+    /// Shows what changed from the next frame on. The whole frame lies at an address, line for line, with red in the
+    /// lowest byte of each pixel. Gives false when no picture is free, and then the changes are kept for the next time.
+    ///
+    /// SAFETY: the frame has `Width` times `Height` pixels of 4 bytes.
+    fn Show(&self, frame usize) bool {
+        for number in self.first..self.first + inTurn {
+            self.pictures[number].old = self.pictures[number].old.joined(self.waits)
+        }
+        self.waits = nothing()
+        for number in self.first..self.first + inTurn {
+            if !self.pictures[number].isFree { continue }
+            const part = self.pictures[number].old
+            if part.isEmpty() return true
+            const line = self.screens.LineFor(self.Width)
+            const size = (part.right - part.left) * 4
+            // SAFETY: bounds: the part lies within the screen, and the picture and the frame have its size.
+            unsafe {
+                for y in part.top..part.bottom {
+                    const from = frame + (y * self.Width + part.left) * 4
+                    const to = picturesAt + number * pictureStep + y * line + part.left * 4
+                    bytes.Copy(from, to, size)
+                }
+            }
+            const isShown = self.screens.Show(0, number, screens.Area {
+                X = part.left
+                Y = part.top
+                Width = part.right - part.left
+                Height = part.bottom - part.top
+            })
+            if !isShown return false
+            self.pictures[number].old = nothing()
+            self.pictures[number].isFree = false
+            self.screens.Wake()
+            return true
+        }
+        false
+    }
+
+    // The service of the screen began anew and knows nothing.
+    fn beginAgain(&self) void {
+        while true {
+            var isGood = self.screens.Again()
+            for number in none..all {
+                if !isGood || self.pictures[number].memory == call.None { continue }
+                self.pictures[number].isFree = true
+                self.pictures[number].old = part {
+                    left = 0
+                    top = 0
+                    right = self.pictures[number].width
+                    bottom = self.pictures[number].height
+                }
+                isGood = self.add(number)
+            }
+            if isGood return
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+        }
+    }
+
+    // What the screen told, if it matters.
+    fn hearScreen(&self) Option<News> {
+        while true {
+            const next = self.screens.Take() else {
+                if self.screens.Meeting.IsAlive() return .None
+                self.beginAgain()
+                // All of the frame has to be shown again.
+                return .Some(if self.isOtherSize() && self.fit() { .Resized } else { .Shown })
+            }
+            match next {
+                Shown(frame): {
+                    discard frame
+                    self.tidy()
+                    return .Some(.Shown)
+                }
+                Free(number): {
+                    if number < all { self.pictures[number].isFree = true }
+                    self.tidy()
+                }
+                Changed(screen): {
+                    if screen == 0 && self.isOtherSize() && self.fit() return .Some(.Resized)
+                }
+            }
+        }
+        .None
+    }
+
+    fn isOtherSize(self) bool {
+        const screen = self.screens.Get(0)
+        screen.IsOn && (screen.Width != self.Width || screen.Height != self.Height)
+    }
+
+    /// The next news. Waits for them until a date, a value of `call.Ticks`, or for good with 0.
+    fn Next(&self, date usize) News {
+        while true {
+            const event = self.inputs.Take()
+            match event {
+                Some(input): { return .Input(input) }
+                None: {}
+            }
+            const news = self.hearScreen()
+            match news {
+                Some(one): { return one }
+                None: {}
+            }
+            if !self.inputs.Meeting.IsAlive() {
+                while !self.inputs.Again() { call.Sleep(call.Ticks() + call.TicksPerMillisecond()) }
+                continue
+            }
+            var list [2]call.Expected = [call.Expected { Address = 0 Value = 0 }; 2]
+            var count usize = 0
+            const first = self.inputs.Meeting.Rest()
+            const second = self.screens.Meeting.Rest()
+            match first {
+                Some(one): {
+                    list[count] = one
+                    count += 1
+                }
+                None: {}
+            }
+            match second {
+                Some(one): {
+                    list[count] = one
+                    count += 1
+                }
+                None: {}
+            }
+            var isLate = false
+            // Both have to sleep, or there is something to take already.
+            if count == 2 {
+                // SAFETY: the list lives as long as the call.
+                unsafe {
+                    match call.WaitAny(pointerAddress(addressOf(list[0])), 2, date) {
+                        Ok(index): { discard index }
+                        Err(error): { isLate = error == .Late }
+                    }
+                }
+            }
+            self.inputs.Meeting.Rise()
+            self.screens.Meeting.Rise()
+            if isLate return .Late
+        }
+        .Late
+    }
+}

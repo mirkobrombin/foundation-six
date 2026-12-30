@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import browser.encoding
+import browser.fonts
+import browser.raster
+import browser.shapes
+import std.array
+import std.fs
+import std.math
+
+// A desktop with one window: text in three alphabets, what was typed, and a pointer. The same events give the same
+// pixels on every system.
+
+const keyKind usize = 1
+const placeKind usize = 3
+const backKey usize = 14
+const mostTyped usize = 40
+
+const spaceKey usize = 57
+// The letters of the keys from 16 on, as an American keyboard has them. A point is a key without one.
+const letters = "qwertyuiop....asdfghjkl.....zxcvbnm"
+
+struct Scene {
+    store fonts.Store
+    typed array.Array<u8> = array.New<u8>()
+    // The place of the pointer, each from 0 to 32767.
+    across usize = 16384
+    down usize = 16384
+}
+
+fn readScene(path String) Option<Scene> {
+    const data = fs.ReadArraySync(path, 32000000) else error {
+        discard error
+        return .None
+    }
+    var store = fonts.NewStore(false)
+    store.AddFile(path, $data)
+    const choice = fonts.Choose(&store, fonts.Query {})
+    const parts = fonts.LabelParts(&store, choice, encoding.BytesOf("A"), false)
+    if len(parts) == 0 || !store.Has(parts[0].Face, 65) return .None
+    .Some(Scene { store = store })
+}
+
+fn real(value usize) f64 {
+    const whole = i64.From(value) else { return 0.0 }
+    math.FromI64(whole)
+}
+
+fn tone(red u8, green u8, blue u8) shapes.Color { shapes.Color { Red = red Green = green Blue = blue } }
+
+fn areaOf(x f32, y f32, width f32, height f32) shapes.Area {
+    shapes.Area { X = x Y = y Width = width Height = height }
+}
+
+methods Scene {
+    fn take(&self, kind usize, code usize, value usize) void {
+        if kind == placeKind && value < 32768 {
+            if code == 0 { self.across = value }
+            if code == 1 { self.down = value }
+        }
+        if kind != keyKind || value == 0 return
+        if code == backKey && len(self.typed) > 0 { self.typed.Truncate(len(self.typed) - 1) }
+        const known = encoding.BytesOf(letters)
+        const letter u8 = if code == spaceKey { 32 } else if code >= 16 && code - 16 < len(known) { known[code - 16] } else { 46 }
+        if letter != 46 && len(self.typed) < mostTyped { self.typed.Push(letter) }
+    }
+
+    // Draws a line of text and gives where it ends.
+    fn write(&self, &canvas raster.Canvas, data array.Array<u8>, x f32, y f32, size f32, color shapes.Color) f32 {
+        const choice = fonts.Choose(&self.store, fonts.Query {})
+        const parts = fonts.LabelParts(&self.store, choice, data, false)
+        var pen = x
+        for i in 0..len(parts) {
+            const part = parts[i]
+            var run = fonts.Run {}
+            self.store.Shape(data, part.From, part.To, part.Face, fonts.ShapeOptions {
+                Size = size
+                IsBackward = part.IsBackward
+            }, &run)
+            for k in 0..len(run.Glyphs) {
+                const glyph = run.Glyphs[k]
+                var path = shapes.Path {}
+                self.store.AddOutline(run.Face, glyph.Id, &path)
+                canvas.Save()
+                canvas.Concat(shapes.Affine { A = size D = 0.0 - size E = pen + glyph.X F = y - glyph.Y })
+                canvas.Fill(path, .NonZero, raster.Flat(color), .Over)
+                canvas.Restore()
+                pen += glyph.Advance
+            }
+        }
+        pen
+    }
+
+    fn draw(&self, width usize, height usize) raster.Bitmap {
+        const wide = shapes.Narrow(real(width))
+        const high = shapes.Narrow(real(height))
+        var canvas = raster.NewCanvas(width, height)
+        canvas.FillArea(areaOf(0.0, 0.0, wide, high), tone(38, 44, 60))
+        const left = wide / 2.0 - 260.0
+        const top = high / 2.0 - 150.5
+        var frame = shapes.Path {}
+        const corner = shapes.Size { Width = 12.0 Height = 12.0 }
+        frame.AddRound(areaOf(left, top, 520.0, 300.0), shapes.Radii { TopLeft = corner TopRight = corner BottomRight = corner BottomLeft = corner })
+        canvas.Shadow(frame, 14.0, shapes.Color { Alpha = 140 })
+        canvas.Fill(frame, .NonZero, raster.Flat(tone(250, 250, 252)), .Over)
+        canvas.Save()
+        canvas.ClipToPath(frame, .NonZero)
+        canvas.FillArea(areaOf(left, top, 520.0, 38.25), tone(228, 230, 236))
+        canvas.Restore()
+        const ink = tone(22, 22, 28)
+        discard self.write(&canvas, encoding.BytesOf("Window"), left + 16.0, top + 25.0, 15.0, ink)
+        discard self.write(&canvas, encoding.BytesOf("Affinity, Würfel, Ελλάδα, Привет"), left + 24.0, top + 92.0, 22.0, ink)
+        discard self.write(&canvas, encoding.BytesOf("0123456789 office"), left + 24.0, top + 130.0, 13.5, tone(90, 94, 110))
+        canvas.FillArea(areaOf(left + 24.0, top + 170.0, 472.0, 40.0), tone(236, 238, 244))
+        var typed = array.New<u8>()
+        for at in 0..len(self.typed) { typed.Push(self.typed[at]) }
+        const end = self.write(&canvas, typed, left + 34.0, top + 196.0, 18.0, ink)
+        canvas.FillArea(areaOf(end + 1.0, top + 178.0, 1.5, 24.0), tone(40, 110, 230))
+        self.point(&canvas, shapes.Narrow(real(self.across * width / 32768)), shapes.Narrow(real(self.down * height / 32768)))
+        canvas.Finish()
+    }
+
+    fn point(self, &canvas raster.Canvas, x f32, y f32) void {
+        var arrow = shapes.Path {}
+        arrow.Move(x, y)
+        arrow.Line(x, y + 17.0)
+        arrow.Line(x + 4.5, y + 13.0)
+        arrow.Line(x + 12.0, y + 12.5)
+        arrow.Close()
+        canvas.Fill(arrow, .NonZero, raster.Flat(tone(255, 255, 255)), .Over)
+        canvas.Stroke(arrow, raster.Stroke { Width = 1.25 }, raster.Flat(tone(0, 0, 0)), .Over)
+    }
+}

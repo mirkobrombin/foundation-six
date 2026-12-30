@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import six.glass
+
+// Shows the scene and changes it with what the devices say, until the key F10 is released.
+//   window FONT
+
+const lastKey usize = 68
+const endKind usize = 0
+
+fn main(args [String]) i32 {
+    if len(args) < 1 return 2
+    const sceneFound = readScene(args[0]) else {
+        print("window: no font")
+        return 1
+    }
+    var scene = sceneFound
+    const deskFound = glass.Open() else {
+        print("window: no screen")
+        return 1
+    }
+    var desk = deskFound
+    var picture = scene.draw(desk.Width, desk.Height)
+    desk.Change(0, 0, desk.Width, desk.Height)
+    var isNew = true
+    var isFirst = true
+    while true {
+        if isNew {
+            // SAFETY: bounds: the picture has the size of the screen.
+            unsafe { isNew = !desk.Show(pointerAddress(addressOf(picture.Pixels[0]))) }
+        }
+        const news = desk.Next(0)
+        match news {
+            Input(event): {
+                const value = usize.From(event.Value) else { continue }
+                scene.take(event.Kind, event.Code, value)
+                if event.Kind == keyKind && event.Code == lastKey && value == 0 { break }
+                if event.Kind != endKind { continue }
+                picture = scene.draw(desk.Width, desk.Height)
+                desk.Change(0, 0, desk.Width, desk.Height)
+                isNew = true
+            }
+            Shown: {
+                if isFirst { print(f"window: begins at ${desk.Width} ${desk.Height}") }
+                isFirst = false
+                isNew = true
+            }
+            Resized: {
+                picture = scene.draw(desk.Width, desk.Height)
+                desk.Change(0, 0, desk.Width, desk.Height)
+                isNew = true
+            }
+            Late: {}
+        }
+    }
+    print("window: ok")
+    0
+}
