@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+// Looking for bytes in a stretch of memory, under the names that programs know from C.
+
+const sevenOfEach usize = 0x7f7f7f7f << 32 | 0x7f7f7f7f
+const allBits usize = 0xffffffff << 32 | 0xffffffff
+const oneOfEach usize = 0x01010101 << 32 | 0x01010101
+
+// Has the highest bit of each byte that is zero, and no other bit.
+fn zeroBytes(word usize) usize { ((word & sevenOfEach) + sevenOfEach | word | sevenOfEach) ^ allBits }
+
+fn nowhere() *void {
+    // SAFETY: a null pointer says that there is none.
+    unsafe { return null<*void>() }
+}
+
+// Where the byte is for the first time, or 0.
+fn findByte(from usize, wanted usize, size usize) usize {
+    const four = wanted * oneOfEach
+    var at = from
+    const end = from + size
+    // SAFETY: bounds: the caller may read the stretch, and no word goes beyond its end.
+    unsafe {
+        while end - at >= 32 {
+            const first = zeroBytes(load(at) ^ four)
+            const second = zeroBytes(load(at + 8) ^ four)
+            const third = zeroBytes(load(at + 16) ^ four)
+            const fourth = zeroBytes(load(at + 24) ^ four)
+            if (first | second | third | fourth) != 0 {
+                if first != 0 return at + firstPlace(first)
+                if second != 0 return at + 8 + firstPlace(second)
+                if third != 0 return at + 16 + firstPlace(third)
+                return at + 24 + firstPlace(fourth)
+            }
+            at += 32
+        }
+        while end - at >= 8 {
+            const found = zeroBytes(load(at) ^ four)
+            if found != 0 return at + firstPlace(found)
+            at += 8
+        }
+        while at < end {
+            if byteAt(at) == wanted return at
+            at += 1
+        }
+    }
+    0
+}
+
+// The number of the lowest byte that has a mark. There is one.
+fn firstPlace(marks usize) usize {
+    var left = marks
+    var place usize = 0
+    if (left & 0xffffffff) == 0 {
+        left = left >> 32
+        place = 4
+    }
+    if (left & 0xffff) == 0 {
+        left = left >> 16
+        place += 2
+    }
+    if (left & 0xff) == 0 { place += 1 }
+    place
+}
+
+extern c fn firstByte(from *const void, value i32, size usize) *void as memchr {
+    const found = findByte(pointerAddress(from), codeFrom(value), size)
+    // SAFETY: the address lies in the stretch, or is null.
+    unsafe { return pointerFromAddress<*void>(found) }
+}
+
+extern c fn lastByte(from *const void, value i32, size usize) *void as memrchr {
+    const start = pointerAddress(from)
+    const wanted = codeFrom(value)
+    const each = wanted * oneOfEach
+    var left = size
+    // SAFETY: bounds: the caller may read the stretch, and `left` stays inside it.
+    unsafe {
+        while left >= 8 && zeroBytes(load(start + left - 8) ^ each) == 0 { left -= 8 }
+        while left != 0 {
+            left -= 1
+            if byteAt(start + left) == wanted return pointerFromAddress<*void>(start + left)
+        }
+    }
+    nowhere()
+}
+
+// Where a text is best cut in two for the search, and after how many bytes the second part begins to repeat.
+@layout(c)
+struct Cut {
+    Place usize
+    Period usize
+}
+
+// The part from `Place` on comes last in the order of all endings of the text, or first when `isTurned`.
+fn cutOf(text usize, size usize, isTurned bool) Cut {
+    var start usize = 0
+    var other usize = 1
+    var step usize = 0
+    var period usize = 1
+    while other + step < size {
+        const left = byteAt(text + other + step)
+        const right = byteAt(text + start + step)
+        if left == right {
+            step += 1
+            if step == period {
+                other += period
+                step = 0
+            }
+        } else if left < right != isTurned {
+            other += step + 1
+            step = 0
+            period = other - start
+        } else {
+            start = other
+            other += 1
+            step = 0
+            period = 1
+        }
+    }
+    Cut { Place = start Period = period }
+}
+
+fn isSame(left usize, right usize, size usize) bool {
+    for index in none..size {
+        if byteAt(left + index) != byteAt(right + index) return false
+    }
+    true
+}
+
+// Finds a text in a longer one. No byte is looked at more than a few times, however the two repeat themselves: the
+// search by Crochemore and Perrin, "Two-way string-matching", 1991.
+fn findText(from usize, size usize, text usize, length usize) usize {
+    if length == 0 return from
+    if length > size return 0
+    if length == 1 return findByte(from, byteAt(text), size)
+    const usual = cutOf(text, length, false)
+    const turned = cutOf(text, length, true)
+    const cut = if usual.Place > turned.Place { usual } else { turned }
+    const place = cut.Place
+    const isRepeated = cut.Period + place <= length && isSame(text, text + cut.Period, place)
+    const longer = if place > length - place { place } else { length - place }
+    const period = if isRepeated { cut.Period } else { longer + 1 }
+    const mark = byteAt(text + place)
+    const last = from + size - length
+    var at = from
+    // So many bytes at the start are known to fit.
+    var known usize = 0
+    while at <= last {
+        if known == 0 {
+            // Goes on to the next place where the second part can begin.
+            const next = findByte(at + place, mark, last - at + 1)
+            if next == 0 return 0
+            at = next - place
+        }
+        var index = if known > place { known } else { place }
+        while index < length && byteAt(text + index) == byteAt(at + index) { index += 1 }
+        if index < length {
+            at += index - place + 1
+            known = 0
+        } else {
+            index = place
+            while index > known && byteAt(text + index - 1) == byteAt(at + index - 1) { index -= 1 }
+            if index <= known return at
+            at += period
+            known = if isRepeated { length - period } else { 0 }
+        }
+    }
+    0
+}
+
+extern c fn firstBytes(from *const void, size usize, wanted *const void, length usize) *void as memmem {
+    const found = findText(pointerAddress(from), size, pointerAddress(wanted), length)
+    // SAFETY: the address lies in the stretch, or is null.
+    unsafe { return pointerFromAddress<*void>(found) }
+}

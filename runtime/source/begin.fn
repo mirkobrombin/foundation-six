@@ -28,6 +28,8 @@ struct Program {
     // Whether the program went to another folder than the one of its block.
     HasMoved bool
     Hidden usize
+    // How many blocks of memory the lists above take.
+    Lists isize
     // Whether a write to a pipe without readers is an error.
     HearsBroken bool
 }
@@ -53,12 +55,32 @@ extern c fn begin(address usize) never as _start {
         here.Words = listOf(address + (*block).Words, (*block).WordCount)
         here.Variables = listOf(address + (*block).Variables, (*block).VariableCount)
         takeOpens(block)
+        here.Lists = liveBlocks()
         const count = i32.From((*block).WordCount) else error {
             discard error
             panic("a program has too many words")
         }
         const code = mainOfProgram(count, pointerFromAddress<*void>(here.Words))
         leave(codeFrom(code))
+    }
+}
+
+// How many blocks the program took and did not give back. After its last line there must be none.
+extern c fn liveNow() usize as fdn_live_allocations {
+    // SAFETY: the number does not change after the beginning.
+    unsafe {
+        const live = liveBlocks() - here.Lists
+        return if live == 0 { 0 } else { magnitude(live) }
+    }
+}
+
+fn magnitude(value isize) usize {
+    match usize.From(if value < 0 { -value } else { value }) {
+        Ok(size): size
+        Err(error): {
+            discard error
+            1
+        }
     }
 }
 
@@ -199,6 +221,9 @@ fn flushPrinted() void {
         if size != 0 { discard writeWhole(1, pointerAddress(addressOf(printed.Bytes[0])), size) }
     }
 }
+
+// Sends out what was printed and still waits.
+extern c fn flushNow() void as six_flush { flush() }
 
 fn flush() void {
     // SAFETY: the lock guards what was printed.

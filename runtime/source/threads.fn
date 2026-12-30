@@ -34,6 +34,9 @@ struct Own {
     State atomic.Atomic<u32>
     // The next one that rests.
     Next usize
+    // How many blocks of memory it took and did not give back. A block can go back in another thread, so this can be
+    // below zero.
+    Live isize
 }
 
 @layout(c)
@@ -112,17 +115,35 @@ fn startThread(work extern c fn(*void) *void, data usize) usize {
             return rested
         }
         const number = newStack()
-        drop(addressOf(crew.Lock))
-        if number == 0 return 0
+        if number == 0 {
+            drop(addressOf(crew.Lock))
+            return 0
+        }
         const other = ownAt(number)
         (*other).Number = number
         (*other).Work = work
         (*other).Data = data
         (*other).State.Store(isWorking, .Release)
-        if isDone(call.Start(beginThread, pointerAddress(other), pointerAddress(other))) return number
-        // The stack stays for the next one.
-        discard call.TakeAway(call.None, stacksAt + (number - 1) * stackRoom + guardRoom, stacksAt + number * stackRoom)
-        return 0
+        const isStarted = isDone(call.Start(beginThread, pointerAddress(other), pointerAddress(other)))
+        if !isStarted {
+            // Nobody took a later place meanwhile, since the lock is still taken.
+            discard call.TakeAway(call.None, stacksAt + (number - 1) * stackRoom + guardRoom, stacksAt + number * stackRoom)
+            crew.Used -= 1
+        }
+        drop(addressOf(crew.Lock))
+        return if isStarted { number } else { 0 }
+    }
+}
+
+// How many blocks of memory all threads took and did not give back.
+fn liveBlocks() isize {
+    // SAFETY: the lock guards the crew, and every stack that was used stays.
+    unsafe {
+        take(addressOf(crew.Lock))
+        var live = (*pointerFromAddress<*Own>(start.StackEnd - start.OwnRoom)).Live
+        for index in none..crew.Used { live += (*ownAt(index + 1)).Live }
+        drop(addressOf(crew.Lock))
+        return live
     }
 }
 

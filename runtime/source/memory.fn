@@ -278,9 +278,12 @@ fn giveChunks(index usize) void {
         var count = usize.From((*chunkAt(index)).Count)
         const size = count * chunkSize
         var dirty = size
-        if heap.Idle + size > mostIdle &&
-            isDone(call.Forget(call.None, heapAt + index * chunkSize, heapAt + index * chunkSize + size)) {
-            dirty = 0
+        if heap.Idle + size > mostIdle {
+            // The core has to tell all processors, and nobody else should wait for that. The run is still the caller's.
+            drop(addressOf(heap.Lock))
+            const at = heapAt + index * chunkSize
+            if isDone(call.Forget(call.None, at, at + size)) { dirty = 0 }
+            take(addressOf(heap.Lock))
         }
         if index != 0 && usize.From((*chunkAt(index - 1)).Kind) == isFree {
             const before = usize.From((*chunkAt(index - 1)).Count)
@@ -400,10 +403,14 @@ extern c fn allocate(length usize, alignment usize) *void as foundation_image_al
     unsafe {
         if size > largestBlock {
             const count = (size + chunkSize - 1) / chunkSize
-            return pointerFromAddress<*void>(if size > heapRoom { 0 } else { takeChunks(count, isTaken) })
+            const run usize = if size > heapRoom { 0 } else { takeChunks(count, isTaken) }
+            if run != 0 { (*mine()).Live += 1 }
+            return pointerFromAddress<*void>(run)
         }
         const class = classOf(size)
-        const kept = addressOf((*mine()).Kept[class])
+        const thread = mine()
+        const kept = addressOf((*thread).Kept[class])
+        (*thread).Live += 1
         const first = (*kept).First
         if first != 0 {
             (*kept).First = load(first)
@@ -415,7 +422,9 @@ extern c fn allocate(length usize, alignment usize) *void as foundation_image_al
             (*kept).From = from + sizeOfClass(class)
             return pointerFromAddress<*void>(from)
         }
-        return pointerFromAddress<*void>(refill(kept, class))
+        const block = refill(kept, class)
+        if block == 0 { (*thread).Live -= 1 }
+        return pointerFromAddress<*void>(block)
     }
 }
 
@@ -428,11 +437,14 @@ extern c fn release(block *void) void as foundation_image_release {
         const kind = usize.From((*chunkAt(index)).Kind)
         if kind == isTaken && at % chunkSize == 0 {
             giveChunks(index)
+            (*mine()).Live -= 1
             return
         }
         if kind == 0 || kind > classes { panic("a block was given back that nobody took") }
         const class = kind - 1
-        const kept = addressOf((*mine()).Kept[class])
+        const thread = mine()
+        const kept = addressOf((*thread).Kept[class])
+        (*thread).Live -= 1
         store(at, (*kept).First)
         (*kept).First = at
         (*kept).Count += 1

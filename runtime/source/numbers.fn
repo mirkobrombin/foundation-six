@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.bare
+import six.bytes
+
+// Numbers as texts, for the package std.format. A short text lies inside its value, where the last byte says how
+// long it is.
+
+const insideMost usize = 23
+
+// A text inside its value from up to 23 bytes.
+fn insideText(from usize, length usize) bare.TextValue {
+    var made [3]usize = [0; 3]
+    // SAFETY: bounds: the value has 24 bytes, and the length is at most 23.
+    unsafe {
+        const into = pointerAddress(addressOf(made[0]))
+        for index in none..length { putByte(into + index, byteAt(from + index)) }
+        putByte(into + insideMost, 128 + length)
+        return *pointerFromAddress<*const bare.TextValue>(into)
+    }
+}
+
+// A text with a block of its own, in the form that C code gives.
+fn ownText(from usize, length usize) bare.TextValue {
+    const block = needed(length)
+    // SAFETY: ownership: the block has the length, and the text owns it.
+    unsafe {
+        bytes.Copy(from, block, length)
+        return bare.TextValue { Data = pointerFromAddress<*const u8>(block) Length = length State = 1 }
+    }
+}
+
+fn wholeText(value usize, isBelow bool) bare.TextValue {
+    var room [24]u8 = [0; 24]
+    // SAFETY: bounds: a number of 64 bits has at most 20 digits, and one sign.
+    unsafe {
+        const start = pointerAddress(addressOf(room[0]))
+        var at = start + 24
+        var left = value
+        while true {
+            at -= 1
+            putByte(at, 48 + left % 10)
+            left = left / 10
+            if left == 0 break
+        }
+        if isBelow {
+            at -= 1
+            putByte(at, 45)
+        }
+        return insideText(at, start + 24 - at)
+    }
+}
+
+fn signedText(value isize) bare.TextValue {
+    // The lowest number has no counterpart above zero, so the size is made in two steps.
+    if value < 0 return wholeText(magnitude(value + 1) + 1, true)
+    wholeText(magnitude(value), false)
+}
+
+extern c fn textOfTruth(value bool) bare.TextValue as foundation_text_bool {
+    // SAFETY: bounds: both words are longer than what is read of them.
+    unsafe {
+        const word u64 = if value { 0x65757274 } else { 0x65736c6166 }
+        var held = word
+        return insideText(pointerAddress(addressOf(held)), if value { 4 } else { 5 })
+    }
+}
+
+extern c fn textOfI8(value i8) bare.TextValue as foundation_text_i8 { signedText(isize.From(value)) }
+extern c fn textOfI16(value i16) bare.TextValue as foundation_text_i16 { signedText(isize.From(value)) }
+extern c fn textOfI32(value i32) bare.TextValue as foundation_text_i32 { signedText(isize.From(value)) }
+extern c fn textOfI64(value isize) bare.TextValue as foundation_text_i64 { signedText(value) }
+extern c fn textOfIsize(value isize) bare.TextValue as foundation_text_isize { signedText(value) }
+extern c fn textOfU8(value u8) bare.TextValue as foundation_text_u8 { wholeText(usize.From(value), false) }
+extern c fn textOfU16(value u16) bare.TextValue as foundation_text_u16 { wholeText(usize.From(value), false) }
+extern c fn textOfU32(value u32) bare.TextValue as foundation_text_u32 { wholeText(usize.From(value), false) }
+extern c fn textOfU64(value usize) bare.TextValue as foundation_text_u64 { wholeText(value, false) }
+extern c fn textOfUsize(value usize) bare.TextValue as foundation_text_usize { wholeText(value, false) }
+
+extern c fn textInBase(value usize, base u32) bare.TextValue as foundation_runtime_format_u64_base {
+    const size = usize.From(base)
+    if size < 2 || size > 36 { panic("a number base must be from 2 to 36") }
+    var room [64]u8 = [0; 64]
+    // SAFETY: bounds: a number of 64 bits has at most 64 digits.
+    unsafe {
+        const start = pointerAddress(addressOf(room[0]))
+        var at = start + 64
+        var left = value
+        while true {
+            const digit = left % size
+            at -= 1
+            putByte(at, if digit < 10 { 48 + digit } else { 87 + digit })
+            left = left / size
+            if left == 0 break
+        }
+        return ownText(at, start + 64 - at)
+    }
+}
+
+// All decimal digits of a number with a point. Such a number is a whole one times a power of two, so it always has an
+// end: 767 digits at most.
+const partSize usize = 1000000000
+const one usize = 1
+
+@layout(c)
+struct Parts {
+    Items [88]usize
+}
+
+@layout(c)
+struct Decimal {
+    // From the highest digit on.
+    Digits [792]u8
+    Count usize
+    // How many digits stand before the point. Below zero, so many zeros come behind it first.
+    Point isize
+}
+
+// Multiplies a number in parts of nine digits, the lowest first, and gives how many parts it has now.
+fn multiply(number *Parts, count usize, factor usize) usize {
+    var carry usize = 0
+    // SAFETY: bounds: the largest number has 86 parts.
+    unsafe {
+        for index in none..count {
+            const product = (*number).Items[index] * factor + carry
+            (*number).Items[index] = product % partSize
+            carry = product / partSize
+        }
+        if carry == 0 return count
+        (*number).Items[count] = carry
+    }
+    count + 1
+}
+
+// The number has no sign and is no special one.
+fn decimalOf(pattern usize, into *Decimal) void {
+    const field = pattern >> 52 & 2047
+    const below = pattern & (1 << 52) - 1
+    var whole = if field == 0 { below } else { below + (1 << 52) }
+    // The number is `whole` times two to the power of `field` less 1075.
+    const power usize = if field == 0 { 1 } else { field }
+    // SAFETY: bounds: a part gives nine digits, and there is room for all parts.
+    unsafe {
+        if whole == 0 {
+            (*into).Digits[0] = 48
+            (*into).Count = 1
+            (*into).Point = 1
+            return
+        }
+        var number = Parts { Items = [0; 88] }
+        const held = addressOf(number)
+        number.Items[0] = whole % partSize
+        number.Items[1] = whole / partSize
+        var count usize = if number.Items[1] == 0 { 1 } else { 2 }
+        var behind usize = 0
+        if power >= 1075 {
+            var left = power - 1075
+            while left >= 29 {
+                count = multiply(held, count, 1 << 29)
+                left -= 29
+            }
+            count = multiply(held, count, one << left)
+        } else {
+            // One half is five tenths: each step below one is a five more, and moves the point by one.
+            behind = 1075 - power
+            var left = behind
+            while left >= 12 {
+                count = multiply(held, count, 244140625)
+                left -= 12
+            }
+            while left != 0 {
+                count = multiply(held, count, 5)
+                left -= 1
+            }
+        }
+        const digits = pointerAddress(addressOf((*into).Digits[0]))
+        var size usize = 0
+        var index = count
+        while index != 0 {
+            index -= 1
+            var part = number.Items[index]
+            var step usize = 100000000
+            while step != 0 {
+                const digit = part / step
+                part = part % step
+                step = step / 10
+                if size != 0 || digit != 0 {
+                    putByte(digits + size, 48 + digit)
+                    size += 1
+                }
+            }
+        }
+        (*into).Count = size
+        (*into).Point = toSigned(size) - toSigned(behind)
+    }
+}
+
+// Keeps so many digits. What is cut off decides the last one, and exactly a half goes to the even digit.
+fn round(number *Decimal, kept isize) void {
+    // SAFETY: bounds: only digits below the count are touched.
+    unsafe {
+        const digits = pointerAddress(addressOf((*number).Digits[0]))
+        if kept >= toSigned((*number).Count) return
+        if kept < 0 {
+            putByte(digits, 48)
+            (*number).Count = 0
+            return
+        }
+        const keep = magnitude(kept)
+        const next = byteAt(digits + keep)
+        var isUp = next > 53
+        if next == 53 {
+            for index in keep + 1..(*number).Count { if byteAt(digits + index) != 48 { isUp = true } }
+            if !isUp && keep != 0 && byteAt(digits + keep - 1) % 2 == 1 { isUp = true }
+        }
+        (*number).Count = keep
+        if !isUp return
+        var at = keep
+        while at != 0 {
+            at -= 1
+            const digit = byteAt(digits + at)
+            if digit != 57 {
+                putByte(digits + at, digit + 1)
+                return
+            }
+            putByte(digits + at, 48)
+        }
+        // Only nines: a one comes in front, and the point moves with it.
+        putByte(digits, 49)
+        for index in 1..keep + 1 { putByte(digits + index, 48) }
+        (*number).Count = keep + 1
+        (*number).Point += 1
+    }
+}
+
+// A text that grows in a fixed room.
+@layout(c)
+struct Written {
+    Bytes [448]u8
+    Size usize
+}
+
+fn writeByte(into *Written, byte usize) void {
+    // SAFETY: bounds: the longest number has 309 digits, a point, 100 digits, and a sign.
+    unsafe {
+        putByte(pointerAddress(addressOf((*into).Bytes[0])) + (*into).Size, byte)
+        (*into).Size += 1
+    }
+}
+
+// The digit at a place of the number, and zeros in front and behind.
+fn writeDigit(into *Written, number *const Decimal, place isize) void {
+    // SAFETY: bounds: the place is compared with the count.
+    unsafe {
+        if place < 0 || place >= toSigned((*number).Count) {
+            writeByte(into, 48)
+            return
+        }
+        writeByte(into, byteAt(pointerAddress(addressOf((*number).Digits[0])) + magnitude(place)))
+    }
+}
+
+fn asOwn(into *const Written) bare.TextValue {
+    // SAFETY: bounds: the text is as long as its size says.
+    unsafe { return ownText(pointerAddress(addressOf((*into).Bytes[0])), (*into).Size) }
+}
+
+const signBit usize = 1 << 63
+const endless usize = 2047 << 52
+
+fn isSpecial(pattern usize) bool { (pattern & endless) == endless }
+
+fn specialText(pattern usize) bare.TextValue {
+    var text = Written { Bytes = [0; 448] Size = 0 }
+    // SAFETY: lifetime: the text stays as long as this function.
+    unsafe {
+        const into = addressOf(text)
+        // Both words with their first letter in the lowest byte.
+        const infinity u64 = 0x7974696e69666e49
+        const isNumber = (pattern & (one << 52) - 1) == 0
+        if isNumber && pattern >= signBit { writeByte(into, 45) }
+        var word = if isNumber { infinity } else { 0x4e614e }
+        const letters = pointerAddress(addressOf(word))
+        for index in none..if isNumber { 8 } else { 3 } { writeByte(into, byteAt(letters + index)) }
+        return asOwn(into)
+    }
+}
+
+// So many digits behind the point.
+fn fixedText(pattern usize, decimals usize) bare.TextValue {
+    if isSpecial(pattern) return specialText(pattern)
+    var number = Decimal { Digits = [0; 792] Count = 0 Point = 0 }
+    var text = Written { Bytes = [0; 448] Size = 0 }
+    // SAFETY: lifetime: both stay as long as this function.
+    unsafe {
+        const from = addressOf(number)
+        const into = addressOf(text)
+        decimalOf(pattern & signBit - 1, from)
+        round(from, (*from).Point + toSigned(decimals))
+        if pattern >= signBit { writeByte(into, 45) }
+        const point = (*from).Point
+        var place isize = if point > 0 { 0 } else { point - 1 }
+        while place < point {
+            writeDigit(into, from, place)
+            place += 1
+        }
+        if decimals != 0 { writeByte(into, 46) }
+        for index in none..decimals { writeDigit(into, from, point + toSigned(index)) }
+        return asOwn(into)
+    }
+}
+
+// So many digits in all, without zeros at the end. Very large and very small numbers get an exponent.
+fn generalText(pattern usize, wanted usize) bare.TextValue {
+    if isSpecial(pattern) return specialText(pattern)
+    const most usize = if wanted == 0 { 1 } else { wanted }
+    var number = Decimal { Digits = [0; 792] Count = 0 Point = 0 }
+    var text = Written { Bytes = [0; 448] Size = 0 }
+    // SAFETY: lifetime: both stay as long as this function.
+    unsafe {
+        const from = addressOf(number)
+        const into = addressOf(text)
+        decimalOf(pattern & signBit - 1, from)
+        round(from, toSigned(most))
+        const digits = pointerAddress(addressOf((*from).Digits[0]))
+        while (*from).Count > 1 && byteAt(digits + (*from).Count - 1) == 48 { (*from).Count -= 1 }
+        if pattern >= signBit { writeByte(into, 45) }
+        const count = toSigned((*from).Count)
+        const power = (*from).Point - 1
+        if power < -4 || power >= toSigned(most) {
+            writeDigit(into, from, 0)
+            if count > 1 { writeByte(into, 46) }
+            var place isize = 1
+            while place < count {
+                writeDigit(into, from, place)
+                place += 1
+            }
+            writeByte(into, 101)
+            writeByte(into, if power < 0 { 45 } else { 43 })
+            const size = magnitude(power)
+            if size >= 100 { writeByte(into, 48 + size / 100) }
+            writeByte(into, 48 + size / 10 % 10)
+            writeByte(into, 48 + size % 10)
+            return asOwn(into)
+        }
+        const point = (*from).Point
+        var place isize = if point > 0 { 0 } else { point - 1 }
+        while place < point {
+            writeDigit(into, from, place)
+            place += 1
+        }
+        if count > point {
+            writeByte(into, 46)
+            while place < count {
+                writeDigit(into, from, place)
+                place += 1
+            }
+        }
+        return asOwn(into)
+    }
+}
+
+fn patternOf(value f64) usize {
+    var held = value
+    // SAFETY: the number has the size of a word, whose bits are read.
+    unsafe { return *pointerCast<*const usize>(addressOf(held)) }
+}
+
+extern c fn textOfF64(value f64) bare.TextValue as foundation_runtime_format_f64 { generalText(patternOf(value), 17) }
+
+extern c fn textOfF32(value f32) bare.TextValue as foundation_runtime_format_f32 {
+    generalText(patternOf(f64.From(value)), 9)
+}
+
+extern c fn textWithDecimals(value f64, decimals u32) bare.TextValue as foundation_runtime_format_f64_fixed {
+    const wanted = usize.From(decimals)
+    fixedText(patternOf(value), if wanted > 100 { 100 } else { wanted })
+}
+
+extern c fn textWithDigits(value f64, digits u32) bare.TextValue as foundation_runtime_format_f64_general {
+    const wanted = usize.From(digits)
+    generalText(patternOf(value), if wanted > 17 { 17 } else { wanted })
+}

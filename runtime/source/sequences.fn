@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.bare
+import six.bytes
+
+// The byte sequences and builders of the package std.bytes. A handle is the address of what stands before the bytes.
+// 0 is a handle that was closed. The answers of the functions are the ones that std.bytes knows: 0 for done, 1 for a
+// closed handle, 2 for a place or a size that does not fit, 3 for a value that does not fit.
+
+const mostRandom usize = 16 << 20
+const insideMark u64 = 1 << 63
+
+@layout(c)
+struct Sequence {
+    Data usize
+    Length usize
+    Room usize
+}
+
+@layout(c)
+struct Growing {
+    Data usize
+    Length usize
+    Room usize
+    Limit usize
+}
+
+struct part {
+    from usize
+    length usize
+}
+
+fn needed(length usize) usize {
+    // SAFETY: the block is used only after it is known to be there.
+    unsafe {
+        const block = pointerAddress(allocate(if length == 0 { 1 } else { length }, 16))
+        if block == 0 { panic("out of memory") }
+        return block
+    }
+}
+
+fn giveBack(at usize) void {
+    // SAFETY: ownership: the callers own the block and do not use it again.
+    unsafe { if at != 0 { release(pointerFromAddress<*void>(at)) } }
+}
+
+fn sequence(handle usize) *Sequence {
+    // SAFETY: a handle is the address of a sequence, or 0.
+    unsafe { return pointerFromAddress<*Sequence>(handle) }
+}
+
+fn growing(handle usize) *Growing {
+    // SAFETY: a handle is the address of a builder, or 0.
+    unsafe { return pointerFromAddress<*Growing>(handle) }
+}
+
+// The bytes come right behind the sequence, in the same block.
+fn newSequence(length usize) *Sequence {
+    const at = needed(headSize + length)
+    // SAFETY: initialization: the block is new and has room for both.
+    unsafe {
+        const made = pointerFromAddress<*Sequence>(at)
+        *made = Sequence { Data = at + headSize Length = length Room = length }
+        return made
+    }
+}
+
+const headSize usize = 32
+
+fn copied(from usize, length usize) usize {
+    const made = newSequence(length)
+    // SAFETY: bounds: the new sequence has the length, and the caller may read as much.
+    unsafe { bytes.Copy(from, (*made).Data, length) }
+    pointerAddress(made)
+}
+
+fn closeSequence(handle usize) void {
+    if handle == 0 return
+    // SAFETY: ownership: the handle is given up here. The bytes go first, so nothing of them stays in memory.
+    unsafe {
+        const found = sequence(handle)
+        bytes.Clear((*found).Data, (*found).Room)
+        if (*found).Data != pointerAddress(found) + headSize { giveBack((*found).Data) }
+        giveBack(pointerAddress(found))
+    }
+}
+
+fn insideLength(state u64) usize {
+    match usize.From(state >> 56 & 127) {
+        Ok(length): length
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn partOf(text *const bare.TextValue) part {
+    // SAFETY: the compiler gives a live text. A short one has its bytes inside, and their number in its last byte.
+    unsafe {
+        const state = (*text).State
+        if (state & insideMark) != 0 {
+            return part { from = pointerAddress(text) length = insideLength(state) }
+        }
+        return part { from = pointerAddress((*text).Data) length = (*text).Length }
+    }
+}
+
+extern c fn fromText(text *const bare.TextValue) usize as foundation_runtime_bytes_from_text {
+    const found = partOf(text)
+    copied(found.from, found.length)
+}
+
+extern c fn randomBytes(length usize, &result usize) i32 as foundation_runtime_bytes_random {
+    result = 0
+    const size = length
+    if size > mostRandom return 2
+    const made = newSequence(size)
+    // SAFETY: bounds: the new sequence has the length.
+    unsafe { fillRandom((*made).Data, size) }
+    result = pointerAddress(made)
+    0
+}
+
+extern c fn copySequence(handle usize, &result usize) i32 as foundation_runtime_bytes_copy_sdk {
+    result = 0
+    if handle == 0 return 1
+    const found = sequence(handle)
+    // SAFETY: the caller keeps the sequence for the call.
+    unsafe { result = copied((*found).Data, (*found).Length) }
+    0
+}
+
+extern c fn copyFromRaw(
+    from *const u8,
+    length usize,
+    &result usize
+) i32 as foundation_runtime_bytes_copy_from_raw {
+    result = 0
+    if pointerAddress(from) == 0 && length != 0 return 2
+    result = copied(pointerAddress(from), length)
+    0
+}
+
+extern c fn copyToRaw(handle usize, into *u8, room usize) i32 as foundation_runtime_bytes_copy_to_raw {
+    if handle == 0 return 1
+    const found = sequence(handle)
+    // SAFETY: bounds: the caller may write as many bytes as the room says.
+    unsafe {
+        const length = (*found).Length
+        if length > room || pointerAddress(into) == 0 && length != 0 return 2
+        bytes.Copy((*found).Data, pointerAddress(into), length)
+    }
+    0
+}
+
+extern c fn lengthOf(handle usize, &result usize) i32 as foundation_runtime_bytes_length {
+    if handle == 0 return 1
+    // SAFETY: the caller keeps the sequence for the call.
+    unsafe { result = (*sequence(handle)).Length }
+    0
+}
+
+extern c fn itemAt(handle usize, index usize, &result usize) i32 as foundation_runtime_bytes_at {
+    if handle == 0 return 1
+    const found = sequence(handle)
+    // SAFETY: bounds: the place is compared with the length.
+    unsafe {
+        if index >= (*found).Length return 2
+        result = byteAt((*found).Data + index)
+    }
+    0
+}
+
+extern c fn toText(handle usize, result *bare.TextValue) i32 as foundation_runtime_bytes_to_text {
+    if handle == 0 return 1
+    const found = sequence(handle)
+    // SAFETY: ownership: the new text owns the block, and the old one is dropped before.
+    unsafe {
+        if (*result).State == 1 { giveBack(pointerAddress((*result).Data)) }
+        *result = bare.TextValue { Data = null<*const u8>() Length = 0 State = 0 }
+        const length = (*found).Length
+        if !isWellFormed((*found).Data, length) return 2
+        if length == 0 return 0
+        const block = needed(length)
+        bytes.Copy((*found).Data, block, length)
+        *result = bare.TextValue { Data = pointerFromAddress<*const u8>(block) Length = length State = 1 }
+    }
+    0
+}
+
+// Whether the bytes are UTF-8: no needless length, no half of a pair, nothing above 0x10ffff.
+fn isWellFormed(from usize, length usize) bool {
+    const end = from + length
+    var at = from
+    while at < end {
+        const first = byteAt(at)
+        if first < 128 {
+            // Most texts are plain letters, which go eight at a time.
+            while end - at >= 8 && (load(at) & sevenOfEach) == load(at) { at += 8 }
+            while at < end && byteAt(at) < 128 { at += 1 }
+            continue
+        }
+        if first < 0xc2 || first > 0xf4 return false
+        const more usize = if first < 0xe0 { 1 } else if first < 0xf0 { 2 } else { 3 }
+        if end - at <= more return false
+        const second = byteAt(at + 1)
+        const least usize = if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }
+        const most usize = if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf }
+        if second < least || second > most return false
+        for index in none..more - 1 {
+            if byteAt(at + 2 + index) >> 6 != 2 return false
+        }
+        at += more + 1
+    }
+    true
+}
+
+extern c fn sliceOf(
+    handle usize,
+    start usize,
+    end usize,
+    &result usize
+) i32 as foundation_runtime_bytes_slice {
+    if handle == 0 return 1
+    const found = sequence(handle)
+    result = 0
+    // SAFETY: bounds: both places are compared with the length.
+    unsafe {
+        if start > end || end > (*found).Length return 2
+        result = copied((*found).Data + start, end - start)
+    }
+    0
+}
+
+extern c fn replaceWithCopy(&handle usize, source usize) i32 as foundation_runtime_bytes_replace_copy {
+    if source == 0 return 1
+    const found = sequence(source)
+    const before = handle + 0
+    // SAFETY: the caller keeps the source for the call.
+    unsafe { handle = copied((*found).Data, (*found).Length) }
+    closeSequence(before)
+    0
+}
+
+extern c fn closeHandle(&handle usize) void as foundation_runtime_bytes_close {
+    const before = handle + 0
+    handle = 0
+    closeSequence(before)
+}
+
+extern c fn openBuilder(limit usize, &result usize) i32 as foundation_runtime_bytes_builder_open {
+    const at = needed(headSize)
+    // SAFETY: initialization: the block is new and has room for a builder.
+    unsafe {
+        *pointerFromAddress<*Growing>(at) = Growing { Data = 0 Length = 0 Room = 0 Limit = limit }
+    }
+    result = at
+    0
+}
+
+// Makes room for more bytes. False when the limit does not allow them.
+fn grow(builder *Growing, more usize) bool {
+    // SAFETY: ownership: the old block goes back after its bytes moved.
+    unsafe {
+        const length = (*builder).Length
+        if more > (*builder).Limit - length return false
+        const wanted = length + more
+        if wanted <= (*builder).Room return true
+        var room = if (*builder).Room < 32 { headSize } else { (*builder).Room }
+        while room < wanted { room = if room > heapRoom { wanted } else { room * 2 } }
+        if room > (*builder).Limit { room = (*builder).Limit }
+        const block = needed(room)
+        bytes.Copy((*builder).Data, block, length)
+        bytes.Clear((*builder).Data, length)
+        giveBack((*builder).Data)
+        (*builder).Data = block
+        (*builder).Room = room
+    }
+    true
+}
+
+extern c fn builderLength(handle usize, &result usize) i32 as foundation_runtime_bytes_builder_length {
+    if handle == 0 return 1
+    // SAFETY: the caller keeps the builder for the call.
+    unsafe { result = (*growing(handle)).Length }
+    0
+}
+
+extern c fn appendByte(handle usize, value usize) i32 as foundation_runtime_bytes_builder_append_byte {
+    if handle == 0 return 1
+    if value > 255 return 3
+    const builder = growing(handle)
+    if !grow(builder, 1) return 2
+    // SAFETY: bounds: there is room for one byte more.
+    unsafe {
+        putByte((*builder).Data + (*builder).Length, value)
+        (*builder).Length += 1
+    }
+    0
+}
+
+extern c fn appendSequence(handle usize, value usize) i32 as foundation_runtime_bytes_builder_append {
+    if handle == 0 || value == 0 return 1
+    const builder = growing(handle)
+    const found = sequence(value)
+    // SAFETY: bounds: there is room for as many bytes more.
+    unsafe {
+        const length = (*found).Length
+        if !grow(builder, length) return 2
+        bytes.Copy((*found).Data, (*builder).Data + (*builder).Length, length)
+        (*builder).Length += length
+    }
+    0
+}
+
+extern c fn setByte(handle usize, index usize, value usize) i32 as foundation_runtime_bytes_builder_set_byte {
+    if handle == 0 return 1
+    const builder = growing(handle)
+    // SAFETY: bounds: the place is compared with the length.
+    unsafe {
+        if index >= (*builder).Length return 2
+        if value > 255 return 3
+        putByte((*builder).Data + index, value)
+    }
+    0
+}
+
+extern c fn finish(&handle usize, &result usize) i32 as foundation_runtime_bytes_builder_finish {
+    result = 0
+    if handle == 0 return 1
+    const builder = growing(handle + 0)
+    // SAFETY: ownership: the block of the builder goes over to the sequence.
+    unsafe {
+        const made = newSequence(0)
+        if (*builder).Data != 0 {
+            *made = Sequence { Data = (*builder).Data Length = (*builder).Length Room = (*builder).Room }
+        }
+        giveBack(pointerAddress(builder))
+        handle = 0
+        result = pointerAddress(made)
+    }
+    0
+}
+
+extern c fn closeBuilder(&handle usize) void as foundation_runtime_bytes_builder_close {
+    if handle == 0 return
+    const builder = growing(handle + 0)
+    handle = 0
+    // SAFETY: ownership: the handle is given up here.
+    unsafe {
+        if (*builder).Data != 0 { bytes.Clear((*builder).Data, (*builder).Room) }
+        giveBack((*builder).Data)
+        giveBack(pointerAddress(builder))
+    }
+}
+
+// Memory that is all zeros, for packages of the language that ask for it by the name from C.
+extern c fn zeroed(count usize, size usize) *void as calloc {
+    // SAFETY: bounds: the block has the length that is cleared.
+    unsafe {
+        if size != 0 && count > heapRoom / size return null<*void>()
+        const length = count * size
+        const block = allocate(if length == 0 { 1 } else { length }, 16)
+        if !isNull(block) { bytes.Clear(pointerAddress(block), length) }
+        return block
+    }
+}
+
+extern c fn releaseBlock(block *void) void as free { giveBack(pointerAddress(block)) }

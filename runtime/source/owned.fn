@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+
+// Functions that keep values of their own. The compiler makes a block for such a function: with a box when it is given
+// to code that takes a plain function and a pointer, and with a count when several places use the same one.
+
+@layout(c)
+struct Box {
+    Environment *void
+    Invoke *void
+    Drop *void
+}
+
+@layout(c)
+struct Shared {
+    References atomic.Atomic<usize>
+    // The compiler reads the next two in place.
+    Environment *void
+    Invoke *void
+    Drop *void
+}
+
+// Lets the values of a function go. One without values has nothing to do.
+fn dropValues(first *void, environment *void) void {
+    // SAFETY: lifetime: the compiler gives the function that belongs to the values, and nobody uses them again.
+    unsafe {
+        if isNull(first) return
+        var held = first
+        const drops = *pointerCast<*const extern c fn(*void) void>(addressOf(held))
+        drops(environment)
+    }
+}
+
+extern c fn newBox(environment *void, invoke *void, drops *void) *void as fdn_callback_box_new {
+    const at = needed(24)
+    // SAFETY: initialization: the block is new and has room for a box.
+    unsafe {
+        *pointerFromAddress<*Box>(at) = Box { Environment = environment Invoke = invoke Drop = drops }
+        return pointerFromAddress<*void>(at)
+    }
+}
+
+extern c fn dropBox(box *void) void as foundation_runtime_callback_box_destroy {
+    // SAFETY: ownership: the box is given up here.
+    unsafe {
+        if isNull(box) return
+        const found = *pointerCast<*const Box>(box)
+        dropValues(found.Drop, found.Environment)
+        release(box)
+    }
+}
+
+extern c fn newShared(environment *void, invoke *void, drops *void) usize as fdn_shared_open {
+    const at = needed(32)
+    // SAFETY: initialization: the block is new and has room for it.
+    unsafe {
+        const made = pointerFromAddress<*Shared>(at)
+        store(at, 0)
+        (*made).References.Store(1, .Relaxed)
+        (*made).Environment = environment
+        (*made).Invoke = invoke
+        (*made).Drop = drops
+    }
+    at
+}
+
+extern c fn sharedValues(handle usize) *void as fdn_shared_environment {
+    // SAFETY: the caller has a count in it.
+    unsafe { return (*pointerFromAddress<*const Shared>(handle)).Environment }
+}
+
+extern c fn sharedFunction(handle usize) *void as fdn_shared_invoke {
+    // SAFETY: the caller has a count in it.
+    unsafe { return (*pointerFromAddress<*const Shared>(handle)).Invoke }
+}
+
+extern c fn keepShared(handle usize) usize as foundation_runtime_shared_retain {
+    // SAFETY: the caller has a count in it, so it stays.
+    unsafe { discard (*pointerFromAddress<*Shared>(handle)).References.Add(1, .Relaxed) }
+    handle
+}
+
+extern c fn dropShared(handle usize) void as foundation_runtime_shared_release {
+    if handle == 0 return
+    // SAFETY: ownership: the last count that goes takes the values with it.
+    unsafe {
+        const found = pointerFromAddress<*Shared>(handle)
+        if (*found).References.Subtract(1, .AcquireRelease) != 1 return
+        dropValues((*found).Drop, (*found).Environment)
+        release(pointerFromAddress<*void>(handle))
+    }
+}
