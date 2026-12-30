@@ -1,0 +1,459 @@
+package science.math
+
+// Turns of 1 / 64 of half a circle, and the rest.
+struct Turned {
+    /// From 0 to 127.
+    Steps i64
+    /// In radians.
+    Rest Pair
+}
+
+// Writes x as Steps * pi / 64 + Rest, for a finite x.
+fn turn(x f64) Turned {
+    if size(x) >= 65536.0 return turnFar(x)
+    const moved = x * stepsOfPi + whole
+    const n = moved - whole
+    const last = product(n, piStepD)
+    var r = sum(x - n * piStepA, -(n * piStepB))
+    r = plus(r, sum(-(n * piStepC), -last.High))
+    Turned {
+        Steps = bits(moved) & 127
+        Rest = quick(r.High, r.Low - last.Low)
+    }
+}
+
+// Half of a circle.
+fn halfTurn() Pair {
+    Pair { High = wholePiHigh Low = wholePiLow }
+}
+
+// Its values are never below zero.
+fn unsigned(value i64) u64 {
+    const result = u64.From(value) else { 0 }
+    result
+}
+
+// Its values are never above 2 ^ 53.
+fn whole64(value u64) i64 {
+    const result = i64.From(value) else { 0 }
+    result
+}
+
+// A value below 2 ^ 52 as a number.
+fn counted(value u64) f64 {
+    number(0x4330000000000000 | whole64(value)) - 4503599627370496.0
+}
+
+// m times seven words of 2 / pi, from the word first on, the last one first.
+fn turnsOf(m u64, first i64) [9]u64 {
+    const low = m & 0xFFFFFFFF
+    const high = m >> 32
+    var words [9]u64 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var carry u64 = 0
+    var before u64 = 0
+    var at usize = 0
+    while at < 7 {
+        const word = turnWord(first + 6 - whole64(u64.From(at)))
+        const part = word * low
+        const next = before + (part & 0xFFFFFFFF) + carry
+        words[at] = next & 0xFFFFFFFF
+        before = word * high
+        carry = (next >> 32) + (part >> 32)
+        at += 1
+    }
+    const next = before + carry
+    words[7] = next & 0xFFFFFFFF
+    words[8] = next >> 32
+    words
+}
+
+// The part of the words after the point, or what is missing from it to 1.
+fn afterPoint(words [9]u64, point u64, behind bool) Pair {
+    var rest = Pair { High = 0.0 Low = 0.0 }
+    var place = 1.0
+    var back u64 = 32
+    while back <= 192 {
+        var word u64 = 0
+        if point >= back { word = taken(words, point - back) }
+        if behind { word = 0xFFFFFFFF - word }
+        place *= 2.3283064365386963e-10
+        const s = sum(rest.High, counted(word) * place)
+        rest = quick(s.High, s.Low + rest.Low)
+        back += 32
+    }
+    rest
+}
+
+// The same for a large x, with as many bits of 2 / pi as its size asks for.
+fn turnFar(x f64) Turned {
+    const b = bits(size(x))
+    // x = m * 2 ^ e
+    const e = (b >> 52) - 1075
+    const m = unsigned((b & 0x000FFFFFFFFFFFFF) | 0x0010000000000000)
+    // Words of 2 / pi that stand for whole circles are left out.
+    var first i64 = 0
+    if e > 2 { first = (e - 2) / 32 }
+    const words = turnsOf(m, first)
+    // The point stands this many bits from the end.
+    const point = unsigned(219 - e + 32 * first)
+    // The rest is taken from the closest step, before or behind.
+    const behind = point >= 32 && taken(words, point - 32) >= 0x80000000
+    const unit = Pair { High = piStepHigh Low = piStepLow }
+    var rest = times(afterPoint(words, point, behind), unit)
+    var steps = whole64(taken(words, point) & 127)
+    if behind {
+        steps += 1
+        rest = minus(rest)
+    }
+    if x < 0.0 {
+        steps = -steps
+        rest = minus(rest)
+    }
+    Turned {
+        Steps = steps & 127
+        Rest = rest
+    }
+}
+
+// 32 bits of a long number, from a place counted from its end.
+fn taken(words [9]u64, place u64) u64 {
+    // By way of u32, because a u64 fits into usize on some systems only.
+    const short = u32.From(place / 32) else { 9 }
+    const at = usize.From(short)
+    const over_ = place % 32
+    if at >= 9 return 0
+    var both = words[at]
+    if at + 1 < 9 { both = both | (words[at + 1] << 32) }
+    (both >> over_) & 0xFFFFFFFF
+}
+
+// The sine of steps * pi / 64.
+fn sineOf(steps i64) Pair {
+    const s = Pair { High = sineHigh(steps & 63) Low = sineLow(steps & 63) }
+    if (steps & 64) != 0 { minus(s) } else { s }
+}
+
+// The cosine of steps * pi / 64.
+fn cosineOf(steps i64) Pair {
+    const c = Pair { High = cosineHigh(steps & 63) Low = cosineLow(steps & 63) }
+    if (steps & 64) != 0 { minus(c) } else { c }
+}
+
+fn sineAt(turned Turned) Pair {
+    wave(sineOf(turned.Steps), cosineOf(turned.Steps), turned.Rest)
+}
+
+fn cosineAt(turned Turned) Pair {
+    wave(cosineOf(turned.Steps), minus(sineOf(turned.Steps)), turned.Rest)
+}
+
+// The sine of an angle plus r, from the sine s and the cosine c of the angle.
+fn wave(s Pair, c Pair, r Pair) Pair {
+    const x = r.High
+    const square = product(x, x)
+    const q = square.High
+    const cube = times(by(square, x),
+        Pair { High = -sixthHigh Low = -sixthLow })
+    const third = quick(x, cube.High)
+    const odd = quick(third.High, third.Low +
+        (cube.Low + r.Low * (1.0 - q * 0.5) + x * q * q *
+            (0.008333333333333333 +
+                q * (-0.0001984126984126984 + q * 2.7557319223985893e-06))))
+    // Here the cosine is 1 or -1.
+    if s.High == 0.0 return if c.High < 0.0 { minus(odd) } else { odd }
+    const even = quick(q * -0.5, (square.Low * -0.5 - x * r.Low) + q * q *
+        (0.041666666666666664 +
+            q * (-0.001388888888888889 + q *
+                (2.48015873015873e-05 - q * 2.755731922398589e-07))))
+    plus(s, plus(times(c, odd), times(s, even)))
+}
+
+// The same as turn in fewer steps, for x below 65536. The error is below |x| *
+// 2 ^ -100.
+fn quickTurn(x f64) Turned {
+    const moved = x * stepsOfPi + whole
+    const n = moved - whole
+    const r = sum(x - n * piStepA, -(n * piStepB))
+    Turned {
+        Steps = bits(moved) & 127
+        Rest = quick(r.High, r.Low - n * piStepC)
+    }
+}
+
+// The same as wave in fewer steps. For a sine of zero the error is below 2 ^
+// -62 of the result, and below 2 ^ -62 for the others.
+fn quickWave(s Pair, c Pair, r Pair) Pair {
+    const x = r.High
+    const q = x * x
+    const odd = r.Low + x * q *
+        (-0.16666666666666666 + q *
+        (0.008333333333333333 + q *
+            (-0.0001984126984126984 + q * 2.7557319223985893e-06)))
+    if s.High == 0.0 return Pair { High = c.High * x Low = c.High * odd }
+    const even = q *
+        (-0.5 + q * (0.041666666666666664 + q *
+            (-0.001388888888888889 + q * 2.48015873015873e-05)))
+    const near = product(c.High, x)
+    const all = quick(s.High, near.High)
+    const more = c.High * odd + (s.High * even + c.Low * x)
+    Pair { High = all.High Low = all.Low + (near.Low + (s.Low + more)) }
+}
+
+// The sine or the cosine of x when the short way is enough for it, and NaN when
+// it is not.
+fn quickSine(x f64, turned Turned) f64 {
+    decided(quickWave(sineOf(turned.Steps), cosineOf(turned.Steps),
+            turned.Rest), x, (turned.Steps & 63) == 0)
+}
+
+fn quickCosine(x f64, turned Turned) f64 {
+    decided(quickWave(cosineOf(turned.Steps), minus(sineOf(turned.Steps)),
+            turned.Rest), x, (turned.Steps & 63) == 32)
+}
+
+fn decided(result Pair, x f64, small bool) f64 {
+    const unit = if small { size(result.High) } else { 1.0 }
+    const error = 2.168404344971009e-19 * unit
+    if sure(result, size(x) * 7.888609052210118e-31 + error) {
+        result.High + result.Low
+    } else {
+        nothing()
+    }
+}
+
+fn isEndless(value f64) bool {
+    value != value || size(value) == infinite()
+}
+
+/// Returns the sine of an angle in radians.
+fn Sin(value f64) f64 {
+    if isEndless(value) return nothing()
+    if size(value) < 7.450580596923828e-09 return value
+    if size(value) < 65536.0 {
+        const fast = quickSine(value, quickTurn(value))
+        if fast == fast return fast
+    }
+    const result = sineAt(turn(value))
+    result.High + result.Low
+}
+
+/// Returns the cosine of an angle in radians.
+fn Cos(value f64) f64 {
+    if isEndless(value) return nothing()
+    if size(value) < 65536.0 {
+        const fast = quickCosine(value, quickTurn(value))
+        if fast == fast return fast
+    }
+    const result = cosineAt(turn(value))
+    result.High + result.Low
+}
+
+/// A sine and a cosine of the same angle.
+struct SineAndCosine {
+    /// The sine.
+    Sine f64
+    /// The cosine.
+    Cosine f64
+}
+
+/// Returns what Sin and Cos return for an angle, in less time than the two take
+/// one after the other.
+fn SinCos(value f64) SineAndCosine {
+    if size(value) < 65536.0 && size(value) >= 7.450580596923828e-09 {
+        const turned = quickTurn(value)
+        const sine = quickSine(value, turned)
+        const cosine = quickCosine(value, turned)
+        if sine == sine && cosine == cosine {
+            return SineAndCosine { Sine = sine Cosine = cosine }
+        }
+    }
+    SineAndCosine { Sine = Sin(value) Cosine = Cos(value) }
+}
+
+/// Returns the tangent of an angle in radians.
+fn Tan(value f64) f64 {
+    if isEndless(value) return nothing()
+    if size(value) < 7.450580596923828e-09 return value
+    if size(value) < 65536.0 {
+        const near = quickTurn(value)
+        const up = quickWave(sineOf(near.Steps), cosineOf(near.Steps),
+            near.Rest)
+        const wide = quickWave(cosineOf(near.Steps),
+            minus(sineOf(near.Steps)), near.Rest)
+        const fast = quickOver(quick(up.High, up.Low),
+            quick(wide.High, wide.Low))
+        const more = 1.0 + size(fast.High)
+        var bound = size(value) * 7.888609052210118e-31
+        if (near.Steps & 31) == 0 {
+            bound = bound * more * more + size(fast.High) *
+                8.673617379884035e-19
+        } else {
+            // One over the cosine is not above one more than the tangent.
+            bound = (bound + 2.168404344971009e-19) * more * more
+        }
+        if sure(fast, bound) return fast.High + fast.Low
+    }
+    const turned = turn(value)
+    const result = over(sineAt(turned), cosineAt(turned))
+    result.High + result.Low
+}
+
+// The error of quickAngle, as a part of its result.
+const angleError f64 = 5.421010862427522e-20
+
+// The angle from the x axis to the point (x, y), for x and y not below zero and
+// not both zero.
+fn angleOf(y Pair, x Pair) Pair {
+    if y.High > x.High {
+        return plus(Pair { High = halfPiHigh Low = halfPiLow },
+            minus(lowAngle(x, y)))
+    }
+    lowAngle(y, x)
+}
+
+// The same as angleOf in fewer steps, with an error below angleError of the
+// result.
+fn quickAngle(y Pair, x Pair) Pair {
+    if y.High > x.High {
+        const low = quickLowAngle(x, y)
+        const s = quick(halfPiHigh, -low.High)
+        return quick(s.High, s.Low + (halfPiLow - low.Low))
+    }
+    quickLowAngle(y, x)
+}
+
+fn quickLowAngle(y Pair, x Pair) Pair {
+    const moved = y.High / x.High * 64.0 + whole
+    const c = (moved - whole) * 0.015625
+    const i = bits(moved) & 127
+    const less = product(c, x.High)
+    const more = product(c, y.High)
+    const under = quick(x.High, more.High)
+    const above = sum(y.High - less.High, y.Low - less.Low - c * x.Low)
+    const t = quickOver(above,
+        quick(under.High, under.Low + (more.Low + (x.Low + c * y.Low))))
+    const h = t.High
+    const q = h * h
+    const rest = t.Low + h * q *
+        (-0.3333333333333333 + q *
+        (0.2 + q * (-0.14285714285714285 + q *
+                (0.1111111111111111 - q * 0.09090909090909091))))
+    if i == 0 return quick(h, rest)
+    const s = quick(angleHigh(i), h)
+    quick(s.High, s.Low + (angleLow(i) + rest))
+}
+
+// The same as angleOf, for y not above x.
+fn lowAngle(y Pair, x Pair) Pair {
+    const moved = y.High / x.High * 64.0 + whole
+    const c = (moved - whole) * 0.015625
+    const i = bits(moved) & 127
+    var t = over(y, x)
+    if i != 0 { t = over(plus(y, by(x, -c)), plus(x, by(y, c))) }
+    const h = t.High
+    const square = product(h, h)
+    const q = square.High
+    const cube = times(by(square, h),
+        Pair { High = -thirdHigh Low = -thirdLow })
+    const first = quick(h, cube.High)
+    const s = quick(first.High, first.Low +
+        (cube.Low + t.Low * (1.0 - q) + h * q * q * (0.2 +
+                q * (-0.14285714285714285 + q *
+                    (0.1111111111111111 - q * 0.09090909090909091)))))
+    if i == 0 return s
+    plus(Pair { High = angleHigh(i) Low = angleLow(i) }, s)
+}
+
+/// Returns the angle in radians that has this tangent, from -pi / 2 to pi / 2.
+fn Atan(value f64) f64 {
+    if value != value return nothing()
+    const a = size(value)
+    if a < 7.450580596923828e-09 return value
+    if a > 1152921504606846976.0 return signed(halfPiHigh, value)
+    const fast = quickAngle(Pair { High = a Low = 0.0 },
+        Pair { High = 1.0 Low = 0.0 })
+    if sure(fast, fast.High * angleError) {
+        return signed(fast.High + fast.Low, value)
+    }
+    const result = angleOf(Pair { High = a Low = 0.0 },
+        Pair { High = 1.0 Low = 0.0 })
+    signed(result.High + result.Low, value)
+}
+
+// The angle of a point whose x and y are finite and not zero.
+fn angleOfPoint(y f64, x f64) f64 {
+    const left = isNegative(x)
+    const a = split(size(y))
+    const b = split(size(x))
+    const apart = a.Power - b.Power
+    if apart > 60 return signed(halfPiHigh, y)
+    if apart < -60 {
+        return signed(if left { wholePiHigh } else { size(y) / size(x) }, y)
+    }
+    const height = Pair { High = a.Part * power(apart) Low = 0.0 }
+    const width = Pair { High = b.Part Low = 0.0 }
+    var near = quickAngle(height, width)
+    if left {
+        const s = sum(wholePiHigh, -near.High)
+        near = quick(s.High, s.Low + (wholePiLow - near.Low))
+    }
+    if sure(near, 4.0 * angleError * near.High) {
+        return signed(near.High + near.Low, y)
+    }
+    var result = angleOf(height, width)
+    if left { result = plus(halfTurn(), minus(result)) }
+    signed(result.High + result.Low, y)
+}
+
+/// Returns the angle in radians from the x axis to the point (x, y), from -pi
+/// to pi.
+fn Atan2(y f64, x f64) f64 {
+    if y != y || x != x return nothing()
+    const left = isNegative(x)
+    const wide = size(x) == infinite()
+    if y == 0.0 return if left { signed(wholePiHigh, y) } else { y }
+    if size(y) == infinite() && wide {
+        const corner = if left { 2.356194490192345 } else { 0.7853981633974483 }
+        return signed(corner, y)
+    }
+    if size(y) == infinite() || x == 0.0 return signed(halfPiHigh, y)
+    if wide return signed(if left { wholePiHigh } else { 0.0 }, y)
+    angleOfPoint(y, x)
+}
+
+// The other side of a right triangle whose longest side is 1.
+fn otherSide(a f64) Pair {
+    rootOf(times(sum(1.0, -a), sum(1.0, a)))
+}
+
+/// Returns the angle in radians that has this sine, from -pi / 2 to pi / 2.
+fn Asin(value f64) f64 {
+    const a = size(value)
+    if a != a || a > 1.0 return nothing()
+    if a < 7.450580596923828e-09 return value
+    const other = otherSide(a)
+    const fast = quickAngle(Pair { High = a Low = 0.0 }, other)
+    if sure(fast, fast.High * angleError) {
+        return signed(fast.High + fast.Low, value)
+    }
+    const result = angleOf(Pair { High = a Low = 0.0 }, other)
+    signed(result.High + result.Low, value)
+}
+
+/// Returns the angle in radians that has this cosine, from 0 to pi.
+fn Acos(value f64) f64 {
+    const a = size(value)
+    if a != a || a > 1.0 return nothing()
+    const other = otherSide(a)
+    var fast = quickAngle(other, Pair { High = a Low = 0.0 })
+    if value < 0.0 {
+        const s = sum(wholePiHigh, -fast.High)
+        fast = quick(s.High, s.Low + (wholePiLow - fast.Low))
+    }
+    if sure(fast, 4.0 * angleError * fast.High) return fast.High + fast.Low
+    var result = angleOf(other, Pair { High = a Low = 0.0 })
+    if value < 0.0 {
+        result = plus(halfTurn(), minus(result))
+    }
+    result.High + result.Low
+}

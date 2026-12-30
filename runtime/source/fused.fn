@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+// A product and a sum that are rounded only once. The product of two numbers has up to 106 digits, so both parts are
+// counted as whole numbers with 128, and the exact result is rounded at the end.
+
+// A whole number of 128 bits times a power of two. The power is counted from 2 to the -8192nd.
+struct long {
+    high usize
+    low usize
+    power usize
+}
+
+const powerBase usize = 8192
+
+fn isAtLeast(left long, right long) bool { left.high > right.high || left.high == right.high && left.low >= right.low }
+
+// The digits of a number that is not zero, moved up to 53, and their power of two.
+fn digitsOf(pattern usize) long {
+    var digits = wholeIn(pattern)
+    var power = powerIn(pattern) + powerBase - 1075
+    while digits < one << 52 {
+        digits = digits << 1
+        power -= 1
+    }
+    long { high = 0 low = digits power = power }
+}
+
+// The lowest digits, fewer than 64 of them.
+fn lowest(value usize, count usize) usize { value & (one << count) - 1 }
+
+// Moves the digits up by 1 to 63. The highest ones have room.
+fn raised(value long, by usize) long {
+    long {
+        high = value.high << by | value.low >> 64 - by
+        low = lowest(value.low, 64 - by) << by
+        power = value.power - by
+    }
+}
+
+// Moves the digits down. The lowest one says whether anything was lost, which is all that rounding needs.
+fn lowered(value long, by usize) long {
+    const power = value.power + by
+    if by == 0 return value
+    if by >= 128 return long { high = 0 low = 1 power = power }
+    if by >= 64 {
+        const isLost = value.low != 0 || lowest(value.high, by - 64) != 0
+        return long { high = 0 low = value.high >> by - 64 | (if isLost { one } else { 0 }) power = power }
+    }
+    const isLost = lowest(value.low, by) != 0
+    long {
+        high = value.high >> by
+        low = lowest(value.high, by) << 64 - by | value.low >> by | (if isLost { one } else { 0 })
+        power = power
+    }
+}
+
+extern c fn fused(left f64, right f64, add f64) f64 as fma {
+    const first = patternOf(left) & signBit - 1
+    const second = patternOf(right) & signBit - 1
+    const third = patternOf(add) & signBit - 1
+    // The usual way has the right answer when there is nothing to round twice.
+    if first == 0 || second == 0 || first >= endless || second >= endless return left * right + add
+    // The product is not endless, even where its rounded number is. And one that is too small keeps its sign.
+    if third >= endless return add
+    if third == 0 return left * right
+    const isBelow = (patternOf(left) ^ patternOf(right)) >= signBit
+    const isAddBelow = patternOf(add) >= signBit
+    const a = digitsOf(first)
+    const b = digitsOf(second)
+    const c = digitsOf(third)
+    // Both get their highest digit at 124 or 125, so that a sum still has room.
+    const digits = multiplyWide(a.low, b.low)
+    var whole = raised(long { high = digits.High low = digits.Low power = a.power + b.power - powerBase }, 20)
+    var other = long { high = c.low << 8 low = 0 power = c.power - 72 }
+    if whole.power > other.power { other = lowered(other, whole.power - other.power) } else {
+        whole = lowered(whole, other.power - whole.power)
+    }
+    if isBelow == isAddBelow return rounded(added(whole, other), isBelow)
+    if whole.high == other.high && whole.low == other.low return 0.0
+    if isAtLeast(whole, other) { rounded(taken(whole, other), isBelow) } else { rounded(taken(other, whole), isAddBelow) }
+}
+
+fn added(left long, right long) long {
+    // The carry, from the highest digits and whether one came from below them.
+    const below = (left.low & signBit - 1) + (right.low & signBit - 1)
+    const top = (left.low >> 63) + (right.low >> 63) + (below >> 63)
+    long { high = left.high + right.high + (top >> 1) low = below & signBit - 1 | (top & 1) << 63 power = left.power }
+}
+
+// The first one is the larger one.
+fn taken(left long, right long) long {
+    if left.low >= right.low return long { high = left.high - right.high low = left.low - right.low power = left.power }
+    long { high = left.high - right.high - 1 low = ~(right.low - left.low) + 1 power = left.power }
+}
+
+fn rounded(value long, isBelow bool) f64 {
+    const sign usize = if isBelow { signBit } else { 0 }
+    const top usize = if value.high != 0 { 64 + highest(value.high) } else { highest(value.low) }
+    const least = powerBase - 1074
+    var by usize = if top > 52 { top - 52 } else { 0 }
+    if value.power + by < least { by = least - value.power }
+    if by == 0 {
+        // Few digits are left, so nothing is rounded. They go up as far as the smallest power allows.
+        var digits = value.low
+        var power = value.power
+        while digits < one << 52 && power > least {
+            digits = digits << 1
+            power -= 1
+        }
+        return numberWith(sign | patternFor(digits, power - least + 1))
+    }
+    // Two digits more than there will be: the first one behind, and whether anything follows.
+    const near = if by >= 2 { lowered(value, by - 2) } else { raised(value, 1) }
+    const rest = near.low & 3
+    var digits = near.low >> 2
+    if rest == 3 || rest == 2 && (digits & 1) == 1 { digits += 1 }
+    numberWith(sign | patternFor(digits, value.power + by - least + 1))
+}
+
+// The pattern of up to 53 digits, which may have become one more, with the field for their power.
+fn patternFor(digits usize, field usize) usize {
+    if digits < one << 52 return digits
+    if field >= 2047 return endless
+    const pattern = (field << 52) + (digits - (one << 52))
+    if pattern > endless { endless } else { pattern }
+}

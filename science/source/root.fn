@@ -1,0 +1,63 @@
+package science.math
+
+@target(hosted)
+extern c fn rootNative(value f64) f64 as sqrt
+
+/// Returns the square root. IEEE 754 fixes every bit of it, so the C library
+/// can compute it.
+@target(hosted)
+fn Sqrt(value f64) f64 {
+    var root i64 = 0
+    // SAFETY: sqrt only reads its argument.
+    unsafe { root = bits(rootNative(value)) }
+    // The sign of the NaN that a processor makes is not the same on every one.
+    // The check reads whole numbers, because a C compiler can leave out one of
+    // the argument: to it any NaN is as good as another.
+    if (root & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000 return nothing()
+    number(root)
+}
+
+/// Returns the square root. Without a C library it is computed here, with the
+/// same bits.
+@target(freestanding)
+fn Sqrt(value f64) f64 {
+    softRoot(value)
+}
+
+// The square root from additions, multiplications and divisions.
+fn softRoot(value f64) f64 {
+    if value != value || value < 0.0 return nothing()
+    if value == 0.0 || value == infinite() return value
+    const parts = split(value)
+    var m = parts.Part
+    var e = parts.Power
+    if (e & 1) != 0 {
+        m *= 2.0
+        e -= 1
+    }
+    // The bits of m, halved and turned around, are close to those of 1 /
+    // sqrt(m).
+    var y = number(0x5FE6EB50C7B537A9 - (bits(m) >> 1))
+    y *= 1.5 - 0.5 * m * y * y
+    y *= 1.5 - 0.5 * m * y * y
+    y *= 1.5 - 0.5 * m * y * y
+    y *= 1.5 - 0.5 * m * y * y
+    var s = m * y
+    const square = product(s, s)
+    s += ((m - square.High) - square.Low) * y * 0.5
+    // s is right or next to the right one. The exact rest says which.
+    const unit = 2.220446049250313e-16
+    const again = product(s, s)
+    const rest = sum(m - again.High, -again.Low)
+    const step = s * unit
+    if (rest.High - step) + rest.Low > 0.0 { s += unit } else {
+        if (rest.High + step) + rest.Low <= 0.0 { s -= unit }
+    }
+    s * power(e >> 1)
+}
+
+/// Returns the same as Sqrt, always from additions, multiplications and
+/// divisions. It exists for the tests.
+fn SoftSqrt(value f64) f64 {
+    softRoot(value)
+}

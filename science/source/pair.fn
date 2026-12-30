@@ -1,0 +1,203 @@
+package science.math
+
+// Two numbers whose exact sum is the value. Together they keep about 106 bits.
+struct Pair {
+    /// The f64 closest to the value.
+    High f64
+    /// What is missing to it.
+    Low f64
+}
+
+// A value of Part * 2 ^ Power, with Part from 1 to 2.
+struct Split {
+    /// From 1 to 2.
+    Part f64
+    /// The power of two.
+    Power i64
+}
+
+fn bits(value f64) i64 {
+    var held = value
+    // SAFETY: lifetime: both types have eight bytes and any bits are valid for
+    // them.
+    unsafe { return *pointerCast<*i64>(addressOf(held)) }
+}
+
+fn number(value i64) f64 {
+    var held = value
+    // SAFETY: lifetime: both types have eight bytes and any bits are valid for
+    // them.
+    unsafe { return *pointerCast<*f64>(addressOf(held)) }
+}
+
+fn infinite() f64 {
+    number(0x7FF0000000000000)
+}
+
+// The one NaN that these functions make: processors do not agree on the sign of
+// theirs.
+fn nothing() f64 {
+    number(0x7FF8000000000000)
+}
+
+fn size(value f64) f64 {
+    number(bits(value) & 0x7FFFFFFFFFFFFFFF)
+}
+
+fn isNegative(value f64) bool {
+    bits(value) < 0
+}
+
+// Returns size with the sign of from.
+fn signed(size f64, from f64) f64 {
+    if isNegative(from) { -size } else { size }
+}
+
+// 2 ^ n, for n from -1022 to 1023.
+fn power(n i64) f64 {
+    number((n + 1023) << 52)
+}
+
+// value has to be above zero and finite.
+fn split(value f64) Split {
+    var b = bits(value)
+    var less i64 = 1023
+    if b < 0x0010000000000000 {
+        b = bits(value * 18014398509481984.0)
+        less = 1077
+    }
+    Split {
+        Part = number((b & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+        Power = ((b >> 52) & 2047) - less
+    }
+}
+
+// The exact sum of two numbers.
+fn sum(a f64, b f64) Pair {
+    const s = a + b
+    const t = s - a
+    Pair { High = s Low = (a - (s - t)) + (b - t) }
+}
+
+// The exact sum of two numbers when a is not the smaller one.
+fn quick(a f64, b f64) Pair {
+    const s = a + b
+    Pair { High = s Low = b - (s - a) }
+}
+
+// The exact product of two numbers below 2 ^ 995.
+fn product(a f64, b f64) Pair {
+    const p = a * b
+    const ca = a * 134217729.0
+    const cb = b * 134217729.0
+    const ah = ca - (ca - a)
+    const bh = cb - (cb - b)
+    const al = a - ah
+    const bl = b - bh
+    Pair { High = p Low = ((ah * bh - p) + ah * bl + al * bh) + al * bl }
+}
+
+fn plus(a Pair, b Pair) Pair {
+    const s = sum(a.High, b.High)
+    const t = sum(a.Low, b.Low)
+    const r = quick(s.High, s.Low + t.High)
+    quick(r.High, r.Low + t.Low)
+}
+
+fn times(a Pair, b Pair) Pair {
+    const p = product(a.High, b.High)
+    quick(p.High, p.Low + (a.High * b.Low + a.Low * b.High))
+}
+
+fn by(a Pair, b f64) Pair {
+    const p = product(a.High, b)
+    quick(p.High, p.Low + a.Low * b)
+}
+
+fn minus(a Pair) Pair {
+    Pair { High = -a.High Low = -a.Low }
+}
+
+fn over(a Pair, b Pair) Pair {
+    const first = a.High / b.High
+    const rest = plus(a, minus(by(b, first)))
+    quick(first, (rest.High + rest.Low) / b.High)
+}
+
+// a / b with one division, and an error of a few units of the 100th bit.
+fn quickOver(a Pair, b Pair) Pair {
+    const one = 1.0 / b.High
+    const first = a.High * one
+    const back = product(first, b.High)
+    quick(first,
+        (((a.High - back.High) - back.Low) + (a.Low - first * b.Low)) * one)
+}
+
+// a + b for a not below b.
+fn quickPlus(a f64, b Pair) Pair {
+    const s = sum(a, b.High)
+    quick(s.High, s.Low + b.Low)
+}
+
+// The square root of a value above zero.
+fn rootOf(a Pair) Pair {
+    const s = Sqrt(a.High)
+    if s == 0.0 return Pair { High = 0.0 Low = 0.0 }
+    const p = product(s, s)
+    quick(s, ((a.High - p.High) - p.Low + a.Low) / (s + s))
+}
+
+// value * 2 ^ n, rounded once also when the result is below the normal numbers.
+// High is from 0.5 to 4.
+fn finish(value Pair, n i64) f64 {
+    if n > 1024 return infinite()
+    if n < -1080 return 0.0
+    if n > -1020 return (value.High + value.Low) * power(n - 1) * 2.0
+    const edge = power(-1022 - n)
+    if value.High >= edge {
+        return (value.High + value.Low) * power(-500) * power(n + 500)
+    }
+    const s = sum(edge, value.High)
+    ((s.High + (s.Low + value.Low)) - edge) * power(-500) * power(n + 500)
+}
+
+// Whether every number up to bound away from value is rounded to the same f64.
+// Then a short calculation with an error below bound is enough, and gives what
+// the long one would.
+fn sure(value Pair, bound f64) bool {
+    value.High + (value.Low - bound) == value.High + (value.Low + bound)
+}
+
+// Moves Low to exactly half of the last place of High when it is that close to
+// it. The exact result can end there, and the sum of the two then rounds it to
+// even.
+fn settle(value Pair, near f64) Pair {
+    const place = number(bits(value.High) & 0x7FF0000000000000) *
+        2.220446049250313e-16
+    const low = size(value.Low) / place
+    var kept = low
+    if size(low - 0.5) < near { kept = 0.5 } else {
+        // Below a power of two the numbers are twice as dense.
+        if (bits(value.High) & 0x000FFFFFFFFFFFFF) == 0 && size(low -
+            0.25) < near {
+            kept = 0.25
+        }
+    }
+    Pair { High = value.High Low = signed(kept * place, value.Low) }
+}
+
+/// Returns the 64 bits of a number.
+fn Bits(value f64) u64 {
+    var held = value
+    // SAFETY: lifetime: both types have eight bytes and any bits are valid for
+    // them.
+    unsafe { return *pointerCast<*u64>(addressOf(held)) }
+}
+
+/// Returns the number that has these 64 bits.
+fn FromBits(value u64) f64 {
+    var held = value
+    // SAFETY: lifetime: both types have eight bytes and any bits are valid for
+    // them.
+    unsafe { return *pointerCast<*f64>(addressOf(held)) }
+}

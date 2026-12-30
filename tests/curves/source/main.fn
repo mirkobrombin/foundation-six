@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.math
+
+// What std.math gives on SIX has to be the same as on Linux, bit for bit. Functions with one right answer come from the
+// C library there, and the curves from the package science.math, whose accuracy has tests of its own.
+//   curves
+
+const rounds usize = 200000
+
+struct dice { state u64 }
+
+methods dice {
+    fn part(&self) u64 {
+        self.state = self.state * 48271 % 0x7fffffff
+        self.state >> 7 & 0xffff
+    }
+
+    fn next(&self) u64 { self.part() << 48 | self.part() << 32 | self.part() << 16 | self.part() }
+
+    // Any pattern, a number of a usual size, or one with a special pattern.
+    fn number(&self) f64 {
+        const kind = self.next() >> 40 & 7
+        const pattern = self.next()
+        if kind < 2 return math.FromBits(pattern)
+        if kind == 2 {
+            const edges [8]u64 = [0, 1, 0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x3FF0000000000000, 0x7FEFFFFFFFFFFFFF,
+                0x7FF0000000000000, 0x7FF8000000000000]
+            return math.FromBits(edges[usize.From(pattern & 7)] | (pattern >> 40 & 1) << 63)
+        }
+        if kind == 3 return math.FromI64(math.ToI64(math.FromU64(pattern >> 50))) - 8000.5
+        // From 2 to the -31st up to 2 to the 32nd.
+        math.FromBits((pattern & 0x800FFFFFFFFFFFFF) | (992 + (pattern >> 53 & 63)) << 52)
+    }
+}
+
+struct tally {
+    sum u64 = 1469598103934665603
+}
+
+methods tally {
+    // All that are no number count as the same.
+    fn add(&self, value f64) void {
+        const bits u64 = if value != value { 1 } else { math.Bits(value) }
+        self.sum = (self.sum ^ bits) % 0x1FFFFFFFFFFFFF * 1021 ^ bits >> 11
+    }
+
+    fn say(self, name String) void { print(f"${name} ${self.sum}") }
+}
+
+fn one(name String, work fn(f64) f64) void {
+    var chance = dice { state = 20251230 }
+    var found = tally {}
+    for turn in 0..rounds { found.add(work(chance.number())) }
+    found.say(name)
+}
+
+fn two(name String, work fn(f64, f64) f64) void {
+    var chance = dice { state = 20251230 }
+    var found = tally {}
+    for turn in 0..rounds {
+        const first = chance.number()
+        found.add(work(first, chance.number()))
+    }
+    found.say(name)
+}
+
+// Three numbers of which the last one is often close to the product, so that most digits cancel.
+fn fused() void {
+    var chance = dice { state = 20251230 }
+    var found = tally {}
+    for turn in 0..rounds {
+        const first = chance.number()
+        const second = chance.number()
+        const kind = chance.next() >> 40 & 3
+        const last = if kind == 0 { chance.number() } else {
+            math.FromBits((math.Bits(first * second) ^ (1 << 63)) + (chance.next() >> 40 & 3))
+        }
+        found.add(math.MulAdd(first, second, last))
+    }
+    found.say("fma")
+}
+
+fn main() i32 {
+    print("BEGIN")
+    one("floor", math.Floor)
+    one("ceil", math.Ceil)
+    one("trunc", math.Trunc)
+    one("round", math.Round)
+    one("abs", math.Abs)
+    one("sqrt", math.Sqrt)
+    two("mod", math.Mod)
+    two("next", math.Next)
+    fused()
+    curves()
+    print("END")
+    0
+}

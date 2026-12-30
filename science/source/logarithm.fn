@@ -1,0 +1,250 @@
+package science.math
+
+// The logarithm of x + low, for x above zero and finite, and low less than the
+// last place of x.
+fn logarithm(x f64, low f64) Pair {
+    const parts = split(x)
+    var m = parts.Part
+    var e = parts.Power
+    const place = (bits(m) >> 45) & 127
+    var small = 0.0
+    if low != 0.0 { small = low * power(-e) }
+    if place >= 53 {
+        m *= 0.5
+        small *= 0.5
+        e += 1
+    }
+    const c = share(place)
+    const near = product(m, c)
+    const r = sum(near.High - 1.0, near.Low + small * c)
+    // r - r^2 / 2 + r^3 / 3 - r^4 / 4 and so on
+    const h = r.High
+    const square = times(r, r)
+    const cube = times(times(square, r),
+        Pair { High = thirdHigh Low = thirdLow })
+    const rest = square.High * square.High *
+        (-0.25 + h *
+        (0.2 + h * (-0.16666666666666666 + h * (0.14285714285714285 +
+                    h * (-0.125 + h *
+                        (0.1111111111111111 + h *
+                            (-0.1 + h * (0.09090909090909091 - h *
+                                    0.08333333333333333))))))))
+    var result = plus(plus(r,
+            Pair { High = square.High * -0.5 Low = square.Low * -0.5 }),
+        quick(cube.High, cube.Low + rest))
+    if c != 1.0 {
+        result = plus(Pair { High = shareLogHigh(place)
+            Low = shareLogLow(place) }, result)
+    }
+    if e != 0 {
+        const n = number(wholeBits + e) - whole
+        result = plus(sum(n * logTwoA, n * logTwoB), result)
+    }
+    result
+}
+
+// A value and how far it can be from the true one.
+struct Close {
+    /// The value.
+    Value Pair
+    /// The distance is below this.
+    Error f64
+}
+
+// The same in fewer steps.
+fn quickLog(x f64) Close {
+    const parts = split(x)
+    var m = parts.Part
+    var e = parts.Power
+    const place = (bits(m) >> 45) & 127
+    if place >= 53 {
+        m *= 0.5
+        e += 1
+    }
+    const c = share(place)
+    // Both products are exact, because c has 11 bits.
+    const large = number(bits(m) & 0x7FFFFFFF00000000)
+    const r = sum(large * c - 1.0, (m - large) * c)
+    const h = r.High
+    const rest = r.Low + h * h *
+        (-0.5 + h * (0.3333333333333333 + h *
+            (-0.25 + h * (0.2 + h * (-0.16666666666666666 +
+                        h * (0.14285714285714285 + h *
+                            (-0.125 + h * 0.1111111111111111)))))))
+    if e == 0 && c == 1.0 {
+        return Close { Value = quick(h, rest) Error = size(h) *
+                3.469446951953614e-18 }
+    }
+    const n = number(wholeBits + e) - whole
+    const base = sum(n * logTwoA, shareLogHigh(place))
+    const s = sum(base.High, h)
+    Close {
+        Value = quick(s.High, s.Low +
+            (base.Low + (n * logTwoB + (shareLogLow(place) + rest))))
+        Error = 2.710505431213761e-20
+    }
+}
+
+// What a logarithm gives for zero, NaN, infinity and numbers below zero.
+struct Plain {
+    /// Whether no calculation is needed.
+    Known bool
+    /// The result, or the argument when a calculation is needed.
+    Value f64
+}
+
+fn plainLog(value f64) Plain {
+    if value != value || value < 0.0 {
+        return Plain { Known = true Value = nothing() }
+    }
+    if value == 0.0 return Plain { Known = true Value = -infinite() }
+    Plain { Known = value == infinite() Value = value }
+}
+
+/// Returns the natural logarithm.
+fn Log(value f64) f64 {
+    const plain = plainLog(value)
+    if plain.Known return plain.Value
+    const fast = quickLog(value)
+    if sure(fast.Value, fast.Error) return fast.Value.High + fast.Value.Low
+    const result = logarithm(value, 0.0)
+    result.High + result.Low
+}
+
+/// Returns the logarithm to base 2.
+fn Log2(value f64) f64 {
+    const plain = plainLog(value)
+    if plain.Known return plain.Value
+    const fast = quickLog(value)
+    const near = times(fast.Value,
+        Pair { High = perLogTwoHigh Low = perLogTwoLow })
+    if sure(near, fast.Error * 2.0) return near.High + near.Low
+    const result = times(logarithm(value, 0.0),
+        Pair { High = perLogTwoHigh Low = perLogTwoLow })
+    result.High + result.Low
+}
+
+/// Returns the logarithm to base 10.
+fn Log10(value f64) f64 {
+    const plain = plainLog(value)
+    if plain.Known return plain.Value
+    const fast = quickLog(value)
+    const near = times(fast.Value,
+        Pair { High = perLogTenHigh Low = perLogTenLow })
+    if sure(near, fast.Error) return near.High + near.Low
+    const result = times(logarithm(value, 0.0),
+        Pair { High = perLogTenHigh Low = perLogTenLow })
+    result.High + result.Low
+}
+
+/// Returns the natural logarithm of 1 + value. It keeps its precision when the
+/// value is close to zero.
+fn Log1P(value f64) f64 {
+    if value != value || value < -1.0 return nothing()
+    if value == -1.0 return -infinite()
+    if value == infinite() || size(value) < 5.551115123125783e-17 return value
+    const s = sum(1.0, value)
+    // log(s + low) = log(s) + low / s, and what is missing to that is below low
+    // * low.
+    const fast = quickLog(s.High)
+    const near = quick(fast.Value.High, fast.Value.Low + s.Low / s.High)
+    if sure(near, fast.Error * 2.0 + s.Low * s.Low) return near.High + near.Low
+    const result = logarithm(s.High, s.Low)
+    result.High + result.Low
+}
+
+fn isWhole(value f64) bool {
+    const a = size(value)
+    a >= 4503599627370496.0 || (a + 4503599627370496.0) -
+        4503599627370496.0 == a
+}
+
+// The base x is above zero and not 1.
+fn raised(x f64, exponent f64) f64 {
+    const y = size(exponent)
+    if x == 0.0 || x == infinite() || y > 36893488147419103232.0 {
+        // The two sides of 1 change places with the sign of the exponent.
+        return if (x > 1.0) != isNegative(exponent) { infinite() } else { 0.0 }
+    }
+    if y < 5.421010862427522e-20 return 1.0
+    const near = quickLog(x)
+    const q = by(near.Value, exponent)
+    if size(q.High) < 700.0 {
+        const grown = quickRise(q.High, q.Low)
+        if sure(grown.Value, (riseError + near.Error * y) * 2.0) {
+            return finish(grown.Value, grown.Power)
+        }
+    }
+    const p = by(logarithm(x, 0.0), exponent)
+    if p.High > 709.8 return infinite()
+    if p.High <= -745.2 return 0.0
+    const grown = rise(p.High, p.Low)
+    // Only a short exponent can give a result that ends exactly between two
+    // numbers.
+    if y > 64.0 || !isWhole(y * 32.0) return finish(grown.Value, grown.Power)
+    finish(settle(grown.Value, 0.0000019073486328125), grown.Power)
+}
+
+/// Returns a base raised to a power.
+fn Pow(base f64, exponent f64) f64 {
+    if exponent == 0.0 || base == 1.0 return 1.0
+    if base != base || exponent != exponent return nothing()
+    const x = size(base)
+    if !isNegative(base) return raised(x, exponent)
+    const y = size(exponent)
+    if !isWhole(y) && x != 0.0 && x != infinite() return nothing()
+    const result = if x == 1.0 { 1.0 } else { raised(x, exponent) }
+    // Numbers from 2 ^ 53 on are even.
+    const odd = isWhole(y) && y < 9007199254740992.0 && !isWhole(y * 0.5)
+    if odd { -result } else { result }
+}
+
+/// Returns the cube root.
+fn Cbrt(value f64) f64 {
+    if value != value return nothing()
+    if value == 0.0 || size(value) == infinite() return value
+    const parts = split(size(value))
+    // The power becomes a multiple of three, and m is from 1 to 8.
+    const third = (parts.Power + 1200) / 3 - 400
+    const m = parts.Part * power(parts.Power - third * 3)
+    var y = 0.75 + m * (0.28 - m * 0.0156)
+    for turn in 0..3 {
+        const cube = y * y * y
+        y *= (cube + m + m) / (cube + cube + m)
+    }
+    const near = by(product(y, y), y)
+    y += ((m - near.High) - near.Low) / (3.0 * y * y)
+    signed(y * power(third), value)
+}
+
+/// Returns the length of the hypotenuse, the square root of left * left + right
+/// * right, without overflow on the way.
+fn Hypot(left f64, right f64) f64 {
+    var a = size(left)
+    var b = size(right)
+    if a == infinite() || b == infinite() return infinite()
+    if a != a || b != b return nothing()
+    if a < b {
+        const held = a
+        a = b
+        b = held
+    }
+    if b == 0.0 return a
+    if a < 1.0e150 && b > 1.0e-140 {
+        const large = product(a, a)
+        const small = product(b, b)
+        const all = quick(large.High, small.High)
+        const s = Sqrt(all.High)
+        const back = product(s, s)
+        const rest = (((all.High - back.High) - back.Low) +
+            (all.Low + (large.Low + small.Low))) / (s + s)
+        const result = Pair { High = s Low = rest }
+        if sure(result, s * 7.888609052210118e-31) return s + rest
+    }
+    const long = split(a)
+    const short = split(b)
+    if long.Power - short.Power > 60 return a + b
+    const other = short.Part * power(short.Power - long.Power)
+    finish(settle(rootOf(plus(product(long.Part, long.Part),
+                    product(other, other))), 9.313225746154785e-10), long.Power)
+}

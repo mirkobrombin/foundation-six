@@ -1,0 +1,199 @@
+package science.math
+
+// value * 2 ^ Power.
+struct Grown {
+    /// The first factor.
+    Value Pair
+    /// The power of two.
+    Power i64
+}
+
+// 1.5 * 2 ^ 52: a number below 2 ^ 51 added to it is rounded to a whole one,
+// and stands in its last bits.
+const whole f64 = 6755399441055744.0
+const wholeBits i64 = 0x4338000000000000
+
+// The whole number n in whole + n. The numbers around 2 ^ 51 cannot leave the
+// i64, and the compiler sees it.
+fn wholeOf(moved f64) i64 {
+    (bits(moved) & 0x000FFFFFFFFFFFFF) - 0x0008000000000000
+}
+
+// e ^ r - 1, for r up to 0.011.
+fn shortRise(r Pair) Pair {
+    const x = r.High
+    const square = product(x, x)
+    const cube = times(by(square, x), Pair { High = sixthHigh Low = sixthLow })
+    const rest = square.High * square.High *
+        (0.041666666666666664 + x * (0.008333333333333333 +
+            x * (0.001388888888888889 + x *
+                (0.0001984126984126984 + x *
+                    (2.48015873015873e-05 + x * 2.7557319223985893e-06)))))
+    const first = quick(x, square.High * 0.5)
+    const more = r.Low * (1.0 + x + square.High * 0.5) + square.Low * 0.5
+    plus(Pair { High = first.High Low = first.Low + more },
+        quick(cube.High, cube.Low + rest))
+}
+
+// e ^ (x + low), for x from -746 to 710.
+fn rise(x f64, low f64) Grown {
+    const moved = x * stepsOfTwo + whole
+    const n = moved - whole
+    const steps = wholeOf(moved)
+    const more = product(n, twoStepB)
+    const near = sum(x - n * twoStepA, -more.High)
+    const less = shortRise(quick(near.High, near.Low - more.Low + low))
+    const start = Pair { High = growHigh(steps & 31) Low = growLow(steps & 31) }
+    const added = times(start, less)
+    const s = quick(start.High, added.High)
+    Grown {
+        Value = quick(s.High, s.Low + (start.Low + added.Low))
+        Power = steps >> 5
+    }
+}
+
+// The same in fewer steps, with an error below 2 ^ -62.
+fn quickRise(x f64, low f64) Grown {
+    const moved = x * stepsOfTwo + whole
+    const n = moved - whole
+    const steps = wholeOf(moved)
+    const near = x - n * twoStepA
+    const far = low - n * twoStepB
+    const r = near + far
+    const more = (near - r) + far
+    const rest = more + r * r *
+        (0.5 + r * (0.16666666666666666 + r *
+            (0.041666666666666664 + r * (0.008333333333333333 +
+                    r * (0.001388888888888889 + r *
+                        (0.0001984126984126984 + r * 2.48015873015873e-05))))))
+    const place = steps & 31
+    const start = growHigh(place)
+    const startLow = growLow(place)
+    const added = product(start, r)
+    const s = quick(start, added.High)
+    Grown {
+        Value = Pair { High = s.High Low = s.Low +
+                (added.Low + (startLow + (start * rest + startLow * r))) }
+        Power = steps >> 5
+    }
+}
+
+// The error of quickRise.
+const riseError f64 = 2.168404344971009e-19
+
+// e ^ x - 1 as a pair, with an error below riseError * 2 ^ Power.
+fn quickLess(x f64) Grown {
+    const grown = quickRise(x, 0.0)
+    const scale = power(grown.Power)
+    const s = sum(grown.Value.High * scale, -1.0)
+    Grown { Value = quick(s.High, s.Low + grown.Value.Low * scale)
+        Power = grown.Power }
+}
+
+// e ^ x - 1 as a pair, for x from -60 to 60.
+fn riseLess(x f64) Pair {
+    if size(x) < 0.0108 return shortRise(Pair { High = x Low = 0.0 })
+    const grown = rise(x, 0.0)
+    const scale = power(grown.Power)
+    plus(Pair { High = grown.Value.High * scale Low = grown.Value.Low *
+            scale }, Pair { High = -1.0 Low = 0.0 })
+}
+
+/// Returns e raised to a power.
+fn Exp(value f64) f64 {
+    if value != value return nothing()
+    if value > 709.782712893384 return infinite()
+    if value < -745.2 return 0.0
+    if size(value) < 5.551115123125783e-17 return 1.0
+    const fast = quickRise(value, 0.0)
+    if fast.Power > -1020 && sure(fast.Value, riseError) {
+        return finish(fast.Value, fast.Power)
+    }
+    const grown = rise(value, 0.0)
+    finish(grown.Value, grown.Power)
+}
+
+/// Returns e raised to a power, minus 1. It keeps its precision when the value
+/// is close to zero.
+fn ExpM1(value f64) f64 {
+    if value != value return nothing()
+    if size(value) < 5.551115123125783e-17 return value
+    if value > 709.782712893384 return infinite()
+    if value < -40.0 return -1.0
+    if value > 60.0 return Exp(value)
+    if size(value) >= 0.0108 {
+        const fast = quickLess(value)
+        if sure(fast.Value, riseError * power(fast.Power)) {
+            return fast.Value.High + fast.Value.Low
+        }
+    }
+    const result = riseLess(value)
+    result.High + result.Low
+}
+
+/// Returns the hyperbolic sine.
+fn Sinh(value f64) f64 {
+    if value != value return nothing()
+    const a = size(value)
+    if a < 7.450580596923828e-09 return value
+    if a > 710.4758600739439 return signed(infinite(), value)
+    if a > 40.0 {
+        const grown = rise(a, 0.0)
+        return signed(finish(grown.Value, grown.Power - 1), value)
+    }
+    if a >= 0.0108 {
+        const fast = quickLess(a)
+        const near = quickOver(fast.Value, quickPlus(1.0, fast.Value))
+        const s = sum(fast.Value.High, near.High)
+        const all = Pair { High = s.High Low = s.Low +
+                (fast.Value.Low + near.Low) }
+        if sure(all, riseError * 4.0 * power(fast.Power)) {
+            return signed((all.High + all.Low) * 0.5, value)
+        }
+    }
+    const less = riseLess(a)
+    const both = plus(less,
+        over(less, plus(less, Pair { High = 1.0 Low = 0.0 })))
+    signed((both.High + both.Low) * 0.5, value)
+}
+
+/// Returns the hyperbolic cosine.
+fn Cosh(value f64) f64 {
+    if value != value return nothing()
+    const a = size(value)
+    if a > 710.4758600739439 return infinite()
+    if a <= 40.0 {
+        const fast = quickRise(a, 0.0)
+        const large = power(fast.Power)
+        const up = quick(fast.Value.High * large, fast.Value.Low * large)
+        const down = quickOver(Pair { High = 1.0 Low = 0.0 }, up)
+        const s = quick(up.High, down.High)
+        const all = Pair { High = s.High Low = s.Low + (up.Low + down.Low) }
+        if sure(all, riseError * 4.0 * large) return (all.High + all.Low) * 0.5
+    }
+    const grown = rise(a, 0.0)
+    if a > 40.0 return finish(grown.Value, grown.Power - 1)
+    const scale = power(grown.Power)
+    const e = Pair { High = grown.Value.High * scale Low = grown.Value.Low *
+            scale }
+    const both = plus(e, over(Pair { High = 1.0 Low = 0.0 }, e))
+    (both.High + both.Low) * 0.5
+}
+
+/// Returns the hyperbolic tangent.
+fn Tanh(value f64) f64 {
+    if value != value return nothing()
+    const a = size(value)
+    if a < 7.450580596923828e-09 return value
+    if a > 22.0 return signed(1.0, value)
+    if a >= 0.0054 {
+        const fast = quickLess(a + a)
+        const part = quickOver(fast.Value, quickPlus(2.0, fast.Value))
+        if sure(part, riseError * 2.0) {
+            return signed(part.High + part.Low, value)
+        }
+    }
+    const less = riseLess(a + a)
+    const result = over(less, plus(less, Pair { High = 2.0 Low = 0.0 }))
+    signed(result.High + result.Low, value)
+}

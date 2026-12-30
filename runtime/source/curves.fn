@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import science.math
+
+// The curves that std.math asks a C library for, with the same bits as on every other system.
+
+extern c fn sineOf(value f64) f64 as sin { math.Sin(value) }
+extern c fn cosineOf(value f64) f64 as cos { math.Cos(value) }
+extern c fn tangentOf(value f64) f64 as tan { math.Tan(value) }
+extern c fn arcOfSine(value f64) f64 as asin { math.Asin(value) }
+extern c fn arcOfCosine(value f64) f64 as acos { math.Acos(value) }
+extern c fn arcOfTangent(value f64) f64 as atan { math.Atan(value) }
+extern c fn arcTowards(y f64, x f64) f64 as atan2 { math.Atan2(y, x) }
+extern c fn wideSine(value f64) f64 as sinh { math.Sinh(value) }
+extern c fn wideCosine(value f64) f64 as cosh { math.Cosh(value) }
+extern c fn wideTangent(value f64) f64 as tanh { math.Tanh(value) }
+extern c fn growth(value f64) f64 as exp { math.Exp(value) }
+extern c fn growthLess1(value f64) f64 as expm1 { math.ExpM1(value) }
+extern c fn growthOf2(value f64) f64 as exp2 { math.Pow(2.0, value) }
+extern c fn powerOf(base f64, power f64) f64 as pow { math.Pow(base, power) }
+extern c fn logarithm(value f64) f64 as log { math.Log(value) }
+extern c fn logarithm1Plus(value f64) f64 as log1p { math.Log1P(value) }
+extern c fn logarithm2(value f64) f64 as log2 { math.Log2(value) }
+extern c fn logarithm10(value f64) f64 as log10 { math.Log10(value) }
+extern c fn cubeRoot(value f64) f64 as cbrt { math.Cbrt(value) }
+extern c fn farSide(left f64, right f64) f64 as hypot { math.Hypot(left, right) }
+
+// What is left of a division whose result was cut off, which is always exact.
+extern c fn leftOver(value f64, by f64) f64 as fmod {
+    const sign = patternOf(value) & signBit
+    const divisor = patternOf(by) & signBit - 1
+    var rest = patternOf(value) & signBit - 1
+    if divisor == 0 || divisor > endless || rest >= endless return numberWith(endless | one << 51)
+    if rest < divisor return value
+    // Both as whole numbers times a power of two, and then the long division, one bit after the other.
+    const lowest = powerIn(divisor)
+    const least = wholeIn(divisor)
+    var at = powerIn(rest)
+    rest = wholeIn(rest)
+    while at > lowest {
+        rest = rest % least << 1
+        at -= 1
+    }
+    rest = rest % least
+    if rest == 0 return numberWith(sign)
+    while rest < one << 52 && at > 1 {
+        rest = rest << 1
+        at -= 1
+    }
+    numberWith(sign | (if rest < one << 52 { rest } else { rest - (one << 52) + (at << 52) }))
+}
+
+// The digits of a number, with the one in front that its pattern leaves out.
+fn wholeIn(pattern usize) usize {
+    const digits = pattern & (one << 52) - 1
+    if pattern >> 52 == 0 { digits } else { digits | one << 52 }
+}
+
+// The power of two that those digits stand for. The smallest numbers have the one of the next.
+fn powerIn(pattern usize) usize { if pattern >> 52 == 0 { one } else { pattern >> 52 } }
+
+// The number right beside another one, on the side of a third.
+extern c fn beside(value f64, towards f64) f64 as nextafter {
+    if value != value return value
+    if towards != towards || value == towards return towards
+    const pattern = patternOf(value)
+    if value == 0.0 return numberWith(1 | patternOf(towards) & signBit)
+    // Away from zero the pattern grows, whatever the sign is.
+    if (value < towards) == (value > 0.0) { numberWith(pattern + 1) } else { numberWith(pattern - 1) }
+}

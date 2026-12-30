@@ -116,3 +116,8 @@ What differs from Linux:
 `tests/library/run.sh KEYS SEED COUNT` runs it on Linux and in a virtual machine, and compares every answer and the
 files that are there at the end. It does the same with two ordinary programs that name nothing of SIX: `usual`, with
 files, folders, text and time, and `chatter`, with connections, sockets among the files, and messages.
+
+`std.math` gets the functions with one right answer from `runtime`, and the curves, such as the sine, from the package
+`science`, which has the same bits on every system. `tests/curves` compares 29 functions with Linux at 200,000 places
+each. `Asinh`, `Acosh`, `Atanh`, `Erf`, `Erfc`, `Gamma` and `LogGamma` are not there yet, and a program that uses one of
+them cannot be linked.
