@@ -101,11 +101,18 @@ fn passHandle(from *Thread, given usize, to *Thread) usize {
     // SAFETY: both threads keep their programs.
     unsafe {
         const index = (given & 0xffffffff) - 1
-        const added = copyHandle((*from).Program, index, given >> 32, (*to).Program) else {
-            return 0
-        }
+        const copied = copyHandle((*from).Program, index, given >> 32, (*to).Program)
+        letAlong(from, given)
+        const added = copied else { return 0 }
         return added + 1
     }
+}
+
+// The handle that leaves its program with a message. It goes also when the other side cannot take it.
+fn letAlong(from *Thread, given usize) void {
+    if (given >> 32 & RightLeaves) == 0 return
+    // SAFETY: the thread keeps its program.
+    unsafe { dropLater(removeHandle((*from).Program, (given & 0xffffffff) - 1)) }
 }
 
 // What a listener learns about a thread that did not call itself.
@@ -334,7 +341,12 @@ fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
 fn answer(thread *Thread, asked usize) *Thread {
     const caller = finishAnswer(thread)
     // SAFETY: a null pointer says that the caller is gone.
-    unsafe { if !isNull(caller) { passAnswer(thread, caller) } }
+    unsafe {
+        if !isNull(caller) { passAnswer(thread, caller) } else {
+            const given = (*thread).Frame.R15
+            if given != 0 { letAlong(thread, given) }
+        }
+    }
     listen(thread, asked, caller)
 }
 

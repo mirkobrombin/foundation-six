@@ -48,6 +48,9 @@ struct Work {
     // Objects to let go when no lock is held any more.
     Later [16]*Object
     LaterCount usize
+    // Handles that left their program, to be dropped then as well.
+    Entries [4]usize
+    EntryCount usize
     // Programs that ended, whose memory goes back in parts.
     FirstEnded *Trash
     LastEnded *Trash
@@ -304,13 +307,37 @@ fn letGoLater(object *Object) void {
     }
 }
 
+// Drops what a handle stood for once the locks are free.
+fn dropLater(word usize) void {
+    if word == 0 return
+    // SAFETY: the list belongs to this processor.
+    unsafe {
+        const here = work()
+        const count = (*here).EntryCount
+        if count == 4 { panic("too many handles wait for their end") }
+        (*here).Entries[count] = word
+        (*here).EntryCount = count + 1
+    }
+}
+
+// Whether something waits for a moment without locks that cannot wait for the next entry.
+fn untidy(here *Work) bool {
+    // SAFETY: the lists belong to this processor.
+    unsafe { return (*here).LaterCount + (*here).EntryCount != 0 }
+}
+
 // Work that waits for a moment without locks. An entry into the core does a part of it.
 fn tidy(here *Work) void {
     // SAFETY: the lists belong to this processor.
     unsafe {
         if !isNull((*here).FirstEnded) { discard reap(here) }
         // An object can lead to the next one, so this ends when nothing is left.
-        while (*here).LaterCount != 0 {
+        while untidy(here) {
+            while (*here).EntryCount != 0 {
+                (*here).EntryCount -= 1
+                dropEntry((*here).Entries[(*here).EntryCount])
+            }
+            if (*here).LaterCount == 0 break
             (*here).LaterCount -= 1
             letGo((*here).Later[(*here).LaterCount])
         }

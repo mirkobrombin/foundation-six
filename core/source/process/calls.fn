@@ -129,8 +129,14 @@ extern c fn enter(thread *Thread) *Thread as six_enter {
         const vector = (*thread).Frame.Vector
         if vector >= 32 && vector != request { interrupted(vector) }
         const ending = (*(*thread).Program).Ending.Load(.Acquire) != 0
-        const next = if ending { End(thread) } else { settle(serve(thread)) }
+        var next = if ending { End(thread) } else { serve(thread) }
+        // The end of an object can wake a thread, so this comes before the choice who runs.
         tidy(here)
+        next = settle(next)
+        while untidy(here) {
+            tidy(here)
+            next = settle(next)
+        }
         if (*next).Alert.Load(.Relaxed) != 0 { passAlert(next) }
         leaveEpoch(here)
         return next
