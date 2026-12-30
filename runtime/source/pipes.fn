@@ -262,6 +262,60 @@ extern c fn hearBroken(hears bool) void as six_hear_broken_pipes {
     unsafe { here.HearsBroken = hears }
 }
 
+// Waits until something can be read from one open file. True when nobody reads the pipe any more to which it would be
+// written, so that reading is no longer worth it.
+extern c fn isLeft(from i32, to i32) bool as six_is_left {
+    const target = use(to)
+    if target == 0 return false
+    const source = use(from)
+    // SAFETY: both open files stay until `used`, and so do their pipes.
+    unsafe {
+        var outcome = false
+        if (*openAt(target)).Kind == start.Writer {
+            const out = pipeOf(openAt(target))
+            const waits = source != 0 && (*openAt(source)).Kind == start.Reader
+            if waits { outcome = isLeftFirst(pipeOf(openAt(source)), out) } else {
+                outcome = (numberFrom((*out).ForWriters.Load(.Acquire)) & start.AllGone) != 0
+            }
+        }
+        if source != 0 { used(source) }
+        used(target)
+        return outcome
+    }
+}
+
+fn isLeftFirst(input *start.Pipe, out *start.Pipe) bool {
+    var outcome = false
+    // SAFETY: the pipes stay while this program has an end of each.
+    unsafe {
+        discard (*input).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const forReaders = lookAgain(addressOf((*input).ForReaders))
+            const forWriters = lookAgain(addressOf((*out).ForWriters))
+            if (numberFrom(forWriters) & start.AllGone) != 0 {
+                outcome = true
+                break
+            }
+            const written = (*input).Written.Load(.SequentiallyConsistent)
+            const held = heldBetween((*input).Read.Load(.SequentiallyConsistent), written)
+            if held != 0 || (numberFrom(forReaders) & start.AllGone) != 0 break
+            const both [2]call.Expected = [
+                call.Expected {
+                    Address = pointerAddress(addressOf((*input).ForReaders))
+                    Value = numberFrom(forReaders)
+                },
+                call.Expected {
+                    Address = pointerAddress(addressOf((*out).ForWriters))
+                    Value = numberFrom(forWriters)
+                }
+            ]
+            discard call.WaitAny(pointerAddress(addressOf(both[0])), 2, 0)
+        }
+        discard (*input).ReadersWait.Subtract(1, .Relaxed)
+    }
+    outcome
+}
+
 // Makes a pipe, and writes the numbers of both ends: the one to read from, and the one to write to.
 extern c fn makePipe(both *i32) isize as six_pipe {
     const memory = valueOr(call.NewMemory(pipeSize / page), call.None)

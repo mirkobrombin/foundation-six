@@ -46,6 +46,11 @@ fn errorOf(why usize) usize {
         10: denied
         8: filled
         9: fixed
+        14: tooManyLinks
+        15: tooLong
+        16: isBusy
+        17: isFolder
+        18: invalid
         _: broken
     }
 }
@@ -91,7 +96,50 @@ fn deviceNamed(at usize, size usize) usize {
     if isText(at, size, "/dev/null") return start.Null
     if isText(at, size, "/dev/zero") return start.Zeros
     if isText(at, size, "/dev/random") || isText(at, size, "/dev/urandom") return start.Chance
+    if isText(at, size, "/dev/full") return start.Full
     start.Nothing
+}
+
+// The open file that a name like /dev/fd/3 or /dev/stdin means, or -1.
+fn openFileNamed(at usize, size usize) i32 {
+    if size < 9 return -1
+    if isText(at, size, "/dev/stdin") return 0
+    if isText(at, size, "/dev/stdout") return 1
+    if isText(at, size, "/dev/stderr") return 2
+    var from usize = 8
+    if !isText(at, 8, "/dev/fd/") {
+        if size < 15 || !isText(at, 14, "/proc/self/fd/") return -1
+        from = 14
+    }
+    var number usize = 0
+    for index in from..size {
+        const letter = byteAt(at + index)
+        if letter < 48 || letter > 57 || number > mostNumbers return -1
+        number = number * 10 + letter - 48
+    }
+    if number >= mostNumbers return -1
+    match i32.From(number) {
+        Ok(file): file
+        Err(error): {
+            discard error
+            -1
+        }
+    }
+}
+
+// Opens what a number means once more. A file on a disk gets a position of its own.
+fn openAgain(file i32, wishes usize) isize {
+    const address = use(file)
+    if address == 0 return fail(missing)
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        const outcome = if (*open).Kind == start.Disk {
+            openNamed((*open).File, paths.NoPlace(), wishes & (allBits ^ (wantsNew | wantsOnlyNew)), 0)
+        } else { copyNumber(file, 0) }
+        used(address)
+        return outcome
+    }
 }
 
 // The same for a device that a disk names by its number.
@@ -99,6 +147,7 @@ fn deviceFor(number usize) usize {
     match number {
         0x103: start.Null
         0x105: start.Zeros
+        0x107: start.Full
         0x108: start.Chance
         0x109: start.Chance
         _: start.Nothing
@@ -119,6 +168,8 @@ extern c fn open(folder i32, name *const u8, size usize, flags u32, rights u32) 
     if size > nameRoom return fail(tooLong)
     const device = deviceNamed(at, size)
     if device != start.Nothing return openDevice(device, wishes)
+    const again = openFileNamed(at, size)
+    if again >= 0 return openAgain(again, wishes)
     const from = folderOf(folder, at, size)
     if from > noFolder return fail(from - noFolder)
     const slot = takeSlot()
@@ -306,7 +357,7 @@ fn readOpen(address usize, into usize, size usize) usize {
         if ((*open).Flags & start.MayRead) == 0 return isError | badFile
         const kind = (*open).Kind
         if kind == start.Reader return readPipe(open, into, size)
-        if kind == start.Zeros {
+        if kind == start.Zeros || kind == start.Full {
             bytes.Clear(into, size)
             return size
         }
@@ -340,6 +391,7 @@ fn writeOpen(address usize, from usize, size usize) usize {
             sendSerial(from, size)
             return size
         }
+        if kind == start.Full return isError | noSpace
         if kind != start.Disk return size
         if ((*open).Flags & start.Appends) != 0 {
             const put = writeDisk((*open).File, paths.Behind, from, size)
@@ -543,19 +595,36 @@ struct Facts {
     Rest [14]usize
 }
 
-// The rest of what is known about a file on a disk.
-fn putAbout(into *Facts, about paths.About) usize {
-    putFacts(into, about)
-    // SAFETY: the tree stays as long as the program, and the caller has room for the facts.
+// Everything about a file on a disk, which one message brings.
+fn putAbout(from usize, name usize, size usize, stays bool, into *Facts) usize {
+    const slot = takeSlot()
+    const place = if size == 0 { paths.NoPlace() } else { putName(slot, 0, name, size) }
+    const at = bytesIn(slot)
+    const how = paths.All | if stays { paths.Stay } else { 0 }
+    var why usize = 0
+    // SAFETY: the tree stays as long as the program.
     unsafe {
-        const more = tree().Further(about.Number) else error { return errorOf(error) }
-        (*into).Mask = small(0xfff)
+        match tree().Get(from, place.At, place.Size, how, at, paths.MoreSize) {
+            Ok(about): { putMore(into, about, tree().MoreAt(at)) }
+            Err(error): { why = if size == 0 { errorOf(error) } else { nameError(error) } }
+        }
+    }
+    dropSlot(slot)
+    why
+}
+
+fn putMore(into *Facts, about paths.About, more paths.More) void {
+    putFacts(into, about)
+    // SAFETY: the caller has room for the facts.
+    unsafe {
+        // Not every disk knows when a file was made.
+        const hasBirth = more.BirthSeconds != 0 || more.BirthNanoseconds != 0
+        (*into).Mask = small(if hasBirth { 0xfff } else { 0x7ff })
         (*into).Read = Moment { Seconds = more.UseSeconds Nanoseconds = more.UseNanoseconds }
         (*into).Changed = Moment { Seconds = more.ChangeSeconds Nanoseconds = more.ChangeNanoseconds }
         (*into).Born = Moment { Seconds = more.BirthSeconds Nanoseconds = more.BirthNanoseconds }
         (*into).HomeMinor = small(more.Disk & 0xfffff)
     }
-    0
 }
 
 fn putFacts(into *Facts, about paths.About) void {
@@ -596,6 +665,7 @@ fn aboutOther(kind usize) paths.About {
     if kind == start.Null { device = 0x103 }
     if kind == start.Zeros { device = 0x105 }
     if kind == start.Chance { device = 0x109 }
+    if kind == start.Full { device = 0x107 }
     if kind == start.Serial {
         mode = deviceKind | 0x190
         device = 0x501
@@ -625,32 +695,36 @@ extern c fn factsOf(file i32, into *Facts) isize as six_facts {
             putFacts(into, aboutOther(kind))
             return 0
         }
-        const about = tree().Get(number, 0, 0, 0, 0, 0) else error { return fail(errorOf(error)) }
-        const problem = putAbout(into, about)
+        const problem = putAbout(number, 0, 0, false, into)
         return if problem == 0 { 0 } else { fail(problem) }
     }
 }
 
 // The facts of a file by its name. With `stays` a link is looked at itself.
 extern c fn factsNamed(folder i32, name *const u8, size usize, stays bool, into *Facts) isize as six_facts_of {
-    var why usize = 0
-    const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
-    if why != 0 return fail(why)
-    if deviceNamed(pointerAddress(name), size) != start.Nothing {
-        putFacts(into, about)
-        return 0
-    }
-    why = putAbout(into, about)
-    if why == 0 { 0 } else { fail(why) }
+    const again = openFileNamed(pointerAddress(name), size)
+    // SAFETY: the caller has room for the facts.
+    unsafe { if again >= 0 return factsOf(again, into) }
+    const at = pointerAddress(name)
+    if size == 0 return fail(missing)
+    if size > nameRoom return fail(tooLong)
+    const from = folderOf(folder, at, size)
+    if from > noFolder return fail(from - noFolder)
+    const why = putAbout(from, at, size, stays, into)
+    if why == 0 return 0
+    // These can be opened on a disk without them as well.
+    const device = if why == missing { deviceNamed(at, size) } else { start.Nothing }
+    if device == start.Nothing return fail(why)
+    putFacts(into, aboutOther(device))
+    0
 }
 
+// The file on the disk with a name. What is changed or run is always that one, also for the name of a device.
 fn lookNamed(folder i32, name usize, size usize, stays bool, &why usize) paths.About {
     const nothing = aboutOther(start.Nothing)
     if size == 0 { why = missing }
     if size > nameRoom { why = tooLong }
     if why != 0 return nothing
-    const device = deviceNamed(name, size)
-    if device != start.Nothing return aboutOther(device)
     const from = folderOf(folder, name, size)
     if from > noFolder {
         why = from - noFolder
@@ -676,7 +750,7 @@ fn lookNamed(folder i32, name usize, size usize, stays bool, &why usize) paths.A
 }
 
 // The next names of an open folder, each as Linux writes it: the number of the file in 8 bytes, 8 bytes that mean
-// nothing here, the size of all in 2, a byte for the kind that stays 0, and the name with a zero. Gives how
+// nothing here, the size of all in 2, a byte for the kind, and the name with a zero. Gives how
 // many bytes there are, and 0 after the last name.
 const entryHead usize = 19
 
@@ -708,13 +782,14 @@ fn listOpen(address usize, into usize, room usize) usize {
         var from = deskAt + at
         var done usize = 0
         while from + 10 <= end {
-            const size = byteAt(from + 8) | byteAt(from + 9) << 8
+            const size = byteAt(from + 8)
             const whole = (entryHead + size + 8) / 8 * 8
             if from + 10 + size > end || done + whole > room break
             bytes.Clear(into + done, whole)
             bytes.Copy(from, into + done, 8)
             putByte(into + done + 16, whole & 255)
             putByte(into + done + 17, whole >> 8)
+            putByte(into + done + 18, byteAt(from + 9))
             bytes.Copy(from + 10, into + done + entryHead, size)
             done += whole
             from += 10 + size

@@ -21,6 +21,13 @@ fn nameInto(slot usize, which usize, folder i32, name usize, size usize) Named {
     if size == 0 { why = missing }
     if size > nameRoom { why = tooLong }
     if why != 0 return Named { Folder = 0 Place = paths.NoPlace() Why = why }
+    const again = openFileNamed(name, size)
+    if again >= 0 {
+        // The name means an open file itself, and no name is left behind it.
+        const number = folderOf(again, 0, 0)
+        const problem = if number > noFolder { number - noFolder } else { 0 }
+        return Named { Folder = if problem == 0 { number } else { 0 } Place = paths.NoPlace() Why = problem }
+    }
     const from = folderOf(folder, name, size)
     if from > noFolder return Named { Folder = 0 Place = paths.NoPlace() Why = from - noFolder }
     Named { Folder = from Place = putName(slot, which, name, size) Why = 0 }
@@ -270,22 +277,66 @@ extern c fn keepFile(file i32) isize as six_keep {
     }
 }
 
-// Whether this user may read (4), write (2) or run (1) a file.
+// Whether this user may read (4), write (2) or run (1) a file. The files say it, since they also know the other groups
+// of this user.
 extern c fn may(folder i32, name *const u8, size usize, what u32) isize as six_may {
-    var why usize = 0
-    const about = lookNamed(folder, pointerAddress(name), size, false, &why)
-    if why != 0 return fail(why)
+    const at = pointerAddress(name)
+    if size == 0 return fail(missing)
+    if size > nameRoom return fail(tooLong)
     const asked = numberFrom(what) & 7
-    // SAFETY: the block stays as long as the program.
+    const from = folderOf(folder, at, size)
+    if from > noFolder return fail(from - noFolder)
+    const slot = takeSlot()
+    const place = putName(slot, 0, at, size)
+    const outcome = allows(from, place, asked * paths.ToRun)
+    dropSlot(slot)
+    if outcome != fail(missing) || deviceNamed(at, size) == start.Nothing return outcome
+    if (asked & 1) == 0 { 0 } else { fail(denied) }
+}
+
+fn allows(from usize, place paths.Place, wishes usize) isize {
+    // SAFETY: the tree stays as long as the program.
     unsafe {
-        const user = (*here.Block).User
-        const group = (*here.Block).Group
-        if user == 0 {
-            // Somebody must be able to run it, and a folder can always be entered.
-            const runs = (about.Mode & 0x49) != 0 || (about.Mode & kindBits) == folderKind
-            return if (asked & 1) == 0 || runs { 0 } else { fail(denied) }
+        match tree().Get(from, place.At, place.Size, wishes, 0, 0) {
+            Ok(about): {
+                discard about
+                return 0
+            }
+            Err(error): { return fail(nameError(error)) }
         }
-        const shift usize = if user == about.User { 6 } else { if group == about.Group { 3 } else { 0 } }
-        return if (about.Mode >> shift & asked) == asked { 0 } else { fail(denied) }
+    }
+}
+
+// Copies a part of one file into another one on the disk, and moves the position of neither. Gives how many bytes
+// went, and 0 behind the last byte.
+extern c fn copyBytes(from i32, at usize, to i32, into usize, size usize) isize as six_copy_bytes {
+    const source = use(from)
+    if source == 0 return fail(badFile)
+    const target = use(to)
+    if target == 0 {
+        used(source)
+        return fail(badFile)
+    }
+    // SAFETY: both open files stay until `used`.
+    unsafe {
+        const left = openAt(source)
+        const right = openAt(target)
+        var outcome = isError | invalid
+        if (*left).Kind == start.Disk && (*right).Kind == start.Disk {
+            const isOpen = ((*left).Flags & start.MayRead) != 0 && ((*right).Flags & start.MayWrite) != 0
+            outcome = if isOpen { countOrError(tree().Copy((*left).File, at, (*right).File, into, size)) } else {
+                isError | badFile
+            }
+        }
+        used(source)
+        used(target)
+        return signed(outcome)
+    }
+}
+
+fn countOrError(answer Result<usize, usize>) usize {
+    match answer {
+        Ok(count): count
+        Err(error): isError | errorOf(error)
     }
 }
