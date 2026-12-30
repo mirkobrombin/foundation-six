@@ -227,7 +227,10 @@ if not isFrail:
     print("press: lights", lights)
     # `hear` wants the patterns 5, 2, 0, 7, 3. Each light changes for itself, first Num Lock, then Caps Lock, then Scroll
     # Lock, which QEMU shows as 2, 4, and 1.
-    if lights != [0, 2, 3, 1, 5, 4, 0, 2, 6, 7, 6]:
+    # With `system/losthear.services` other clients turned them on before and failed, so all have to be off at first.
+    # LOST says how many. Each of them turns three lights on, and its end turns them off.
+    lost = int(os.environ.get("LOST", "0"))
+    if lights[-11:] != [0, 2, 3, 1, 5, 4, 0, 2, 6, 7, 6] or lights.count(7) != lost + 1:
         problems.append(f"the lights were {lights}")
     for _ in range(count):
         player.step()

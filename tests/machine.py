@@ -46,10 +46,11 @@ class Window:
         self.socket.sendall(b"\x01")
         head = self.take(24)
         self.take(struct.unpack(">I", head[20:])[0])
-        # Whole pictures, screens that change their size, and the lights of the keyboard.
-        self.socket.sendall(struct.pack(">BxHiii", 2, 3, 0, -308, -261))
+        # Whole pictures, screens that change their size, the lights of the keyboard, and the pointer.
+        self.socket.sendall(struct.pack(">BxHiiii", 2, 4, 0, -308, -261, -239))
         self.socket.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, 1, 1))
         self.lights = []
+        self.pointers = []
         threading.Thread(target=self.read, daemon=True).start()
 
     def take(self, size):
@@ -72,13 +73,17 @@ class Window:
                 if kind != 0:
                     continue
                 for _ in range(struct.unpack(">xH", self.take(3))[0]):
-                    _, _, width, height, form = struct.unpack(">HHHHi", self.take(12))
+                    x, y, width, height, form = struct.unpack(">HHHHi", self.take(12))
                     if form == 0:
                         self.take(width * height * 4)
                     elif form == -308:
                         self.take(16 * self.take(4)[0])
                     elif form == -261:
                         self.lights.append(self.take(1)[0])
+                    elif form == -239:
+                        # The point that it shows at, the size, four bytes for each pixel, and which ones are seen.
+                        self.pointers.append((x, y, width, height, self.take(width * height * 4),
+                                              self.take((width + 7) // 8 * height)))
                 self.socket.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, 1, 1))
         except (EOFError, OSError):
             pass

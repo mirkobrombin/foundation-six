@@ -86,7 +86,9 @@ machine = subprocess.Popen(["system/run.sh", bundle, disk,
 monitor = Monitor(door)
 looks = []
 isOver = False
-windows = {}
+begun = 0
+windows = {0: Window(views[0])}
+pointer = None
 for line in machine.stdout:
     line = line.decode(errors="replace").rstrip()
     print(line, flush=True)
@@ -111,6 +113,10 @@ for line in machine.stdout:
     elif line == "paint: that look does not count":
         if not isLate:
             looks.pop()
+    elif line.startswith("paint: pointer "):
+        pointer = list(map(int, line.split()[2:]))
+    elif line == "paint: begins":
+        begun += 1
     elif line == "paint: ok":
         isOver = True
 machine.wait()
@@ -122,5 +128,23 @@ for numbers, shot, problem in looks:
         print("watch:", *numbers, problem)
     if not os.environ.get("KEEP"):
         os.remove(shot)
+if pointer:
+    x, y, side, number = pointer
+    lines = pattern(side, side, number)
+    # The window has blue, green, red, and a byte that says nothing. Every pixel has to be seen.
+    wanted = b"".join(bytes((line[at + 2], line[at + 1], line[at])) for line in lines for at in range(0, side * 3, 3))
+    alike = [shape for shape in windows[0].pointers
+             if shape[:4] == (x, y, side, side) and shape[5] == b"\xff" * len(shape[5]) and
+             b"".join(shape[4][at:at + 3] for at in range(0, len(shape[4]), 4)) == wanted]
+    if not alike:
+        failed += 1
+        print(f"watch: the pointer has other pixels, {[shape[:4] for shape in windows[0].pointers]}")
+    else:
+        print(f"watch: the pointer has its {side * side} pixels")
+# With LOST=3 three clients have to begin and fail before the one that counts, or the test proves nothing.
+lost = int(os.environ.get("LOST", "0"))
+if lost and begun != lost:
+    failed += 1
+    print(f"watch: {begun} clients began and failed, and not {lost}")
 print(f"watch: {len(looks)} looks, {failed} wrong")
 sys.exit(0 if isOver and not failed and len(looks) >= 3 else 1)

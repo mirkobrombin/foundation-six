@@ -161,7 +161,8 @@ times in a second. It uses no functions of the card for drawing.
     tests/screens/watch.py paint.cpio DISK
 
 `system/sizes.services` changes the size of the screens from outside, with SCREENS=2 also of a second one, and in
-`system/frailpaint.services` the service fails every 1.1 seconds.
+`system/frailpaint.services` the service fails every 1.1 seconds. In `system/lostpaint.services`, with LOST=3, three
+clients fail before the one that is compared.
 
 ## Input
 
@@ -186,4 +187,5 @@ with what `hear` says:
     system/make.sh hear.cpio KEYS system/hear.services
     tests/inputs/press.py hear.cpio DISK SEED COUNT
 
-In `system/frailhear.services` the service fails every 0.9 seconds. With FRAIL=1 the test then compares what is down.
+In `system/frailhear.services` the service fails every 0.9 seconds. With FRAIL=1 the test then compares what is down. In
+`system/losthear.services`, with LOST=3, three clients fail while all lights are on.
