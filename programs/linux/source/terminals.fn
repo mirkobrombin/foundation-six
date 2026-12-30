@@ -33,6 +33,7 @@ struct Terminals {
     // One thread at a time writes to the serial line.
     Writing atomic.Atomic<u32>
     Notes usize
+    Ports usize
     // One more than the end that each process opened and did not fetch yet, or 0.
     Opened [1024]usize
 }
@@ -327,6 +328,23 @@ fn namePart(index usize, exists bool) void {
     }
 }
 
+// The line takes sixteen bytes at once when it has sent all before.
+fn sendSerial(at usize, size usize) void {
+    // SAFETY: the ports were opened before the first thread began.
+    unsafe {
+        for index in none..size {
+            if index % 16 == 0 {
+                var left usize = 1000
+                while (valueOr(call.ReadPort(terminals.Ports, 5, 1), 32) & 32) == 0 && left != 0 {
+                    discard call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 10)
+                    left -= 1
+                }
+            }
+            discard call.WritePort(terminals.Ports, 0, byte(at + index), 1)
+        }
+    }
+}
+
 // Writes what waits on the console to the serial line. Gives how much that was.
 fn pumpConsole() usize {
     var bytes [512]u8 = [0; 512]
@@ -344,7 +362,7 @@ fn pumpConsole() usize {
             session.TakeFrom(shown, pointerAddress(addressOf(bytes[0])), 512)
         }
         dropTerminal(at)
-        if part != 0 { writeBytes(addressOf(bytes[0]), part) }
+        sendSerial(pointerAddress(addressOf(bytes[0])), part)
         (*writing).Store(0, .Release)
         if part != 0 && (*shown).WritersWait.Load(.SequentiallyConsistent) != 0 {
             rouse(pointerAddress(shown) + session.PipeForWriters)
@@ -374,12 +392,17 @@ const serialPorts usize = 0x3f8
 // Reads the serial line, whose interrupt has the pin 4.
 extern c fn readConsole(number usize) never as six_linux_read_console {
     discard number
-    const at = terminalAt(0)
     const door = valueOr(call.NewDoor(), call.None)
     const gate = valueOr(call.NewGate(door, 1), call.None)
-    const ports = valueOr(call.NewPorts(board, serialPorts, 8), call.None)
     const line = valueOr(call.NewLine(board, call.Any, 4, 0, gate, 1), call.None)
-    if ports == call.None || line == call.None { call.LeaveThread() }
+    if line == call.None { call.LeaveThread() }
+    // SAFETY: the ports were opened before this thread began.
+    unsafe { listenSerial(terminals.Ports, line, door) }
+    call.LeaveThread()
+}
+
+fn listenSerial(ports usize, line usize, door usize) void {
+    const at = terminalAt(0)
     discard call.WritePort(ports, 1, 1, 1)
     discard call.WritePort(ports, 4, 1, 11)
     var bytes [64]u8 = [0; 64]
@@ -408,7 +431,6 @@ extern c fn readConsole(number usize) never as six_linux_read_console {
         }
         discard call.Listen(door, &message)
     }
-    call.LeaveThread()
 }
 
 fn beginConsole() void {
@@ -418,6 +440,7 @@ fn beginConsole() void {
     unsafe {
         terminals.All[0].Masters = 1
         giveSession(0, 1, 1)
+        terminals.Ports = valueOr(call.NewPorts(board, serialPorts, 8), call.None)
         terminals.Notes = valueOr(call.NewGate(state.Door, 0), call.None)
         for index in none..2 {
             const from = consoleStacks + index * stack * 2
