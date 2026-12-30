@@ -12,25 +12,12 @@ struct Seen {
     Whole u64
     Broken u64
     Late u64
-    // When a connection was lost, or 0, and the longest time from there until somebody answered again.
-    Fell u64
-    Longest u64
 
     fn Add(&self, error net.Error) void {
         match error {
             Timeout: { self.Late += 1 }
             _: { self.Broken += 1 }
         }
-        if self.Fell == 0 { self.Fell = time.MonotonicNow().Nanoseconds() }
-    }
-}
-
-methods Seen {
-    fn Answered(&self) void {
-        if self.Fell == 0 return
-        const passed = time.MonotonicNow().Nanoseconds() - self.Fell
-        self.Fell = 0
-        if passed > self.Longest { self.Longest = passed }
     }
 }
 
@@ -114,31 +101,92 @@ task serve($waiting own net.TcpListener) u64 {
     count
 }
 
+// Takes one caller after the other and waits for bytes that never come.
+task hold($waiting own net.TcpListener) void {
+    var here = waiting
+    while true {
+        const accepting = spawn net.Accept($here)
+        const accepted = $accepting.wait()
+        const net.AcceptOutcome { Listener Value } = accepted
+        here = Listener
+        match Value {
+            Ok(connection): {
+                const net.StreamPair { Reader Writer } = split($connection)
+                const reading = spawn net.ReadExactUntil($Reader, 1, soon(60000))
+                const read = $reading.wait()
+                const net.ReadOutcome { Reader as after Value as came } = read
+                discard after
+                discard Writer
+                discard came
+            }
+            Err(error): {
+                discard error
+                break
+            }
+        }
+    }
+    discard here
+}
+
+// Always has a connection where nothing happens, so that each failure hits it. Gives the longest time from the news that it
+// is lost until the next service answered.
+task watch(goal u64, until u64) u64 {
+    var longest u64 = 0
+    var fell u64 = 0
+    while time.MonotonicNow().Nanoseconds() < until {
+        const calling = spawn net.ConnectUntil("127.0.0.1", goal, soon(10000))
+        const called = $calling.wait()
+        match called {
+            Ok(connection): {
+                const passed = time.MonotonicNow().Nanoseconds() - fell
+                if fell != 0 && passed > longest { longest = passed }
+                const net.StreamPair { Reader Writer } = split($connection)
+                const reading = spawn net.ReadExactUntil($Reader, 1, soon(60000))
+                const read = $reading.wait()
+                const net.ReadOutcome { Reader as after Value } = read
+                discard after
+                discard Writer
+                discard Value
+                fell = time.MonotonicNow().Nanoseconds()
+            }
+            Err(error): { discard error }
+        }
+    }
+    longest
+}
+
 fn survive() void {
     const waiting = listener("127.0.0.1")
     const goal = waiting.Port
     const made = waiting.Control() else error { panic(why(error)) }
     var control = made
-    var seen = Seen { Whole = 0 Broken = 0 Late = 0 Fell = 0 Longest = 0 }
+    const quiet = listener("127.0.0.1")
+    const quietGoal = quiet.Port
+    const madeQuiet = quiet.Control() else error { panic(why(error)) }
+    var quietControl = madeQuiet
+    var seen = Seen { Whole = 0 Broken = 0 Late = 0 }
     const serving = spawn serve($waiting)
+    const holding = spawn hold($quiet)
     const began = time.MonotonicNow().Nanoseconds()
+    const watching = spawn watch(quietGoal, began + 20000000000)
     var turn u64 = 0
     while time.MonotonicNow().Nanoseconds() - began < 20000000000 {
         turn += 1
         const calling = spawn net.ConnectUntil("127.0.0.1", goal, soon(10000))
         match $calling.wait() {
-            Ok(connection): {
-                seen.Answered()
-                askOnce($connection, turn, &seen)
-            }
+            Ok(connection): { askOnce($connection, turn, &seen) }
             Err(error): seen.Add(error)
         }
     }
+    const heard = $watching.wait()
     discard control.Close()
     discard control
+    discard quietControl.Close()
+    discard quietControl
+    $holding.wait()
     print(f"answered ${$serving.wait()} of ${turn}")
     print(f"whole ${seen.Whole}, broken ${seen.Broken}, late ${seen.Late}")
     // The service rests for some seconds after it failed often. Who hears only of the next one sees no pause.
-    print(f"heard ${seen.Longest / 1000000} ms before the next one")
+    print(f"heard ${heard / 1000000} ms before the next one")
     live()
 }
