@@ -5,7 +5,8 @@ it gave. The program in source/ repeats them on SIX.
 
     record.py CASES COMMANDS OUTPUT NAME...
 
-CASES is the folder with NAME.cases, and COMMANDS the folder with the same commands built for Linux. BWRAP names bubblewrap, and SYSTEM the folder of the Linux system whose /usr is used, when they are not the
+CASES is the folder with NAME.cases; NAME can also be a path that ends in .cases, a colon, and the names of the
+commands in it with commas. COMMANDS is the folder with the same commands built for Linux. BWRAP names bubblewrap, and SYSTEM the folder of the Linux system whose /usr is used, when they are not the
 usual ones."""
 
 import concurrent.futures
@@ -47,6 +48,7 @@ def run(folder, commands, names, number, line):
     box += ["--perms", "0644", "--file", "9", "/etc/passwd", "--perms", "0644", "--file", "8", "/etc/group"]
     box += ["--bind", os.path.join(place, "work"), "/work", "--bind", os.path.join(place, "to"), "/record/to"]
     box += ["--ro-bind", os.path.join(place, "bin"), "/record/bin", "--ro-bind", commands, "/record/real"]
+    box += ["--ro-bind", os.path.join(HERE, "borders.py"), "/record/borders.py"]
     box += ["--unshare-user", "--unshare-pid", "--unshare-net", "--uid", "0", "--gid", "0", "--die-with-parent", "--hostname", "six", "--unshare-uts",
             "--cap-add", "ALL"]
     box += ["--clearenv", "--setenv", "PATH", "/record/bin:/usr/bin", "--setenv", "TZ", "Europe/Rome"]
@@ -61,8 +63,10 @@ def run(folder, commands, names, number, line):
     shell = "exec " + " ".join(f"{wanted}<&{reader}" for reader, wanted in texts) + '; exec "$@"'
     try:
         # Pipes, since a command that writes to nothing would not be compared.
-        subprocess.run(["bash", "-c", shell, "box"] + box, stdin=subprocess.DEVNULL, capture_output=True,
-                       pass_fds=[reader for reader, _ in texts], timeout=20)
+        done = subprocess.run(["bash", "-c", shell, "box"] + box, stdin=subprocess.DEVNULL, capture_output=True,
+                              pass_fds=[reader for reader, _ in texts], timeout=60)
+        if done.stderr.startswith(b"bwrap:") or b"syntax error" in done.stderr:
+            raise SystemExit(line + "\n" + done.stderr.decode())
     except subprocess.TimeoutExpired:
         print("took too long:", line, file=sys.stderr)
     for reader, _ in texts:
@@ -88,7 +92,12 @@ def main():
     cases, commands, output, names = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3], sys.argv[4:]
     folder = os.path.abspath(output) + ".work"
     shutil.rmtree(folder, ignore_errors=True)
-    lines = [line for name in names for line in lines_of(os.path.join(cases, name + ".cases"))]
+    lines, all_names = [], []
+    for name in names:
+        path, _, inside = name.partition(":")
+        lines += lines_of(path if inside else os.path.join(cases, name + ".cases"))
+        all_names += inside.split(",") if inside else [name]
+    names = sorted(set(all_names))
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         turns = [pool.submit(run, folder, commands, names, number, line) for number, line in enumerate(lines)]
         records = [one for turn in turns for one in turn.result()]
