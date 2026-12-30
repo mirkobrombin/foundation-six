@@ -13,8 +13,8 @@ mkdir -p "$tree/bin" "$tree/etc" "$tree/usr/share/zoneinfo/Europe"
 cp build/commands/bin/* "$tree/bin/"
 cp "$cases" "$tree/cases"
 cp "$zone" "$tree/usr/share/zoneinfo/Europe/Rome"
-echo 'root:x:0:0::/:/bin/sh' > "$tree/etc/passwd"
-echo 'root:x:0:' > "$tree/etc/group"
+printf 'root:x:0:0::/:/bin/sh\nada:x:1000:1000::/:/bin/sh\n' > "$tree/etc/passwd"
+printf 'root:x:0:\nada:x:1000:\n' > "$tree/etc/group"
 truncate -s 1G "$disk"
 mkfs.f2fs -q "$disk" > /dev/null
 sload.f2fs -f "$tree" -t / "$disk" > /dev/null

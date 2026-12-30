@@ -28,6 +28,72 @@ fn childIn(
     }
 }
 
+// The same for another user, with two more groups.
+fn childFor(user u32, input i32) isize {
+    // SAFETY: the texts and lists stay as long as the call.
+    unsafe {
+        const words [3]usize = [pointerAddress(put(1, "native")), pointerAddress(put(2, "other")), 0]
+        const opens [6]i32 = [0, input, 1, 1, 2, 2]
+        const plan = Plan {
+            Folder = here Limit = 0 Name = put(5, "/bin/native") NameSize = 11 Words = addressOf(words[0])
+            Variables = null<*const usize>() Opens = addressOf(opens[0]) OpenCount = 3 Job = 0 Terminal = -1
+        }
+        const groups [2]u32 = [7, 9]
+        const person = Person { User = user Group = 100 Groups = addressOf(groups[0]) GroupCount = 2 }
+        return startForPerson(addressOf(plan), addressOf(person))
+    }
+}
+
+// What the user 1000 may do with files of the user 0, here and in a program that it starts itself.
+fn beOther(isFirst bool) i32 {
+    var letter u8 = 0
+    // SAFETY: bounds: there is room for one byte.
+    unsafe {
+        // An open file stays open, whatever its rights are.
+        if isFirst && readFile(0, addressOf(letter), 1) != 1 return 2
+        if open("/only", 0) != -13 return 3
+        const file = open("/group", 0)
+        if file < 0 return 4
+        const number = i32.From(file) else 0
+        close(number)
+        if open("/group", 1) != -13 return 5
+        if open("/not-made", 577) != -13 return 6
+        if childFor(0, 0) != -1 || childFor(1000, 0) != -1 return 7
+        if !isFirst return 0
+        const inner = child("same", "", "", 0, 1)
+        const refused = i32.From(-inner) else 9
+        if inner < 0 return 40 + refused
+        const which = usize.From(inner) else 0
+        const ended = ending(which)
+        const code = i32.From(ended.Code) else 9
+        return if ended.How == 0 && code == 0 { 0 } else { 20 + code }
+    }
+}
+
+fn checkPerson() void {
+    const made [2]String = ["/only", "/group"]
+    const modes [2]u32 = [384, 416]
+    // SAFETY: bounds: each name has its size.
+    unsafe {
+        for index in none..2 {
+            const file = small(good(open(made[index], 577), "to make a file"))
+            expect(writeFile(file, put(1, "text"), 4) == 4, "to write a file")
+            close(file)
+            const size usize = len(made[index])
+            expect(changeFile(here, put(1, made[index]), size, false, 7, modes[index], 0, 7) == 0, "to change rights")
+        }
+        const input = small(good(open("/only", 0), "to open a file"))
+        const ended = ending(good(childFor(1000, input), "to start a program for a user"))
+        if ended.How != 0 || ended.Code != 0 { panic(digits(usize.From(ended.Code))) }
+        // Nobody but its owner may run it now.
+        expect(changeFile(here, put(1, "/bin/native"), 11, false, 1, 448, 0, 0) == 0, "to change rights")
+        expect(childFor(1000, input) == -13, "a user ran a program without the right")
+        expect(changeFile(here, put(1, "/bin/native"), 11, false, 1, 493, 0, 0) == 0, "to change rights")
+        close(input)
+    }
+    print("native: another user gets only what the rights of files say")
+}
+
 fn ending(number usize) Ended {
     var ended = Ended { Code = 0 How = 0 }
     // SAFETY: the call writes to the end only.
@@ -78,6 +144,7 @@ fn checkChildren() void {
         expect(whole == 1288895 && sum == seqSum(200000), "bytes were lost on the way through two children")
         expect(ending(first).Code == 0 && ending(second).Code == 0, "a child failed")
         print("native: a file went through two children")
+        checkPerson()
         checkMixed(room)
         checkKilled(room)
         // A position that both use: the child goes on where this program was.

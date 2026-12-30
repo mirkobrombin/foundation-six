@@ -51,7 +51,7 @@ def files(root):
 def main():
     folder, output, programs = sys.argv[1:]
     places = files(os.path.join(folder, "../../fixtures"))
-    tree = [field("tree"), field(len(places))] + [part for place in places for part in place]
+    tree = [field("tree"), field(0), field(len(places))] + [part for place in places for part in place]
     parts = tree[:]
     for number, name in enumerate(sorted(os.listdir(programs))):
         with open(os.path.join(folder, name + ".out"), "rb") as file:

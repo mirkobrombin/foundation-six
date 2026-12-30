@@ -5,6 +5,7 @@
 It runs the command itself with the same words, and passes everything on. RECORD_REAL is the folder with the
 commands, RECORD_ROOT the folder in which the line works, and RECORD_TO the folder for the records."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import threading
 import uuid
 
 MOST = 1 << 20
+PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 47, 4
 OWN = {"PATH", "PWD", "OLDPWD", "SHLVL", "_", "HOME", "LC_CTYPE_KEPT"}
 
 
@@ -77,6 +79,9 @@ def main():
 
     def prepare():
         os.umask(0o022)
+        if os.getuid() != 0:
+            # This program has to read every file, but the command only what its user may.
+            ctypes.CDLL(None).prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
         if kind == "closed":
             os.close(0)
 

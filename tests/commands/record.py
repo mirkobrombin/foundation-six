@@ -21,20 +21,23 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def lines_of(path):
-    found, start = [], ""
+    found, start, user = [], "", 0
     with open(path, encoding="utf-8") as file:
         for line in file:
             line = line.rstrip("\n")
             if line.startswith("every: "):
                 start = line[7:] + "; "
+            elif line.startswith("user: "):
+                user = int(line[6:])
             # A terminal on Linux is no file or pipe that the program on SIX could repeat.
             elif line.strip() and line[0] != "#" and "import pty" not in line:
-                found.append(start + line)
+                found.append((user, start + line))
     return found
 
 
 def run(folder, commands, names, number, line):
-    """Each line works in the folder /work of a small system of its own, as the user 0."""
+    """Each line works in the folder /work of a small system of its own, for the user 0 or the one that is named."""
+    user, line = line
     place = os.path.join(folder, str(number))
     for part in ("work", "to", "bin"):
         os.makedirs(os.path.join(place, part))
@@ -49,13 +52,13 @@ def run(folder, commands, names, number, line):
     box += ["--bind", os.path.join(place, "work"), "/work", "--bind", os.path.join(place, "to"), "/record/to"]
     box += ["--ro-bind", os.path.join(place, "bin"), "/record/bin", "--ro-bind", commands, "/record/real"]
     box += ["--ro-bind", os.path.join(HERE, "borders.py"), "/record/borders.py"]
-    box += ["--unshare-user", "--unshare-pid", "--unshare-net", "--uid", "0", "--gid", "0", "--die-with-parent", "--hostname", "six", "--unshare-uts",
+    box += ["--unshare-user", "--unshare-pid", "--unshare-net", "--uid", str(user), "--gid", str(user), "--die-with-parent", "--hostname", "six", "--unshare-uts",
             "--cap-add", "ALL"]
     box += ["--clearenv", "--setenv", "PATH", "/record/bin:/usr/bin", "--setenv", "TZ", "Europe/Rome"]
     box += ["--setenv", "LC_ALL", "C", "--setenv", "RECORD_REAL", "/record/real", "--setenv", "RECORD_ROOT", "/work"]
     box += ["--setenv", "RECORD_TO", "/record/to", "--chdir", "/work", "bash", "-c", "umask 022; " + line]
     texts = []
-    for wanted, text in ((9, b"root:x:0:0::/:/bin/sh\n"), (8, b"root:x:0:\n")):
+    for wanted, text in ((9, b"root:x:0:0::/:/bin/sh\nada:x:1000:1000::/:/bin/sh\n"), (8, b"root:x:0:\nada:x:1000:\n")):
         reader, writer = os.pipe()
         os.write(writer, text)
         os.close(writer)
@@ -77,7 +80,7 @@ def run(folder, commands, names, number, line):
             found.append(json.load(file))
     subprocess.run(["chmod", "-R", "u+rwx", place])
     shutil.rmtree(place, ignore_errors=True)
-    return [(line, one) for one in found]
+    return [(line, {**one, "user": user}) for one in found]
 
 
 def field(value):
@@ -105,12 +108,12 @@ def main():
     unhex = bytes.fromhex
     trees, seen, parts, count = {}, set(), [], 0
     for line, one in records:
-        key = json.dumps(one["tree"])
+        key = json.dumps([one["user"], one["tree"]])
         trees.setdefault(key, []).append((line, one))
     index = []
     for number, (key, group) in enumerate(trees.items()):
-        tree = json.loads(key)
-        parts.append(field("tree") + field(len(tree)))
+        user, tree = json.loads(key)
+        parts.append(field("tree") + field(user) + field(len(tree)))
         for path, mode, time, content in tree:
             parts.append(field(unhex(path)) + field(mode) + field(time // 10**9) + field(time % 10**9) + field(unhex(content)))
         for line, one in group:
