@@ -24,7 +24,7 @@ priority and the turn of the caller until it answers.
 
 A thread becomes visible to other processors only after all its registers are in its frame.
 
-Locks are taken in this order: program, door, waiting place, queue of a processor, pool of frames.
+Locks are taken in this order: purse, program, door, waiting place, queue of a processor, pool of frames.
 
 ## Doors
 
@@ -46,6 +46,13 @@ A token names a number of 32 bits in shared memory, and some of its bits. When t
 gone, the core sets these bits and wakes whoever waits for the number. It does not matter how the handle went:
 a program dropped it, left, failed, or lost its purse. So a program that reads a pipe or waits for another one
 needs nothing but the memory that both share, and it can wait for many such numbers at once.
+
+## Orders
+
+An order goes to all programs that a purse pays for, also through the purses in it. It ends them, halts them, or lets
+them go on, and it carries some bits, for example one that stands for the key that interrupts. A program that said it
+hears one of the bits finds it in its memory and decides by itself. All others do as they are told, so a program that
+knows nothing about orders needs no code for them. Threads of a halted program wait in the core and cost no time.
 
 ## Handles and rights
 

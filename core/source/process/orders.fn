@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.memory
+
+// Orders to all programs that a purse pays for, also through the purses in it: to end, to halt, and to go on. An
+// order comes with bits, such as one for the key that interrupts. A program that said it hears one of them finds
+// it in its memory and decides by itself. All others do as they are told.
+
+const doNothing usize = 0
+const doEnd usize = 1
+const doHalt usize = 2
+const doGoOn usize = 3
+
+// Lets a program hear bits in a number of a memory, or nothing any more when there are none.
+fn hear(program *Program, at usize, offset usize, bits usize) usize {
+    // SAFETY: the epoch keeps the memory, and the lock guards what the program hears.
+    unsafe {
+        var shown = null<*Memory>()
+        if bits != 0 {
+            const word = entryFor(program, at, kindMemory, RightWrite)
+            if word == 0 || offset % 4 != 0 || bits > 0xffffffff return refused(Wrong)
+            shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+            if (*shown).Fixed != 0 || offset / memory.FrameSize >= (*shown).Size || !tryKeep(objectOf(word)) {
+                return refused(Wrong)
+            }
+        }
+        const purse = (*program).Object.Purse
+        memory.Take(addressOf((*purse).Lock))
+        const before = (*program).Ear
+        (*program).Hears = bits
+        (*program).Ear = shown
+        (*program).EarAt = offset
+        memory.Drop(addressOf((*purse).Lock))
+        if !isNull(before) { letGoLater(addressOf((*before).Object)) }
+    }
+    0
+}
+
+// Gives how many programs heard it.
+fn order(thread *Thread, asked usize) *Thread {
+    // SAFETY: the registers of the running thread are saved in it, and the request keeps the purse.
+    unsafe {
+        const program = (*thread).Program
+        const bits = (*thread).Frame.Rdi
+        const others = (*thread).Frame.Rsi
+        const word = useFor(program, asked >> 32, kindPurse, RightControl)
+        const small = u32.From(bits) else error {
+            discard error
+            return result(thread, refused(Wrong))
+        }
+        if word == 0 || others > doGoOn return result(thread, refused(Wrong))
+        const purse = pointerCast<*Purse>(pointerCast<*void>(objectOf(word)))
+        discard result(thread, orderAll(purse, small, others))
+        // The order can be for the caller as well.
+        if (*program).Ending.Load(.Acquire) != 0 return End(thread)
+        (*work()).Again = 1
+    }
+    thread
+}
+
+// Goes through all purses in a purse. The lock of each one stays with the caller until all in it are done, and
+// always comes after that of the one above, so nothing on the way can go away.
+fn orderAll(root *Purse, bits u32, others usize) usize {
+    var heard usize = 0
+    // SAFETY: the caller keeps the first purse, and the locks keep the others.
+    unsafe {
+        var at = root
+        memory.Take(addressOf((*at).Lock))
+        heard += orderIn(at, bits, others)
+        var inner = (*at).Inner
+        while true {
+            if !isNull(inner) {
+                at = inner
+                memory.Take(addressOf((*at).Lock))
+                heard += orderIn(at, bits, others)
+                inner = (*at).Inner
+                continue
+            }
+            const above = (*at).Object.Purse
+            const next = (*at).Next
+            memory.Drop(addressOf((*at).Lock))
+            if at == root return heard
+            at = above
+            inner = next
+        }
+    }
+    heard
+}
+
+// The programs of one purse, whose lock the caller holds.
+fn orderIn(purse *Purse, bits u32, others usize) usize {
+    var heard usize = 0
+    // SAFETY: the lock guards the list. A program that ends leaves it here.
+    unsafe {
+        var program = (*purse).Programs
+        while !isNull(program) {
+            const next = (*program).Next
+            const hears = ((*program).Hears & usize.From(bits)) != 0
+            if others == doGoOn { goOn(program) }
+            if hears {
+                setBits((*program).Ear, (*program).EarAt, bits)
+                heard += 1
+            } else {
+                if others == doHalt { halt(program) }
+                if others == doEnd && (*program).Ending.Swap(1, .SequentiallyConsistent) == 0 {
+                    cutProgram(purse, program)
+                    beginEnd(program)
+                }
+            }
+            program = next
+        }
+    }
+    heard
+}
+
+fn halt(program *Program) void {
+    // SAFETY: the caller keeps the program.
+    unsafe {
+        // Whoever puts one of its threads on a processor sees this, or gets the interrupt.
+        if (*program).Halted.Swap(1, .SequentiallyConsistent) == 0 { interruptAll(program) }
+    }
+}
+
+fn goOn(program *Program) void {
+    // SAFETY: the caller keeps the program, and the lock guards its list of threads.
+    unsafe {
+        if (*program).Halted.Swap(0, .SequentiallyConsistent) == 0 return
+        memory.Take(addressOf((*program).Lock))
+        var thread = (*program).Threads
+        while !isNull(thread) {
+            letRun(thread)
+            thread = (*thread).Sibling
+        }
+        memory.Drop(addressOf((*program).Lock))
+    }
+}
+
+// Keeps a thread that no processor runs until its program may go on.
+fn hold(thread *Thread) void {
+    // SAFETY: only this processor reaches the thread, and the lock guards the queue.
+    unsafe {
+        const place = placeOf(pointerAddress(thread))
+        memory.Take(addressOf((*place).Lock))
+        (*thread).Key = halted
+        (*thread).Place = place
+        (*thread).State = Waiting
+        (*thread).Turn += 1
+        enqueue(addressOf((*place).Waiting), thread)
+        memory.Drop(addressOf((*place).Lock))
+        lastLook(thread)
+        // The order to go on may have come before the thread was there.
+        if (*(*thread).Program).Halted.Load(.SequentiallyConsistent) == 0 { letRun(thread) }
+    }
+}
+
+// Lets a held thread run again.
+fn letRun(thread *Thread) void {
+    // SAFETY: the caller keeps the thread, and the lock of its place guards the state.
+    unsafe {
+        const place = (*thread).Place
+        if (*thread).State != Waiting || isNull(place) return
+        memory.Take(addressOf((*place).Lock))
+        const waits = (*thread).State == Waiting && (*thread).Place == place && (*thread).Key == halted
+        if waits {
+            dequeue(addressOf((*place).Waiting), thread)
+            (*thread).Place = null<*Place>()
+        }
+        memory.Drop(addressOf((*place).Lock))
+        if waits { wake(thread) }
+    }
+}

@@ -49,16 +49,24 @@ fn endToken(token *Token) void {
     // while the bits go there. The place of a frame that goes away afterwards wakes at most somebody too early.
     unsafe {
         const shown = (*token).Memory
+        setBits(shown, (*token).Offset, (*token).Bits)
+        bury(addressOf((*token).Object))
+        letGo(addressOf((*shown).Object))
+    }
+}
+
+// Sets bits of a number in shared memory, and wakes all who wait for it. The caller keeps the memory.
+fn setBits(shown *Memory, offset usize, bits u32) void {
+    // SAFETY: bounds: the place was held to the size of the memory when it was named.
+    unsafe {
         memory.Take(addressOf((*shown).Lock))
-        const frame = frameIn(shown, (*token).Offset / memory.FrameSize, true)
-        const at = frame + (*token).Offset % memory.FrameSize
+        const frame = frameIn(shown, offset / memory.FrameSize, true)
+        const at = frame + offset % memory.FrameSize
         if frame != 0 {
             const number = pointerFromAddress<*atomic.Atomic<u32>>(memory.Reach(at))
-            discard (*number).Or((*token).Bits, .SequentiallyConsistent)
+            discard (*number).Or(bits, .SequentiallyConsistent)
         }
         memory.Drop(addressOf((*shown).Lock))
         if frame != 0 { discard wakeNumber(Number { Key = at Owner = null<*Program>() }, ~none) }
-        bury(addressOf((*token).Object))
-        letGo(addressOf((*shown).Object))
     }
 }

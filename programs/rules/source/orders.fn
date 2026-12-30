@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.rules
+
+import std.atomic
+import six.call
+
+// Orders to all programs of a purse. Four copies of this program count, each in a number of its own. They lie in
+// purses within purses, and one of them hears some orders.
+
+const counters usize = 4
+const hearing usize = 1
+const sleeping usize = 2
+const heardAt usize = 2048
+const goneAt usize = 2052
+const heardBits usize = 2 | 16
+
+extern c fn counting(number usize) never as six_rules_counting {
+    // The memory is the only handle that this copy got.
+    if number == hearing { discard must(call.Hear(0, heardAt, heardBits), "to hear orders") }
+    while true {
+        write(place + number * 64, read(place + number * 64) + 1)
+        if number == sleeping { call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 10) }
+    }
+    call.Leave()
+}
+
+fn pauseFor(milliseconds usize) void { call.Sleep(call.Ticks() + call.TicksPerMillisecond() * milliseconds) }
+
+fn counted(number usize) usize { read(place + number * 64) }
+
+// Waits until a copy counts, at most for a second.
+fn countsOn(number usize) bool {
+    const before = counted(number)
+    for step in none..1000 {
+        discard step
+        if counted(number) != before return true
+        pauseFor(1)
+    }
+    false
+}
+
+fn standsStill(number usize) bool {
+    // One that runs elsewhere stops a moment later.
+    pauseFor(2)
+    const before = counted(number)
+    pauseFor(12)
+    counted(number) == before
+}
+
+fn heardWord() usize { read(place + heardAt) & 0xffffffff }
+fn goneWord() usize { read(place + goneAt) & 0xffffffff }
+
+fn order(job usize, bits usize, others call.Others) usize { must(call.Order(job, bits, others), "to give an order") }
+
+fn checkOrders() void {
+    const memory = must(call.NewMemory(1), "memory")
+    discard must(show(memory, place, 1, call.Read | call.Write, false), "to show memory")
+    const job = must(call.NewPurse(purse, 8 << 20, 0), "a purse")
+    var from = job
+    for number in none..counters {
+        // The third copy is two purses below, and the last one beside the second.
+        const above = if number == 3 { job } else { from }
+        if number != 0 { from = must(call.NewPurse(above, 8 << 20, 0), "a purse in a purse") }
+        // The copy has its stack from here.
+        const stack = newStack(50 + number)
+        const program = newCopy(from)
+        discard must(call.GiveTo(program, memory, call.Read | call.Write), "to give memory")
+        const token = must(call.NewToken(memory, goneAt, bitOf(number)), "a token")
+        discard must(call.GiveTo(program, token, 0), "to give a token")
+        discard must(call.Drop(token), "to drop a token")
+        discard must(call.StartIn(program, address(counting), stack, number), "to start a copy")
+        discard must(call.Drop(program), "to forget a copy")
+        expect(countsOn(number), "a copy does not count")
+    }
+    checkHalts(job)
+    checkOrderedEnds(job)
+    const weak = must(call.Copy(job, call.Give), "a weak copy")
+    expect(why(call.Order(weak, 1, .End)) == 2, "somebody gave an order without the right")
+    expect(why(call.Order(memory, 1, .End)) == 2, "memory took an order")
+    expect(why(call.Order(job, 1 << 32, .End)) == 2, "an order had too many bits")
+    expect(why(call.Hear(memory, 2, 1)) == 2, "a number lies across two")
+    expect(why(call.Hear(memory, page, 1)) == 2, "somebody hears behind the memory")
+    discard must(call.Hear(memory, 0, 1), "to hear an order")
+    discard must(call.Hear(call.None, 0, 0), "to hear nothing")
+    hide(place, 1)
+    discard must(call.Drop(memory), "to drop memory")
+    call.Say("rules: orders halted programs, let them go on, and ended them\n")
+}
+
+fn bitOf(number usize) usize {
+    const one usize = 1
+    one << number
+}
+
+fn checkHalts(job usize) void {
+    expect(order(job, 1, .Nothing) == 0 && order(job, 2, .Nothing) == 1, "the wrong programs heard an order")
+    expect(heardWord() == 2, "an order brought the wrong bits")
+    expect(order(job, 1, .Halt) == 0, "a program heard what it does not hear")
+    for number in none..counters { expect(standsStill(number), "a halted program goes on") }
+    // One that goes on hears that as well.
+    write(place + heardAt, 0)
+    expect(order(job, 16, .GoOn) == 1 && heardWord() == 16, "nobody heard that all go on")
+    for number in none..counters { expect(countsOn(number), "a program does not go on") }
+    discard order(job, 2, .Halt)
+    expect(countsOn(hearing), "a program that hears an order halted")
+    for number in none..counters { if number != hearing { expect(standsStill(number), "a program does not halt") } }
+    for round in none..300 {
+        discard order(job, 1, if round % 2 == 0 { call.Others.Halt } else { call.Others.GoOn })
+    }
+    for number in none..counters { expect(countsOn(number), "a program was lost between halts") }
+}
+
+fn checkOrderedEnds(job usize) void {
+    write(place + goneAt, 0)
+    // One that is halted ends as well.
+    discard order(job, 1, .Halt)
+    expect(order(job, 2, .End) == 1, "nobody heard an order to end")
+    for step in none..1000 { if goneWord() != 13 { pauseFor(step / 500 + 1) } }
+    expect(goneWord() == 13, "an order ended the wrong programs")
+    discard order(job, 1, .GoOn)
+    expect(countsOn(hearing), "a program that heard an order ended")
+    discard order(job, 1, .End)
+    for step in none..1000 { if goneWord() != 15 { pauseFor(step / 500 + 1) } }
+    expect(goneWord() == 15, "a program does not end")
+}
