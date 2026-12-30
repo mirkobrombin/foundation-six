@@ -3,7 +3,9 @@
 # Builds the test programs of the language that have an expected output, for SIX, and a system that runs them, after
 # build.sh. A program that cannot be built yet is named, with what is missing. The disk comes from
 # tests/commands/disk.sh with build/language/cases. Some programs start commands: USERLAND is the folder of the userland
-# where they come from, and without it these programs go wrong.
+# where they come from, and without it these programs go wrong. Others use the network, so the machine needs a card:
+#   system/run.sh build/commands/bundle.cpio build/commands/disk -netdev user,id=net,restrict=on \
+#       -device virtio-net-pci,netdev=net,iommu_platform=on,disable-legacy=on
 #   tests/language/build.sh KEYS FOLDER [NAME...]
 set -eu
 keys=$(realpath "$1") folder=$(realpath "$2")
@@ -27,4 +29,4 @@ printf '%s\n' "$@" | xargs -P "${JOBS:-2}" -n 1 sh -c '
 python3 tests/language/cases.py "$folder" build/language/cases build/commands/bin
 "$compiler" package resolve tests/commands --target six > /dev/null
 "$compiler" build tests/commands --target six --sysroot build/sysroot -o build/bundle/commands
-system/make.sh build/commands/bundle.cpio "$keys" tests/commands/commands.services
+system/make.sh build/commands/bundle.cpio "$keys" tests/language/language.services
