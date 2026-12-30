@@ -5,7 +5,7 @@ import std.atomic
 import six.machine
 import six.memory
 
-// Timers of programs, which leave a note at a door when their date comes.
+// Timers of programs, which leave a note at a door or alert their program when their date comes.
 
 @layout(c)
 struct Timer {
@@ -13,6 +13,8 @@ struct Timer {
     Lock memory.Lock
     Gate *Gate
     Bits usize
+    // The program to alert if there is no gate. Only that program has the timer, which ends with it.
+    Program *Program
     // The ticks from one ring to the next, or 0 for a single one.
     Every usize
     // How often it was set, so that no ring comes after a later wish.
@@ -21,6 +23,7 @@ struct Timer {
 }
 
 fn newTimer(program *Program, gateAt usize, bits usize) usize {
+    if gateAt == self return newAlarm(program)
     const word = entryFor(program, gateAt, kindGate, 0)
     // SAFETY: the epoch keeps the gate, and the object is new.
     unsafe {
@@ -34,6 +37,18 @@ fn newTimer(program *Program, gateAt usize, bits usize) usize {
         (*timer).Bits = bits
         (*timer).Sleeper.Timer = timer
         return named(program, pointerCast<*void>(timer), RightControl | RightGive)
+    }
+}
+
+// Nobody else can have this one, because it reaches the program without keeping it.
+fn newAlarm(program *Program) usize {
+    // SAFETY: the object is new.
+    unsafe {
+        const timer = pointerCast<*Timer>(newObject((*program).Object.Purse, kindTimer))
+        if isNull(timer) return refused(Full)
+        (*timer).Program = program
+        (*timer).Sleeper.Timer = timer
+        return named(program, pointerCast<*void>(timer), RightControl)
     }
 }
 
@@ -74,8 +89,11 @@ fn ringTimer(timer *Timer, turn usize, due usize) void {
             addSleeper(addressOf((*timer).Sleeper), due + (late / every + 1) * every)
         }
         // Under the lock, so that nothing rings any more when a request to stop is over.
-        if counts { discard leaveNote((*(*timer).Gate).Door, (*timer).Bits) }
+        const program = (*timer).Program
+        if counts && isNull(program) { discard leaveNote((*(*timer).Gate).Door, (*timer).Bits) }
         memory.Drop(addressOf((*timer).Lock))
+        // The epoch keeps the program. One alert too many does no harm, so this needs no lock.
+        if counts && !isNull(program) { discard alertThreads(program, everyThread) }
     }
 }
 
@@ -85,7 +103,7 @@ fn endTimer(timer *Timer) void {
         memory.Take(addressOf((*timer).Lock))
         dropSleeper(addressOf((*timer).Sleeper))
         memory.Drop(addressOf((*timer).Lock))
-        letGo(addressOf((*(*timer).Gate).Object))
+        if !isNull((*timer).Gate) { letGo(addressOf((*(*timer).Gate).Object)) }
         bury(addressOf((*timer).Object))
     }
 }

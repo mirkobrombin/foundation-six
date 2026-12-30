@@ -829,6 +829,9 @@ fn checkReturn() void {
     call.Say("rules: a purse went back with all its programs\n")
 }
 
+// Nobody changes it, so whoever waits here waits for something else.
+export c const quiet atomic.Atomic<u32> as rules_quiet = atomic.New<u32>(0)
+
 fn checkTimers() void {
     const step = call.TicksPerMillisecond()
     const door = must(call.NewDoor(), "a door")
@@ -868,6 +871,23 @@ fn checkTimers() void {
     call.Sleep(call.Ticks() + step * 3)
     discard must(call.Drop(other), "to drop a timer")
     discard must(call.Drop(timer), "to drop a timer")
+    // One without a gate alerts this program, and ends a wait that has no end of its own.
+    const alarm = must(call.NewTimer(call.None, 0), "a timer without a gate")
+    // SAFETY: the number stays, and nobody changes it.
+    unsafe {
+        for ring in none..3 {
+            date = call.Ticks() + step
+            discard must(call.SetTimer(alarm, date, 0), "to set a timer")
+            expect(why(call.Wait(quiet, 0, date + step * 1000)) == 8, "a timer alerted nobody")
+            expect(call.Ticks() >= date, "a timer alerted too early")
+            discard ring
+        }
+        discard must(call.SetTimer(alarm, call.Ticks() + step, 0), "to set a timer")
+        discard must(call.SetTimer(alarm, 0, 0), "to stop a timer")
+        expect(why(call.Wait(quiet, 0, call.Ticks() + step * 3)) == 3, "a timer that was stopped alerts")
+    }
+    discard must(call.SetTimer(alarm, call.Ticks() + step, step), "to set a timer")
+    discard must(call.Drop(alarm), "to drop a timer")
     call.Say("rules: timers rang when they should\n")
 }
 
