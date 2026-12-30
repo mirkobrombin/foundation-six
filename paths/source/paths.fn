@@ -11,6 +11,10 @@ import six.files
 // once. It stays without power after `Keep`, or after a few seconds. When the program with the files fails, what was
 // not kept is gone, and whoever used it hears `Lost` once.
 
+const none usize = 0
+// What stands in front of a name in an answer to `ListAbout`.
+const entryHead usize = 64
+
 /// What a message asks for, in its first number.
 const Join usize = 1
 const Get usize = 2
@@ -29,6 +33,15 @@ const Change usize = 14
 const Mark usize = 15
 const Keep usize = 16
 const KeepAll usize = 17
+const ListAbout usize = 18
+const Room usize = 19
+const Settle usize = 20
+const CreateUnused usize = 21
+const Copy usize = 22
+const Watch usize = 23
+const Unwatch usize = 24
+const Share usize = 25
+const Open usize = 26
 
 /// What an answer says, in its first number.
 const Done usize = 0
@@ -57,7 +70,17 @@ const Hold usize = 2
 const Folder usize = 4
 /// Take the attribute away.
 const Gone usize = 8
+/// Make a file that is missing.
+const Make usize = 16
+/// Only a new file will do.
+const Fresh usize = 32
+/// Take away the bytes that a file has.
+const Empty usize = 64
 /// The place behind the last byte of a file, wherever that is when the bytes are written.
+/// How many letters `CreateUnused` puts behind a name.
+const UnusedLetters usize = 12
+/// The most bytes that one `Copy` moves.
+const MostCopied usize = 1 << 18
 const Behind usize = 0xffffffff << 32 | 0xffffffff
 /// The first folder.
 const Root usize = 0
@@ -89,6 +112,9 @@ methods Place {
     fn Word(self) usize { self.At << 32 | self.Size }
 }
 
+/// Where the page with the mark lies in the memory of a whole file of a size.
+fn MarkOf(size usize) usize { (size + 4095) / 4096 * 4096 }
+
 /// Files that this program can read, with the memory that both sides share.
 struct Tree {
     Gate usize
@@ -110,6 +136,29 @@ struct About {
     Links usize
     Seconds usize
     Nanoseconds usize
+}
+
+/// One name of a folder and what its file is. The mode is 0 when the file could not be read.
+struct Entry {
+    About About
+    /// Where the name lies in the shared memory.
+    Name Place
+}
+
+// The numbers of a file as they travel, in a message and in a list.
+fn aboutFrom(words [8]usize) About {
+    const low usize = 0xffffffff
+    About {
+        Number = words[1]
+        Mode = words[2]
+        Size = words[3]
+        Read = words[4]
+        User = words[5] >> 32
+        Group = words[5] & low
+        Links = words[6] >> 32
+        Nanoseconds = words[6] & low
+        Seconds = words[7]
+    }
 }
 
 fn ask(gate usize, &message call.Message) usize {
@@ -150,15 +199,20 @@ fn join(gate usize, memory usize, size usize, isAgain bool) bool {
     false
 }
 
-/// Shares memory with a program that has files.
-fn Open(gate usize, memory usize, size usize, address usize) Option<Tree> {
-    if !join(gate, memory, size, false) return .None
-    .Some(Tree {
+/// Files behind a gate that another program got with `Share`, together with the memory that it named there.
+fn Joined(gate usize, memory usize, size usize, address usize) Tree {
+    Tree {
         Gate = gate
         Memory = address
         Size = size
         shared = memory
-    })
+    }
+}
+
+/// Shares memory with a program that has files.
+fn Begin(gate usize, memory usize, size usize, address usize) Option<Tree> {
+    if !join(gate, memory, size, false) return .None
+    .Some(Joined(gate, memory, size, address))
 }
 
 methods Tree {
@@ -196,18 +250,34 @@ methods Tree {
         var message = call.Empty()
         const answer = self.request([Get, folder, path, size, how, into, room, 0], &message)
         if answer != Done return .Err(answer)
-        const low usize = 0xffffffff
-        .Ok(About {
-            Number = message.Words[1]
-            Mode = message.Words[2]
-            Size = message.Words[3]
-            Read = message.Words[4]
-            User = message.Words[5] >> 32
-            Group = message.Words[5] & low
-            Links = message.Words[6] >> 32
-            Nanoseconds = message.Words[6] & low
-            Seconds = message.Words[7]
-        })
+        .Ok(aboutFrom(message.Words))
+    }
+
+    /// Opens a file by its path in one message. `how` has some of the bits `Stay`, `Hold`, `Make` with what `about` says
+    /// about a new file, `Fresh`, and `Empty`. The first bytes are read like with `Get`. A link to a missing file
+    /// makes the file that it names.
+    fn Open(self, folder usize, path Place, how usize, about files.About, into Place) Result<About, usize> {
+        var message = call.Empty()
+        const answer = self.request([Open, folder, path.Word(), how, about.Mode, about.User << 32 | about.Group,
+            into.Word(), 0], &message)
+        if answer != Done return .Err(answer)
+        .Ok(aboutFrom(message.Words))
+    }
+
+    /// Gives a gate for another program, which shares this memory with the files from then on. It can change files if
+    /// this program can. The other one makes its `Tree` with `Joined`.
+    fn Share(self, memory usize, size usize) Result<usize, usize> {
+        while true {
+            var message = call.Empty()
+            message.Words = [Share, size, 0, 0, 0, 0, 0, 0]
+            call.Attach(&message, memory, call.Read | call.Write)
+            const answer = ask(self.Gate, &message)
+            const gate = call.Attached(&message)
+            if answer == Done return .Ok(gate)
+            if answer != Unknown return .Err(answer)
+            if !join(self.Gate, self.shared, self.Size, true) return .Err(Broken)
+        }
+        .Err(Broken)
     }
 
     /// Reads a part of a file into the shared memory. Gives how many bytes there were.
@@ -220,6 +290,9 @@ methods Tree {
 
     /// A whole file as memory that can be read, run, and passed on, with zeros behind its last byte. Every
     /// program that asks gets the same memory. `size` becomes the size of the file. An empty file has none.
+    ///
+    /// The memory has one page more, at `MarkOf`. Its first four bytes are 0 as long as the memory is what the file has,
+    /// and become 1 before the file changes. Who copies bytes and finds 0 there afterwards has them as they were.
     fn Whole(self, number usize, &size usize) Result<usize, usize> {
         var message = call.Empty()
         const answer = self.request([Whole, number, 0, 0, 0, 0, 0, 0], &message)
@@ -236,10 +309,77 @@ methods Tree {
         self.next(List, number, &place, into, room)
     }
 
+    /// Like `List`, but with everything about each file, so a whole folder takes one message and not one for each
+    /// name. `NextEntry` takes the answer apart.
+    fn ListAbout(self, number usize, &place usize, into usize, room usize) Result<usize, usize> {
+        self.next(ListAbout, number, &place, into, room)
+    }
+
+    /// The entry at a place of an answer of `ListAbout`, which goes on to the next one. The caller stops at the end of
+    /// the answer.
+    fn NextEntry(self, &at usize) Entry {
+        var words [8]usize = [0; 8]
+        for index in none..8 { words[index] = self.long(at + index * 8) }
+        const name = Place {
+            At = at + entryHead
+            Size = words[0]
+        }
+        at += entryHead + (words[0] + 7) / 8 * 8
+        Entry {
+            About = aboutFrom(words)
+            Name = name
+        }
+    }
+
+    fn long(self, at usize) usize {
+        // The other side writes this memory too, so a wrong size must not lead out of it.
+        if at > self.Size || self.Size - at < 8 return 0
+        // SAFETY: bounds: the number lies in the shared memory.
+        unsafe { return volatileRead(pointerFromAddress<*const usize>(self.Memory + at)) }
+    }
+
     /// The same for the attributes of a file. Each has the sizes of its name and its value in 4 bytes
     /// each, and then both.
     fn Attributes(self, number usize, &place usize, into usize, room usize) Result<usize, usize> {
         self.next(Attributes, number, &place, into, room)
+    }
+
+    /// How much room the disk has.
+    fn Room(self) Result<files.Room, usize> {
+        var message = call.Empty()
+        const answer = self.request([Room, 0, 0, 0, 0, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        .Ok(files.Room {
+            Block = message.Words[1]
+            Blocks = message.Words[2]
+            Free = message.Words[3]
+            Files = message.Words[4]
+            FreeFiles = message.Words[5]
+        })
+    }
+
+    /// Writes the whole path of what a path leads to, without links in it, to a place with room for 4096 bytes. Gives
+    /// how long it is. `Stay` is for a link at the end that shall not be followed.
+    fn Settle(self, folder usize, path Place, how usize, into usize) Result<usize, usize> {
+        self.count([Settle, folder, path.Word(), how, into, 0, 0, 0])
+    }
+
+    /// Leaves the bits at a gate whenever a file changes, or the names of a folder or a file in it. The note says only
+    /// that it is worth to look again. The gate goes along with the message and stays here as well. The answer is the
+    /// number for `Unwatch`. When the program with the files began anew, all of this has to be asked for again.
+    fn Watch(self, number usize, gate usize, bits usize) Result<usize, usize> {
+        var message = call.Empty()
+        message.Words = [Watch, number, bits, 0, 0, 0, 0, 0]
+        call.Attach(&message, gate, 0)
+        const answer = ask(self.Gate, &message)
+        if answer == Unknown return if join(self.Gate, self.shared, self.Size, true) { .Err(Lost) } else { .Err(Broken) }
+        if answer != Done return .Err(answer)
+        .Ok(message.Words[1])
+    }
+
+    /// Ends a watch.
+    fn Unwatch(self, watch usize) Result<void, usize> {
+        self.tell([Unwatch, watch, 0, 0, 0, 0, 0, 0])
     }
 
     /// Says that this program does not use a file any more, as often as it asked to hold it.
@@ -252,6 +392,23 @@ methods Tree {
     fn Create(self, folder usize, path Place, about files.About, target Place, how usize) Result<usize, usize> {
         self.count([Create, folder, path.Word(), about.Mode << 32 | about.Device, about.User << 32 | about.Group,
             target.Word(), how, 0])
+    }
+
+    /// The same for a file that has to have a name that nobody uses: the path ends with the beginning of the name, and
+    /// the program with the files adds letters by chance. `UnusedLetters` of them are written to a place.
+    fn CreateUnused(self, folder usize, path Place, about files.About, letters usize, how usize) Result<usize, usize> {
+        const into = Place {
+            At = letters
+            Size = UnusedLetters
+        }
+        self.count([CreateUnused, folder, path.Word(), about.Mode << 32 | about.Device,
+            about.User << 32 | about.Group, into.Word(), how, 0])
+    }
+
+    /// Copies bytes from one file into another without a way through this program. Gives how many, at most
+    /// `MostCopied`, and 0 at the end of the first file.
+    fn Copy(self, from usize, at usize, to usize, into usize, size usize) Result<usize, usize> {
+        self.count([Copy, from, at, to, into, size, 0, 0])
     }
 
     /// Writes bytes of the shared memory into a file, and gives how many. There are fewer only when the disk is full.

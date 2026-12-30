@@ -311,6 +311,24 @@ fn becomeClear(&volume Volume, segment usize) void {
     volume.clear += 1
 }
 
+// How many segments are empty after a checkpoint, which also lets go of those that only the last one still held.
+fn clearAfter(&volume Volume) usize {
+    var count = volume.clear
+    var segment usize = 0
+    while segment < volume.segments {
+        if segment % 64 == 0 && longAt(volume.touchedAt + segment / 8) == 0 {
+            segment += 64
+            continue
+        }
+        if bitAt(volume.touchedAt, segment) && !bitAt(volume.clearAt, segment) && !isLogged(&volume, segment) {
+            // SAFETY: bounds: the segment exists.
+            unsafe { if (*infoOf(&volume, segment)).Used == 0 { count += 1 } }
+        }
+        segment += 1
+    }
+    count
+}
+
 // After a checkpoint, exactly the used blocks are held.
 fn holdUsed(&volume Volume) void {
     var word usize = 0
@@ -356,7 +374,7 @@ fn hasNumbers(&volume Volume, nodes usize) bool {
 fn begin(&disk store.Store, &volume Volume, blocks usize, nodes usize, growth usize) Result<void, files.Problem> {
     if !volume.CanChange return .Err(.Fixed)
     if volume.IsStopped return .Err(.Failed)
-    if disk.IsFull() && !disk.WriteOut(0) {
+    if !disk.Relieve() {
         volume.IsStopped = true
         return .Err(.Failed)
     }
@@ -434,7 +452,7 @@ fn clean(&disk store.Store, &volume Volume) Result<bool, files.Problem> {
             }
         }
     }
-    if disk.IsFull() && !disk.WriteOut(0) {
+    if !disk.Relieve() {
         volume.IsStopped = true
         return .Err(.Failed)
     }

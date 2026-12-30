@@ -79,6 +79,17 @@ card fails. When `inet` fails, its connections are gone, and its clients hear th
 When files can change, changes stay in memory until a program asks to keep them, or for at most five seconds. If
 `files` fails before that, they are gone, and every client hears `Lost` once. A file that was kept is never lost.
 
+Changed pages go to the disk early: from an eighth of the cache on, `files` writes while it goes on answering, and only
+at half of the cache does it wait. Four threads write for it.
+
+A program that starts another one asks `files` for a gate for it with `Share`. The new gate belongs to a client of its
+own, which can change files only if the one who asked can. There can be 4096 clients at a time.
+
+`Whole` gives the memory of a file, which all programs share. The page behind the last one of the file says with its
+first four bytes whether the memory is still right: 0, or 1 from the moment before the file changes. `paths.MarkOf`
+gives its place. When `files` itself fails, nobody writes that 1, so whoever keeps such memory asks for it again after
+`Lost`.
+
 When all jobs are done, `sinit` ends the services, the last one first. A service that has a door hears that a gate
 with the mark `house.End` is gone. It then finishes its work and leaves. After three seconds `sinit` stops it.
 

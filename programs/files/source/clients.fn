@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.house
+import six.paths
+
+// The programs that use the files. Each is known by the mark of its gate, and found by it in one step. A program can
+// ask for a gate for another one, which then is a client of its own.
+
+const tableAt usize = 15 << 40
+const mostClients usize = 4096
+const clientChains usize = 8192
+const clientSize usize = 64
+const tableSize usize = clientChains * 8 + mostClients * clientSize
+// The memory of a client starts at its own step, and is never larger.
+const clientStep usize = mostShared
+// Marks that this program makes have this bit. The rest is a number that only goes up.
+const madeHere usize = 1 << 62
+
+// Places count from 1, so that 0 ends a chain. Without a size nobody has the place.
+@layout(c)
+struct Client {
+    Mark usize
+    Size usize
+    Memory usize
+    // Whether it does not know yet that changes may be gone.
+    IsBehind usize
+    // The next one of the same chain, or of those that are free.
+    Next usize
+    // The first of the files that it uses.
+    Holds usize
+    Place usize
+}
+
+fn clientAt(place usize) usize { tableAt + clientChains * 8 + (place - 1) * clientSize }
+
+fn clientOf(place usize) Client {
+    // SAFETY: bounds: a place counts from 1 to the number of clients.
+    unsafe { return *pointerFromAddress<*Client>(clientAt(place)) }
+}
+
+fn setClient(place usize, client Client) void {
+    // SAFETY: bounds: a place counts from 1 to the number of clients.
+    unsafe { *pointerFromAddress<*Client>(clientAt(place)) = client }
+}
+
+fn clientChain(mark usize) usize { tableAt + (mark ^ mark >> 13 ^ mark >> 33) % clientChains * 8 }
+
+// Where the memory of a client is seen here.
+fn groundOf(place usize) usize { clientsAt + (place - 1) * clientStep }
+
+methods Server {
+    // The place of a client, or 0.
+    fn find(self, mark usize) usize {
+        var place = wordAt(clientChain(mark))
+        while place != 0 {
+            const client = clientOf(place)
+            if client.Mark == mark return place
+            place = client.Next
+        }
+        0
+    }
+
+    // A place for a new client, or 0.
+    fn enter(&self, mark usize) usize {
+        var place = self.freeClient
+        if place != 0 {
+            self.freeClient = clientOf(place).Next
+        } else if self.clients < mostClients {
+            self.clients += 1
+            place = self.clients
+        } else {
+            return 0
+        }
+        const chain = clientChain(mark)
+        setClient(place, Client {
+            Mark = mark
+            Size = 0
+            Memory = 0
+            IsBehind = 0
+            Next = wordAt(chain)
+            Holds = 0
+            Place = place
+        })
+        setWord(chain, place)
+        place
+    }
+
+    // A client whose files nobody holds any more is gone.
+    fn forget(&self, mark usize) void {
+        const found = self.find(mark)
+        if found == 0 return
+        self.hide(found)
+        self.forgetWatches(mark)
+        var link = clientChain(mark)
+        while wordAt(link) != found { link = clientAt(wordAt(link)) + 32 }
+        var client = clientOf(found)
+        setWord(link, client.Next)
+        client.Next = self.freeClient
+        setClient(found, client)
+        self.freeClient = found
+    }
+
+    fn hide(self, place usize) void {
+        var client = clientOf(place)
+        if client.Size == 0 return
+        const from = groundOf(place)
+        discard call.TakeAway(call.None, from, from + client.Size)
+        discard call.Drop(client.Memory)
+        client.Size = 0
+        setClient(place, client)
+    }
+
+    // Takes the memory of a client, and says how that went. One that was here already goes on with the new memory.
+    fn join(&self, mark usize, memory usize, size usize, isAgain bool) usize {
+        if memory == call.None return paths.Wrong
+        if size == 0 || size > mostShared || size % page != 0 {
+            discard call.Drop(memory)
+            return paths.Wrong
+        }
+        var place = self.find(mark)
+        const isNew = place == 0
+        if isNew { place = self.enter(mark) } else { self.hide(place) }
+        if place == 0 {
+            discard call.Drop(memory)
+            return paths.Full
+        }
+        const from = groundOf(place)
+        match call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = from End = from + size
+            Rights = call.Read | call.Write Private = false
+        }) {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                discard call.Drop(memory)
+                if isNew { self.forget(mark) }
+                return paths.Wrong
+            }
+        }
+        var client = clientOf(place)
+        client.Size = size
+        client.Memory = memory
+        client.IsBehind = if isAgain && self.volume.CanChange() { 1 } else { 0 }
+        setClient(place, client)
+        paths.Done
+    }
+
+    // A mark that nobody has or had. The counter of the processor goes up faster than anybody asks, so the marks of
+    // a program that begins anew lie behind all that it made before.
+    fn newMark(&self) usize {
+        const now = call.Ticks() >> 10
+        self.lastMark = if now > self.lastMark { now } else { self.lastMark + 1 }
+        madeHere | self.lastMark >> 32 << 33 | self.lastMark & low
+    }
+
+    // Makes a gate for another program, which is a client from then on, and may change things only if this one may.
+    fn share(&self, client Client, memory usize, &message call.Message) usize {
+        const mark = self.newMark() | client.Mark & house.MayChange
+        const answer = self.join(mark, memory, message.Words[1], false)
+        if answer != paths.Done return answer
+        const gate = call.NewGate(door, mark) else error {
+            discard error
+            self.forget(mark)
+            return paths.Full
+        }
+        call.Hand(&message, gate, call.Give)
+        paths.Done
+    }
+}

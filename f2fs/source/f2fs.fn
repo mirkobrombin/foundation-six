@@ -314,6 +314,7 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize) Result<void, file
     const how = head.Word(132)
     const count = head.Word(136)
     volume.Used = head.Long(16)
+    volume.usable = head.Long(8)
     volume.Files = head.Word(148)
     volume.WasOpen = (how & wasClosed) == 0
     const version = head.Long(0) | (if (how & marksNodes) != 0 { head.Word(head.Word(164)) } else { none }) << 32
@@ -668,4 +669,25 @@ fn Read(&disk store.Store, &volume Volume, node files.Node, at usize, into usize
         }
     }
     .Ok(wanted)
+}
+
+/// How much room the disk has.
+fn RoomOf(volume Volume) files.Room {
+    const most = volume.tableBlocks * recordsInBlock
+    files.Room {
+        Block = blockSize
+        Blocks = volume.usable
+        Free = if volume.usable > volume.Used { volume.usable - volume.Used } else { 0 }
+        Files = volume.Files
+        FreeFiles = if most > volume.Files { most - volume.Files } else { 0 }
+    }
+}
+
+/// The folder that a file was put into last, or 0.
+fn FolderOf(&disk store.Store, &volume Volume, number usize) usize {
+    const top = nodeAt(&disk, &volume, number, number) else error {
+        discard error
+        return 0
+    }
+    top.Word(84)
 }

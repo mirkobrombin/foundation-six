@@ -178,6 +178,23 @@ fn findOnDisk(&disk store.Store, &volume Volume, folder files.Node, name store.P
     }
 }
 
+/// How much room the disk has.
+fn RoomOf(volume Volume) files.Room {
+    match volume.System {
+        Erofs: erofs.RoomOf(volume.erofs)
+        F2fs: f2fs.RoomOf(volume.f2fs)
+    }
+}
+
+/// The folder that a file was put into last, or 0 when the disk does not tell. A file with several names can be in
+/// others as well.
+fn FolderOf(&disk store.Store, &volume Volume, number usize) usize {
+    match volume.System {
+        Erofs: 0
+        F2fs: f2fs.FolderOf(&disk, &volume.f2fs, number)
+    }
+}
+
 /// The next name of a folder. The place begins with 0 and goes on by itself.
 fn Next(&disk store.Store, &volume Volume, folder files.Node, &place usize) Result<files.Entry, files.Problem> {
     match volume.System {
@@ -213,6 +230,13 @@ fn NextAttribute(&disk store.Store, &volume Volume, node files.Node, &place usiz
 /// at the end is followed as well, unless `stays` asks for the link itself.
 fn Walk(&disk store.Store, &volume Volume, from files.Node, path store.Piece,
     stays bool) Result<files.Node, files.Problem> {
+    var size usize = 0
+    follow(&disk, &volume, from, path, stays, 0, &size)
+}
+
+// With a place for a trace that is not 0, the trace goes along.
+fn follow(&disk store.Store, &volume Volume, from files.Node, path store.Piece, stays bool, trace usize,
+    &traced usize) Result<files.Node, files.Problem> {
     if path.Size == 0 return .Err(.Missing)
     if path.Size > most return .Err(.Small)
     var left = path
@@ -244,6 +268,7 @@ fn Walk(&disk store.Store, &volume Volume, from files.Node, path store.Piece,
             return .Err(error)
         }
         here = found
+        if trace != 0 && !noteStep(trace, &traced, name) return .Err(.Small)
         if files.KindOf(here.Mode) != .Link || stays && left.Size == 0 { continue }
         links += 1
         if links > mostLinks || here.Size == 0 || here.Size + left.Size > most return .Err(.Broken)
@@ -252,13 +277,17 @@ fn Walk(&disk store.Store, &volume Volume, from files.Node, path store.Piece,
         const read = Read(&disk, &volume, here, 0, place, here.Size) else error {
             return .Err(error)
         }
+        // The name of the link is no part of the path that it leads to.
+        if trace != 0 { dropLast(trace, &traced) }
         // SAFETY: bounds: both together fit in the place, and the rest lies in the other one.
         left.CopyTo(place + read)
         left = store.Piece {
             From = place
             Size = read + left.Size
         }
-        here = if left.Byte(0) == slash { top } else { folder }
+        const isFirst = left.Byte(0) == slash
+        if isFirst { traced = 0 }
+        here = if isFirst { top } else { folder }
     }
     .Err(.Broken)
 }

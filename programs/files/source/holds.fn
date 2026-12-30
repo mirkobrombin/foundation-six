@@ -10,18 +10,22 @@ import six.tree
 // Which files the clients use. A file that loses its last name stays until nobody uses it.
 
 const holdsAt usize = 10 << 40
-const mostHolds usize = 8192
-const chains usize = 1024
-const holdSize usize = 32
+const mostHolds usize = 65536
+const chains usize = 8192
+const holdSize usize = 64
 const holdsSize usize = chains * 8 + mostHolds * holdSize
 
 // One client that uses one file, perhaps several times. Places count from 1, so that 0 ends a chain.
 @layout(c)
 struct Hold {
     Number usize
-    Mark usize
+    // The place of the client.
+    Client usize
     Count usize
     Next usize
+    // The next and the last one of the same client.
+    Behind usize
+    Before usize
 }
 
 fn wordAt(at usize) usize {
@@ -61,14 +65,14 @@ methods Server {
     }
 
     // Counts one use more. It fails when the memory for this is full.
-    fn hold(&self, mark usize, number usize) bool {
+    fn hold(&self, client usize, number usize) bool {
         // On a disk that never changes no file goes away.
         if !self.volume.CanChange() return true
         const chain = chainOf(number)
         var place = wordAt(chain)
         while place != 0 {
             var hold = holdOf(place)
-            if hold.Number == number && hold.Mark == mark {
+            if hold.Number == number && hold.Client == client {
                 hold.Count += 1
                 setHold(place, hold)
                 return true
@@ -86,21 +90,32 @@ methods Server {
         }
         setHold(free, Hold {
             Number = number
-            Mark = mark
+            Client = client
             Count = 1
             Next = wordAt(chain)
+            Behind = clientOf(client).Holds
+            Before = 0
         })
         setWord(chain, free)
+        self.setFirst(client, free)
         true
     }
 
+    // Puts a hold in front of the others of a client.
+    fn setFirst(self, place usize, hold usize) void {
+        var client = clientOf(place)
+        if client.Holds != 0 { setWord(holdAt(client.Holds) + 40, hold) }
+        client.Holds = hold
+        setClient(place, client)
+    }
+
     // Takes back one use, or all that a client has of a file. Says whether there was one.
-    fn letGo(&self, &disk store.Store, mark usize, number usize, isAll bool) bool {
+    fn letGo(&self, &disk store.Store, client usize, number usize, isAll bool) bool {
         var link = chainOf(number)
         while wordAt(link) != 0 {
             const place = wordAt(link)
             var hold = holdOf(place)
-            if hold.Number != number || hold.Mark != mark {
+            if hold.Number != number || hold.Client != client {
                 link = holdAt(place) + 24
                 continue
             }
@@ -110,6 +125,12 @@ methods Server {
                 return true
             }
             setWord(link, hold.Next)
+            if hold.Behind != 0 { setWord(holdAt(hold.Behind) + 40, hold.Before) }
+            if hold.Before != 0 { setWord(holdAt(hold.Before) + 32, hold.Behind) } else {
+                var owner = clientOf(client)
+                owner.Holds = hold.Behind
+                setClient(client, owner)
+            }
             hold.Number = none
             hold.Count = 0
             hold.Next = self.freeHold
@@ -122,8 +143,8 @@ methods Server {
     }
 
     // One use less, as an answer.
-    fn free(&self, &disk store.Store, mark usize, number usize) usize {
-        if self.letGo(&disk, mark, number, false) || !self.volume.CanChange() { paths.Done } else { paths.Missing }
+    fn free(&self, &disk store.Store, client Client, number usize) usize {
+        if self.letGo(&disk, client.Place, number, false) || !self.volume.CanChange() { paths.Done } else { paths.Missing }
     }
 
     // Nobody uses the file any more.
@@ -138,10 +159,11 @@ methods Server {
 
     // A client is gone, and with it all that it used.
     fn letAll(&self, &disk store.Store, mark usize) void {
-        if !self.volume.CanChange() return
-        for place in 1..self.holds + 1 {
-            const hold = holdOf(place)
-            if hold.Count != 0 && hold.Mark == mark { discard self.letGo(&disk, mark, hold.Number, true) }
+        const place = self.find(mark)
+        if place == 0 return
+        while clientOf(place).Holds != 0 {
+            const number = holdOf(clientOf(place).Holds).Number
+            discard self.letGo(&disk, place, number, true)
         }
     }
 }

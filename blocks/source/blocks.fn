@@ -41,6 +41,8 @@ struct Disk {
     // What is shared, so that it can be shared again.
     memory usize
     pages usize
+    // Where the helpers are, or 0.
+    help usize
 }
 
 // What the disk answers to a message.
@@ -98,38 +100,38 @@ fn Open(gate usize, memory usize, pages usize, address usize, list usize) Option
         list = list
         memory = memory
         pages = pages
+        help = 0
     })
 }
 
 methods Disk {
-    fn areaAt(self) usize {
-        self.Memory + (Lists + self.list * MostPages) * store.PageSize
+    fn areaOf(self, list usize) usize {
+        self.Memory + (Lists + list * MostPages) * store.PageSize
     }
 
-    fn move(self, what usize, first usize, count usize) bool {
+    fn move(self, what usize, first usize, count usize, list usize) bool {
         for at in none..count {
             // SAFETY: bounds: the list has a page of its own.
             unsafe {
-                const place = self.Memory + self.list * store.PageSize + at * 8
-                volatileWrite(pointerFromAddress<*usize>(place), Lists + self.list * MostPages + at)
+                const place = self.Memory + list * store.PageSize + at * 8
+                volatileWrite(pointerFromAddress<*usize>(place), Lists + list * MostPages + at)
             }
         }
-        self.request(what, first, count)
+        self.request(what, first, count, list)
     }
 
     // Asks again as often as the program on the other side began anew.
-    fn request(self, what usize, first usize, count usize) bool {
+    fn request(self, what usize, first usize, count usize, list usize) bool {
         while true {
+            const seen = self.joins()
             var message = call.Empty()
             message.Words[0] = what
             message.Words[1] = first
             message.Words[2] = count
-            message.Words[3] = self.list
+            message.Words[3] = list
             const answer = ask(self.Gate, &message)
             if answer != Unknown return answer == Done
-            if !join(self.Gate, self.memory, self.pages, &message) || message.Words[1] != self.Size {
-                return false
-            }
+            if !self.joinAgain(seen) return false
         }
         false
     }
@@ -143,21 +145,30 @@ extern c fn ReadPages(owner usize, first usize, count usize,
     // SAFETY: the owner is a disk that somebody opened, and the places belong to the caller.
     unsafe {
         const disk = *pointerFromAddress<*Disk>(owner)
-        if !disk.move(Read, first, count) return 0
-        copyPages(disk.areaAt(), places, count, false)
+        disk.awaitPages(first, count)
+        if !disk.move(Read, first, count, disk.list) return 0
+        copyPages(disk.areaOf(disk.list), places, count, false)
     }
     1
 }
 
-/// Writes pages from the places of a list.
-extern c fn WritePages(owner usize, first usize, count usize,
-    places usize) usize as six_blocks_write_pages {
-    if count == 0 || count > MostPages return 0
+/// Writes pages from the places of a list, as a store asks for it.
+extern c fn WritePages(owner usize, first usize, count usize, places usize,
+    how usize) usize as six_blocks_write_pages {
+    if count > MostPages return 0
     // SAFETY: the owner is a disk that somebody opened, and the places belong to the caller.
     unsafe {
         const disk = *pointerFromAddress<*Disk>(owner)
-        copyPages(disk.areaAt(), places, count, true)
-        return if disk.move(Write, first, count) { 1 } else { 0 }
+        const canHelp = disk.helpers() != 0
+        if count == 0 return if canHelp && disk.resting() != disk.helpers() { 1 } else { store.Busy }
+        if !disk.isFine() return 0
+        disk.awaitPages(first, count)
+        if how != store.Now && canHelp {
+            disk.hand(first, count, places)
+            return 1
+        }
+        copyPages(disk.areaOf(disk.list), places, count, true)
+        return if disk.move(Write, first, count, disk.list) { 1 } else { 0 }
     }
 }
 
@@ -180,7 +191,8 @@ fn copyPages(area usize, places usize, count usize, isOut bool) void {
 
 /// Waits until everything that was written stays there without power.
 fn Keep(disk Disk) bool {
-    disk.request(Flush, 0, 0)
+    for index in none..disk.helpers() { disk.await(index) }
+    disk.isFine() && disk.request(Flush, 0, 0, disk.list)
 }
 
 /// The same for a store that keeps changed pages, with the address of a disk as its owner.

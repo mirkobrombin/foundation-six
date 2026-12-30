@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.serve
 
+import std.atomic
 import std.text
 import six.alone
 import six.blocks
@@ -29,7 +30,6 @@ const withChanges usize = 2
 const late usize = 1
 const page usize = 4096
 
-const mostClients usize = 16
 const mostShared usize = 64 << 20
 
 const anchorAt usize = 2 << 40
@@ -40,20 +40,16 @@ const cacheAt usize = 5 << 40
 const workAt usize = 6 << 40
 const memoAt usize = 7 << 40
 const memoCount usize = 16384
+const helpAt usize = 13 << 40
+const helperStack usize = 65536
+// Writes that go to the disk at the same time, besides the one of the main thread.
+const mostHelpers usize = 4
 const clientsAt usize = 8 << 40
 const wholeAt usize = 9 << 40
 const mostKept usize = 64
+// Where the last pages of kept files are seen, which say whether they are still right.
+const marksAt usize = 16 << 40
 const chunk usize = 1 << 20
-const clientStep usize = 1 << 32
-
-@layout(c)
-struct Client {
-    Mark usize
-    Size usize
-    Memory usize
-    // Whether it does not know yet that changes may be gone.
-    IsBehind usize
-}
 
 // A file that lies in memory as a whole, so that programs can show it at addresses of theirs.
 @layout(c)
@@ -65,7 +61,10 @@ struct Kept {
 }
 
 struct Server {
-    clients [16]Client
+    // How many places for clients were ever used, the first of those that are free again, and the last mark.
+    clients usize
+    freeClient usize
+    lastMark usize
     kept [64]Kept
     keptPages usize
     mostPages usize
@@ -77,6 +76,13 @@ struct Server {
     // How many places for holds were ever used, and the first of those that are free again.
     holds usize
     freeHold usize
+    // Who wants to hear of changes, and how many there are.
+    watches [64]Watch
+    watching usize
+    // The files that the change of this moment touched, and how many of the four are.
+    touched [4]usize
+    touching usize
+    chance usize
     // The timer until changes are written, and whether it runs.
     timer usize
     isWaiting bool
@@ -117,60 +123,6 @@ fn why(problem files.Problem) usize {
 }
 
 methods Server {
-    // The place of a client plus one, or 0.
-    fn find(self, mark usize) usize {
-        for at in none..mostClients {
-            if self.clients[at].Size != 0 && self.clients[at].Mark == mark return at + 1
-        }
-        0
-    }
-
-    fn forget(&self, mark usize) void {
-        const found = self.find(mark)
-        if found == 0 return
-        const client = self.clients[found - 1]
-        const from = clientsAt + (found - 1) * clientStep
-        discard call.TakeAway(call.None, from, from + client.Size)
-        discard call.Drop(client.Memory)
-        self.clients[found - 1].Size = 0
-    }
-
-    fn join(&self, mark usize, memory usize, size usize, isAgain bool) usize {
-        if memory == call.None return paths.Wrong
-        self.forget(mark)
-        var index = mostClients
-        for at in none..mostClients {
-            if self.clients[at].Size == 0 { index = at }
-        }
-        const isFit = index != mostClients && size != 0 && size <= mostShared && size % page == 0
-        var isShown = false
-        if isFit {
-            const from = clientsAt + index * clientStep
-            const shown = call.Map(call.None, call.Stretch {
-                Memory = memory Offset = 0 From = from End = from + size
-                Rights = call.Read | call.Write Private = false
-            })
-            match shown {
-                Ok(value): {
-                    discard value
-                    isShown = true
-                }
-                Err(error): { discard error }
-            }
-        }
-        if !isShown {
-            discard call.Drop(memory)
-            return paths.Wrong
-        }
-        self.clients[index] = Client {
-            Mark = mark
-            Size = size
-            Memory = memory
-            IsBehind = if isAgain && self.volume.CanChange() { 1 } else { 0 }
-        }
-        paths.Done
-    }
-
     fn look(&self, &disk store.Store, number usize) Result<files.Node, files.Problem> {
         const root = self.volume.Root
         tree.Look(&disk, &self.volume, if number == paths.Root { root } else { number })
@@ -204,17 +156,26 @@ methods Server {
             }
             node = found
         }
+        self.finishGet(&disk, client, from, node, how, paths.Place {
+            At = into
+            Size = room
+        }, &message)
+    }
+
+    // The answer to who found a file: its first bytes if there is room for them, everything about it, and the hold.
+    fn finishGet(&self, &disk store.Store, client Client, from usize, node files.Node, how usize, bytes paths.Place,
+        &message call.Message) usize {
         const kind = files.KindOf(node.Mode)
         var read usize = 0
-        if room != 0 && (kind == .File || kind == .Link) {
-            const got = tree.Read(&disk, &self.volume, node, 0, from + into, room) else error {
+        if bytes.Size != 0 && (kind == .File || kind == .Link) {
+            const got = tree.Read(&disk, &self.volume, node, 0, from + bytes.At, bytes.Size) else error {
                 return why(error)
             }
             read = got
         }
         // These have no bytes, so the number of the device takes that place.
         if kind == .Blocks || kind == .Characters { read = node.Device }
-        if (how & paths.Hold) != 0 && !self.hold(client.Mark, node.Number) return paths.Full
+        if (how & paths.Hold) != 0 && !self.hold(client.Place, node.Number) return paths.Full
         message.Words = [paths.Done, node.Number, node.Mode, node.Size, read,
             node.User << 32 | node.Group & low, node.Links << 32 | node.Nanoseconds & low,
             node.Seconds]
@@ -245,10 +206,20 @@ methods Server {
             if oldest == mostKept || self.kept[at].Asked < self.kept[oldest].Asked { oldest = at }
         }
         if oldest == mostKept return false
-        discard call.Drop(self.kept[oldest].Memory)
-        self.keptPages -= self.kept[oldest].Pages
-        self.kept[oldest].Pages = 0
+        self.dropKept(oldest)
         true
+    }
+
+    // Whoever still shows the memory hears by the mark in it that it is not kept up to date any more.
+    fn dropKept(&self, at usize) void {
+        const place = marksAt + at * page
+        // SAFETY: the number is atomic, and its page is shown here as long as the place is used.
+        unsafe { (*pointerFromAddress<*atomic.Atomic<u32>>(place)).Store(1, .Release) }
+        atomic.Fence(.SequentiallyConsistent)
+        discard call.TakeAway(call.None, place, place + page)
+        discard call.Drop(self.kept[at].Memory)
+        self.keptPages -= self.kept[at].Pages
+        self.kept[at].Pages = 0
     }
 
     // Reads a whole file into new memory. Gives how it went.
@@ -308,7 +279,7 @@ methods Server {
             discard self.forgetOldest()
             for at in none..mostKept { if self.kept[at].Pages == 0 { place = at } }
         }
-        const memory = call.NewMemory(pages) else error {
+        const memory = call.NewMemory(pages + 1) else error {
             discard error
             return paths.Full
         }
@@ -316,6 +287,18 @@ methods Server {
         if answer != paths.Done {
             discard call.Drop(memory)
             return answer
+        }
+        const mark = marksAt + place * page
+        match call.Map(call.None, call.Stretch {
+            Memory = memory Offset = pages From = mark End = mark + page Rights = call.Read | call.Write
+            Private = false
+        }) {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                discard call.Drop(memory)
+                return paths.Full
+            }
         }
         self.kept[place] = Kept {
             Number = node.Number
@@ -356,6 +339,55 @@ methods Server {
             putByte(at + 9, size >> 8)
             entry.Name.CopyTo(at + 10)
             done += 10 + size
+            place = next
+        }
+        message.Words[1] = done
+        message.Words[2] = place
+        paths.Done
+    }
+
+    // The same with everything about each file, so nobody has to ask for one after the other.
+    fn listAbout(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const into = message.Words[3]
+        const room = message.Words[4]
+        if !holds(client, into, room) || into % 8 != 0 return paths.Wrong
+        const folder = self.look(&disk, message.Words[1]) else error {
+            return why(error)
+        }
+        if files.KindOf(folder.Mode) != .Folder return paths.Wrong
+        var place = message.Words[2]
+        var done usize = 0
+        while true {
+            var next = place
+            const entry = tree.Next(&disk, &self.volume, folder, &next) else error {
+                if error != .Missing return why(error)
+                break
+            }
+            // The name goes first, since looking for the file can push its page out of memory.
+            const size = entry.Name.Size
+            const whole = (size + 7) / 8 * 8 + 64
+            if whole > room - done {
+                if done == 0 return paths.Wrong
+                break
+            }
+            const at = from + into + done
+            // SAFETY: bounds: the room was measured above.
+            entry.Name.CopyTo(at + 64)
+            const number = entry.Number
+            var node = files.NoNode()
+            match tree.Look(&disk, &self.volume, number) {
+                Ok(found): { node = found }
+                Err(error): { if error == .Failed return why(error) }
+            }
+            store.PutLong(at, size)
+            store.PutLong(at + 8, number)
+            store.PutLong(at + 16, node.Mode)
+            store.PutLong(at + 24, node.Size)
+            store.PutLong(at + 32, node.Device)
+            store.PutLong(at + 40, node.User << 32 | node.Group & low)
+            store.PutLong(at + 48, node.Links << 32 | node.Nanoseconds & low)
+            store.PutLong(at + 56, node.Seconds)
+            done += whole
             place = next
         }
         message.Words[1] = done
@@ -411,16 +443,19 @@ methods Server {
             message.Words[0] = self.join(mark, attached, message.Words[1], message.Words[2] == 1)
             return
         }
-        if attached != call.None { discard call.Drop(attached) }
         const found = self.find(mark)
+        const isTaken = found != 0 && (what == paths.Watch || what == paths.Share)
+        if attached != call.None && !isTaken { discard call.Drop(attached) }
         if found == 0 {
             message.Words[0] = paths.Unknown
             return
         }
-        const client = self.clients[found - 1]
-        const from = clientsAt + (found - 1) * clientStep
+        var client = clientOf(found)
+        const from = groundOf(found)
         if client.IsBehind != 0 {
-            self.clients[found - 1].IsBehind = 0
+            client.IsBehind = 0
+            setClient(found, client)
+            if attached != call.None && isTaken { discard call.Drop(attached) }
             message.Words[0] = paths.Lost
             return
         }
@@ -432,7 +467,14 @@ methods Server {
             4: self.list(&disk, client, from, &message)
             6: self.whole(&disk, &message)
             5: self.attributes(&disk, client, from, &message)
-            7: self.free(&disk, mark, message.Words[1])
+            7: self.free(&disk, client, message.Words[1])
+            18: self.listAbout(&disk, client, from, &message)
+            19: self.roomLeft(&message)
+            20: self.settle(&disk, client, from, &message)
+            23: self.watch(mark, attached, &message)
+            24: self.unwatch(mark, message.Words[1])
+            25: self.share(client, attached, &message)
+            26: self.open(&disk, client, from, &message)
             _: self.alter(&disk, client, from, what, &message)
         }
     }
@@ -482,20 +524,35 @@ fn allowChanges(&disk store.Store, &volume tree.Volume) void {
     if size == 0 return
     discard give(changesAt, size)
     match tree.Allow(&disk, &volume, changesAt, house.Seconds(house.Now(clockAt))) {
-        Ok: { discard give(holdsAt, holdsSize) }
+        Ok: {
+            discard give(holdsAt, holdsSize)
+            discard give(copyAt, paths.MostCopied)
+        }
         Err(error): { sayProblem("the files can only be read", error) }
     }
 }
 
+extern c fn writeBehind(index usize) never as six_serve_write_behind {
+    // SAFETY: the disk stays as it is after the helpers began.
+    unsafe { blocks.HelpWith(under, index) }
+}
+
 fn start(given usize) void {
-    const area = give(areaAt, blocks.PagesFor(1) * page)
-    const opened = blocks.Open(diskGate, area, blocks.PagesFor(1), areaAt, 0) else {
+    const isChanging = (given & withAnchor) == 0 && (given & withChanges) != 0
+    const helpers usize = if isChanging { mostHelpers } else { 0 }
+    const pages = blocks.PagesFor(1 + helpers)
+    const area = give(areaAt, pages * page)
+    const opened = blocks.Open(diskGate, area, pages, areaAt, 0) else {
         panic("the disk does not answer")
     }
     var owner usize = 0
     // SAFETY: the disk lives as long as this program.
     unsafe {
         under = opened
+        if isChanging {
+            discard give(helpAt, page)
+            under.LetHelp(helpAt, helpers)
+        }
         owner = pointerAddress(addressOf(under.Gate))
     }
     const size = opened.Size
@@ -518,7 +575,11 @@ fn start(given usize) void {
         const guard = verity.Guarded(blocks.ReadPages, owner, anchor, guardAt, guardRoom)
         disk = store.Cached(verity.ReadChecked, guard, anchor.Pages * page, cacheAt, cache)
     }
-    const isChanging = (given & withAnchor) == 0 && (given & withChanges) != 0
+    for index in none..helpers {
+        const from = helpAt + (index * 2 + 2) * helperStack
+        discard give(from, helperStack)
+        discard must(call.Start(writeBehind, from + helperStack, index), "a thread")
+    }
     if isChanging && !disk.Allow(blocks.WritePages, blocks.KeepPages) { panic("changes need more memory") }
     discard give(workAt, tree.WorkSize + 2 * page + files.AttributeRoom)
     const found = tree.Open(&disk, workAt) else error {
@@ -533,12 +594,19 @@ fn start(given usize) void {
     discard give(memoAt, tree.MemoSize(memoCount))
     tree.Remember(&volume, memoAt, memoCount)
     var server = Server {
-        clients = [Client { Mark = 0 Size = 0 Memory = 0 IsBehind = 0 }; 16]
+        clients = 0
+        freeClient = 0
+        lastMark = 0
         kept = [Kept { Number = 0 Pages = 0 Memory = 0 Asked = 0 }; 64]
         keptPages = 0
         mostPages = cache / 4 / page
         now = 0
         volume = volume
+        watches = [Watch { Mark = 0 Number = 0 Gate = 0 Bits = 0 }; 64]
+        watching = 0
+        touched = [0; 4]
+        touching = 0
+        chance = call.Ticks()
         path = workAt + tree.WorkSize
         room = workAt + tree.WorkSize + 2 * page
         holds = 0
@@ -546,6 +614,7 @@ fn start(given usize) void {
         timer = must(call.NewTimer(must(call.NewGate(door, none), "a gate"), late), "a timer")
         isWaiting = false
     }
+    discard give(tableAt, tableSize)
     var message = call.Empty()
     var isAnswer = false
     while true {
@@ -563,8 +632,8 @@ fn start(given usize) void {
                         if server.volume.CanChange() { discard howWent(tree.Close(&disk, &server.volume)) }
                         call.Leave()
                     }
-                    server.forget(mark)
                     server.letAll(&disk, mark)
+                    server.forget(mark)
                 }
                 Noted: {
                     // Every client can leave a note here. The worst is that changes are written early.

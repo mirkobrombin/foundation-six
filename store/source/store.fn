@@ -17,6 +17,8 @@ const groups usize = 64
 // Stands in the number of a page with the end of a stretch that somebody made.
 const endBit usize = 1 << 61
 const spareSize usize = 512
+// So many chains hold the changed pages by their tags.
+const tagChains usize = 1024
 const none usize = 0
 const most usize = 1 << 62
 
@@ -57,7 +59,7 @@ struct Store {
     Waiting usize
     /// How many pages went to the disk.
     Written usize
-    write extern c fn(usize, usize, usize, usize) usize
+    write extern c fn(usize, usize, usize, usize, usize) usize
     keep extern c fn(usize) usize
     // Finishes a page before it is written, if the seed is not 0.
     seal extern c fn(usize, usize, usize) usize
@@ -65,6 +67,12 @@ struct Store {
     // For each slot the tag of a changed page or 0, and room for a list of slots.
     tags *u32
     order *u32
+    // Changed pages whose tags have the same remainder form a chain in both directions, of slots plus one.
+    behind *u32
+    before *u32
+    heads *u32
+    // Where the search for pages that can be written early goes on.
+    early usize
 }
 
 extern c fn readNothing(owner usize, first usize, count usize,
@@ -120,6 +128,10 @@ fn Whole(from usize, size usize) Store {
             seed = 0
             tags = null<*u32>()
             order = null<*u32>()
+            behind = null<*u32>()
+            before = null<*u32>()
+            heads = null<*u32>()
+            early = 0
         }
     }
 }
@@ -136,8 +148,8 @@ const LeastMemory usize = 1 << 20
 fn Cached(read extern c fn(usize, usize, usize, usize) usize, owner usize, size usize, memory usize,
     room usize) Store {
     if room < LeastMemory { panic("a cache has too little memory") }
-    // A page takes at most 36 bytes in the lists.
-    const slots = (room - spares * spareSize) / (PageSize + 36)
+    // A page takes at most 44 bytes in the lists.
+    const slots = (room - spares * spareSize - tagChains * 4) / (PageSize + 44)
     var chains usize = 1
     while chains < slots { chains *= 2 }
     const lists = memory + slots * PageSize
@@ -146,9 +158,12 @@ fn Cached(read extern c fn(usize, usize, usize, usize) usize, owner usize, size 
     const nextAt = askedAt + slots * 8
     const tagsAt = nextAt + slots * 4
     const orderAt = tagsAt + slots * 4
-    const chainsAt = orderAt + slots * 4
-    Clear(numbersAt, slots * 28 + chains * 4)
-    // SAFETY: bounds: the lists lie behind the pages, and 36 bytes for each page hold them.
+    const behindAt = orderAt + slots * 4
+    const beforeAt = behindAt + slots * 4
+    const headsAt = beforeAt + slots * 4
+    const chainsAt = headsAt + tagChains * 4
+    Clear(numbersAt, slots * 36 + (tagChains + chains) * 4)
+    // SAFETY: bounds: the lists lie behind the pages, and 44 bytes for each page hold them.
     unsafe {
         return Store {
             Size = size
@@ -178,6 +193,10 @@ fn Cached(read extern c fn(usize, usize, usize, usize) usize, owner usize, size 
             seed = 0
             tags = pointerFromAddress<*u32>(tagsAt)
             order = pointerFromAddress<*u32>(orderAt)
+            behind = pointerFromAddress<*u32>(behindAt)
+            before = pointerFromAddress<*u32>(beforeAt)
+            heads = pointerFromAddress<*u32>(headsAt)
+            early = 0
         }
     }
 }

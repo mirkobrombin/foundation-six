@@ -113,20 +113,16 @@ methods Server {
         const goal = self.goalOf(&disk, message.Words[1], path) else error {
             return why(error)
         }
-        const about = files.About {
-            Mode = message.Words[3] >> 32
-            User = message.Words[4] >> 32
-            Group = message.Words[4] & low
-            Device = message.Words[3] & low
-        }
+        const about = aboutFrom(&message)
         const how = message.Words[6]
         self.begin()
         const made = tree.Create(&disk, &self.volume, goal.Folder, goal.Name, about, target) else error {
             return why(error)
         }
+        self.touch(goal.Folder)
         message.Words[1] = made
         // The file is there all the same when it cannot be held.
-        if (how & paths.Hold) != 0 && !self.hold(client.Mark, made) return paths.Full
+        if (how & paths.Hold) != 0 && !self.hold(client.Place, made) return paths.Full
         paths.Done
     }
 
@@ -146,6 +142,7 @@ methods Server {
         if at > 1 << 48 return paths.Wrong
         self.forgetKept(number)
         self.begin()
+        self.touch(number)
         var done usize = 0
         while done < size {
             const left = size - done
@@ -165,6 +162,7 @@ methods Server {
         const number = self.realNumber(message.Words[1])
         self.forgetKept(number)
         self.begin()
+        self.touch(number)
         howWent(tree.Cut(&disk, &self.volume, number, message.Words[2]))
     }
 
@@ -174,6 +172,7 @@ methods Server {
             return why(error)
         }
         self.begin()
+        self.touch(goal.Folder)
         howWent(tree.Link(&disk, &self.volume, message.Words[1], goal.Folder, goal.Name))
     }
 
@@ -192,6 +191,8 @@ methods Server {
             return why(error)
         }
         self.forgetGone(&disk, gone)
+        self.touch(goal.Folder)
+        self.touch(gone)
         message.Words[1] = gone
         paths.Done
     }
@@ -216,7 +217,12 @@ methods Server {
             isUsed) else error {
             return why(error)
         }
-        if gone != 0 { self.forgetGone(&disk, gone) }
+        if gone != 0 {
+            self.forgetGone(&disk, gone)
+            self.touch(gone)
+        }
+        self.touch(goal.Folder)
+        self.touch(newGoal.Folder)
         message.Words[1] = gone
         paths.Done
     }
@@ -230,6 +236,7 @@ methods Server {
         }
         const number = self.realNumber(message.Words[1])
         self.begin()
+        self.touch(number)
         howWent(tree.ChangeAbout(&disk, &self.volume, number, message.Words[2], about, message.Words[5],
             message.Words[6]))
     }
@@ -244,6 +251,7 @@ methods Server {
         const meeting = meetingOf(message.Words[4]) else { return paths.Wrong }
         const number = self.realNumber(message.Words[1])
         self.begin()
+        self.touch(number)
         howWent(tree.SetAttribute(&disk, &self.volume, number, space, rest, value, meeting,
             (message.Words[5] & paths.Gone) != 0))
     }
@@ -253,13 +261,11 @@ methods Server {
         howWent(tree.SaveFile(&disk, &self.volume, real))
     }
 
-    // The memory with a whole file has old bytes from now on. Whoever shows it goes on with those.
+    // The memory with a whole file has old bytes from now on. Whoever shows it sees that by its mark.
     fn forgetKept(&self, number usize) void {
         for at in none..mostKept {
             if self.kept[at].Pages == 0 || self.kept[at].Number != number { continue }
-            discard call.Drop(self.kept[at].Memory)
-            self.keptPages -= self.kept[at].Pages
-            self.kept[at].Pages = 0
+            self.dropKept(at)
         }
     }
 
@@ -288,10 +294,23 @@ methods Server {
             15: self.mark(&disk, client, from, &message)
             16: self.keep(&disk, message.Words[1])
             17: self.save(&disk)
+            21: self.createUnused(&disk, client, from, &message)
+            22: self.copy(&disk, &message)
             _: paths.Wrong
         }
+        if self.touching != 0 { self.tellWatches(&disk) }
         self.after()
         answer
+    }
+}
+
+// What a message says about a file that it makes.
+fn aboutFrom(&message call.Message) files.About {
+    files.About {
+        Mode = message.Words[3] >> 32
+        User = message.Words[4] >> 32
+        Group = message.Words[4] & low
+        Device = message.Words[3] & low
     }
 }
 

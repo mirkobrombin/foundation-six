@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.blocks
+
+import std.atomic
+import six.call
+import six.store
+
+// Writing while the owner of a disk goes on. Each helper is a thread with a list and pages of its own. The owner copies
+// pages there and leaves them to it. Only one thread is the owner, so a helper that rests stays at rest.
+
+/// The most helpers of one disk.
+const MostHelpers usize = 7
+
+/// How much memory `LetHelp` takes.
+const HelpSize usize = 512
+
+const resting u32 = 0
+const busy u32 = 1
+
+@layout(c)
+struct Helper {
+    State atomic.Atomic<u32>
+    First usize
+    Count usize
+}
+
+@layout(c)
+struct Help {
+    // Guards joining anew, which happens once for all threads. The number tells how often it did.
+    Lock atomic.Atomic<u32>
+    Joins atomic.Atomic<u32>
+    HasFailed atomic.Atomic<u32>
+    Count usize
+    // Who gets the next pages when all are busy.
+    Next usize
+    Helpers [7]Helper
+}
+
+methods Disk {
+    /// Lets so many threads write for the owner. Each of them calls `HelpWith` for good, with numbers from 0 on. The
+    /// disk was opened for one thread more than that, with the list 0. The memory is zeros, and nobody else sees it.
+    fn LetHelp(&self, memory usize, count usize) void {
+        if count > MostHelpers { panic("a disk has too many helpers") }
+        self.help = memory
+        // SAFETY: the memory is for this alone.
+        unsafe { (*pointerFromAddress<*Help>(memory)).Count = count }
+    }
+
+    fn helpers(self) usize {
+        if self.help == 0 return 0
+        // SAFETY: the memory lives as long as the disk.
+        unsafe { return (*pointerFromAddress<*Help>(self.help)).Count }
+    }
+
+    fn joins(self) u32 {
+        if self.help == 0 return 0
+        // SAFETY: the number is atomic.
+        unsafe { return (*pointerFromAddress<*Help>(self.help)).Joins.Load(.Acquire) }
+    }
+
+    // Joins a disk that began anew, unless another thread did so since the number was read.
+    fn joinAgain(self, seen u32) bool {
+        var message = call.Empty()
+        if self.help == 0 {
+            return join(self.Gate, self.memory, self.pages, &message) && message.Words[1] == self.Size
+        }
+        // SAFETY: the lock and the number are atomic.
+        unsafe {
+            const help = pointerFromAddress<*Help>(self.help)
+            while (*help).Lock.Swap(1, .Acquire) != 0 { discard call.Wait((*help).Lock, 1, 0) }
+            var isThere = true
+            if (*help).Joins.Load(.Acquire) == seen {
+                isThere = join(self.Gate, self.memory, self.pages, &message) && message.Words[1] == self.Size
+                if isThere { discard (*help).Joins.Add(1, .Release) }
+            }
+            (*help).Lock.Store(0, .Release)
+            discard call.Wake((*help).Lock, 1)
+            return isThere
+        }
+    }
+
+    fn stateOf(self, index usize) u32 {
+        // SAFETY: bounds: the helper exists, and its state is atomic.
+        unsafe { return (*pointerFromAddress<*Help>(self.help)).Helpers[index].State.Load(.Acquire) }
+    }
+
+    // Waits until a helper rests.
+    fn await(self, index usize) void {
+        for turn in none..200 {
+            discard turn
+            if self.stateOf(index) == resting return
+            call.Pause()
+        }
+        // SAFETY: bounds: the helper exists, and its state is atomic.
+        unsafe {
+            const help = pointerFromAddress<*Help>(self.help)
+            while self.stateOf(index) != resting { discard call.Wait((*help).Helpers[index].State, busy, 0) }
+        }
+    }
+
+    // Waits for all helpers that write one of these pages.
+    fn awaitPages(self, first usize, count usize) void {
+        for index in none..self.helpers() {
+            if self.stateOf(index) == resting { continue }
+            // SAFETY: bounds: the helper exists, and only the owner changes these two.
+            unsafe {
+                const help = pointerFromAddress<*Help>(self.help)
+                const from = (*help).Helpers[index].First
+                if first < from + (*help).Helpers[index].Count && from < first + count { self.await(index) }
+            }
+        }
+    }
+
+    // Whether all that helpers wrote until now arrived.
+    fn isFine(self) bool {
+        if self.help == 0 return true
+        // SAFETY: the number is atomic.
+        unsafe { return (*pointerFromAddress<*Help>(self.help)).HasFailed.Load(.Acquire) == 0 }
+    }
+
+    // A helper that rests, or the number of them.
+    fn resting(self) usize {
+        const count = self.helpers()
+        for index in none..count {
+            if self.stateOf(index) == resting return index
+        }
+        count
+    }
+
+    // Leaves pages to a helper, after waiting for one if all are busy.
+    fn hand(self, first usize, count usize, places usize) void {
+        var index = self.resting()
+        // SAFETY: bounds: the helper exists. It looks at its numbers only after its state changed.
+        unsafe {
+            const help = pointerFromAddress<*Help>(self.help)
+            if index == (*help).Count {
+                index = (*help).Next % (*help).Count
+                (*help).Next = index + 1
+                self.await(index)
+            }
+            copyPages(self.areaOf(index + 1), places, count, true)
+            (*help).Helpers[index].First = first
+            (*help).Helpers[index].Count = count
+            (*help).Helpers[index].State.Store(busy, .Release)
+            discard call.Wake((*help).Helpers[index].State, 1)
+        }
+    }
+}
+
+/// The work of a helper of a disk, which never ends.
+fn HelpWith(disk Disk, index usize) never {
+    // SAFETY: bounds: the helper exists, and its numbers belong to it while it is busy.
+    unsafe {
+        const help = pointerFromAddress<*Help>(disk.help)
+        while true {
+            while disk.stateOf(index) == resting {
+                discard call.Wait((*help).Helpers[index].State, resting, 0)
+            }
+            const isDone = disk.move(Write, (*help).Helpers[index].First, (*help).Helpers[index].Count, index + 1)
+            if !isDone { (*help).HasFailed.Store(1, .Release) }
+            (*help).Helpers[index].State.Store(resting, .Release)
+            discard call.Wake((*help).Helpers[index].State, 1)
+        }
+    }
+    panic("a helper has no more work")
+}

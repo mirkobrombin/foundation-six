@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.change
+
+import six.call
+import six.files
+import six.paths
+
+// One round through everything that saves programs messages: opening at once, whole paths, lists with details, free
+// names, copies, notes about changes, and gates for others.
+
+const childAt usize = 3 << 40
+const wholeAt usize = 4 << 40
+const listAt usize = checkAt
+const listRoom usize = 65536
+const childSize usize = 65536
+const gateRing usize = 1
+const alarm usize = 1 << 20
+
+fn expect(good bool, what String) void { if !good { panic(what) } }
+
+fn need(outcome Result<usize, usize>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(answer): {
+            say("change: answer ", answer)
+            panic(what)
+        }
+    }
+}
+
+fn refused(outcome Result<usize, usize>, wanted usize, what String) void {
+    match outcome {
+        Ok(value): {
+            discard value
+            panic(what)
+        }
+        Err(answer): { if answer != wanted { panic(what) } }
+    }
+}
+
+fn pathOf(all paths.Tree, at usize, value String) paths.Place {
+    call.PutText(all.Memory + at, value)
+    paths.Place {
+        At = at
+        Size = len(value)
+    }
+}
+
+fn opened(outcome Result<paths.About, usize>, what String) paths.About {
+    const about = outcome else answer {
+        say("change: answer ", answer)
+        panic(what)
+    }
+    about
+}
+
+fn byteAt(address usize) u8 {
+    // SAFETY: the callers name memory of this program.
+    unsafe { return volatileRead(pointerFromAddress<*const u8>(address)) }
+}
+
+fn isText(address usize, value String) bool {
+    const other = sharedAt + sharedSize - page
+    call.PutText(other, value)
+    const size usize = len(value)
+    for at in none..size { if byteAt(address + at) != byteAt(other + at) { return false } }
+    true
+}
+
+fn testOpening(all paths.Tree) usize {
+    const root = paths.Root
+    const nowhere = paths.NoPlace()
+    const path = pathOf(all, pathAt, "/new")
+    const file = plain(0x81a4)
+    match all.Open(root, path, 0, file, nowhere) {
+        Ok(about): {
+            discard about
+            panic("a missing file was opened")
+        }
+        Err(answer): { expect(answer == paths.Missing, "a missing file is something else") }
+    }
+    const made = opened(all.Open(root, path, paths.Make | paths.Hold, file, nowhere), "a file is not made")
+    expect(made.Size == 0 && made.Mode == 0x81a4, "a new file is wrong")
+    expect(need(all.Write(made.Number, 0, pool(0, 5000)), "writing") == 5000, "a part is missing")
+    match all.Open(root, path, paths.Make | paths.Fresh, file, nowhere) {
+        Ok(about): {
+            discard about
+            panic("an old file is new")
+        }
+        Err(answer): { expect(answer == paths.Exists, "an old file is something else") }
+    }
+    const into = paths.Place {
+        At = listAt
+        Size = 100
+    }
+    const again = opened(all.Open(root, path, paths.Make, file, into), "a file is gone")
+    expect(again.Number == made.Number && again.Size == 5000 && again.Read == 100, "a file is another one")
+    for at in none..100 {
+        expect(byteAt(sharedAt + listAt + at) == byteAt(sharedAt + bytesAt + at), "the first bytes are wrong")
+    }
+    // A link to nothing says where the new file belongs.
+    const link = pathOf(all, pathAt, "/link")
+    discard need(all.Create(root, link, plain(0xa1ff), pathOf(all, otherAt, "deep/../target"), 0), "a link")
+    match all.Open(root, link, paths.Make, file, nowhere) {
+        Ok(about): {
+            discard about
+            panic("a path through a missing folder works")
+        }
+        Err(answer): { expect(answer == paths.Missing, "a missing folder is something else") }
+    }
+    discard need(all.Create(root, pathOf(all, pathAt, "/deep"), plain(0x41ed), nowhere, 0), "a folder")
+    const behind = opened(all.Open(root, pathOf(all, pathAt, "/link"), paths.Make, file, nowhere), "behind a link")
+    const target = opened(all.Open(root, pathOf(all, pathAt, "/target"), 0, file, nowhere), "the target")
+    expect(target.Number == behind.Number, "a link made another file")
+    // Whole paths have no links in them.
+    const size = need(all.Settle(root, pathOf(all, pathAt, "/deep/./../link"), 0, listAt), "a whole path")
+    expect(size == 7 && isText(sharedAt + listAt, "/target"), "a whole path is wrong")
+    const folder = opened(all.Open(root, pathOf(all, pathAt, "/deep"), 0, file, nowhere), "the folder")
+    expect(need(all.Settle(folder.Number, nowhere, 0, listAt), "a folder") == 5, "a folder has another path")
+    const empty = opened(all.Open(root, pathOf(all, pathAt, "/new"), paths.Empty, file, nowhere), "emptying")
+    expect(empty.Size == 0 && empty.Number == made.Number, "a file is not empty")
+    folder.Number
+}
+
+fn testNames(all paths.Tree, folder usize) void {
+    const letters = otherAt
+    for index in none..300 {
+        const path = pathOf(all, pathAt, if index % 2 == 0 { "tmp." } else { "" })
+        discard need(all.CreateUnused(folder, path, plain(0x8180), letters, 0), "a free name")
+    }
+    // Each entry of the list says the same as a question for it alone.
+    var place usize = 0
+    var count usize = 0
+    var names usize = 0
+    while true {
+        const size = need(all.ListAbout(folder, &place, listAt, 4096), "a list")
+        if size == 0 { break }
+        var at = listAt
+        while at < listAt + size {
+            const entry = all.NextEntry(&at)
+            const same = opened(all.Open(folder, entry.Name, paths.Stay, plain(0x8180), paths.NoPlace()), "an entry")
+            const one = entry.About
+            expect(one.Number == same.Number && one.Mode == same.Mode && one.Size == same.Size &&
+                one.Links == same.Links && one.Seconds == same.Seconds && one.User == same.User, "an entry is wrong")
+            count += 1
+            names += entry.Name.Size
+        }
+        expect(at == listAt + size, "a list ends too late")
+    }
+    expect(count >= 300 && names >= 150 * 12 + 150 * 16, "names are missing")
+    const room = all.Room() else { panic("no room") }
+    expect(room.Block == 4096 && room.Free != 0 && room.Free < room.Blocks && room.Files >= 300, "the room is wrong")
+}
+
+fn testCopies(all paths.Tree) void {
+    const root = paths.Root
+    const nowhere = paths.NoPlace()
+    const how = paths.Make | paths.Empty
+    const from = opened(all.Open(root, pathOf(all, pathAt, "/from"), how, plain(0x81a4), nowhere), "the first file")
+    const to = opened(all.Open(root, pathOf(all, pathAt, "/to"), how, plain(0x81a4), nowhere), "the second file")
+    const size usize = 700001
+    expect(need(all.Write(from.Number, 0, pool(0, size)), "writing") == size, "a part is missing")
+    var done usize = 0
+    while true {
+        const part = need(all.Copy(from.Number, done, to.Number, done, 1 << 30), "a copy")
+        if part == 0 { break }
+        expect(part <= paths.MostCopied, "a copy is too large")
+        done += part
+    }
+    expect(done == size, "a copy has another size")
+    var got usize = 0
+    const memory = need(all.Whole(to.Number, &got), "the whole file")
+    const pages = paths.MarkOf(got) + page
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = wholeAt End = wholeAt + pages Rights = call.Read Private = false
+    }), "to show a file")
+    expect(got == size, "a whole file has another size")
+    for at in none..size { expect(byteAt(wholeAt + at) == byteAt(sharedAt + bytesAt + at), "a copy is wrong") }
+    const mark = wholeAt + paths.MarkOf(got)
+    expect(byteAt(mark) == 0, "a file is old at once")
+    // Another file leaves the mark alone.
+    discard need(all.Write(from.Number, 0, pool(1, 10)), "writing")
+    expect(byteAt(mark) == 0, "another file makes this one old")
+    discard need(all.Write(to.Number, 5, pool(1, 10)), "writing")
+    expect(byteAt(mark) == 1, "a file changed, and nobody says so")
+    discard call.TakeAway(call.None, wholeAt, wholeAt + pages)
+    discard call.Drop(memory)
+    refused(all.Copy(to.Number, 0, to.Number, 0, 10), paths.Wrong, "a file is copied onto itself")
+}
+
+// Notes that came until now.
+fn heard(ear usize) usize {
+    var message = call.Empty()
+    const timer = must(call.NewTimer(must(call.NewGate(ear, 0), "a gate"), alarm), "a timer")
+    discard must(call.SetTimer(timer, call.Ticks() + 2 * call.TicksPerMillisecond(), 0), "to set a timer")
+    var bits usize = 0
+    while (bits & alarm) == 0 {
+        match call.Listen(ear, &message) {
+            Ok(value): { discard value }
+            Err(error): { if error == .Noted { bits = bits | message.Words[0] } }
+        }
+    }
+    discard call.Drop(timer)
+    bits ^ alarm
+}
+
+fn testNotes(all paths.Tree, folder usize) void {
+    const ear = must(call.NewDoor(), "a door")
+    const ring = must(call.NewGate(ear, gateRing), "a gate")
+    const watch = need(all.Watch(folder, ring, 2), "a watch")
+    expect(heard(ear) == 0, "a note about nothing")
+    const about = opened(all.Open(folder, pathOf(all, pathAt, "seen"), paths.Make, plain(0x81a4), paths.NoPlace()),
+        "a file")
+    expect(heard(ear) == 2, "a new name makes no note")
+    discard need(all.Write(about.Number, 0, pool(0, 100)), "writing")
+    expect(heard(ear) == 2, "a file in a folder makes no note")
+    discard need(all.Create(paths.Root, pathOf(all, pathAt, "/elsewhere"), plain(0x81a4), paths.NoPlace(), 0), "a file")
+    expect(heard(ear) == 0, "a note about another folder")
+    discard need(all.Remove(folder, pathOf(all, pathAt, "seen"), 0), "removing")
+    expect(heard(ear) == 2, "a name that goes away makes no note")
+    match all.Unwatch(watch) {
+        Ok: {}
+        Err(answer): {
+            discard answer
+            panic("a watch does not end")
+        }
+    }
+    discard need(all.Create(folder, pathOf(all, pathAt, "seen"), plain(0x81a4), paths.NoPlace(), 0), "a file")
+    expect(heard(ear) == 0, "a watch goes on after its end")
+    discard call.Drop(ring)
+}
+
+fn testShares(all paths.Tree, count usize) void {
+    var last usize = 0
+    for turn in none..3 {
+        // The gates of a round live at the same time, and all of them go away before the next one.
+        for index in none..count {
+            const at = childAt + index * childSize
+            const memory = must(call.NewMemory(childSize / page), "memory")
+            discard must(call.Map(call.None, call.Stretch {
+                Memory = memory Offset = 0 From = at End = at + childSize Rights = call.Read | call.Write
+                Private = false
+            }), "to show memory")
+            const gate = need(all.Share(memory, childSize), "a gate for another program")
+            const child = paths.Joined(gate, memory, childSize, at)
+            const about = opened(child.Open(paths.Root, pathOf(child, 0, "/shared"), paths.Make | paths.Hold,
+                plain(0x81a4), paths.NoPlace()), "a file of a child")
+            if index != 0 || turn != 0 { expect(last == about.Number, "another file") }
+            last = about.Number
+            keepGate(index, gate, memory)
+        }
+        for index in none..count {
+            const at = childAt + index * childSize
+            const child = paths.Joined(kept(index), 0, childSize, at)
+            discard need(child.Settle(paths.Root, pathOf(child, 0, "/shared"), 0, page), "a path of a child")
+            discard call.Drop(kept(index))
+            discard call.Drop(kept(index + count))
+            discard call.TakeAway(call.None, at, at + childSize)
+        }
+    }
+}
+
+fn keepGate(index usize, gate usize, memory usize) void {
+    const place = sharedAt + listAt + listRoom + index * 16
+    // SAFETY: bounds: there is room behind the list, and the service leaves it alone.
+    unsafe {
+        volatileWrite(pointerFromAddress<*usize>(place), gate)
+        volatileWrite(pointerFromAddress<*usize>(place + 8), memory)
+    }
+}
+
+fn kept(index usize) usize {
+    const count = shareCount
+    const place = sharedAt + listAt + listRoom + index % count * 16 + index / count * 8
+    // SAFETY: bounds: the place was written before.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(place)) }
+}
+
+const shareCount usize = 300
+
+fn testMore(all paths.Tree) void {
+    const folder = testOpening(all)
+    testNames(all, folder)
+    testCopies(all)
+    testNotes(all, folder)
+    testShares(all, shareCount)
+    call.Say("change: all requests are right\n")
+}

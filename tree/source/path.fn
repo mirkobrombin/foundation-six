@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tree
+
+import six.files
+import six.store
+
+// Paths as text. While a path is followed, its trace is the path of the place that was reached, without links and
+// without the parts that lead back.
+
+fn dropLast(trace usize, &size usize) void {
+    const text = store.Piece {
+        From = trace
+        Size = size + 0
+    }
+    var end = size + 0
+    while end > 0 && text.Byte(end - 1) != slash { end -= 1 }
+    size = if end > 0 { end - 1 } else { 0 }
+}
+
+fn isAbove(name store.Piece) bool { name.Size == 2 && name.Byte(0) == dot && name.Byte(1) == dot }
+
+fn isDots(name store.Piece) bool { isAbove(name) || name.Size == 1 && name.Byte(0) == dot }
+
+// Notes a step to a name in the trace. Gives false when the text becomes too long.
+fn noteStep(trace usize, &size usize, name store.Piece) bool {
+    if isAbove(name) {
+        dropLast(trace, &size)
+        return true
+    }
+    if size + 1 + name.Size > most return false
+    store.PutByte(trace + size, slash)
+    // SAFETY: bounds: the trace has room for the longest path.
+    name.CopyTo(trace + size + 1)
+    size += 1 + name.Size
+    true
+}
+
+// The path of a folder from the first one on. The first folder itself has an empty one.
+fn traceOf(&disk store.Store, &volume Volume, folder files.Node, trace usize) Result<usize, files.Problem> {
+    var here = folder
+    var start = most
+    const dots = aboveName(volume.path)
+    while here.Number != volume.Root {
+        const number = findOnDisk(&disk, &volume, here, dots) else error {
+            return .Err(error)
+        }
+        const above = Look(&disk, &volume, number) else error {
+            return .Err(error)
+        }
+        var place usize = 0
+        var isFound = false
+        while !isFound {
+            const entry = Next(&disk, &volume, above, &place) else error {
+                return .Err(error)
+            }
+            if entry.Number != here.Number || isDots(entry.Name) { continue }
+            if entry.Name.Size + 1 > start return .Err(.Small)
+            start -= entry.Name.Size + 1
+            store.PutByte(trace + start, slash)
+            // SAFETY: bounds: the room was measured above.
+            entry.Name.CopyTo(trace + start + 1)
+            isFound = true
+        }
+        here = above
+    }
+    // The text moves to the front, one letter after the other, since both places can overlap.
+    const text = store.Piece {
+        From = trace
+        Size = most
+    }
+    for at in start..most { store.PutByte(trace + at - start, text.Byte(at)) }
+    .Ok(most - start)
+}
+
+// The name of the folder above, written to a place.
+fn aboveName(place usize) store.Piece {
+    store.PutByte(place, dot)
+    store.PutByte(place + 1, dot)
+    store.Piece {
+        From = place
+        Size = 2
+    }
+}
+
+/// Follows a path like `Walk`, and writes the whole path of what it leads to, with no links in it, to a place with
+/// room for 4096 bytes. Gives how long it is. Without a path this is the folder itself.
+///
+/// SAFETY: the caller owns the place.
+fn Settle(&disk store.Store, &volume Volume, from files.Node, path store.Piece, stays bool,
+    into usize) Result<usize, files.Problem> {
+    if files.KindOf(from.Mode) != .Folder return .Err(.Wrong)
+    var size usize = 0
+    if path.Size == 0 || path.Byte(0) != slash {
+        const start = traceOf(&disk, &volume, from, into) else error {
+            return .Err(error)
+        }
+        size = start
+    }
+    if path.Size != 0 {
+        const found = follow(&disk, &volume, from, path, stays, into, &size) else error {
+            return .Err(error)
+        }
+        discard found
+    }
+    if size == 0 {
+        store.PutByte(into, slash)
+        size = 1
+    }
+    .Ok(size)
+}

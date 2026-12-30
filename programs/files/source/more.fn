@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.files
+import six.paths
+import six.store
+import six.tree
+
+// What programs would otherwise need many messages for: whole paths, free names, copies, and hearing of changes.
+
+const copyAt usize = 14 << 40
+const mostWatches usize = 64
+const mostLinks usize = 40
+
+// Somebody who hears of changes, by a gate that is his. An empty place has no gate, which counts from 1.
+@layout(c)
+struct Watch {
+    Mark usize
+    Number usize
+    Gate usize
+    Bits usize
+}
+
+methods Server {
+    fn roomLeft(&self, &message call.Message) usize {
+        const room = tree.RoomOf(self.volume)
+        message.Words = [paths.Done, room.Block, room.Blocks, room.Free, room.Files, room.FreeFiles, 0, 0]
+        paths.Done
+    }
+
+    fn settle(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const path = self.pathFrom(client, from, message.Words[2], 0)
+        const into = message.Words[4]
+        if path.Size != paths.PlaceOf(message.Words[2]).Size || !holds(client, into, page) return paths.Wrong
+        const folder = self.look(&disk, message.Words[1]) else error {
+            return why(error)
+        }
+        // The client could change the text while it grows.
+        const text = self.path + page
+        const stays = (message.Words[3] & paths.Stay) != 0
+        const size = tree.Settle(&disk, &self.volume, folder, path, stays, text) else error {
+            return why(error)
+        }
+        const found = store.Piece {
+            From = text
+            Size = size
+        }
+        // SAFETY: bounds: the client has a page there.
+        found.CopyTo(from + into)
+        message.Words[1] = size
+        paths.Done
+    }
+
+    // Everything that opening a file needs, in one message.
+    fn open(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const how = message.Words[3]
+        const mode = message.Words[4]
+        const people = message.Words[5]
+        const bytes = paths.PlaceOf(message.Words[6])
+        const given = self.pathFrom(client, from, message.Words[2], 0)
+        if !holds(client, bytes.At, bytes.Size) || given.Size == 0 return paths.Wrong
+        var folder = message.Words[1]
+        var path = given
+        var found = files.NoNode()
+        var isNew = false
+        // A link whose file is missing still says where the new file belongs.
+        for turn in none..mostLinks {
+            const start = self.look(&disk, folder) else error {
+                return why(error)
+            }
+            match tree.Walk(&disk, &self.volume, start, path, (how & paths.Stay) != 0) {
+                Ok(node): {
+                    if (how & paths.Fresh) != 0 return paths.Exists
+                    found = node
+                    break
+                }
+                Err(error): { if error != .Missing || (how & paths.Make) == 0 return why(error) }
+            }
+            if turn + 1 == mostLinks return paths.Broken
+            const goal = self.goalOf(&disk, folder, path) else error {
+                return why(error)
+            }
+            match self.numberOf(&disk, goal) {
+                Ok(number): {
+                    if (how & paths.Fresh) != 0 return paths.Exists
+                    const link = self.look(&disk, number) else error {
+                        return why(error)
+                    }
+                    if files.KindOf(link.Mode) != .Link || link.Size > page return paths.Broken
+                    const place = self.path + page
+                    const size = tree.Read(&disk, &self.volume, link, 0, place, link.Size) else error {
+                        return why(error)
+                    }
+                    folder = goal.Folder
+                    const text = store.Piece {
+                        From = place
+                        Size = size
+                    }
+                    path = store.Piece {
+                        From = self.path
+                        Size = size
+                    }
+                    // SAFETY: bounds: both are a page.
+                    text.CopyTo(path.From)
+                }
+                Err(error): {
+                    if error != .Missing return why(error)
+                    const allowed = self.allows(client)
+                    if allowed != paths.Done return allowed
+                    if files.KindOf(mode) != .File return paths.Wrong
+                    const about = files.About {
+                        Mode = mode
+                        User = people >> 32
+                        Group = people & low
+                        Device = 0
+                    }
+                    self.begin()
+                    const made = tree.Create(&disk, &self.volume, goal.Folder, goal.Name, about,
+                        store.NoPiece()) else problem {
+                        return why(problem)
+                    }
+                    self.touch(goal.Folder)
+                    const node = self.look(&disk, made) else problem {
+                        return why(problem)
+                    }
+                    found = node
+                    isNew = true
+                    break
+                }
+            }
+        }
+        const kind = files.KindOf(found.Mode)
+        if (how & paths.Empty) != 0 && kind == .File && found.Size != 0 {
+            const allowed = self.allows(client)
+            if allowed != paths.Done return allowed
+            self.forgetKept(found.Number)
+            self.begin()
+            const answer = howWent(tree.Cut(&disk, &self.volume, found.Number, 0))
+            if answer != paths.Done return answer
+            self.touch(found.Number)
+            const node = self.look(&disk, found.Number) else error {
+                return why(error)
+            }
+            found = node
+        }
+        const answer = self.finishGet(&disk, client, from, found, how, bytes, &message)
+        if isNew || (how & paths.Empty) != 0 {
+            if self.touching != 0 { self.tellWatches(&disk) }
+            self.after()
+        }
+        answer
+    }
+
+    // Numbers that nobody guesses from outside. That is not needed for safety, because a name that is used is refused.
+    fn draw(&self) usize {
+        self.chance = self.chance ^ call.Ticks()
+        self.chance = self.chance ^ self.chance >> 12
+        self.chance = self.chance ^ (self.chance & (1 << 39) - 1) << 25
+        self.chance = self.chance ^ self.chance >> 27
+        if self.chance == 0 { self.chance = 1 }
+        self.chance >> 8
+    }
+
+    fn createUnused(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
+        const letters = paths.UnusedLetters
+        const path = self.pathFrom(client, from, message.Words[2], 0)
+        const into = paths.PlaceOf(message.Words[5])
+        if into.Size != letters || !holds(client, into.At, letters) || path.Size > page - letters return paths.Wrong
+        const about = aboutFrom(&message)
+        const kind = files.KindOf(about.Mode)
+        if kind != .File && kind != .Folder return paths.Wrong
+        const ending = store.Piece {
+            From = self.path + path.Size
+            Size = letters
+        }
+        const whole = store.Piece {
+            From = self.path
+            Size = path.Size + letters
+        }
+        for turn in none..100 {
+            discard turn
+            for at in none..letters {
+                const number = self.draw() % 36
+                store.PutByte(ending.From + at, if number < 26 { 97 + number } else { 22 + number })
+            }
+            const goal = self.goalOf(&disk, message.Words[1], whole) else error {
+                return why(error)
+            }
+            self.begin()
+            const made = tree.Create(&disk, &self.volume, goal.Folder, goal.Name, about, store.NoPiece()) else error {
+                if error == .Exists { continue }
+                return why(error)
+            }
+            // SAFETY: bounds: the client has room for the letters.
+            ending.CopyTo(from + into.At)
+            self.touch(goal.Folder)
+            message.Words[1] = made
+            if (message.Words[6] & paths.Hold) != 0 && !self.hold(client.Place, made) return paths.Full
+            return paths.Done
+        }
+        paths.Exists
+    }
+
+    fn copy(&self, &disk store.Store, &message call.Message) usize {
+        const source = self.look(&disk, message.Words[1]) else error {
+            return why(error)
+        }
+        const number = self.realNumber(message.Words[3])
+        const at = message.Words[2]
+        const into = message.Words[4]
+        if files.KindOf(source.Mode) != .File || source.Number == number || into > 1 << 48 return paths.Wrong
+        const size = if message.Words[5] < paths.MostCopied { message.Words[5] } else { paths.MostCopied }
+        const read = tree.Read(&disk, &self.volume, source, at, copyAt, size) else error {
+            return why(error)
+        }
+        message.Words[1] = 0
+        if read == 0 return paths.Done
+        self.forgetKept(number)
+        self.begin()
+        const written = tree.Write(&disk, &self.volume, number, into, copyAt, read) else error {
+            return why(error)
+        }
+        self.touch(number)
+        message.Words[1] = written
+        paths.Done
+    }
+
+    fn watch(&self, mark usize, gate usize, &message call.Message) usize {
+        if gate == call.None return paths.Wrong
+        for at in none..mostWatches {
+            if self.watches[at].Gate != 0 { continue }
+            self.watches[at] = Watch {
+                Mark = mark
+                Number = self.realNumber(message.Words[1])
+                Gate = gate + 1
+                Bits = message.Words[2]
+            }
+            self.watching += 1
+            message.Words[1] = at
+            return paths.Done
+        }
+        discard call.Drop(gate)
+        paths.Full
+    }
+
+    fn unwatch(&self, mark usize, at usize) usize {
+        if at >= mostWatches || self.watches[at].Gate == 0 || self.watches[at].Mark != mark return paths.Missing
+        self.endWatch(at)
+        paths.Done
+    }
+
+    fn endWatch(&self, at usize) void {
+        discard call.Drop(self.watches[at].Gate - 1)
+        self.watches[at].Gate = 0
+        self.watching -= 1
+    }
+
+    fn forgetWatches(&self, mark usize) void {
+        if self.watching == 0 return
+        for at in none..mostWatches {
+            if self.watches[at].Gate != 0 && self.watches[at].Mark == mark { self.endWatch(at) }
+        }
+    }
+
+    // Notes a file or folder that the change of this moment touches.
+    fn touch(&self, number usize) void {
+        if self.watching == 0 || self.touching == 4 return
+        self.touched[self.touching] = number
+        self.touching += 1
+    }
+
+    // Tells those who wait for one of the files that changed, or for the folder of one.
+    fn tellWatches(&self, &disk store.Store) void {
+        const count = self.touching
+        self.touching = 0
+        for index in none..count {
+            const number = self.touched[index]
+            const above = tree.FolderOf(&disk, &self.volume, number)
+            for at in none..mostWatches {
+                const watch = self.watches[at]
+                if watch.Gate == 0 || watch.Number != number && watch.Number != above { continue }
+                match call.Note(watch.Gate - 1, watch.Bits) {
+                    Ok(value): { discard value }
+                    Err(error): { if error == .Gone { self.endWatch(at) } }
+                }
+            }
+        }
+    }
+}

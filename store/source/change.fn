@@ -4,8 +4,22 @@ package six.store
 // Pages that were changed. They stay in memory until somebody writes them out, so a page that changes often
 // goes to the disk once. Each has a tag, a number that is not 0, by which its owner can write some of them.
 
-extern c fn writeNothing(owner usize, first usize, count usize,
-    places usize) usize as six_store_write_nothing {
+/// How a writer takes pages. `Now` writes them before it answers. After `Soon` it may answer before they are written,
+/// as long as it keeps a copy, and reads and later writes of the same pages see them. `IfFree` is the same, but gives
+/// `Busy` when that would take a while.
+const Now usize = 0
+const Soon usize = 1
+const IfFree usize = 2
+
+/// The other answers of a writer are 1 when it took the pages, and 0 when the disk failed.
+const Busy usize = 2
+
+// So many slots are looked at for pages that can be written early, at most.
+const earlySteps usize = 1024
+
+extern c fn writeNothing(owner usize, first usize, count usize, places usize,
+    how usize) usize as six_store_write_nothing {
+    discard how
     discard owner
     discard first
     discard count
@@ -26,9 +40,10 @@ extern c fn sealNothing(place usize, tag usize, seed usize) usize as six_store_s
 }
 
 methods Store {
-    /// Lets pages change. The writer gets the same as the reader. The other function gives 1 when all that
-    /// was written stays there without power. The store needs 8 megabytes or more for this.
-    fn Allow(&self, write extern c fn(usize, usize, usize, usize) usize,
+    /// Lets pages change. The writer gets the same as the reader, and how to take the pages. It may get none of them
+    /// with `IfFree`, only to say whether it has room. The other function gives 1 when all that was written stays
+    /// there without power. The store needs 8 megabytes or more for this.
+    fn Allow(&self, write extern c fn(usize, usize, usize, usize, usize) usize,
         keep extern c fn(usize) usize) bool {
         if self.slots < 1900 return false
         self.write = write
@@ -60,10 +75,31 @@ methods Store {
 
     fn setTag(&self, slot usize, tag usize) void {
         const old = self.tagOf(slot)
-        if old == 0 && tag != 0 { self.Waiting += 1 }
-        if old != 0 && tag == 0 { self.Waiting -= 1 }
-        // SAFETY: bounds: the slot exists.
-        unsafe { *(self.tags + slot) = small(tag) }
+        if old == tag return
+        // SAFETY: bounds: the slot exists, and a chain holds slots plus one.
+        unsafe {
+            if old == 0 {
+                self.Waiting += 1
+            } else {
+                const next = *(self.behind + slot)
+                const last = *(self.before + slot)
+                if last == 0 { *(self.heads + old % tagChains) = next } else {
+                    *(self.behind + usize.From(last) - 1) = next
+                }
+                if next != 0 { *(self.before + usize.From(next) - 1) = last }
+            }
+            if tag == 0 {
+                self.Waiting -= 1
+            } else {
+                const head = self.heads + tag % tagChains
+                const next = *head
+                *(self.behind + slot) = next
+                *(self.before + slot) = 0
+                if next != 0 { *(self.before + usize.From(next) - 1) = small(slot + 1) }
+                *head = small(slot + 1)
+            }
+            *(self.tags + slot) = small(tag)
+        }
     }
 
     /// The address of a page that is about to change, or 0 when it cannot be read. Until `WriteOut` it stays
@@ -105,68 +141,123 @@ methods Store {
         }
     }
 
-    /// Whether so many pages wait that it is time to write them.
-    fn IsFull(self) bool { self.Waiting > self.slots / 4 }
+    /// Makes sure that not too many pages wait. From an eighth of all on, those that the writer takes at once go to
+    /// the disk while the owner goes on, and at half of all this waits. Any page may be written by this.
+    fn Relieve(&self) bool {
+        if self.Waiting <= self.slots / 8 return true
+        while self.Waiting > self.slots / 2 {
+            if !self.writeEarly(self.slots, Soon) return false
+        }
+        const write = self.write
+        for turn in none..4 {
+            discard turn
+            var answer usize = 0
+            // SAFETY: the writer looks at no page.
+            unsafe { answer = write(self.owner, 0, 0, 0, IfFree) }
+            if answer != 1 return true
+            if !self.writeEarly(earlySteps, IfFree) return false
+        }
+        true
+    }
 
-    /// The next page with a tag, from a place on that begins with 0 and goes on by itself.
-    fn NextWaiting(&self, tag usize, &place usize) Piece {
-        while place < self.slots {
-            place += 1
-            if self.tagOf(place - 1) == tag {
-                return Piece {
-                    From = self.placeOf(place - 1)
-                    Size = PageSize
+    // Writes one run of changed pages, if there is one in the next slots.
+    fn writeEarly(&self, steps usize, how usize) bool {
+        for step in none..steps {
+            discard step
+            const slot = self.early
+            self.early = if slot + 1 == self.slots { 0 } else { slot + 1 }
+            if self.tagOf(slot) == 0 { continue }
+            // SAFETY: bounds: the slot exists, and one with a tag has a number.
+            unsafe {
+                const first = *(self.numbers + slot) - 1
+                var list [32]usize = [slot; 32]
+                var run usize = 1
+                while run < batch {
+                    const next = self.slotOf(first + run)
+                    if next == 0 || self.tagOf(next - 1) == 0 { break }
+                    list[run] = next - 1
+                    run += 1
                 }
+                return self.writeRun(first, run, pointerAddress(addressOf(list[0])), how)
             }
         }
-        NoPiece()
+        true
+    }
+
+    // Writes pages that follow each other, from a list of their slots.
+    fn writeRun(&self, first usize, run usize, list usize, how usize) bool {
+        const slots = Piece {
+            From = list
+            Size = run * 8
+        }
+        var places [32]usize = [0; 32]
+        const seal = self.seal
+        for index in none..run {
+            const slot = slots.Long(index * 8)
+            places[index] = self.placeOf(slot)
+            // SAFETY: the pages stay where they are.
+            unsafe { if self.seed != 0 { discard seal(places[index], self.tagOf(slot), self.seed) } }
+        }
+        const write = self.write
+        var written usize = 0
+        // SAFETY: the pages stay where they are, and the list lives as long as the call.
+        unsafe { written = write(self.owner, first, run, pointerAddress(addressOf(places[0])), how) }
+        if written != 1 {
+            self.Failed = true
+            return false
+        }
+        for index in none..run { self.setTag(slots.Long(index * 8), 0) }
+        self.Written += run
+        true
     }
 
     /// Writes the pages with a tag, or with 0 all that wait, in the order in which they lie on the disk.
     fn WriteOut(&self, tag usize) bool {
         if self.Waiting == 0 return !self.Failed
         var count usize = 0
-        var at usize = 0
         // SAFETY: bounds: the list has room for each slot.
         unsafe {
-            while at < self.slots {
-                const mark = self.tagOf(at)
-                if mark != 0 && (tag == 0 || mark == tag) {
+            if tag == 0 && self.Waiting > self.slots / 64 {
+                for at in none..self.slots {
+                    if self.tagOf(at) == 0 { continue }
                     *(self.order + count) = small(at)
                     count += 1
                 }
-                at += 1
+            } else {
+                const chains usize = if tag == 0 { tagChains } else { 1 }
+                for chain in none..chains {
+                    const start = count
+                    var next = usize.From(*(self.heads + (tag + chain) % tagChains))
+                    while next != 0 {
+                        if tag == 0 || self.tagOf(next - 1) == tag {
+                            *(self.order + count) = small(next - 1)
+                            count += 1
+                        }
+                        next = usize.From(*(self.behind + next - 1))
+                    }
+                    // The last page that changed comes first in a chain, and mostly lies behind the others.
+                    for step in none..(count - start) / 2 { self.exchange(start + step, count - 1 - step) }
+                }
             }
         }
         self.sort(count)
-        var places [32]usize = [0; 32]
+        var list [32]usize = [0; 32]
         var done usize = 0
         while done < count {
             const first = self.numberAt(done)
             var run usize = 0
             while run < batch && done + run < count && self.numberAt(done + run) == first + run {
-                places[run] = self.placeOf(self.orderAt(done + run))
+                list[run] = self.orderAt(done + run)
                 run += 1
             }
-            if self.seed != 0 {
-                const seal = self.seal
-                for index in none..run {
-                    const tag = self.tagOf(self.orderAt(done + index))
-                    // SAFETY: the pages stay where they are.
-                    unsafe { discard seal(places[index], tag, self.seed) }
-                }
-            }
-            const write = self.write
-            var written usize = 0
-            // SAFETY: the pages stay where they are, and the list lives as long as the call.
-            unsafe { written = write(self.owner, first, run, pointerAddress(addressOf(places[0]))) }
-            if written == 0 {
-                self.Failed = true
-                return false
-            }
-            for index in none..run { self.setTag(self.orderAt(done + index), 0) }
-            self.Written += run
             done += run
+            var isWritten = false
+            // SAFETY: the list lives as long as the call.
+            unsafe {
+                isWritten = self.writeRun(first, run, pointerAddress(addressOf(list[0])),
+                    if done == count { Now } else { Soon })
+            }
+            if !isWritten return false
         }
         true
     }
