@@ -50,16 +50,35 @@ fn ask(gate usize, &message call.Message) usize {
             discard value
             message.Words[0]
         }
-        Err(error): if error == .Gone { Unknown } else { Refused }
+        Err(error): if error == .Gone && isOpen(gate) { Unknown } else { Refused }
+    }
+}
+
+// The other side can end before it answers, and then another one listens at the same door. When nobody will
+// do so any more, a note cannot be left there either.
+fn isOpen(gate usize) bool {
+    match call.Note(gate, 0) {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
     }
 }
 
 fn join(gate usize, memory usize, pages usize, &message call.Message) bool {
-    message = call.Empty()
-    message.Words[0] = Join
-    message.Words[1] = pages
-    call.Attach(&message, memory, call.Read | call.Write)
-    ask(gate, &message) == Done
+    while true {
+        message = call.Empty()
+        message.Words[0] = Join
+        message.Words[1] = pages
+        call.Attach(&message, memory, call.Read | call.Write)
+        const answer = ask(gate, &message)
+        if answer != Unknown return answer == Done
+    }
+    false
 }
 
 /// How many pages have to be shared for a number of threads that ask at the same time.
@@ -98,10 +117,9 @@ methods Disk {
         self.request(what, first, count)
     }
 
-    // Asks once more if the program on the other side began anew.
+    // Asks again as often as the program on the other side began anew.
     fn request(self, what usize, first usize, count usize) bool {
-        for turn in none..3 {
-            discard turn
+        while true {
             var message = call.Empty()
             message.Words[0] = what
             message.Words[1] = first

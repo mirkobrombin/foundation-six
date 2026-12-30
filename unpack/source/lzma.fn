@@ -16,6 +16,12 @@ struct coder {
     IsOver bool
 }
 
+// What a chance to be 0 becomes after a bit: more after a 0, less after a 1, for which all bits of the mask are set.
+fn learned(now usize, mask usize) usize {
+    const more = now + (2048 - now >> 5)
+    more ^ (more ^ now - (now >> 5)) & mask
+}
+
 methods coder {
     fn Refill(&self) void {
         if self.Range >= 1 << 24 return
@@ -61,21 +67,56 @@ methods coder {
 
     // Reads so many bits, the highest one first. Each has chances of its own after those before it.
     fn Tree(&self, chances usize, count usize) usize {
-        self.Letter(chances, count, 0) - (1 << count)
+        self.Letter(chances, count) - (1 << count)
     }
 
-    // Reads bits as `Tree` does, with a 1 before them. When a byte is likely, its bits choose among
-    // three times as many chances, up to the first bit that differs.
-    fn Letter(&self, chances usize, count usize, likely usize) usize {
+    // Reads bits as `Tree` does, with a 1 before them.
+    fn Letter(&self, chances usize, count usize) usize {
+        const end = self.End
+        var at = self.At
+        var range = self.Range & 0xffffffff
+        var code = self.Code & 0xffffffff
+        var value usize = 1
+        for index in none..count {
+            discard index
+            if range < 1 << 24 {
+                range = range << 8
+                code = (code & 0xffffff) << 8
+                if at < end {
+                    code = code | byteAt(at)
+                    at += 1
+                } else {
+                    self.IsOver = true
+                }
+            }
+            const chance = chances + value * 2
+            const now = twoAt(chance) & 2047
+            const bound = (range >> 11) * now
+            // Nobody can guess the bits of a letter, so both results are made, and a mask takes one of them.
+            const bit usize = if code < bound { 0 } else { 1 }
+            const mask = bit * 0xffffffff
+            putTwo(chance, learned(now, mask))
+            range = bound ^ (bound ^ range - bound) & mask
+            code -= bound & mask
+            value = value << 1 | bit
+        }
+        self.At = at
+        self.Range = range
+        self.Code = code
+        value
+    }
+
+    // The same for a letter that is likely to be a known byte, whose bits choose among three times as many
+    // chances, up to the first bit that differs.
+    fn LikelyLetter(&self, chances usize, likely usize) usize {
         const end = self.End
         var at = self.At
         var range = self.Range & 0xffffffff
         var code = self.Code & 0xffffffff
         var value usize = 1
         var same = likely
-        var part = likely & 256
-        for index in none..count {
-            discard index
+        var part usize = 256
+        while value < 256 {
             if range < 1 << 24 {
                 range = range << 8
                 code = (code & 0xffffff) << 8
@@ -91,18 +132,14 @@ methods coder {
             const chance = chances + (part + wanted + value) * 2
             const now = twoAt(chance) & 2047
             const bound = (range >> 11) * now
-            if code < bound {
-                range = bound
-                putTwo(chance, now + (2048 - now >> 5))
-                value = value << 1
-                part -= wanted
-            } else {
-                range -= bound
-                code -= bound
-                putTwo(chance, now - (now >> 5))
-                value = value << 1 | 1
-                part = wanted
-            }
+            const bit usize = if code < bound { 0 } else { 1 }
+            const mask = bit * 0xffffffff
+            putTwo(chance, learned(now, mask))
+            range = bound ^ (bound ^ range - bound) & mask
+            code -= bound & mask
+            value = value << 1 | bit
+            const kept = part - wanted
+            part = kept ^ (kept ^ wanted) & mask
         }
         self.At = at
         self.Range = range
@@ -188,8 +225,9 @@ fn Lzma(block store.Piece, into usize, room usize, work usize) usize {
             const group = (to - into & letterMask) << before | last >> 8 - before
             const chances = work + lettersAt + group * 1536
             // After a copy, the byte that would come next in it says something about the letter.
-            const likely = if state < 7 { none } else { byteAt(to - first - 1) | 256 }
-            const letter = bits.Letter(chances, 8, likely)
+            const letter = if state < 7 { bits.Letter(chances, 8) } else {
+                bits.LikelyLetter(chances, byteAt(to - first - 1))
+            }
             putByte(to, letter)
             to += 1
             state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }

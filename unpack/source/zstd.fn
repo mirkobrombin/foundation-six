@@ -260,6 +260,9 @@ fn sequences(&state frame, bytes store.Piece, count usize, given literals) bool 
     var to = state.To
     const begin = state.Begin
     const end = state.End
+    // The next bits stand at the top of a number of their own, which is much quicker than to look for them
+    // each time.
+    var word = raised(bits.Bits, bits.Used & 63)
     var index usize = 0
     while index < count {
         index += 1
@@ -267,17 +270,38 @@ fn sequences(&state frame, bytes store.Piece, count usize, given literals) bool 
         const matchEntry = eightAt(matchStates + matchState * 8)
         const offsetEntry = eightAt(offsetStates + offsetState * 8)
         bits.Fill()
-        const offset = (offsetEntry >> 32) + bits.Take(offsetEntry & 255)
-        const more = (matchEntry & 255) + (literalEntry & 255)
+        word = raised(bits.Bits, bits.Used & 63)
+        const offsetBits = offsetEntry & 63
+        const offset = (offsetEntry >> 32) + (word >> 1 >> 63 - offsetBits)
+        word = raised(word, offsetBits)
+        const matchBits = matchEntry & 63
+        const literalBits = literalEntry & 63
+        const more = matchBits + literalBits
+        bits.Used += offsetBits
         // Without a second look at the bytes, 57 bits are there, and the states need up to 26.
-        if (offsetEntry & 255) + more > 31 { bits.Fill() }
-        var size = (matchEntry >> 32) + bits.Take(matchEntry & 255)
-        const plain = (literalEntry >> 32) + bits.Take(literalEntry & 255)
-        if more > 31 { bits.Fill() }
+        if offsetBits + more > 31 {
+            bits.Fill()
+            word = raised(bits.Bits, bits.Used & 63)
+        }
+        var size = (matchEntry >> 32) + (word >> 1 >> 63 - matchBits)
+        word = raised(word, matchBits)
+        const plain = (literalEntry >> 32) + (word >> 1 >> 63 - literalBits)
+        word = raised(word, literalBits)
+        bits.Used += more
+        if more > 31 {
+            bits.Fill()
+            word = raised(bits.Bits, bits.Used & 63)
+        }
         if index < count {
-            literalState = (literalEntry >> 16 & 0xffff) + bits.Take(literalEntry >> 8 & 255)
-            matchState = (matchEntry >> 16 & 0xffff) + bits.Take(matchEntry >> 8 & 255)
-            offsetState = (offsetEntry >> 16 & 0xffff) + bits.Take(offsetEntry >> 8 & 255)
+            const one = literalEntry >> 8 & 63
+            const two = matchEntry >> 8 & 63
+            const three = offsetEntry >> 8 & 63
+            literalState = (literalEntry >> 16 & 0xffff) + (word >> 1 >> 63 - one)
+            word = raised(word, one)
+            matchState = (matchEntry >> 16 & 0xffff) + (word >> 1 >> 63 - two)
+            word = raised(word, two)
+            offsetState = (offsetEntry >> 16 & 0xffff) + (word >> 1 >> 63 - three)
+            bits.Used += one + two + three
         }
         if bits.IsOver() || plain > left return false
         var distance = offset

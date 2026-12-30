@@ -58,16 +58,35 @@ fn ask(gate usize, &message call.Message) usize {
             discard value
             message.Words[0]
         }
-        Err(error): if error == .Gone { Unknown } else { Broken }
+        Err(error): if error == .Gone && isOpen(gate) { Unknown } else { Broken }
+    }
+}
+
+// The other side can end before it answers, and then another one listens at the same door. When nobody will
+// do so any more, a note cannot be left there either.
+fn isOpen(gate usize) bool {
+    match call.Note(gate, 0) {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
     }
 }
 
 fn join(gate usize, memory usize, size usize) bool {
-    var message = call.Empty()
-    message.Words[0] = Join
-    message.Words[1] = size
-    call.Attach(&message, memory, call.Read | call.Write)
-    ask(gate, &message) == Done
+    while true {
+        var message = call.Empty()
+        message.Words[0] = Join
+        message.Words[1] = size
+        call.Attach(&message, memory, call.Read | call.Write)
+        const answer = ask(gate, &message)
+        if answer != Unknown return answer == Done
+    }
+    false
 }
 
 /// Shares memory with a program that has files.
@@ -82,10 +101,9 @@ fn Open(gate usize, memory usize, size usize, address usize) Option<Tree> {
 }
 
 methods Tree {
-    // Asks once more if the program on the other side began anew.
+    // Asks again as often as the program on the other side began anew.
     fn request(self, words [8]usize, &message call.Message) usize {
-        for turn in 0..3 {
-            discard turn
+        while true {
             message = call.Empty()
             message.Words = words
             const answer = ask(self.Gate, &message)
