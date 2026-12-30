@@ -52,6 +52,9 @@ struct Processor {
     Name usize
     // Which interrupts came while the processor had nothing to do.
     Rang [4]usize
+    // Where it keeps some of its registers while a guest runs, and which one that was last.
+    Kept usize
+    LastGuest usize
     // The line of text that this processor puts together.
     LineLength usize
     Line [160]u8
@@ -61,6 +64,7 @@ struct Processor {
 @layout(c)
 struct Common {
     VectorSize usize
+    VectorKinds usize
     HasNumbers usize
     IsGuest usize
     HasLines usize
@@ -182,7 +186,10 @@ fn startVectors() void {
     // SAFETY: the processor offers each of these kinds.
     unsafe { asm("xsetbv", "{ecx},{eax},{edx}", 0, size, 0) }
     // SAFETY: every processor writes the same.
-    unsafe { common.VectorSize = usize.From(feature(13, 0, 1)) }
+    unsafe {
+        common.VectorKinds = size
+        common.VectorSize = usize.From(feature(13, 0, 1))
+    }
 }
 
 // The word of a segment that covers everything: its rights stand in the upper half.
@@ -249,15 +256,32 @@ fn useGates() void {
 }
 
 fn startCalls() void {
-    const programs usize = 0x13
-    const core usize = 8
     // SAFETY: the entry lives as long as the core.
     unsafe {
-        setModel(0xc0000081, programs << 48 | core << 32)
+        setModel(0xc0000081, callSegments())
         setModel(0xc0000082, pointerAddress(addressOf(callEntry)))
     }
     // A call begins without interrupts, single steps, a direction, or access to programs.
-    setModel(0xc0000084, 0x44700)
+    setModel(0xc0000084, callMask)
+}
+
+const callMask usize = 0x44700
+// Those of the core for a call, and those of programs for the way back.
+fn callSegments() usize {
+    const programs usize = 0x13
+    const core usize = 8
+    programs << 48 | core << 32
+}
+
+// Tells the processor again how long the table of segments is, which it forgets when a guest stops.
+fn useSegments(processor *Processor) void {
+    // SAFETY: the table belongs to this processor.
+    unsafe {
+        const table = Pointer {
+            Length = 55 Address = pointerAddress(addressOf((*processor).Segments[0]))
+        }
+        asm("lgdt (%0)", "r,~memory", addressOf(table))
+    }
 }
 
 // The two old interrupt controllers get numbers past those of faults, and stay silent.

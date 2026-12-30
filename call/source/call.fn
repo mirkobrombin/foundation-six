@@ -815,3 +815,36 @@ fn SayNumber(value usize) void {
         _: "9"
     })
 }
+
+/// A guest: a whole machine that the processor keeps apart. It has no memory yet. `Gone` says that this
+/// machine cannot run any.
+fn NewGuest() Result<usize, Refusal> {
+    outcome(request(62, 0, 0, 0))
+}
+
+/// Shows memory to a guest, up to 512 pages at once, which it may read, or read and write. Pages that it has
+/// there already stay as they are.
+fn ShowGuest(guest usize, stretch Stretch) Result<usize, Refusal> {
+    // SAFETY: the core changes only the first register and the two that every call loses.
+    unsafe {
+        return outcome(asm<usize>("syscall",
+            "={rax},{rax},{rdi},{rsi},{rdx},{r8},{r9},~rcx,~r11,~memory", guest << 32 | 63,
+            stretch.Memory, stretch.Offset, stretch.From, stretch.End, stretch.Rights))
+    }
+}
+
+/// Takes up to 512 pages away from a guest. Afterwards none of its processors reaches them any more.
+fn HideGuest(guest usize, from usize, end usize) Result<usize, Refusal> {
+    outcome(request(guest << 32 | 64, from, end, 0))
+}
+
+/// A processor of a guest. Its state lies in the first page of a memory (`virtual.State`).
+fn NewVirtual(guest usize, state usize) Result<usize, Refusal> {
+    outcome(request(guest << 32 | 65, state, 0, 0))
+}
+
+/// Runs a processor of a guest until it needs this program, which finds the reason in the state. `Late` says that
+/// the date came first, `Alerted` that this thread was alerted or the state says to stop, and `Changed` that another thread runs it.
+fn RunVirtual(processor usize, until usize) Result<usize, Refusal> {
+    outcome(request(processor << 32 | 66, until, 0, 0))
+}

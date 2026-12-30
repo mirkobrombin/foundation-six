@@ -351,3 +351,143 @@ six_load_segments:
     push %rax
     lretq
 1:  ret
+
+// Forgets where the functions of a guest return to, before the core returns from its own.
+.macro forget_returns
+    mov $16, %eax
+1:  call 2f
+    int3
+2:  call 3f
+    int3
+3:  add $16, %rsp
+    dec %eax
+    jnz 1b
+    lfence
+.endm
+
+.macro keep_registers
+    push %rbx
+    push %rbp
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+.endm
+
+.macro take_registers
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbp
+    pop %rbx
+.endm
+
+// The registers of a guest lie at %rdi in the order of their numbers, but without the stack.
+.macro load_guest
+    mov 8(%rdi), %rcx
+    mov 16(%rdi), %rdx
+    mov 24(%rdi), %rbx
+    mov 40(%rdi), %rbp
+    mov 48(%rdi), %rsi
+    mov 64(%rdi), %r8
+    mov 72(%rdi), %r9
+    mov 80(%rdi), %r10
+    mov 88(%rdi), %r11
+    mov 96(%rdi), %r12
+    mov 104(%rdi), %r13
+    mov 112(%rdi), %r14
+    mov 120(%rdi), %r15
+    mov 56(%rdi), %rdi
+.endm
+
+// Puts them back to where %rax points, and leaves nothing of them in the registers.
+.macro save_guest
+    mov %rcx, 8(%rax)
+    mov %rdx, 16(%rax)
+    mov %rbx, 24(%rax)
+    mov %rbp, 40(%rax)
+    mov %rsi, 48(%rax)
+    mov %rdi, 56(%rax)
+    mov %r8, 64(%rax)
+    mov %r9, 72(%rax)
+    mov %r10, 80(%rax)
+    mov %r11, 88(%rax)
+    mov %r12, 96(%rax)
+    mov %r13, 104(%rax)
+    mov %r14, 112(%rax)
+    mov %r15, 120(%rax)
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %ebx, %ebx
+    xor %ebp, %ebp
+    xor %esi, %esi
+    xor %edi, %edi
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+    xor %r14d, %r14d
+    xor %r15d, %r15d
+.endm
+
+// Runs the guest whose registers lie at %rdi. %rsi says whether its block was entered here before. Gives 0
+// when it stopped, and 1 when the processor refused to begin.
+.global six_enter_intel, six_left_intel
+six_enter_intel:
+    keep_registers
+    push %rdi
+    mov $0x6c14, %eax
+    vmwrite %rsp, %rax
+    cmpl $0, six_guards(%rip)
+    je 1f
+    verw data_segment(%rip)
+1:  test %rsi, %rsi
+    mov (%rdi), %rax
+    load_guest
+    jnz 1f
+    vmlaunch
+    jmp 2f
+1:  vmresume
+2:  pop %rax
+    mov $1, %eax
+    take_registers
+    ret
+six_left_intel:
+    push %rax
+    mov 8(%rsp), %rax
+    save_guest
+    pop (%rax)
+    pop %rax
+    forget_returns
+    xor %eax, %eax
+    take_registers
+    ret
+
+// Runs the guest whose registers lie at %rdi and whose block at %rsi, until it stops. This processor keeps
+// some registers of its own in the frame at %rdx. No interrupt of any kind comes before they are back.
+.global six_enter_amd
+six_enter_amd:
+    keep_registers
+    push %rdi
+    push %rdx
+    clgi
+    mov %rdx, %rax
+    vmsave %rax
+    mov %rsi, %rax
+    vmload %rax
+    sti
+    load_guest
+    vmrun %rax
+    vmsave %rax
+    pop %rax
+    vmload %rax
+    cli
+    stgi
+    pop %rax
+    save_guest
+    forget_returns
+    take_registers
+    ret

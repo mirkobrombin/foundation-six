@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+import std.atomic
+import six.virtual
+
+// What both kinds of processors have in common when they run a guest: a whole machine that the processor
+// keeps apart. The core decides everything about how a guest runs. From the program that looks after it come
+// only the numbers that the guest has in its own registers.
+
+/// A processor of a guest, as the processors of this machine know it. All addresses but the first one are
+/// those of the core.
+@layout(c)
+struct Virtual {
+    // The page that belongs to the processor while the guest runs, on the machine and for the core.
+    Block usize
+    BlockAt usize
+    Vectors usize
+    State *virtual.State
+    // The first of the tables that lead to the memory of the guest.
+    Tables usize
+    // What the processor calls its addresses.
+    Number usize
+    // One more than the processor that it ran on last, or 0.
+    LastOn usize
+    // The tables that the core comes back to when the guest stops.
+    HostTables usize
+    // Whether the block is in use on a processor and was entered there.
+    Launched usize
+    // The addresses that the processor still knows are wrong.
+    Forgets usize
+    // The kinds of vector registers that the guest switched on, and some registers that the core changes itself.
+    Kinds usize
+    Star usize
+    LongStar usize
+    CompatibleStar usize
+    StarMask usize
+    OtherPlace usize
+    Name usize
+    // Bits of the first control register that the guest set and the processor does not have.
+    Hidden usize
+}
+
+/// Processors of this kind cannot run guests, or are not allowed to.
+const NoGuests usize = 0
+const intelGuests usize = 1
+const amdGuests usize = 2
+
+@layout(c)
+struct GuestKind {
+    Kind usize
+    // Shared by all guests: which registers and ports they reach by themselves.
+    Models usize
+    Ports usize
+    // What the makers let the core choose.
+    Pins usize
+    First usize
+    Second usize
+    Leaving usize
+    Entering usize
+}
+
+export c var guestKind GuestKind as six_guest_kind = GuestKind {}
+
+/// Which kind of guests this machine can run.
+fn FindGuests() usize {
+    if feature(0, 0, 1) == intel { return findIntel() }
+    findAmd()
+}
+
+/// How many frames in a row all guests need together, on the machine.
+fn GuestRoom(kind usize) usize {
+    if kind == intelGuests { 1 } else { 5 }
+}
+
+/// Takes the frames for all guests. One processor alone comes here.
+fn PrepareGuests(kind usize, frames usize, at usize) void {
+    if kind == intelGuests { prepareIntel(frames, at) } else { prepareAmd(frames, at) }
+    // SAFETY: the caller lets nobody else look yet.
+    unsafe { guestKind.Kind = kind }
+}
+
+fn isIntelGuest() bool {
+    // SAFETY: the value changes once, before the first guest.
+    unsafe { return guestKind.Kind == intelGuests }
+}
+
+/// Lets this processor run guests. It gives up a frame for that, which the core reaches at an address, and a
+/// second one if it needs it.
+fn StartGuests(frame usize, at usize, kept usize) bool {
+    if isIntelGuest() { startIntel(frame, at) } else { startAmd(frame, kept) }
+}
+
+/// Fills the block of a new processor of a guest.
+fn NewVirtual(guest *Virtual) void {
+    // SAFETY: the caller made the processor and is alone with it.
+    unsafe {
+        *pointerFromAddress<*u32>((*guest).Vectors + 24) = 0x1f80
+        (*guest).Kinds = 1
+    }
+    if isIntelGuest() { newIntel(guest) } else { newAmd(guest) }
+}
+
+/// Makes the block the one that this processor works with.
+fn HoldVirtual(guest *Virtual) void {
+    if isIntelGuest() { holdIntel(guest) }
+}
+
+/// Lets go of the block, so that another processor can have it or its memory can be used for something else.
+fn DropVirtual(guest *Virtual) void {
+    if isIntelGuest() { dropIntel(guest) }
+}
+
+/// The entry of a table that leads to a page of a guest. Tables above it have the same bits on both kinds.
+fn GuestEntry(frame usize, writes bool) usize {
+    const write usize = if writes { 2 } else { 0 }
+    // Memory as usual, whatever the guest says about it.
+    if isIntelGuest() { return frame | 0x75 | write }
+    frame | 5 | write
+}
+
+/// This processor forgets what it knows about the memory of a guest.
+fn ForgetGuest(guest *Virtual) void {
+    if isIntelGuest() { forgetIntel(guest) } else {
+        // SAFETY: the caller runs the guest.
+        unsafe { (*guest).Forgets = 1 }
+    }
+}
+
+/// The interrupts that this machine wants to give while a guest runs came to the core. This takes them, and
+/// they stand in the list of the processor afterwards.
+fn TakeInterrupts() void {
+    // SAFETY: the interrupts come between these instructions, on the stack of the core.
+    unsafe { asm("sti; nop; cli", "~memory") }
+}
+
+/// How a guest came back to the core.
+enum Stopped {
+    /// Something of this machine wants the processor.
+    Interrupted
+    /// The program has to do something, and the state says what.
+    Asks
+    /// Nothing that anybody has to know. The guest can go on.
+    Nothing
+}
+
+/// Runs the guest on this processor until something happens. The vector registers of the program are saved.
+fn RunGuest(guest *Virtual) Stopped {
+    // SAFETY: the caller made sure that nobody else runs this one, and holds its memory.
+    unsafe {
+        const state = (*guest).State
+        const wants = volatileRead(addressOf((*state).Wants))
+        if (wants & virtual.Changed) != 0 {
+            volatileWrite(addressOf((*state).Wants), wants & ~virtual.Changed)
+            if !takeShared(guest, state) return broken(state, 0)
+            const taken = if isIntelGuest() { takeIntel(guest, state) } else { takeAmd(guest, state) }
+            if !taken return broken(state, 0)
+        }
+        if (wants & virtual.Look) != 0 {
+            volatileWrite(addressOf((*state).Wants), wants & ~(virtual.Changed | virtual.Look | virtual.Few))
+            tellAll(guest, state, (wants & virtual.Few) != 0)
+            (*state).Kind = virtual.Looked
+            return .Asks
+        }
+        const kinds = (*guest).Kinds
+        const usual = common.VectorKinds
+        LoadVectors((*guest).Vectors)
+        if kinds != usual { setVectorKinds(kinds) }
+        const stopped = if isIntelGuest() { runIntel(guest, state, wants) } else { runAmd(guest, state, wants) }
+        if kinds != usual { setVectorKinds(usual) }
+        SaveVectors((*guest).Vectors)
+        match stopped {
+            Asks: { if (wants & virtual.Tell) != 0 { tellAll(guest, state, false) } }
+            _: {}
+        }
+        return stopped
+    }
+}
+
+fn setVectorKinds(kinds usize) void {
+    // SAFETY: the kinds come from the processor or were checked (areKinds).
+    unsafe { asm("xsetbv", "{ecx},{eax},{edx}", 0, kinds, 0) }
+}
+
+// Whether a guest may have these kinds of vector registers. The processor refuses other groups.
+fn areKinds(kinds usize) bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { if (kinds & ~common.VectorKinds) != 0 return false }
+    if (kinds & 1) == 0 || (kinds & 6) == 4 return false
+    const wide = kinds & 0xe0
+    wide == 0 || (wide == 0xe0 && (kinds & 4) != 0)
+}
+
+// A number without some of its bits, and the lower half of one as the upper half of a word.
+fn without(value usize, bits usize) usize {
+    value & ~bits
+}
+
+fn upper(value usize) usize {
+    (value & 0xffffffff) << 32
+}
+
+// Whether an address can be one with the tables of four levels.
+fn isAddress(value usize) bool {
+    const rest = value >> 47
+    rest == 0 || rest == 0x1ffff
+}
+
+fn broken(state *virtual.State, why usize) Stopped {
+    // SAFETY: the state is a page that the core reaches.
+    unsafe {
+        (*state).Kind = virtual.Broken
+        (*state).First = why
+    }
+    .Asks
+}
+
+// Takes the registers that the core loads by itself. A wrong one would stop the core and not the guest.
+fn takeShared(guest *Virtual, state *virtual.State) bool {
+    // SAFETY: each number is read once, whatever the program does meanwhile.
+    unsafe {
+        const kinds = volatileRead(addressOf((*state).Vectors))
+        const entry = volatileRead(addressOf((*state).LongStar))
+        const compatible = volatileRead(addressOf((*state).CompatibleStar))
+        const place = volatileRead(addressOf((*state).OtherPlace))
+        if !areKinds(kinds) || !isAddress(entry) || !isAddress(compatible) || !isAddress(place) return false
+        (*guest).Kinds = kinds
+        (*guest).Star = volatileRead(addressOf((*state).Star))
+        (*guest).LongStar = entry
+        (*guest).CompatibleStar = compatible
+        (*guest).StarMask = volatileRead(addressOf((*state).StarMask)) & 0xffffffff
+        (*guest).OtherPlace = place
+        (*guest).Name = volatileRead(addressOf((*state).Name)) & 0xffffffff
+        // What the guest knew about addresses can depend on what changed.
+        (*guest).Forgets = 1
+    }
+    true
+}
+
+fn tellAll(guest *Virtual, state *virtual.State, few bool) void {
+    // SAFETY: the state is a page that the core reaches.
+    unsafe {
+        (*state).OtherPlace = (*guest).OtherPlace
+        (*state).Star = (*guest).Star
+        (*state).LongStar = (*guest).LongStar
+        (*state).CompatibleStar = (*guest).CompatibleStar
+        (*state).StarMask = (*guest).StarMask
+    }
+    if isIntelGuest() { tellIntel(state, few) } else { tellAmd(guest, state) }
+}
+
+// Watched addresses stand in registers that belong to whoever runs. The core has no use for them.
+fn setWatched(state *virtual.State) void {
+    // SAFETY: the processor takes any number, and nothing is watched in the core because leaving a guest
+    // clears the register that switches them on.
+    unsafe {
+        asm("mov %0, %%db0", "r", volatileRead(addressOf((*state).Watched[0])))
+        asm("mov %0, %%db1", "r", volatileRead(addressOf((*state).Watched[1])))
+        asm("mov %0, %%db2", "r", volatileRead(addressOf((*state).Watched[2])))
+        asm("mov %0, %%db3", "r", volatileRead(addressOf((*state).Watched[3])))
+    }
+}
+
+// The faults of a guest that come to the core first, since the processor could be busy with one of them for
+// good: the guest gets them back. A broken machine and an NMI are for the core itself.
+const heldFaults usize = 0x60002
+
+// Gives a guest back what the core took from it, a fault with the lowest five bits as its number.
+fn giveBack(state *virtual.State, event usize, code usize) void {
+    // SAFETY: the state is a page that the core reaches.
+    unsafe {
+        (*state).Event = event
+        (*state).EventCode = code
+        (*state).EventLength = 0
+    }
+}

@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+import six.virtual
+
+// Guests on processors of AMD, as their manual describes them (volume 2, chapter 15). The block of a guest is
+// memory with fixed places: what stops the guest first, and its registers from 0x400 on.
+
+const stops usize = 0x000
+const stopsMore usize = 0x008
+const stopsLast usize = 0x010
+const forgetsAt usize = 0x058
+const pendingAt usize = 0x060
+const shadowAt usize = 0x068
+const whyAt usize = 0x070
+const detailAt usize = 0x078
+const moreAt usize = 0x080
+const heldUpAt usize = 0x088
+const eventAt usize = 0x0a8
+const nextAt usize = 0x0c8
+const kindsAt usize = 0x4d0
+const fourthAt usize = 0x548
+const thirdAt usize = 0x550
+const firstAt usize = 0x558
+const watchingAt usize = 0x560
+const watchedAt usize = 0x568
+const flagsAt usize = 0x570
+const codeAt usize = 0x578
+const stackAt usize = 0x5d8
+const firstRegisterAt usize = 0x5f8
+const starAt usize = 0x600
+
+// What always stops a guest: interrupts and NMIs, changes of the first control register, counters, waiting,
+// ports, model registers, a fault within two others, and all that runs guests.
+const mostStops usize = 0x9d448027
+const lastStops usize = 0x2e7f
+const returnStop usize = 1 << 20
+
+export c var forgetOne usize as six_forget_one = 1
+
+extern c fn enterAmd(registers *usize, block usize, kept usize) void as six_enter_amd
+
+fn findAmd() usize {
+    if feature(0x80000000, 0, 0) < 0x8000000a || !has(feature(0x80000001, 0, 2), 2) return NoGuests
+    // Tables of its own are what keeps a guest apart.
+    if !has(feature(0x8000000a, 0, 3), 0) || (model(0xc0010114) & 0x10) != 0 return NoGuests
+    // SAFETY: one processor alone comes here.
+    unsafe { forgetOne = if has(feature(0x8000000a, 0, 3), 6) { 3 } else { 1 } }
+    amdGuests
+}
+
+fn prepareAmd(frames usize, at usize) void {
+    // SAFETY: bounds: the five frames belong to the core. The first three have a bit for each port, the others
+    // two for each model register: reading stops the guest, and writing.
+    unsafe {
+        const zero usize = 0
+        for word in zero..2560 { *(pointerFromAddress<*usize>(at) + word) = ~zero }
+        guestKind.Ports = frames
+        guestKind.Models = frames + 0x3000
+        // The processor changes these with the guest.
+        for number in zero..3 { openModel(at + 0x3000, 0x174 + number) }
+        for number in zero..4 { openModel(at + 0x3800, 0x81 + number) }
+        for number in zero..3 { openModel(at + 0x3800, 0x100 + number) }
+    }
+}
+
+fn openModel(from usize, number usize) void {
+    // SAFETY: bounds: the caller names a register whose bits lie in the frames.
+    unsafe {
+        const byte = pointerFromAddress<*usize>(from + number / 32 * 8)
+        const both usize = 3
+        *byte = without(*byte, both << number % 32 * 2)
+    }
+}
+
+/// Whether a processor needs a second frame before it can run guests.
+fn NeedsKept() bool {
+    !isIntelGuest()
+}
+
+fn startAmd(frame usize, kept usize) bool {
+    setModel(extendedModel, model(extendedModel) | 0x1000)
+    setModel(0xc0010117, frame)
+    // SAFETY: the place belongs to this processor.
+    unsafe { (*Here()).Kept = kept }
+    true
+}
+
+fn blockWord(guest *Virtual, at usize) usize {
+    // SAFETY: bounds: the callers name places in the block, which is a frame of the core.
+    unsafe { return *pointerFromAddress<*usize>((*guest).BlockAt + at) }
+}
+
+fn setBlockWord(guest *Virtual, at usize, value usize) void {
+    // SAFETY: bounds: the callers name places in the block, which is a frame of the core.
+    unsafe { *pointerFromAddress<*usize>((*guest).BlockAt + at) = value }
+}
+
+fn newAmd(guest *Virtual) void {
+    // Reading and writing the eighth control register, writing the fourth, and all that watch addresses.
+    setBlockWord(guest, stops, 0x1100100 | upper(0xffffffff))
+    setBlockWord(guest, stopsMore, heldFaults | upper(mostStops))
+    setBlockWord(guest, stopsLast, lastStops)
+    // SAFETY: the values change once, before the first guest.
+    unsafe {
+        setBlockWord(guest, 0x040, guestKind.Ports)
+        setBlockWord(guest, 0x048, guestKind.Models)
+        setBlockWord(guest, 0x090, 1)
+        setBlockWord(guest, 0x0b0, (*guest).Tables)
+    }
+}
+
+// The bits of a segment in the words of the other kind of processor, which the state uses, and back.
+fn packRights(word usize) usize {
+    const rights = word >> 16
+    if (rights >> 16 & 1) != 0 return 0
+    rights & 255 | rights >> 4 & 0xf00
+}
+
+fn spreadRights(rights usize) usize {
+    if (rights & 0x80) == 0 return upper(1) | (rights & 255 | (rights & 0xf00) << 4) << 16
+    (rights & 255 | (rights & 0xf00) << 4) << 16
+}
+
+// Where each segment of the state lies in the block.
+fn segmentAt(at usize) usize {
+    match at {
+        6: 0x470
+        7: 0x490
+        _: 0x400 + at * 16
+    }
+}
+
+fn takeAmd(guest *Virtual, state *virtual.State) bool {
+    // SAFETY: this processor alone uses the block. Each number is read once.
+    unsafe {
+        const first = volatileRead(addressOf((*state).Cr0))
+        const fourth = volatileRead(addressOf((*state).Cr4))
+        const kinds = volatileRead(addressOf((*state).Efer))
+        if first >> 32 != 0 || without(fourth, 0x770fff) != 0 || without(kinds, 0xd01) != 0 return false
+        (*guest).Hidden = first & 0x60000000
+        setBlockWord(guest, firstAt, without(first, 0x60000000) | 0x10)
+        setBlockWord(guest, thirdAt, volatileRead(addressOf((*state).Cr3)))
+        setBlockWord(guest, fourthAt, fourth)
+        setBlockWord(guest, kindsAt, kinds | 0x1000)
+        const zero usize = 0
+        for at in zero..8 {
+            const word = volatileRead(addressOf((*state).Segments[at].Word))
+            const limit = volatileRead(addressOf((*state).Segments[at].Limit))
+            setBlockWord(guest, segmentAt(at), word & 0xffff | packRights(word) << 16 | upper(limit))
+            setBlockWord(guest, segmentAt(at) + 8, volatileRead(addressOf((*state).Segments[at].Base)))
+            // The privilege of the guest stands in a place of its own.
+            if at == 2 { setBlockWord(guest, 0x4c8, (word >> 21 & 3) << 24) }
+        }
+        setBlockWord(guest, 0x460, upper(volatileRead(addressOf((*state).TableLimit))))
+        setBlockWord(guest, 0x468, volatileRead(addressOf((*state).TableBase)))
+        setBlockWord(guest, 0x480, upper(volatileRead(addressOf((*state).VectorLimit))))
+        setBlockWord(guest, 0x488, volatileRead(addressOf((*state).VectorBase)))
+        setBlockWord(guest, watchingAt, volatileRead(addressOf((*state).Watching)))
+        setBlockWord(guest, 0x668, volatileRead(addressOf((*state).Pages)))
+        setBlockWord(guest, 0x628, volatileRead(addressOf((*state).SystemCode)))
+        setBlockWord(guest, 0x630, volatileRead(addressOf((*state).SystemStack)))
+        setBlockWord(guest, 0x638, volatileRead(addressOf((*state).SystemEntry)))
+        setBlockWord(guest, 0x050, volatileRead(addressOf((*state).Ahead)))
+        setBlockWord(guest, starAt, (*guest).Star)
+        setBlockWord(guest, starAt + 8, (*guest).LongStar)
+        setBlockWord(guest, starAt + 16, (*guest).CompatibleStar)
+        setBlockWord(guest, starAt + 24, (*guest).StarMask)
+        setBlockWord(guest, starAt + 32, (*guest).OtherPlace)
+    }
+    true
+}
+
+fn tellAmd(guest *Virtual, state *virtual.State) void {
+    // SAFETY: this processor alone uses the block, and the state is a page that the core reaches.
+    unsafe {
+        (*state).Cr0 = blockWord(guest, firstAt) | (*guest).Hidden
+        (*state).Cr3 = blockWord(guest, thirdAt)
+        (*state).Cr4 = blockWord(guest, fourthAt)
+        (*state).Efer = without(blockWord(guest, kindsAt), 0x1000)
+        const zero usize = 0
+        for at in zero..8 {
+            const word = blockWord(guest, segmentAt(at))
+            (*state).Segments[at] = virtual.Segment {
+                Base = blockWord(guest, segmentAt(at) + 8)
+                Limit = word >> 32
+                Word = word & 0xffff | spreadRights(word >> 16 & 0xffff)
+            }
+        }
+        (*state).TableLimit = blockWord(guest, 0x460) >> 32
+        (*state).TableBase = blockWord(guest, 0x468)
+        (*state).VectorLimit = blockWord(guest, 0x480) >> 32
+        (*state).VectorBase = blockWord(guest, 0x488)
+        (*state).Watching = blockWord(guest, watchingAt)
+        (*state).Pages = blockWord(guest, 0x668)
+        (*state).SystemCode = blockWord(guest, 0x628)
+        (*state).SystemStack = blockWord(guest, 0x630)
+        (*state).SystemEntry = blockWord(guest, 0x638)
+        (*state).Star = blockWord(guest, starAt)
+        (*state).LongStar = blockWord(guest, starAt + 8)
+        (*state).CompatibleStar = blockWord(guest, starAt + 16)
+        (*state).StarMask = blockWord(guest, starAt + 24)
+        (*state).OtherPlace = blockWord(guest, starAt + 32)
+    }
+}
+
+fn runAmd(guest *Virtual, state *virtual.State, wants usize) Stopped {
+    // SAFETY: this processor alone uses the block, and the vector registers of the guest are loaded.
+    unsafe {
+        const here = Here()
+        // All guests have the same name here, so another one on this processor leaves nothing of use.
+        const forgets = (*guest).Forgets != 0 || (*here).LastGuest != (*guest).Number ||
+            (*guest).LastOn != (*here).Index + 1
+        (*guest).Forgets = 0
+        (*here).LastGuest = (*guest).Number
+        (*guest).LastOn = (*here).Index + 1
+        setBlockWord(guest, forgetsAt, 1 | if forgets { upper(forgetOne) } else { 0 })
+        const window usize = if (wants & virtual.Window) != 0 { 0x1f0100 } else { 0 }
+        setBlockWord(guest, pendingAt, 1 << 24 | window)
+        var shadow = volatileRead(addressOf((*state).Shadow))
+        const event = volatileRead(addressOf((*state).Event))
+        const given = (event >> 31 & 1) != 0
+        if given && (event >> 8 & 7) == 2 { shadow = shadow | 8 }
+        const returns usize = if (shadow & 8) != 0 { returnStop } else { 0 }
+        setBlockWord(guest, stopsMore, heldFaults | upper(mostStops | returns))
+        setBlockWord(guest, eventAt,
+            if given { event & 0x80000fff | upper(volatileRead(addressOf((*state).EventCode))) } else { 0 })
+        setBlockWord(guest, shadowAt, if (shadow & 3) != 0 { 1 } else { 0 })
+        setBlockWord(guest, 0x0c0, 0)
+        setBlockWord(guest, codeAt, volatileRead(addressOf((*state).Rip)))
+        setBlockWord(guest, flagsAt, volatileRead(addressOf((*state).Flags)))
+        setBlockWord(guest, stackAt, volatileRead(addressOf((*state).Registers[4])))
+        setBlockWord(guest, firstRegisterAt, volatileRead(addressOf((*state).Registers[0])))
+        setBlockWord(guest, 0x640, volatileRead(addressOf((*state).Cr2)))
+        setBlockWord(guest, watchedAt, volatileRead(addressOf((*state).WatchedWhy)))
+        if (volatileRead(addressOf((*state).Watching)) & 255) != 0 { setWatched(state) }
+
+        const name = (*guest).Name
+        if name != (*here).Index { setModel(0xc0000103, name) }
+        enterAmd(addressOf((*state).Registers[0]), (*guest).Block, (*here).Kept)
+        if name != (*here).Index { setModel(0xc0000103, (*here).Index) }
+
+        const why = blockWord(guest, whyAt)
+        (*state).Cr2 = blockWord(guest, 0x640)
+        (*state).Rip = blockWord(guest, codeAt)
+        (*state).Flags = blockWord(guest, flagsAt)
+        (*state).Registers[0] = blockWord(guest, firstRegisterAt)
+        (*state).Registers[4] = blockWord(guest, stackAt)
+        (*state).WatchedWhy = blockWord(guest, watchedAt)
+        (*state).Length = 0
+        const all usize = 0
+        if why == ~all return broken(state, why & 0xffff)
+        const heldUp = blockWord(guest, heldUpAt)
+        const isHeld = (heldUp >> 31 & 1) != 0
+        (*state).Event = if isHeld { heldUp & 0x80000fff } else { 0 }
+        (*state).EventCode = heldUp >> 32
+        if isHeld && (heldUp >> 8 & 7) == 2 { shadow = without(shadow, 8) }
+        shadow = shadow & 8 | blockWord(guest, shadowAt) & 1
+        const said = amdFor(guest, state, why, &shadow)
+        (*state).Shadow = shadow
+        return said
+    }
+}
+
+fn amdFor(guest *Virtual, state *virtual.State, why usize, &shadow usize) Stopped {
+    // SAFETY: the state is a page that the core reaches.
+    unsafe {
+        if why == 0x60 return .Interrupted
+        // The NMI comes as soon as the processor takes them again, which it did before this line.
+        if why == 0x61 return .Nothing
+        if why >= 0x40 && why < 0x60 {
+            const vector = why - 0x40
+            if vector == 18 { asm("int $18", "~memory") }
+            const code usize = if vector == 17 { 0x800 } else { 0 }
+            giveBack(state, 0x80000300 | code | vector, 0)
+            return .Nothing
+        }
+        if why == 0x74 {
+            // The guest ends its NMI, so the next one may come.
+            shadow = without(shadow, 8)
+            return .Nothing
+        }
+        const detail = blockWord(guest, detailAt)
+        const more = blockWord(guest, moreAt)
+        (*state).First = why
+        (*state).Second = 0
+        (*state).Third = 0
+        if why == 0x400 {
+            (*state).Kind = virtual.Memory
+            (*state).First = more
+            const runs usize = if (detail & 16) != 0 { 4 } else { 0 }
+            const writes usize = if (detail & 2) != 0 { 2 } else { 0 }
+            (*state).Second = if runs + writes == 0 { 1 } else { runs + writes }
+            return .Asks
+        }
+        // For a port the second detail has what others have in a place of their own.
+        const next = blockWord(guest, if why == 0x7b { moreAt } else { nextAt })
+        const from = (*state).Rip
+        if next > from && next - from < 16 { (*state).Length = next - from }
+        (*state).Kind = match why {
+            0x64: virtual.Open
+            0x65: virtual.Control
+            0x72: virtual.Features
+            0x78: virtual.Halt
+            0x7b: virtual.Port
+            0x7c: if (detail & 1) != 0 { virtual.WriteModel } else { virtual.ReadModel }
+            0x7f: virtual.Shutdown
+            0x81: virtual.Call
+            0x8d: virtual.SetVectors
+            _: if why < 0x20 { virtual.Control } else { if why < 0x40 { virtual.Debug } else { virtual.Other } }
+        }
+        if why == 0x7b {
+            const reads usize = if (detail & 1) != 0 { 8 } else { 0 }
+            const kind = (detail >> 2 & 3) << 4
+            (*state).First = detail >> 16 & 0xffff
+            (*state).Second = detail >> 4 & 7 | reads | kind
+        }
+    }
+    .Asks
+}

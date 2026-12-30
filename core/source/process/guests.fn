@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+import six.virtual
+
+// Guests: whole machines whose processors and memory this one keeps apart. The core shows them memory and runs
+// them until something happens that they cannot do alone. What that means is for the program to decide.
+
+/// The memory of a guest, at addresses of its own.
+@layout(c)
+struct Guest {
+    Object Object
+    Lock memory.Lock
+    // Tables with four levels.
+    Root usize
+    // One bit for each processor that knows nothing old about the tables, and for each one that runs the guest.
+    Fresh [4]atomic.Atomic<usize>
+    Inside [4]atomic.Atomic<usize>
+}
+
+/// A processor of a guest. One thread at a time runs it.
+@layout(c)
+struct Virtual {
+    Object Object
+    Guest *Guest
+    Busy atomic.Atomic<usize>
+    // One more than the processor of this machine that holds its block, or 0, and whether another one wants it.
+    Holder atomic.Atomic<usize>
+    Wanted atomic.Atomic<usize>
+    // The frame of the state, which the program sees as well.
+    Shown usize
+    Machine machine.Virtual
+}
+
+// What guests of the machine need besides their own memory.
+@layout(c)
+struct Hosting {
+    Lock memory.Lock
+    Kind usize
+    Looked usize
+    Numbers usize
+    // Frames that processors keep once they ran a guest.
+    Kept atomic.Atomic<usize>
+}
+
+export c var hosting Hosting as six_hosting = Hosting {}
+
+const guestLevels usize = 4
+// The block of a processor, its vector registers, and the state.
+const virtualFrames usize = 3
+const mostNames usize = 65535
+
+fn keptForGuests() usize {
+    // SAFETY: the counter is atomic.
+    unsafe { return hosting.Kept.Load(.Relaxed) }
+}
+
+// Finds out once whether this machine can run guests.
+fn canHost() bool {
+    // SAFETY: the lock guards the values.
+    unsafe {
+        memory.Take(addressOf(hosting.Lock))
+        if hosting.Looked == 0 {
+            hosting.Looked = 1
+            const kind = machine.FindGuests()
+            if kind != machine.NoGuests {
+                const room = machine.GuestRoom(kind)
+                const frames = memory.NewRun(room)
+                if frames != 0 {
+                    discard hosting.Kept.Add(room, .Relaxed)
+                    machine.PrepareGuests(kind, frames, memory.Reach(frames))
+                    hosting.Kind = kind
+                }
+            }
+        }
+        const can = hosting.Kind != machine.NoGuests
+        memory.Drop(addressOf(hosting.Lock))
+        return can
+    }
+}
+
+// Lets this processor run guests from now on.
+fn hosts(here *Work) bool {
+    // SAFETY: the places belong to this processor.
+    unsafe {
+        if (*here).Hosts != 0 return (*here).Hosts == 1
+        const frame = memory.NewFrame() else error {
+            discard error
+            return false
+        }
+        discard hosting.Kept.Add(1, .Relaxed)
+        const kept = if machine.NeedsKept() { paidFrame(NoPurse()) } else { 0 }
+        if kept != 0 { discard hosting.Kept.Add(1, .Relaxed) }
+        if kept == 0 && machine.NeedsKept() {
+            (*here).Hosts = 2
+            return false
+        }
+        (*here).Hosts = if machine.StartGuests(frame, memory.Reach(frame), kept) { 1 } else { 2 }
+        return (*here).Hosts == 1
+    }
+}
+
+fn newGuest(program *Program) usize {
+    if !canHost() return refused(Gone)
+    // SAFETY: the object is new, and a null pointer says that memory is short.
+    unsafe {
+        const guest = pointerCast<*Guest>(newObject((*program).Object.Purse, kindGuest))
+        if isNull(guest) return refused(Full)
+        (*guest).Root = paidFrame((*guest).Object.Purse)
+        if (*guest).Root == 0 {
+            letGoLater(addressOf((*guest).Object))
+            return refused(Full)
+        }
+        return named(program, pointerCast<*void>(guest), RightControl | RightGive)
+    }
+}
+
+fn guestFor(program *Program, at usize) *Guest {
+    const word = useFor(program, at, kindGuest, RightControl)
+    // SAFETY: the entry names a guest, and the request keeps it.
+    unsafe {
+        return if word == 0 { null<*Guest>() } else {
+            pointerCast<*Guest>(pointerCast<*void>(objectOf(word)))
+        }
+    }
+}
+
+// Shows a stretch of memory to a guest at an address. Pages that it has there already stay as they are.
+fn showGuest(thread *Thread, at usize) usize {
+    // SAFETY: the registers of the running thread are saved in it, and the epoch keeps objects.
+    unsafe {
+        const program = (*thread).Program
+        const guest = guestFor(program, at)
+        const offset = (*thread).Frame.Rsi
+        const from = (*thread).Frame.Rdx
+        const end = (*thread).Frame.R8
+        const rights = (*thread).Frame.R9
+        if isNull(guest) || !isStretch(from, end) || (rights != RightRead && rights != (RightRead | RightWrite)) {
+            return refused(Wrong)
+        }
+        const word = useFor(program, (*thread).Frame.Rdi, kindMemory, rights)
+        if word == 0 return refused(Wrong)
+        const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+        const pages = (end - from) / memory.FrameSize
+        if (*shown).Fixed != 0 || pages > mostPages || offset > (*shown).Size || pages > (*shown).Size - offset {
+            return refused(Wrong)
+        }
+        var done usize = 0
+        memory.Take(addressOf((*guest).Lock))
+        while done < pages && showGuestPage(guest, shown, offset + done, from + done * memory.FrameSize, rights) {
+            done += 1
+        }
+        memory.Drop(addressOf((*guest).Lock))
+        return if done == pages { 0 } else { refused(Full) }
+    }
+}
+
+// The caller holds the lock of the guest.
+fn showGuestPage(guest *Guest, shown *Memory, index usize, address usize, rights usize) bool {
+    // SAFETY: the epoch keeps the memory, and the count of the frame keeps the frame.
+    unsafe {
+        const purse = (*guest).Object.Purse
+        // The page and the tables above it.
+        const price = memory.FrameSize * guestLevels
+        if !isNull(purse) && !payPurse(purse, price) return false
+        var used usize = 0
+        const place = memory.Leaf((*guest).Root, address, true, &used)
+        var good = place != 0
+        if good && memory.EntryAt(place) == 0 {
+            memory.Take(addressOf((*shown).Lock))
+            const frame = frameIn(shown, index, true)
+            good = frame != 0
+            if good {
+                memory.ShareFrame(frame)
+                used += 1
+                discard memory.SetEntryAt(place, machine.GuestEntry(frame, (rights & RightWrite) != 0))
+            }
+            memory.Drop(addressOf((*shown).Lock))
+        }
+        if !isNull(purse) { refundPurse(purse, price - used * memory.FrameSize) }
+        return good
+    }
+}
+
+// Takes pages away from a guest. They go back only after no processor knows them any more.
+fn hideGuest(program *Program, at usize, from usize, end usize) usize {
+    const guest = guestFor(program, at)
+    // SAFETY: a null pointer says that the caller may not do this, and the lock guards the tables.
+    unsafe {
+        if isNull(guest) || !isStretch(from, end) || (end - from) / memory.FrameSize > mostPages {
+            return refused(Wrong)
+        }
+        var next = from
+        memory.Take(addressOf((*guest).Lock))
+        while next < end { next = hideGuestPages(guest, next, end) }
+        memory.Drop(addressOf((*guest).Lock))
+    }
+    0
+}
+
+fn hideGuestPages(guest *Guest, from usize, end usize) usize {
+    var frames [64]usize = [0; 64]
+    var count usize = 0
+    var at = from
+    var nothing usize = 0
+    // SAFETY: bounds: the count stays below 64. The caller holds the lock.
+    unsafe {
+        while at < end && count < 64 {
+            const place = memory.Leaf((*guest).Root, at, false, &nothing)
+            if place != 0 && memory.EntryAt(place) != 0 {
+                frames[count] = memory.FrameOf(memory.SetEntryAt(place, 0))
+                count += 1
+            }
+            at += memory.FrameSize
+        }
+        if count == 0 return at
+        forgetGuestEverywhere(guest)
+        for index in none..count { memory.DropFrame(frames[index]) }
+        const purse = (*guest).Object.Purse
+        if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
+    }
+    at
+}
+
+// Makes sure that no processor uses what it knew about the memory of a guest. One that is about to enter says
+// so first and then looks whether its knowledge is still good.
+fn forgetGuestEverywhere(guest *Guest) void {
+    // SAFETY: bounds: an index is below 256.
+    unsafe {
+        const here = work()
+        var inside [4]usize = [0; 4]
+        for word in none..4 { (*guest).Fresh[word].Store(0, .SequentiallyConsistent) }
+        atomic.Fence(.SequentiallyConsistent)
+        for word in none..4 {
+            var bits = (*guest).Inside[word].Load(.SequentiallyConsistent)
+            inside[word] = bits
+            while bits != 0 {
+                const other = addressOf(works.All[word * 64 + machine.LowestBit(bits)])
+                bits = bits & bits - 1
+                if other == here continue
+                discard (*other).Wanted.Add(1, .SequentiallyConsistent)
+                machine.Send((*other).Name, machine.ForgetVector)
+            }
+        }
+        for word in none..4 {
+            var bits = inside[word]
+            while bits != 0 {
+                const other = addressOf(works.All[word * 64 + machine.LowestBit(bits)])
+                bits = bits & bits - 1
+                if other != here { awaitForget(other) }
+            }
+        }
+    }
+}
+
+// A new processor for a guest. Its state lies in the first page of a memory.
+fn newVirtual(program *Program, at usize, stateAt usize) usize {
+    const guest = guestFor(program, at)
+    const word = useFor(program, stateAt, kindMemory, RightRead | RightWrite)
+    // SAFETY: the epoch keeps the objects until the new one is their user. A null pointer says that memory is
+    // short.
+    unsafe {
+        if isNull(guest) || word == 0 return refused(Wrong)
+        const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+        const here = work()
+        if (*shown).Fixed != 0 || !hosts(here) || !tryKeep(addressOf((*guest).Object)) return refused(Wrong)
+        const purse = (*program).Object.Purse
+        const made = pointerCast<*Virtual>(newObject(purse, kindVirtual))
+        if isNull(made) {
+            letGoLater(addressOf((*guest).Object))
+            return refused(Full)
+        }
+        (*made).Guest = guest
+        const block = paidFrame(purse)
+        const vectors = paidFrame(purse)
+        (*made).Machine.Block = block
+        (*made).Machine.Vectors = if vectors == 0 { 0 } else { memory.Reach(vectors) }
+        if block == 0 || vectors == 0 || !shareState(made, shown) {
+            letGoLater(addressOf((*made).Object))
+            return refused(Full)
+        }
+        memory.Take(addressOf(hosting.Lock))
+        hosting.Numbers += 1
+        (*made).Machine.Number = (hosting.Numbers - 1) % mostNames + 1
+        memory.Drop(addressOf(hosting.Lock))
+        (*made).Machine.BlockAt = memory.Reach(block)
+        (*made).Machine.State = pointerFromAddress<*virtual.State>(memory.Reach((*made).Shown))
+        (*made).Machine.Tables = (*guest).Root
+        if !isNull((*here).Virtual) { dropVirtual(here) }
+        machine.NewVirtual(addressOf((*made).Machine))
+        return named(program, pointerCast<*void>(made), RightControl | RightGive)
+    }
+}
+
+fn shareState(made *Virtual, shown *Memory) bool {
+    // SAFETY: the lock keeps the frame until it has one user more.
+    unsafe {
+        const purse = (*made).Object.Purse
+        if !isNull(purse) && !payPurse(purse, memory.FrameSize) return false
+        memory.Take(addressOf((*shown).Lock))
+        const frame = frameIn(shown, 0, true)
+        if frame != 0 { memory.ShareFrame(frame) }
+        memory.Drop(addressOf((*shown).Lock))
+        (*made).Shown = frame
+        if frame == 0 && !isNull(purse) { refundPurse(purse, memory.FrameSize) }
+        return frame != 0
+    }
+}
+
+// The end of a processor of a guest. Says whether it is over: another processor may still hold the block.
+fn endVirtual(made *Virtual) bool {
+    // SAFETY: nobody uses the processor of the guest any more, and the epoch keeps it for those who look.
+    unsafe {
+        const here = work()
+        if (*here).Virtual == made { dropVirtual(here) }
+        const holder = (*made).Holder.Load(.Acquire)
+        if holder != 0 {
+            askHolder(made, holder)
+            return false
+        }
+        var paid usize = 0
+        if (*made).Machine.Block != 0 {
+            memory.FreeFrame((*made).Machine.Block)
+            paid += 1
+        }
+        if (*made).Machine.Vectors != 0 {
+            memory.FreeFrame((*made).Machine.Vectors - memory.Direct())
+            paid += 1
+        }
+        if (*made).Shown != 0 {
+            memory.DropFrame((*made).Shown)
+            paid += 1
+        }
+        const purse = (*made).Object.Purse
+        if !isNull(purse) { refundPurse(purse, paid * memory.FrameSize) }
+        letGoLater(addressOf((*(*made).Guest).Object))
+        return true
+    }
+}
+
+// This processor lets go of the block that it holds.
+fn dropVirtual(here *Work) void {
+    // SAFETY: a block that this processor holds stays until it says that it does not.
+    unsafe {
+        const held = (*here).Virtual
+        (*here).Virtual = null<*Virtual>()
+        machine.DropVirtual(addressOf((*held).Machine))
+        (*held).Wanted.Store(0, .Relaxed)
+        (*held).Holder.Store(0, .Release)
+    }
+}
+
+// Lets go of the block if another processor asked for it.
+fn yieldVirtual(here *Work) void {
+    // SAFETY: a block that this processor holds stays.
+    unsafe { if (*(*here).Virtual).Wanted.Load(.Acquire) != 0 { dropVirtual(here) } }
+}
+
+// Asks the processor that holds a block to let go of it.
+fn askHolder(made *Virtual, holder usize) void {
+    // SAFETY: bounds: the holder is one more than the index of a processor.
+    unsafe {
+        (*made).Wanted.Store(1, .SequentiallyConsistent)
+        machine.Send(works.All[holder - 1].Name, machine.WakeVector)
+    }
+}
+
+// Runs a processor of a guest until it needs the program, or until a date.
+fn runVirtual(thread *Thread, asked usize) *Thread {
+    // SAFETY: the registers of the running thread are saved in it. The epoch keeps the objects until this
+    // thread is their user.
+    unsafe {
+        const word = useFor((*thread).Program, asked >> 32, kindVirtual, RightControl)
+        if word == 0 return result(thread, refused(Wrong))
+        const made = pointerCast<*Virtual>(pointerCast<*void>(objectOf(word)))
+        const until = (*thread).Frame.Rdi
+        if until != 0 && until <= machine.Ticks() return result(thread, refused(Late))
+        // Whoever sets this first and alerts the thread afterwards is seen here, or by the interrupt that ends the
+        // guest at once.
+        const state = (*made).Machine.State
+        const looks = (volatileRead(addressOf((*state).Wants)) & virtual.Look) != 0
+        if !looks && (wasAlerted(thread) || (*state).Stop.Load(.SequentiallyConsistent) != 0) {
+            return result(thread, refused(Alerted))
+        }
+        const here = work()
+        if !hosts(here) || (*made).Busy.Swap(1, .Acquire) != 0 return result(thread, refused(Changed))
+        if (*here).Virtual != made && !holdVirtual(here, made) {
+            // The other processor lets go of it soon, so the thread asks once more.
+            (*made).Busy.Store(0, .Release)
+            again(thread)
+            return thread
+        }
+        if !tryKeep(objectOf(word)) {
+            (*made).Busy.Store(0, .Release)
+            return result(thread, refused(Wrong))
+        }
+        if until != 0 { ringBy(here, until) }
+        const stopped = enterGuest(here, thread, made)
+        (*made).Busy.Store(0, .Release)
+        letGoLater(addressOf((*made).Object))
+        if stopped return result(thread, 0)
+        // Something of this machine came first. The thread asks the same again if nothing better is to run.
+        machine.TakeInterrupts()
+        serveRang(here)
+        serveForget(here)
+        expire(here)
+        if !isNull((*here).Virtual) { yieldVirtual(here) }
+        again(thread)
+    }
+    thread
+}
+
+fn holdVirtual(here *Work, made *Virtual) bool {
+    // SAFETY: the thread is alone with the processor of the guest.
+    unsafe {
+        const holder = (*made).Holder.Load(.Acquire)
+        if holder != 0 {
+            askHolder(made, holder)
+            return false
+        }
+        if !isNull((*here).Virtual) { dropVirtual(here) }
+        (*made).Holder.Store((*here).Index + 1, .Relaxed)
+        (*here).Virtual = made
+        machine.HoldVirtual(addressOf((*made).Machine))
+    }
+    true
+}
+
+// Says whether the program has to look. The rest of the machine does not wait for this processor meanwhile.
+fn enterGuest(here *Work, thread *Thread, made *Virtual) bool {
+    // SAFETY: the caller is a user of the processor of the guest, which is one of the guest itself.
+    unsafe {
+        const guest = (*made).Guest
+        const word = (*here).Index / 64
+        const mine = bit((*here).Index)
+        machine.SaveVectors(pointerAddress(thread) + vectorsAt)
+        leaveEpoch(here)
+        discard (*guest).Inside[word].Or(mine, .SequentiallyConsistent)
+        if ((*guest).Fresh[word].Load(.SequentiallyConsistent) & mine) == 0 {
+            discard (*guest).Fresh[word].Or(mine, .SequentiallyConsistent)
+            machine.ForgetGuest(addressOf((*made).Machine))
+        }
+        const stopped = machine.RunGuest(addressOf((*made).Machine))
+        discard (*guest).Inside[word].And(~mine, .Release)
+        enterEpoch(here)
+        machine.LoadVectors(pointerAddress(thread) + vectorsAt)
+        return match stopped {
+            Asks: true
+            _: false
+        }
+    }
+}

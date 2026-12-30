@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+import six.virtual
+
+// Guests on processors of Intel, as their manual describes them (volume 3, from chapter 24 on). The block of a
+// guest has fields with numbers, which only instructions reach.
+
+const pinsField usize = 0x4000
+const firstField usize = 0x4002
+const secondField usize = 0x401e
+const leavingField usize = 0x400c
+const enteringField usize = 0x4012
+const eventField usize = 0x4016
+const eventCodeField usize = 0x4018
+const eventLengthField usize = 0x401a
+const whyField usize = 0x4402
+const faultField usize = 0x4404
+const faultCodeField usize = 0x4406
+const heldUpField usize = 0x4408
+const heldUpCodeField usize = 0x440a
+const lengthField usize = 0x440c
+const shadowField usize = 0x4824
+const detailField usize = 0x6400
+const linearField usize = 0x640a
+const physicalField usize = 0x2400
+const watchingField usize = 0x681a
+const stackField usize = 0x681c
+const nextField usize = 0x681e
+const flagsField usize = 0x6820
+
+// The bits of the control registers that the guest changes without the core: whether another task used the
+// vector registers, and some that only matter to the guest.
+const ownFirst usize = 8
+const ownFourth usize = 0x1078c
+
+const intelFeatures u32 = 0x3a
+
+export c var intelModel usize as six_intel_model = 0
+
+extern c var leftIntel u8 as six_left_intel
+extern c fn enterIntel(registers *usize, launched usize) usize as six_enter_intel
+
+fn readField(field usize) usize {
+    // SAFETY: the callers name fields that every processor with guests has, and hold a block.
+    unsafe { return asm<usize>("vmread %1, %0", "=r,r", field) }
+}
+
+fn writeField(field usize, value usize) void {
+    // SAFETY: the callers name fields that every processor with guests has, and hold a block.
+    unsafe { asm("vmwrite %1, %0", "r,r,~memory", field, value) }
+}
+
+// Says whether an instruction for blocks did what it should: it tells with two flags.
+fn holdBlock(block usize) bool {
+    var address = block
+    // SAFETY: the block is a frame of its own, and it has the mark of this kind of processor.
+    unsafe {
+        return asm<u8>("vmptrld (%1); seta %0", "=r,r,~memory", addressOf(address)) != 0
+    }
+}
+
+fn clearBlock(block usize) void {
+    var address = block
+    // SAFETY: the block is a frame of its own.
+    unsafe { asm("vmclear (%0)", "r,~memory", addressOf(address)) }
+}
+
+// The controls that a guest needs, with those that the processor insists on, or 0 when it lacks one.
+fn controls(number u32, wanted usize, liked usize) usize {
+    const said = model(number)
+    const must = said & 0xffffffff
+    const may = said >> 32
+    if (wanted & ~may) != 0 return 0
+    wanted | liked & may | must
+}
+
+fn findIntel() usize {
+    if !has(feature(1, 0, 2), 5) return NoGuests
+    const allowed = model(intelFeatures)
+    if (allowed & 1) != 0 && (allowed & 4) == 0 return NoGuests
+    const basic = model(0x480)
+    if (basic >> 55 & 1) == 0 return NoGuests
+    // SAFETY: one processor alone comes here.
+    unsafe {
+        intelModel = basic & 0x7fffffff
+        // Interrupts and NMIs go to the core.
+        guestKind.Pins = controls(0x48d, 0x29, 0)
+        // So does all that touches the machine: waiting, counters, ports, model registers.
+        guestKind.First = controls(0x48e, 0xb1980c88, 0)
+        // Tables of its own, and the start of a processor without pages.
+        guestKind.Second = controls(0x48b, 0xe2, 0x1008)
+        guestKind.Leaving = controls(0x48f, 0x3c0204, 0)
+        guestKind.Entering = controls(0x490, 0xc004, 0)
+        if guestKind.Pins == 0 || guestKind.First == 0 || guestKind.Second == 0 || guestKind.Leaving == 0 ||
+            guestKind.Entering == 0 return NoGuests
+    }
+    // Four levels of tables in memory as usual, and all ways to forget them that the core uses.
+    const wanted = upper(0x201) | 0x2104040
+    if (model(0x48c) & wanted) != wanted return NoGuests
+    intelGuests
+}
+
+fn prepareIntel(frame usize, at usize) void {
+    // SAFETY: bounds: the frame belongs to the core. Each bit stands for a model register that stops the
+    // guest, first those that it reads and then those that it writes.
+    unsafe {
+        const zero usize = 0
+        for word in zero..512 { *(pointerFromAddress<*usize>(at) + word) = ~zero }
+        for part in zero..2 {
+            // The places of a thread, and the old way into a system: all have fields of their own or are
+            // changed with the guest.
+            const low = pointerFromAddress<*usize>(at + part * 2048 + 0x174 / 64 * 8)
+            const three usize = 7
+            *low = without(*low, three << 0x174 % 64)
+            const high = pointerFromAddress<*usize>(at + part * 2048 + 1024 + 0x100 / 64 * 8)
+            *high = without(*high, 7)
+        }
+        guestKind.Models = frame
+    }
+}
+
+fn startIntel(frame usize, at usize) bool {
+    const allowed = model(intelFeatures)
+    if (allowed & 1) == 0 { setModel(intelFeatures, allowed | 5) }
+    if (model(intelFeatures) & 5) != 5 return false
+    setControl(control() | 1 << 13)
+    var address = frame
+    // SAFETY: the frame belongs to this processor for good.
+    unsafe {
+        *pointerFromAddress<*u32>(at) = Half(intelModel)
+        return asm<u8>("vmxon (%1); seta %0", "=r,r,~memory", addressOf(address)) != 0
+    }
+}
+
+fn newIntel(guest *Virtual) void {
+    // SAFETY: the block is new, and this processor holds no other.
+    unsafe {
+        *pointerFromAddress<*u32>((*guest).BlockAt) = Half(intelModel)
+        clearBlock((*guest).Block)
+        if !holdBlock((*guest).Block) { panic("the processor refuses the block of a guest") }
+        const all usize = 0
+        writeField(0, (*guest).Number)
+        writeField(0x2004, guestKind.Models)
+        writeField(0x201a, (*guest).Tables | 0x1e)
+        writeField(0x2800, ~all)
+        writeField(0x2802, 0)
+        writeField(pinsField, guestKind.Pins)
+        writeField(firstField, guestKind.First)
+        writeField(secondField, guestKind.Second)
+        writeField(leavingField, guestKind.Leaving)
+        writeField(enteringField, guestKind.Entering)
+        writeField(0x4004, heldFaults)
+        writeField(0x4006, 0)
+        writeField(0x4008, 0)
+        writeField(0x400a, 0)
+        writeField(0x400e, 0)
+        writeField(0x4010, 0)
+        writeField(0x4014, 0)
+        writeField(0x4826, 0)
+        writeField(0x6822, 0)
+        writeField(0x6000, ~ownFirst)
+        writeField(0x6002, ~ownFourth)
+        // What the core gets back when a guest stops: its segments, and nothing for programs.
+        writeField(0xc00, 0)
+        writeField(0xc02, 8)
+        writeField(0xc04, 0x10)
+        writeField(0xc06, 0)
+        writeField(0xc08, 0)
+        writeField(0xc0a, 0)
+        writeField(0xc0c, 40)
+        writeField(0x4c00, 0)
+        writeField(0x6c10, 0)
+        writeField(0x6c12, 0)
+        writeField(0x6c0e, pointerAddress(addressOf(gates)))
+        writeField(0x6c16, pointerAddress(addressOf(leftIntel)))
+        clearBlock((*guest).Block)
+    }
+}
+
+fn holdIntel(guest *Virtual) void {
+    // SAFETY: no processor holds the block, and this one can run guests.
+    unsafe {
+        if !holdBlock((*guest).Block) { panic("the processor refuses the block of a guest") }
+        (*guest).Launched = 0
+        const here = Here()
+        if (*guest).LastOn == (*here).Index + 1 return
+        (*guest).LastOn = (*here).Index + 1
+        (*guest).Forgets = 1
+        writeField(0x6c00, asm<usize>("mov %%cr0, %0", "=r"))
+        writeField(0x6c04, control())
+        writeField(0x2c00, model(0x277))
+        writeField(0x2c02, model(extendedModel))
+        writeField(0x6c08, pointerAddress(here))
+        writeField(0x6c0a, pointerAddress(addressOf((*here).Task[0])))
+        writeField(0x6c0c, pointerAddress(addressOf((*here).Segments[0])))
+    }
+}
+
+fn dropIntel(guest *Virtual) void {
+    // SAFETY: this processor holds the block.
+    unsafe {
+        clearBlock((*guest).Block)
+        (*guest).Launched = 0
+    }
+}
+
+fn forgetIntel(guest *Virtual) void {
+    var which [2]usize = [0; 2]
+    const one usize = 1
+    // SAFETY: forgetting costs time and nothing else.
+    unsafe {
+        which[0] = (*guest).Tables | 0x1e
+        asm("invept (%0), %1", "r,r,~memory", addressOf(which[0]), one)
+    }
+}
+
+fn forgetAddresses(guest *Virtual) void {
+    var which [2]usize = [0; 2]
+    const one usize = 1
+    // SAFETY: forgetting costs time and nothing else.
+    unsafe {
+        which[0] = (*guest).Number
+        asm("invvpid (%0), %1", "r,r,~memory", addressOf(which[0]), one)
+    }
+}
+
+// The bits of the fourth control register that a guest may have: those of the processor, without the ones
+// whose state the core does not change with the guest.
+fn fourthBits() usize {
+    without(model(0x489), upper(1) | 0x13c07000)
+}
+
+fn takeIntel(guest *Virtual, state *virtual.State) bool {
+    // SAFETY: this processor holds the block. Each number is read once.
+    unsafe {
+        const first = volatileRead(addressOf((*state).Cr0))
+        const fourth = volatileRead(addressOf((*state).Cr4))
+        const kinds = volatileRead(addressOf((*state).Efer))
+        if first >> 32 != 0 || without(fourth, fourthBits()) != 0 || without(kinds, 0xd01) != 0 return false
+        // The guest starts without pages, and its memory stays in the caches whatever it says.
+        const free usize = 0x80000001
+        writeField(0x6800, without(first | without(model(0x486), free) | 0x10, 0x60000000) & model(0x487))
+        writeField(0x6004, first)
+        writeField(0x6804, fourth | model(0x488))
+        writeField(0x6006, fourth)
+        writeField(0x6802, volatileRead(addressOf((*state).Cr3)))
+        writeField(0x2806, kinds)
+        const long usize = if (kinds & 0x400) != 0 { 0x200 } else { 0 }
+        writeField(enteringField, without(guestKind.Entering, 0x200) | long)
+        const zero usize = 0
+        for at in zero..8 {
+            const word = volatileRead(addressOf((*state).Segments[at].Word))
+            writeField(0x800 + at * 2, word & 0xffff)
+            writeField(0x4814 + at * 2, word >> 16 & 0x1f0ff)
+            writeField(0x4800 + at * 2, volatileRead(addressOf((*state).Segments[at].Limit)))
+            writeField(0x6806 + at * 2, volatileRead(addressOf((*state).Segments[at].Base)))
+        }
+        writeField(0x6816, volatileRead(addressOf((*state).TableBase)))
+        writeField(0x4810, volatileRead(addressOf((*state).TableLimit)))
+        writeField(0x6818, volatileRead(addressOf((*state).VectorBase)))
+        writeField(0x4812, volatileRead(addressOf((*state).VectorLimit)))
+        writeField(watchingField, volatileRead(addressOf((*state).Watching)))
+        writeField(0x2804, volatileRead(addressOf((*state).Pages)))
+        writeField(0x482a, volatileRead(addressOf((*state).SystemCode)))
+        writeField(0x6824, volatileRead(addressOf((*state).SystemStack)))
+        writeField(0x6826, volatileRead(addressOf((*state).SystemEntry)))
+        writeField(0x2010, volatileRead(addressOf((*state).Ahead)))
+        for at in zero..4 { writeField(0x280a + at * 2, volatileRead(addressOf((*state).Pointers[at]))) }
+    }
+    true
+}
+
+fn tellIntel(state *virtual.State, few bool) void {
+    // SAFETY: this processor holds the block, and the state is a page that the core reaches.
+    unsafe {
+        (*state).Cr0 = readField(0x6004) & ~ownFirst | readField(0x6800) & ownFirst
+        (*state).Cr4 = readField(0x6006) & ~ownFourth | readField(0x6804) & ownFourth
+        (*state).Cr3 = readField(0x6802)
+        (*state).Efer = readField(0x2806)
+        const zero usize = 0
+        const from usize = if few { 1 } else { 0 }
+        const end usize = if few { 3 } else { 8 }
+        for at in from..end {
+            (*state).Segments[at] = virtual.Segment {
+                Base = readField(0x6806 + at * 2)
+                Limit = readField(0x4800 + at * 2)
+                Word = readField(0x800 + at * 2) | readField(0x4814 + at * 2) << 16
+            }
+        }
+        if few return
+        (*state).TableBase = readField(0x6816)
+        (*state).TableLimit = readField(0x4810)
+        (*state).VectorBase = readField(0x6818)
+        (*state).VectorLimit = readField(0x4812)
+        (*state).Watching = readField(watchingField)
+        (*state).Pages = readField(0x2804)
+        (*state).SystemCode = readField(0x482a)
+        (*state).SystemStack = readField(0x6824)
+        (*state).SystemEntry = readField(0x6826)
+        for at in zero..4 { (*state).Pointers[at] = readField(0x280a + at * 2) }
+    }
+}
+
+fn runIntel(guest *Virtual, state *virtual.State, wants usize) Stopped {
+    // SAFETY: this processor holds the block, and the vector registers of the guest are loaded.
+    unsafe {
+        if (*guest).Forgets != 0 {
+            (*guest).Forgets = 0
+            forgetAddresses(guest)
+        }
+        const window usize = if (wants & virtual.Window) != 0 { 4 } else { 0 }
+        const last usize = if (wants & virtual.LastWindow) != 0 { 1 << 22 } else { 0 }
+        writeField(firstField, guestKind.First | window | last)
+        const tables = Tables()
+        if (*guest).HostTables != tables {
+            (*guest).HostTables = tables
+            writeField(0x6c02, tables)
+        }
+        writeField(0x6c06, OwnPlace())
+        const event = volatileRead(addressOf((*state).Event))
+        writeField(eventField, if (event >> 31 & 1) != 0 { event & 0x80000fff } else { 0 })
+        if (event >> 31 & 1) != 0 {
+            writeField(eventCodeField, volatileRead(addressOf((*state).EventCode)))
+            writeField(eventLengthField, volatileRead(addressOf((*state).EventLength)))
+        }
+        writeField(nextField, volatileRead(addressOf((*state).Rip)))
+        writeField(flagsField, volatileRead(addressOf((*state).Flags)))
+        writeField(stackField, volatileRead(addressOf((*state).Registers[4])))
+        writeField(shadowField, volatileRead(addressOf((*state).Shadow)))
+        asm("mov %0, %%cr2", "r", volatileRead(addressOf((*state).Cr2)))
+        if (volatileRead(addressOf((*state).Watching)) & 255) != 0 { setWatched(state) }
+
+        const here = Here()
+        const place = OtherPlace()
+        const name = (*guest).Name
+        if name != (*here).Index { setModel(0xc0000103, name) }
+        if (*guest).Star != callSegments() { setModel(0xc0000081, (*guest).Star) }
+        setModel(0xc0000082, (*guest).LongStar)
+        if (*guest).StarMask != callMask { setModel(0xc0000084, (*guest).StarMask) }
+        SetPlaces(OwnPlace(), (*guest).OtherPlace)
+        const refused = enterIntel(addressOf((*state).Registers[0]), (*guest).Launched)
+        (*guest).OtherPlace = OtherPlace()
+        SetPlaces(OwnPlace(), place)
+        if name != (*here).Index { setModel(0xc0000103, (*here).Index) }
+        if (*guest).Star != callSegments() { setModel(0xc0000081, callSegments()) }
+        setModel(0xc0000082, pointerAddress(addressOf(callEntry)))
+        if (*guest).StarMask != callMask { setModel(0xc0000084, callMask) }
+        useSegments(here)
+        if refused != 0 return broken(state, readField(0x4400))
+        (*guest).Launched = 1
+
+        const why = readField(whyField)
+        (*state).Cr2 = FaultAddress()
+        (*state).Rip = readField(nextField)
+        (*state).Flags = readField(flagsField)
+        (*state).Registers[4] = readField(stackField)
+        (*state).Length = 0
+        if (why >> 31 & 1) != 0 return broken(state, why & 0xffff | readField(detailField) << 32)
+        var shadow = readField(shadowField)
+        const heldUp = readField(heldUpField)
+        if (heldUp >> 31 & 1) != 0 {
+            (*state).Event = heldUp & 0x80000fff
+            (*state).EventCode = readField(heldUpCodeField)
+            (*state).EventLength = readField(lengthField)
+            // An NMI that comes again must not find itself in its own way.
+            if (heldUp >> 8 & 7) == 2 { shadow = without(shadow, 8) }
+        } else {
+            (*state).Event = 0
+        }
+        const said = leftFor(state, why & 0xffff, heldUp, &shadow)
+        (*state).Shadow = shadow
+        return said
+    }
+}
+
+// Says in the words of the state why the guest stopped.
+fn leftFor(state *virtual.State, why usize, heldUp usize, &shadow usize) Stopped {
+    // SAFETY: this processor holds the block, and the state is a page that the core reaches.
+    unsafe {
+        if why == 1 return .Interrupted
+        if why == 0 return faultIntel(state, heldUp, &shadow)
+        const detail = readField(detailField)
+        (*state).First = 0
+        (*state).Second = 0
+        (*state).Third = 0
+        if why == 48 {
+            if (detail & 0x1000) != 0 && (heldUp >> 31 & 1) == 0 { shadow = shadow | 8 }
+            (*state).Kind = virtual.Memory
+            (*state).First = readField(physicalField)
+            (*state).Second = detail & 7
+            (*state).Third = if (detail & 0x80) != 0 { readField(linearField) } else { 0 }
+            return .Asks
+        }
+        if why != 2 && why != 7 && why != 8 { (*state).Length = readField(lengthField) }
+        (*state).Kind = match why {
+            2: virtual.Shutdown
+            7: virtual.Open
+            8: virtual.Open
+            10: virtual.Features
+            12: virtual.Halt
+            18: virtual.Call
+            28: virtual.Control
+            29: virtual.Debug
+            30: virtual.Port
+            31: virtual.ReadModel
+            32: virtual.WriteModel
+            55: virtual.SetVectors
+            _: virtual.Other
+        }
+        if why == 30 {
+            (*state).First = detail >> 16 & 0xffff
+            (*state).Second = (detail & 7) + 1 | detail & 0x38
+        } else {
+            // How it used which control register, or register for watching, in the words of the manual.
+            (*state).First = if why == 28 || why == 29 { detail } else { why }
+            (*state).Second = if why == 28 || why == 29 { 1 } else { 0 }
+        }
+    }
+    .Asks
+}
+
+// A fault that the processor gave to the core and not to the guest.
+fn faultIntel(state *virtual.State, heldUp usize, &shadow usize) Stopped {
+    // SAFETY: this processor holds the block, and the state is a page that the core reaches.
+    unsafe {
+        const fault = readField(faultField)
+        const vector = fault & 255
+        // The core stops for these two, as it does when they come at any other time.
+        if (fault >> 8 & 7) == 2 { asm("int $2", "~memory") }
+        if vector == 18 { asm("int $18", "~memory") }
+        if (fault & 0x1000) != 0 && (heldUp >> 31 & 1) == 0 { shadow = shadow | 8 }
+        if vector == 1 {
+            const detail = readField(detailField)
+            (*state).WatchedWhy = without((*state).WatchedWhy, 15) | detail & 0x600f
+            // The guest looks at its watches without a new fault.
+            const watching = without(readField(watchingField), 0x2000)
+            writeField(watchingField, watching)
+            (*state).Watching = watching
+        }
+        giveBack(state, fault & 0x80000fff, readField(faultCodeField))
+    }
+    .Nothing
+}

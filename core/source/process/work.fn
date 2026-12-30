@@ -61,6 +61,9 @@ struct Work {
     LastEnded *Trash
     Name usize
     Index usize
+    // The processor of a guest whose block this one holds, and whether it can hold any.
+    Virtual *Virtual
+    Hosts usize
     // The purse whose time the running thread uses, since when, until when (0 without a limit), and
     // in which period.
     TimePurse *Purse
@@ -117,6 +120,7 @@ fn park(thread *Thread) void {
         (*thread).OwnPlace = machine.OwnPlace()
         (*thread).OtherPlace = machine.OtherPlace()
         const here = work()
+        if !isNull((*here).Virtual) { dropVirtual(here) }
         const present = machine.Ticks()
         (*thread).Ran += present - (*here).Since
         (*here).Since = present
@@ -547,6 +551,7 @@ fn interrupted(vector usize) void {
         serveForget(here)
         serveDevice(here, vector)
         expire(here)
+        if !isNull((*here).Virtual) { yieldVirtual(here) }
         // Whoever sent the interrupt queued a thread here, or the turn is over.
         (*here).Again = 1
     }
@@ -560,7 +565,7 @@ fn finishIfDone() void {
         // One processor says so, the others rest for good.
         if works.Programs.CompareExchange(0, 1, .AcquireRelease) != 0 return
         drainEpochs()
-        const free = memory.FreeFrames() + fence.Kept()
+        const free = memory.FreeFrames() + fence.Kept() + keptForGuests()
         if free == works.FreeBefore {
             machine.Say("no program is left, all their memory came back\n")
             machine.Leave(0)

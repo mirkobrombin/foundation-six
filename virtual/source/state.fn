@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.virtual
+
+import std.atomic
+
+// What a program and the core tell each other about a processor of a guest. It lies in a page that the
+// program shows itself. The core believes nothing of it: it takes each number once, checks what it loads by
+// itself, and leaves the rest to the checks of the processor.
+
+/// A segment as the guest sees it. The word has the selector in its low 16 bits and the rights above: type,
+/// privilege and presence in 8 bits, and from bit 12 on the size bits, with bit 16 for a missing one.
+@layout(c)
+struct Segment {
+    Base usize
+    Limit usize
+    Word usize
+}
+
+/// The state of a processor of a guest.
+@layout(c)
+struct State {
+    // In the order of the manuals: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15.
+    Registers [16]usize
+    Rip usize
+    Flags usize
+    // Where the last page fault of the guest was.
+    Cr2 usize
+    // Why the guest stopped, one of the numbers below, with what belongs to it.
+    Kind usize
+    First usize
+    Second usize
+    Third usize
+    // The bytes of the instruction that stopped it, or 0 when the processor does not tell.
+    Length usize
+    // What the guest gets before its next instruction: the vector, from bit 8 on its kind, bit 11 for a number
+    // that goes with it, and bit 31 for the whole. The core leaves here what a stop held up.
+    Event usize
+    EventCode usize
+    EventLength usize
+    // Bits of what the guest holds back: 1 and 2 for one instruction, 8 until the end of an NMI.
+    Shadow usize
+    // What the program wants, some of the bits below.
+    Wants usize
+    // Not 0 when somebody wants the guest to stop, or not to begin. Whoever sets it alerts the thread that runs
+    // the guest.
+    Stop atomic.Atomic<u32>
+    // From here on the core reads the numbers only when it is told to, and writes them only when asked.
+    Cr0 usize
+    Cr3 usize
+    Cr4 usize
+    Efer usize
+    // es, cs, ss, ds, fs, gs, the local table, the task.
+    Segments [8]Segment
+    TableBase usize
+    TableLimit usize
+    VectorBase usize
+    VectorLimit usize
+    Watched [4]usize
+    WatchedWhy usize
+    Watching usize
+    Pages usize
+    SystemCode usize
+    SystemStack usize
+    SystemEntry usize
+    Star usize
+    LongStar usize
+    CompatibleStar usize
+    StarMask usize
+    OtherPlace usize
+    // The counter of the guest runs ahead by this.
+    Ahead usize
+    Name usize
+    // The kinds of vector registers that the guest switched on.
+    Vectors usize
+    // The four entries of the first table of a guest with 32 bits and long entries.
+    Pointers [4]usize
+}
+
+/// The numbers from Cr0 on changed. The core takes them and clears this.
+const Changed usize = 1
+/// The core has to write all numbers at every stop.
+const Tell usize = 2
+/// The guest should stop as soon as it takes interrupts.
+const Window usize = 4
+/// The guest should stop as soon as it takes an NMI.
+const LastWindow usize = 8
+/// The guest should not run: only the numbers are wanted.
+const Look usize = 16
+/// Of those only what says how the guest uses memory: Cr0, Cr3, Cr4, Efer, and the segments of its code and stack.
+const Few usize = 32
+
+/// The guest used memory that it does not have: where, and whether it read (1), wrote (2) or ran (4).
+const Memory usize = 1
+/// A port: its number; the size, with 8 for reading, 16 for a string and 32 for a repeated one.
+const Port usize = 2
+/// The guest waits for an interrupt.
+const Halt usize = 3
+/// It asks what the processor can do.
+const Features usize = 4
+/// It reads a model register.
+const ReadModel usize = 5
+/// It writes one.
+const WriteModel usize = 6
+/// It uses a control register. What the processor tells about that comes with it, or nothing.
+const Control usize = 7
+/// It uses a register that watches addresses.
+const Debug usize = 8
+/// It takes interrupts now.
+const Open usize = 9
+/// A fault within a fault within a fault.
+const Shutdown usize = 10
+/// The state makes no sense to the processor. The number says how it put that.
+const Broken usize = 11
+/// The guest calls whoever runs it.
+const Call usize = 12
+/// It switches kinds of vector registers on or off.
+const SetVectors usize = 13
+/// It uses an instruction that the core holds back, with the number that the processor has for it.
+const Other usize = 14
+/// It did nothing, because the program only wanted to look.
+const Looked usize = 15
+
+const code usize = 0x9b0000
+const data usize = 0x930000
+
+/// Gives a processor of a guest the registers that a real one has after it was switched on, but lets it begin at
+/// an address in the first 64 kilobytes. The guest must not run.
+fn Begin(state *State, start usize) void {
+    // SAFETY: bounds: the state has as many registers and segments.
+    unsafe {
+        const zero usize = 0
+        for at in zero..16 { (*state).Registers[at] = 0 }
+        (*state).Rip = start
+        (*state).Flags = 2
+        (*state).Cr2 = 0
+        (*state).Event = 0
+        (*state).Shadow = 0
+        (*state).Cr0 = 0x60000010
+        (*state).Cr3 = 0
+        (*state).Cr4 = 0
+        (*state).Efer = 0
+        for at in zero..8 {
+            const kind = match at {
+                1: code
+                6: 0x820000
+                7: 0x8b0000
+                _: data
+            }
+            (*state).Segments[at] = Segment { Base = 0 Limit = 0xffff Word = kind }
+        }
+        (*state).TableBase = 0
+        (*state).TableLimit = 0xffff
+        (*state).VectorBase = 0
+        (*state).VectorLimit = 0xffff
+        (*state).WatchedWhy = 0xffff0ff0
+        (*state).Watching = 0x400
+        // Which kind of caching goes with which bits of a page.
+        (*state).Pages = 0x70406 << 32 | 0x70406
+        (*state).SystemCode = 0
+        (*state).SystemStack = 0
+        (*state).SystemEntry = 0
+        (*state).Star = 0
+        (*state).LongStar = 0
+        (*state).CompatibleStar = 0
+        (*state).StarMask = 0
+        (*state).OtherPlace = 0
+        (*state).Ahead = 0
+        (*state).Name = 0
+        (*state).Vectors = 1
+        (*state).Wants = Changed
+    }
+}
