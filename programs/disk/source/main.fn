@@ -45,6 +45,7 @@ struct Place {
 
 export c var here Place as six_disk_here = Place {}
 export c var device virtio.Device as six_disk_device = virtio.Device {}
+export c var rests [4]drives.Rest as six_disk_rests = [drives.Rest {}; 4]
 
 // One worker, with a queue in its first pages, then a page for the head and the end of its requests, and
 // one for lists of its own.
@@ -71,7 +72,7 @@ fn newWorker(index usize) Worker {
             control = from + 3 * page
             controlSeen = drives.Get(from + 4 * page + 24)
             parts = from + 6 * page
-            rest = drives.NewRest()
+            rest = rests[index]
         }
     }
 }
@@ -150,10 +151,6 @@ fn move(&worker Worker, order drives.Order) usize {
 
 extern c fn work(index usize) never as six_disk_work {
     var worker = newWorker(index)
-    // SAFETY: each worker has a queue of its own, which nobody uses before it serves.
-    unsafe {
-        device.Card.SetVector(index, worker.rest.Listen(board, device.Card.Number))
-    }
     const list = worker.parts + 16
     drives.Serve(&worker, move, door, list)
     call.Leave()
@@ -194,6 +191,9 @@ fn start(wanted usize) void {
             if entries - 2 < here.MostParts { here.MostParts = entries - 2 }
             here.Queues[index] = entries
             here.Bells[index] = device.Connect(index, entries, list, index)
+            // The machine below may look for the addresses of all interrupts as soon as the device is ready.
+            rests[index] = drives.NewRest()
+            device.Card.SetVector(index, rests[index].Listen(board, device.Card.Number))
         }
         device.Go()
         drives.Open(device.Card, size, !device.Has(readsOnly))
