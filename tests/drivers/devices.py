@@ -74,7 +74,8 @@ def make_box(linux):
     (root / "linux").write_bytes(pathlib.Path(linux).read_bytes())
     (root / "linux").chmod(0o755)
     pack(root, folder / "root.cpio")
-    words = ["/linux", "seccomp=on", "mem=64M", "vfio_uml.device=0000:00:01.0", "panic=-1", "loglevel=5", "con=null"]
+    words = ["/linux", "seccomp=on", "mem=64M", "vfio_uml.device=0000:00:01.0", "panic=-1", "con0=fd:0,fd:1", "con=null",
+        "loglevel=" + os.environ.get("LOG", "4")]
     (folder / "start").write_text("\n".join(words) + "\n")
     pack(folder, WORK / "box")
 
@@ -86,6 +87,9 @@ def start(name, what, *devices):
     bundle = WORK / "bundle.cpio"
     files = [str(WORK / "box")] if name != "own" else []
     subprocess.run([str(ROOT / "system/make.sh"), str(bundle), str(ROOT / "build/keys"), str(services), *files], check=True)
+    # The firmware of the machine takes memory at the end of this file when it finds an NVMe disk.
+    with open(bundle, "ab") as file:
+        file.write(bytes(1 << 20))
     machine = subprocess.run(
         [str(ROOT / "run.sh"), *devices],
         env={**os.environ, "BUNDLE": str(bundle), "MEMORY": "512", "LIMIT": os.environ.get("LIMIT", "200")},
@@ -112,7 +116,8 @@ def check(good, what):
 
 
 def test_card(device):
-    output = start("wire", 0, "-netdev", "hubport,id=one,hubid=0", "-device", CARDS[device], "-netdev",
+    # Our own driver counts only cards for virtual machines, and the container has the first one.
+    output = start("wire", int(device == "virtio-net"), "-netdev", "hubport,id=one,hubid=0", "-device", CARDS[device], "-netdev",
         "hubport,id=two,hubid=0", "-device", CARDS["virtio-net"].replace("one", "two"))
     print(output[-1500:])
     check("all bytes right" in output, f"{device} sends and receives every byte")
