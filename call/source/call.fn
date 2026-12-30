@@ -2,7 +2,6 @@
 package six.call
 
 import std.atomic
-import std.bare
 import std.text
 
 // What a program asks of the core, and how it tells about its own failure.
@@ -19,6 +18,9 @@ struct Message {
 }
 
 const none usize = 0
+
+// Where texts go: package `alone`, or the runtime.
+extern c fn writeLetters(from *const u8, size usize) void as foundation_image_write
 
 /// How many numbers a message has.
 const Words usize = 8
@@ -751,8 +753,9 @@ fn Send(from usize, size usize) void { discard request(1, from, size, 0) }
 /// A letter of a text as a number.
 fn Letter(value String, at usize) usize {
     match text.ByteAt(value, u64.From(at)) {
-        Ok(found): match usize.From(found) {
-            Ok(small): small
+        // A byte becomes a usize without a check on every target.
+        Ok(found): match u8.From(found) {
+            Ok(small): usize.From(small)
             Err(error): {
                 discard error
                 0
@@ -783,7 +786,17 @@ fn putLetter(at usize, value String, index usize) void {
 
 /// Writes a text without ending the line.
 fn Say(value String) void {
-    bare.Write(value)
+    var room [64]u8 = [0; 64]
+    var from usize = 0
+    while from < len(value) {
+        const size usize = if len(value) - from > 64 { 64 } else { len(value) - from }
+        // SAFETY: bounds: the room has 64 bytes.
+        unsafe {
+            for index in none..size { putLetter(pointerAddress(addressOf(room[index])), value, from + index) }
+            writeLetters(addressOf(room[0]), size)
+        }
+        from += size
+    }
 }
 
 /// Writes a number in tens.
