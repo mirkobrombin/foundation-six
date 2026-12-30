@@ -31,10 +31,32 @@ extern c fn sleepUntil(date usize) void as six_sleep_until {
     while true {
         const now = house.Elapsed()
         if now >= date return
-        const left = date - now
-        const each = call.TicksPerMillisecond()
-        call.Sleep(call.Ticks() + left / 1000000 * each + left % 1000000 * each / 1000000 + 1)
+        call.Sleep(ticksAt(date))
     }
+}
+
+// When the clock that never goes back shows a time.
+fn ticksAt(date usize) usize {
+    const now = house.Elapsed()
+    const left = if date > now { date - now } else { 0 }
+    const each = call.TicksPerMillisecond()
+    call.Ticks() + left / 1000000 * each + left % 1000000 * each / 1000000 + 1
+}
+
+// Waits until the clock that never goes back shows a time. True when an order came first.
+extern c fn restUntil(date usize) bool as six_rest_until {
+    var never [4]call.Expected = [call.Expected { Address = 0 Value = 0 }; 4]
+    while house.Elapsed() < date {
+        // SAFETY: bounds: the list has room for the numbers of the orders.
+        unsafe {
+            const list = pointerAddress(addressOf(never[0]))
+            if passKeys() continue
+            if isAsked() return true
+            const count = expectOrders(list, 0)
+            if count == 0 { call.Sleep(ticksAt(date)) } else { discard call.WaitAny(list, count, ticksAt(date)) }
+        }
+    }
+    isAsked()
 }
 
 fn anyNumber() usize {
@@ -74,8 +96,6 @@ extern c fn waitThread(number usize) *void as six_wait_run {
     // SAFETY: the function of the thread gave this address.
     unsafe { return pointerFromAddress<*void>(joinThread(number)) }
 }
-
-extern c fn isTerminal(file i32) bool as six_is_terminal { isWatched(file) }
 
 extern c fn user() u32 as six_user {
     // SAFETY: the block stays as long as the program.

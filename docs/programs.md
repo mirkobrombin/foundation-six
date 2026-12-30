@@ -15,6 +15,7 @@ program can only read it.
 | `files` | a gate to the service for files |
 | `desk` | the memory that it shares with that service |
 | `clock` | a page with the time of day |
+| `terminal` | the memory of the terminal that it belongs to |
 
 A program that is missing one of them starts anyway, and what needs it gives an error.
 
@@ -24,7 +25,7 @@ A program that is missing one of them starts anyway, and what needs it gives an 
 
 The parent gives each program a page for its report. The program writes its number there and leaves. A token on the same
 page tells the parent that the program is gone, however that happened. So `six_wait` tells apart a program that gave a
-number and one that something else ended.
+number and one that an order ended, and says which order that was.
 
 ## Memory and threads
 
@@ -47,6 +48,33 @@ A pipe is memory that all programs with one of its ends share: counts of the wri
 
 Writing to a pipe that nobody reads ends the program with 141, unless it asked for an error instead.
 
+## Terminals
+
+A terminal is memory as well (package `tty`): one ring for what is typed, one for what is shown, and the settings.
+`six_new_terminal` gives two open files. Whoever draws the terminal types into the first one and reads there what is
+shown, and all programs together have the other one. When no program is left, the first one ends. When nobody types any
+more, the programs read the end of their input.
+
+A lock guards the memory, with tokens as in a pipe, so a program that ends in the middle holds nobody up. The settings and
+their numbers are those of Linux.
+
+## Orders and jobs
+
+An order is a number, the same as for a signal of Linux. Nothing ever interrupts the code of a program:
+
+- `six_listen` names the orders that a program wants to hear. Then a call that waits comes back with the error 4 when
+  one arrives, and `six_heard` says which ones came.
+- To all others the core does what the order says: it ends them, halts them or lets them go on.
+- The orders of `six_ignore` mean nothing to a program, nor to those that it starts.
+
+A job is a group of programs in a purse of their own (`six_new_job`), so an order reaches everything that was started in
+it. A shell leads its terminal with `six_lead`: the keys that are orders come to it, and it passes them on to the job that
+it put in front with `six_front`. A program of another job that reads the terminal waits until its job is in front.
+`six_wait` also tells when a program of a job halted. The keys of a terminal that nobody leads go to the program that
+`six_drive` names.
+
+A program that is halted never holds a lock that others wait for: the core lets it go on until it let go.
+
 ## Files
 
 `six_open`, `six_read` and the other functions for files give a number below zero when something is wrong, with the
@@ -59,6 +87,7 @@ Some names mean open files or devices and not files on the disk:
 | --- | --- |
 | `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | the first three open files |
 | `/dev/fd/N`, `/proc/self/fd/N` | the open file N |
+| `/dev/tty` | the terminal that the program belongs to |
 | `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` | the device |
 
 A device file on the disk opens the device with its number.

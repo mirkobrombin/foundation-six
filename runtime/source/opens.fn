@@ -64,6 +64,8 @@ struct Open {
     GoneToken usize
     // The token that wakes the others who want to write when this program is gone.
     LeftToken usize
+    // The purse of the program that hears the keys typed here, when nobody leads the terminal, or 0.
+    Drives usize
     // How many numbers name this, and how many calls use it at the moment.
     Users atomic.Atomic<u32>
     // The next free place.
@@ -155,13 +157,15 @@ fn letGoOpen(address usize) void {
         if (*open).Users.Subtract(1, .AcquireRelease) != 1 return
         const kind = (*open).Kind
         if kind == start.Disk { discard withoutValue(tree().LetGo((*open).File)) }
-        if kind == start.Reader || kind == start.Writer {
-            discard call.TakeAway(call.None, (*open).At, (*open).At + pipeSize)
+        if kind == start.Typist { hangUp(open) }
+        if isPipe(kind) || isEnd(kind) {
+            const size usize = if isPipe(kind) { pipeSize } else { terminalSize }
+            discard call.TakeAway(call.None, (*open).At, (*open).At + size)
             if (*open).PlaceToken != call.None { discard call.Drop((*open).PlaceToken) }
             // After the place, so that those who look again find it left.
             if (*open).LeftToken != call.None { discard call.Drop((*open).LeftToken) }
             if (*open).GoneToken != call.None { discard call.Drop((*open).GoneToken) }
-            discard call.Drop((*open).Token)
+            if (*open).Token != call.None { discard call.Drop((*open).Token) }
             discard call.Drop((*open).Memory)
         }
         if (*open).Shared != 0 {
@@ -212,6 +216,7 @@ fn newOpen(kind usize, flags usize) usize {
         (*open).PlaceToken = call.None
         (*open).GoneToken = call.None
         (*open).LeftToken = call.None
+        (*open).Drives = 0
         (*open).Users.Store(1, .Release)
         return address
     }
@@ -317,11 +322,12 @@ fn takeOpens(block *start.Block) void {
             const open = openAt(address)
             (*open).File = given.File
             (*open).Token = given.Token
-            if given.Kind == start.Reader || given.Kind == start.Writer {
+            if isPipe(given.Kind) || isEnd(given.Kind) {
                 (*open).File = 0
                 (*open).Memory = given.Memory
                 (*open).At = showOf(address)
-                if !showShared(given.Memory, (*open).At, pipeSize) { panic("a pipe has no memory") }
+                const size usize = if isPipe(given.Kind) { pipeSize } else { terminalSize }
+                if !showShared(given.Memory, (*open).At, size) { panic("a pipe has no memory") }
             }
             if given.Position != start.None {
                 (*open).SharedMemory = given.Position

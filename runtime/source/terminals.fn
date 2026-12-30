@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+import six.start
+import six.tty
+
+// Terminals. One is memory that everybody shares who has it open (package tty). Whoever types and draws has one end
+// of it, and all programs together the other one. No service stands in between: a program that makes a terminal is
+// that terminal. The keys that are orders go to the program that leads the terminal, or without one from here to
+// everything that was started on it.
+
+const terminalSize usize = tty.Size
+
+// The settings, as programs ask for them and change them. The numbers are those of Linux.
+@layout(c)
+struct Settings {
+    Input u32
+    Output u32
+    Control u32
+    Local u32
+    Letters [32]u8
+}
+
+fn settingsOf(open *Open) *tty.Settings {
+    // SAFETY: the open file is an end of a terminal, whose memory is shown.
+    unsafe { return tty.SettingsAt((*open).At) }
+}
+
+// Where a number of the settings lies in the memory of the terminal.
+fn placeAt(open *Open, number *const atomic.Atomic<u32>) usize {
+    // SAFETY: both are addresses in the same memory.
+    unsafe { return pointerAddress(number) - (*open).At }
+}
+
+fn takeSettings(open *Open) void {
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        const settings = settingsOf(open)
+        const lockAt = placeAt(open, addressOf((*settings).Lock))
+        const placesAt = placeAt(open, addressOf((*settings).Places[0]))
+        takeTogether(open, lockAt, placesAt, nameAmong(open, lockAt, placesAt))
+    }
+}
+
+fn dropSettings(open *Open) void {
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe { dropTogether(open, placeAt(open, addressOf((*settingsOf(open)).Lock))) }
+}
+
+// Makes sure that the others look again when this program is gone, since it could have changed something without
+// waking anybody.
+fn promiseTerminal(open *Open) void {
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe { promise(open, placeAt(open, addressOf((*settingsOf(open)).Gone))) }
+}
+
+fn rouseReaders(ring *tty.Ring) void {
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe { rouse(addressOf((*ring).ReadersWait), addressOf((*ring).ForReaders)) }
+}
+
+fn rouseWriters(ring *tty.Ring) void {
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe { rouse(addressOf((*ring).WritersWait), addressOf((*ring).ForWriters)) }
+}
+
+// Waits until a ring changes, somebody goes away, or the job in front is another one. True when an order came first.
+fn pauseAtTerminal(open *Open, number *const atomic.Atomic<u32>, seen u32, gone u32, front u32, until usize) bool {
+    // SAFETY: bounds: the list has room for three numbers and those of the orders.
+    unsafe {
+        const settings = settingsOf(open)
+        var list [6]call.Expected = [call.Expected { Address = 0 Value = 0 }; 6]
+        list[0] = call.Expected { Address = pointerAddress(number) Value = numberFrom(seen) }
+        list[1] = call.Expected { Address = pointerAddress(addressOf((*settings).Gone)) Value = numberFrom(gone) }
+        list[2] = call.Expected { Address = pointerAddress(frontOf(settings)) Value = numberFrom(front) }
+        return pauseOnAny(pointerAddress(addressOf(list[0])), 3, until)
+    }
+}
+
+// Whether this program may use the terminal now. One whose job is not in front waits until it is.
+fn mayUse(open *Open, front u32) bool {
+    // SAFETY: the open files stay as long as this program uses them.
+    unsafe {
+        if orders.Job == 0 || here.Terminal == 0 || front == 0 || numberFrom(front) == orders.Job return true
+        // Another terminal than that of its job is free for it.
+        return (*settingsOf(open)).Number != (*ownTerminal()).Number
+    }
+}
+
+// Without lines a time can end the waiting: from the start on, or after each byte.
+struct Patience {
+    Date usize
+    Last usize
+}
+
+fn readTerminal(open *Open, into usize, size usize) usize {
+    if size == 0 return 0
+    promiseTerminal(open)
+    const settings = settingsOf(open)
+    var part usize = 0
+    var patience = Patience { Date = 0 Last = 0 }
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        const typed = tty.TypedAt((*open).At)
+        discard (*typed).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const front = (*frontOf(settings)).Load(.Acquire)
+            const seen = (*typed).ForReaders.Load(.SequentiallyConsistent)
+            const gone = lookAgain(addressOf((*settings).Gone))
+            if mayUse(open, front) {
+                takeSettings(open)
+                const isDone = isEnough(open, size, has(numberFrom(gone), tty.TypistGone), &patience)
+                if isDone { part = tty.TakeTyped((*open).At, into, size) }
+                dropSettings(open)
+                if isDone break
+            }
+            if pauseAtTerminal(open, addressOf((*typed).ForReaders), seen, gone, front, patience.Date) {
+                part = isError | interrupted
+                break
+            }
+        }
+        discard (*typed).ReadersWait.Subtract(1, .Relaxed)
+        if (part & isError) == 0 && part != 0 { rouseWriters(typed) }
+    }
+    part
+}
+
+// Whether a read has what it wants. The caller has the lock.
+fn isEnough(open *Open, size usize, isLast bool, &patience Patience) bool {
+    const settings = settingsOf(open)
+    // SAFETY: bounds: the letters are 32.
+    unsafe {
+        if isLast return true
+        if has((*settings).Local, tty.LocalLines) return tty.CanRead((*open).At)
+        const there = tty.HeldIn(tty.TypedAt((*open).At))
+        const least = usize.From((*settings).Letters[tty.LetterLeast])
+        const tenths = usize.From((*settings).Letters[tty.LetterTime])
+        if there != 0 && (there >= least || there >= size) return true
+        if tenths == 0 {
+            patience.Date = 0
+            return least == 0
+        }
+        if (least == 0 || there != 0) && (patience.Date == 0 || there != patience.Last) {
+            patience.Date = call.Ticks() + call.TicksPerMillisecond() * 100 * tenths
+        }
+        patience.Last = there
+        return patience.Date != 0 && call.Ticks() >= patience.Date
+    }
+}
+
+fn writeTerminal(open *Open, from usize, size usize) usize {
+    promiseTerminal(open)
+    const settings = settingsOf(open)
+    var done usize = 0
+    var waits = false
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        const shown = tty.ShownAt((*open).At)
+        while done < size {
+            const front = (*frontOf(settings)).Load(.Acquire)
+            const seen = (*shown).ForWriters.Load(.SequentiallyConsistent)
+            const gone = lookAgain(addressOf((*settings).Gone))
+            if has(numberFrom(gone), tty.TypistGone) {
+                if done == 0 { done = isError | broken }
+                break
+            }
+            const isFree = !has((*settings).Local, tty.LocalStopsWriters) || mayUse(open, front)
+            var part usize = 0
+            if isFree && (*settings).Held.Load(.SequentiallyConsistent) == 0 {
+                takeSettings(open)
+                part = tty.Show((*open).At, from + done, size - done)
+                dropSettings(open)
+            }
+            done += part
+            if part != 0 {
+                rouseReaders(shown)
+                continue
+            }
+            if !waits {
+                // Look once more after saying so.
+                waits = true
+                discard (*shown).WritersWait.Add(1, .SequentiallyConsistent)
+                continue
+            }
+            if pauseAtTerminal(open, addressOf((*shown).ForWriters), seen, gone, front, 0) {
+                if done == 0 { done = isError | interrupted }
+                break
+            }
+        }
+        if waits { discard (*shown).WritersWait.Subtract(1, .Relaxed) }
+    }
+    done
+}
+
+// Takes what the terminal shows. Without any program that has it open this is an error at the end, as on Linux.
+fn readShown(open *Open, into usize, size usize) usize {
+    if size == 0 return 0
+    promiseTerminal(open)
+    const settings = settingsOf(open)
+    var part usize = 0
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        const shown = tty.ShownAt((*open).At)
+        discard (*shown).ReadersWait.Add(1, .SequentiallyConsistent)
+        while part == 0 {
+            const front = (*frontOf(settings)).Load(.Acquire)
+            const seen = (*shown).ForReaders.Load(.SequentiallyConsistent)
+            const gone = lookAgain(addressOf((*settings).Gone))
+            takeSettings(open)
+            part = tty.TakeFrom(shown, into, size)
+            dropSettings(open)
+            if part != 0 break
+            if has(numberFrom(gone), tty.ProgramsGone) {
+                part = isError | broken
+                break
+            }
+            if pauseAtTerminal(open, addressOf((*shown).ForReaders), seen, gone, front, 0) {
+                part = isError | interrupted
+            }
+        }
+        discard (*shown).ReadersWait.Subtract(1, .Relaxed)
+        if (part & isError) == 0 { rouseWriters(shown) }
+    }
+    part
+}
+
+// Types into the terminal.
+fn typeInto(open *Open, from usize, size usize) usize {
+    promiseTerminal(open)
+    const settings = settingsOf(open)
+    var done usize = 0
+    var waits = false
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        const typed = tty.TypedAt((*open).At)
+        const shown = tty.ShownAt((*open).At)
+        while done < size {
+            const front = (*frontOf(settings)).Load(.Acquire)
+            const seen = (*typed).ForWriters.Load(.SequentiallyConsistent)
+            const gone = lookAgain(addressOf((*settings).Gone))
+            takeSettings(open)
+            const part = tty.Type((*open).At, from + done, size - done)
+            dropSettings(open)
+            done += part.Taken
+            if part.Signals != 0 { sendKeys(open, part.Signals) }
+            if part.Taken != 0 {
+                rouseReaders(typed)
+                rouseReaders(shown)
+                // A key can let go on what was held back.
+                rouseWriters(shown)
+                continue
+            }
+            if !waits {
+                waits = true
+                discard (*typed).WritersWait.Add(1, .SequentiallyConsistent)
+                continue
+            }
+            if pauseAtTerminal(open, addressOf((*typed).ForWriters), seen, gone, front, 0) {
+                if done == 0 { done = isError | interrupted }
+                break
+            }
+        }
+        if waits { discard (*typed).WritersWait.Subtract(1, .Relaxed) }
+    }
+    done
+}
+
+// Brings orders, one bit each, to whoever leads the terminal, or to the program that was started on it.
+fn sendKeys(open *Open, bits usize) void {
+    const settings = settingsOf(open)
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        const leader = numberFrom((*settings).Leader.Load(.Acquire))
+        if leader != 0 && !has(leader, tty.LeaderGone) {
+            discard (*settings).Keys.Or(small(bits), .AcquireRelease)
+            discard call.Wake((*settings).Keys, everybody)
+            return
+        }
+        if (*open).Drives == 0 return
+        for number in one..32 {
+            // Nobody would let a program go on that a key halts.
+            const meaning = meaningOf(number)
+            const orderly = match meaning {
+                Halt: call.Others.Nothing
+                _: meaning
+            }
+            if has(bits, bitOf(number)) { discard call.Order((*open).Drives, bitOf(number), orderly) }
+        }
+    }
+}
+
+// Nobody types any more. What was started on the terminal hears that, or ends.
+fn hangUp(open *Open) void {
+    // SAFETY: the caller has the last share of the open file.
+    unsafe {
+        if (*open).Drives == 0 return
+        discard call.Order((*open).Drives, 1, .End)
+        discard call.Drop((*open).Drives)
+        (*open).Drives = 0
+    }
+}
+
+// An end of a terminal for this program, whose memory and token it gives away. Gives the open file or 0.
+fn endOfTerminal(kind usize, memory usize, token usize) usize {
+    const address usize = if memory == call.None { 0 } else {
+        newOpen(kind, start.MayRead | start.MayWrite)
+    }
+    if address != 0 {
+        // SAFETY: a new open file belongs to the caller.
+        unsafe {
+            const open = openAt(address)
+            (*open).At = showOf(address)
+            (*open).Memory = memory
+            (*open).Token = token
+            if showShared(memory, (*open).At, terminalSize) return address
+        }
+        letGoOpen(address)
+        return 0
+    }
+    if memory != call.None { discard call.Drop(memory) }
+    if token != call.None { discard call.Drop(token) }
+    0
+}
+
+// Makes a terminal, and writes the numbers of both ends: the one to type into, and the one for programs. The size has
+// the rows in its lowest 16 bits and the columns above them.
+extern c fn newTerminal(both *i32, size usize) isize as six_new_terminal {
+    const memory = valueOr(call.NewMemory(terminalSize / page), call.None)
+    if memory == call.None return fail(noMemory)
+    const other = valueOr(call.Copy(memory, call.All), call.None)
+    const typist = valueOr(call.NewToken(memory, tty.GoneAt(), tty.TypistGone), call.None)
+    const programs = valueOr(call.NewToken(memory, tty.GoneAt(), tty.ProgramsGone), call.None)
+    const first usize = if typist == call.None || programs == call.None { 0 } else {
+        endOfTerminal(start.Typist, memory, typist)
+    }
+    // SAFETY: a new open file belongs to the caller, who has room for two numbers.
+    unsafe {
+        if first != 0 {
+            tty.Begin((*openAt(first)).At, anyNumber() >> 1)
+            if size != 0 { (*settingsOf(openAt(first))).Size.Store(size, .Release) }
+        }
+        const second = endOfTerminal(start.Terminal, other, programs)
+        if first == 0 || second == 0 {
+            if first != 0 { letGoOpen(first) }
+            if second != 0 { letGoOpen(second) }
+            return fail(noMemory)
+        }
+        const from = nameOpened(first)
+        const to = if from < 0 { from } else { nameOpened(second) }
+        if from < 0 { letGoOpen(second) }
+        const typing = i32.From(from) else { return fail(noMemory) }
+        if to < 0 {
+            if from >= 0 { discard close(typing) }
+            return to
+        }
+        const working = i32.From(to) else { return fail(noMemory) }
+        *both = typing
+        *(both + 1) = working
+    }
+    0
+}
+
+// The terminal of this program once more, for the name /dev/tty.
+fn openOwnTerminal(flags usize) isize {
+    // SAFETY: the open file of that terminal stays as long as the program.
+    unsafe {
+        if here.Terminal == 0 return fail(noDevice)
+        const memory = valueOr(call.Copy((*openAt(here.Terminal)).Memory, call.All), call.None)
+        const address = endOfTerminal(start.Terminal, memory, sameToken((*ownTerminal()).Number))
+        if address == 0 return fail(noMemory)
+        (*openAt(address)).Flags = flags
+        return nameOpened(address)
+    }
+}
+
+// A copy of the token that says that programs have a terminal, from an open file of this program, or `None`. A
+// program that closed all of those does not keep the terminal open for others.
+fn sameToken(number usize) usize {
+    var token = call.None
+    // SAFETY: the lock keeps the numbers, and with them the open files.
+    unsafe {
+        take(addressOf(opens.Lock))
+        for place in none..opens.End {
+            const address = (*numberAt(place)).Load(.Relaxed)
+            if address == 0 || token != call.None continue
+            const open = openAt(address)
+            if (*open).Kind != start.Terminal || (*open).Token == call.None continue
+            if (*settingsOf(open)).Number == number { token = valueOr(call.Copy((*open).Token, call.All), call.None) }
+        }
+        drop(addressOf(opens.Lock))
+    }
+    token
+}
+
+// The terminal that the program belongs to, from its block.
+fn takeTerminal(block *start.Block) void {
+    const memory = start.Find(block, "terminal")
+    if memory == start.None return
+    // SAFETY: only one thread runs, and the open file stays as long as the program.
+    unsafe { here.Terminal = endOfTerminal(start.Terminal, memory, call.None) }
+}
+
+// Lets a new program belong to a terminal: the one behind a number, or the one of this program.
+fn giveTerminal(&writer start.BlockWriter, &making Making, file i32) void {
+    // SAFETY: the open file stays until the share is given back.
+    unsafe {
+        const address = if file < 0 { here.Terminal } else { keep(file) }
+        if address == 0 {
+            if file >= 0 { making.IsGood = false }
+            return
+        }
+        const open = openAt(address)
+        if (*open).Kind == start.Terminal {
+            writer.AddThing("terminal", making.give((*open).Memory, call.All))
+        } else { making.IsGood = false }
+        if file >= 0 { letGoOpen(address) }
+    }
+}
+
+// Lets the keys of a terminal without a leader reach a program that was started on it, and tells it when nobody types
+// any more.
+extern c fn driveProgram(file i32, child usize) isize as six_drive {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    // SAFETY: the open file stays until `used`, and the lock guards the children.
+    unsafe {
+        const open = openAt(address)
+        take(addressOf(children.Lock))
+        const isThere = isChild(child)
+        const purse = if isThere { valueOr(call.Copy((*childAt(child)).Purse, call.All), call.None) } else { call.None }
+        drop(addressOf(children.Lock))
+        const isGood = (*open).Kind == start.Typist && purse != call.None
+        if isGood {
+            if (*open).Drives != 0 { discard call.Drop((*open).Drives) }
+            (*open).Drives = purse
+        } else {
+            if purse != call.None { discard call.Drop(purse) }
+        }
+        used(address)
+        return if isGood { 0 } else { fail(invalid) }
+    }
+}
+
+fn isEnd(kind usize) bool { kind == start.Terminal || kind == start.Typist }
+
+// The terminal behind a number for the time of a call, or 0 with the number of an error.
+fn useTerminal(file i32, &why isize) usize {
+    const address = use(file)
+    if address == 0 {
+        why = fail(badFile)
+        return 0
+    }
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        if isEnd((*openAt(address)).Kind) return address
+        used(address)
+    }
+    why = fail(noTerminal)
+    0
+}
+
+extern c fn isTerminal(file i32) bool as six_is_terminal {
+    var why isize = 0
+    const address = useTerminal(file, &why)
+    if address != 0 { used(address) }
+    address != 0
+}
+
+extern c fn terminalSettings(file i32, into *Settings) isize as six_terminal_settings {
+    var why isize = 0
+    const address = useTerminal(file, &why)
+    if address == 0 return why
+    // SAFETY: the open file stays until `used`, and the caller has room for the settings.
+    unsafe {
+        const open = openAt(address)
+        const settings = settingsOf(open)
+        takeSettings(open)
+        *into = Settings {
+            Input = small((*settings).Input) Output = small((*settings).Output) Control = small((*settings).Control)
+            Local = small((*settings).Local) Letters = (*settings).Letters
+        }
+        dropSettings(open)
+        used(address)
+    }
+    0
+}
+
+// Changes the settings. With `forgets` all that was typed and not read yet is lost.
+extern c fn changeSettings(file i32, from *const Settings, forgets bool) isize as six_change_terminal {
+    var why isize = 0
+    const address = useTerminal(file, &why)
+    if address == 0 return why
+    // SAFETY: the open file stays until `used`, and the caller has the settings.
+    unsafe {
+        const open = openAt(address)
+        const settings = settingsOf(open)
+        const isGood = waitForFront(open)
+        if isGood {
+            takeSettings(open)
+            if forgets { tty.ForgetTyped((*open).At) }
+            (*settings).Input = numberFrom((*from).Input)
+            (*settings).Output = numberFrom((*from).Output)
+            (*settings).Control = numberFrom((*from).Control)
+            (*settings).Letters = (*from).Letters
+            tty.SetLocal((*open).At, numberFrom((*from).Local))
+            if !has((*settings).Input, tty.InputStops) { (*settings).Held.Store(0, .SequentiallyConsistent) }
+            dropSettings(open)
+            // Whoever waits may have to wait for something else now.
+            rouseReaders(tty.TypedAt((*open).At))
+            rouseWriters(tty.ShownAt((*open).At))
+        }
+        used(address)
+        return if isGood { 0 } else { fail(interrupted) }
+    }
+}
+
+// A program whose job is not in front changes nothing that others see. False when an order came first.
+fn waitForFront(open *Open) bool {
+    // SAFETY: the memory stays while this program has the terminal open.
+    unsafe {
+        if (*open).Kind == start.Typist return true
+        const number = frontOf(settingsOf(open))
+        while true {
+            const front = (*number).Load(.Acquire)
+            if mayUse(open, front) return true
+            if pauseOn(number, front, 0) return false
+        }
+    }
+    false
+}
+
+// The rows, the columns, and both sizes in points, 16 bits each.
+extern c fn sizeOfTerminal(file i32, into *usize) isize as six_terminal_size {
+    var why isize = 0
+    const address = useTerminal(file, &why)
+    if address == 0 return why
+    // SAFETY: the open file stays until `used`, and the caller has room for the size.
+    unsafe { *into = (*settingsOf(openAt(address))).Size.Load(.Acquire) }
+    used(address)
+    0
+}
+
+extern c fn changeSize(file i32, size usize) isize as six_change_terminal_size {
+    var why isize = 0
+    const address = useTerminal(file, &why)
+    if address == 0 return why
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        if (*settingsOf(open)).Size.Swap(size, .AcquireRelease) != size { sendKeys(open, bitOf(28)) }
+    }
+    used(address)
+    0
+}
+
+// Forgets what was typed and not read yet.
+extern c fn forgetTyped(file i32) isize as six_forget_typed {
+    var why isize = 0
+    const address = useTerminal(file, &why)
+    if address == 0 return why
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        takeSettings(open)
+        tty.ForgetTyped((*open).At)
+        dropSettings(open)
+        rouseWriters(tty.TypedAt((*open).At))
+    }
+    used(address)
+    0
+}

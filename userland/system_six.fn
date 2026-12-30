@@ -122,13 +122,15 @@ struct Plan {
     Variables *const *const u8
     Opens *const i32
     OpenCount usize
+    Job usize
+    Terminal i32
 }
 
 @target(six)
 @layout(c)
 struct Ended {
     Code u32
-    Died u32
+    How u32
 }
 
 @target(six)
@@ -596,7 +598,8 @@ fn started(path Block, words array.Array<Block>, variables array.Array<Block>) R
     unsafe {
         const plan = Plan {
             Folder = Here Limit = 0 Name = path.items NameSize = path.count Words = addressOf(one[0])
-            Variables = addressOf(two[0]) Opens = null<*const i32>() OpenCount = 0
+            Variables = addressOf(two[0]) Opens = null<*const i32>() OpenCount = 0 Job = 0
+            Terminal = -1
         }
         return outcome(askStart(addressOf(plan)))
     }
@@ -607,25 +610,25 @@ fn started(path Block, words array.Array<Block>, variables array.Array<Block>) R
 @target(six)
 fn Execute(path Block, words array.Array<Block>, variables array.Array<Block>) i32 {
     const number = started(path, words, variables) else code { return code }
-    var ended = Ended { Code = 0 Died = 0 }
+    var ended = Ended { Code = 0 How = 0 }
     // SAFETY: abi: the runtime writes how the program ended.
     unsafe { if askWait(number, true, addressOf(ended)) < 0 return Invalid }
     // A program that something else ended has the code that a shell shows for a killed one.
     const code = i32.From(ended.Code) else 0
-    Exit(137 if ended.Died != 0 else code)
+    Exit(137 if ended.How != 0 else code)
     0
 }
 
 @target(six)
 fn waited(process i32, &state i32) Result<usize, i32> {
     const number = usize.From(process) else { return .Err(noChild) }
-    var ended = Ended { Code = 0 Died = 0 }
+    var ended = Ended { Code = 0 How = 0 }
     // SAFETY: abi: the runtime writes how the program ended.
     unsafe {
         const found = outcome(askWait(number, true, addressOf(ended))) else code { return .Err(code) }
         // The form that Linux has: the signal in the lowest bits, or the code above them.
         const code = i32.From(ended.Code & 255) else 0
-        state = 9 if ended.Died != 0 else code << 8
+        state = 9 if ended.How != 0 else code << 8
         return .Ok(found)
     }
 }

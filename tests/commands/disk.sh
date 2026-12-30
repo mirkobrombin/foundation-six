@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 # Makes the disk with the commands and the cases, after tests/commands/build.sh. It needs f2fs-tools.
 #   tests/commands/disk.sh CASES [ZONE FILE]
+# Some cases ask for files of the next hour, so the machine starts with the time of the record:
+#   system/run.sh build/commands/bundle.cpio build/commands/disk -rtc base="$(date -u -r CASES +%FT%T)"
 set -eu
 cases=$(realpath "$1") zone=${2:-/usr/share/zoneinfo/Europe/Rome}
 cd "$(dirname "$0")/../.."

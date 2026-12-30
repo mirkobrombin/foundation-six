@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.native
+
+import std.atomic
+
+// Terminals: lines, keys that are orders, jobs in front and behind, and what happens when one side goes. The test types
+// and reads what is shown; its children have the terminal as their input and output.
+
+const orderHangUp usize = 1
+const orderInterrupt usize = 2
+const orderTerminate usize = 15
+const orderGoOn usize = 18
+const orderSuspend usize = 20
+const orderSize usize = 28
+
+const keyInterrupt usize = 3
+const keyEnd usize = 4
+const keySuspend usize = 26
+const keyErase usize = 127
+
+fn bit(number usize) usize {
+    const one usize = 1
+    one << number - 1
+}
+
+fn say(value String) void {
+    // SAFETY: the text stays until the next use of its place.
+    unsafe { expect(writeFile(1, put(6, value), sizeOfText(value)) > 0, "nothing was said") }
+}
+
+struct Pair {
+    Typist i32
+    Program i32
+}
+
+fn newPair() Pair {
+    var both [2]i32 = [0, 0]
+    // SAFETY: bounds: there is room for two numbers.
+    unsafe { expect(newTerminal(addressOf(both[0]), 24 | 80 << 16) == 0, "no terminal was made") }
+    Pair { Typist = both[0] Program = both[1] }
+}
+
+// Starts a child on the terminal, which this program closes then.
+fn onTerminal(pair Pair, what String) usize {
+    const number = good(childIn(what, "", "", pair.Program, pair.Program, pair.Program, 0, pair.Program), "to start")
+    close(pair.Program)
+    number
+}
+
+fn type(pair Pair, value String) void {
+    // SAFETY: the text stays until the next use of its place.
+    unsafe {
+        const size = signed(sizeOfText(value))
+        expect(writeFile(pair.Typist, put(7, value), sizeOfText(value)) == size, "a text was not typed")
+    }
+}
+
+fn typeKey(pair Pair, key usize) void {
+    var room usize = key
+    // SAFETY: bounds: the number has room for the byte.
+    unsafe {
+        const at = pointerFromAddress<*const u8>(pointerAddress(addressOf(room)))
+        expect(writeFile(pair.Typist, at, 1) == 1, "a key was not typed")
+    }
+}
+
+// What the terminal showed, for the case that nothing comes any more.
+@layout(c)
+struct Watch {
+    Shown [4096]u8
+    Count usize
+    Steps atomic.Atomic<usize>
+    IsOver atomic.Atomic<u32>
+}
+
+export c var watch Watch as six_native_watch = Watch {}
+
+fn sayShown() void {
+    print("native: the terminal showed at the end:")
+    // SAFETY: bounds: only what was shown is said.
+    unsafe {
+        const from = watch.Count - (if watch.Count < 400 { watch.Count } else { 400 })
+        for index in from..watch.Count { discard writeFile(1, addressOf(watch.Shown[index % 4096]), 1) }
+        printNumber("native: steps before that: ", watch.Steps.Load(.Relaxed))
+    }
+}
+
+// Ends the test when nothing happens for ten seconds.
+extern c fn watching(data *void) *void as six_native_watching {
+    // SAFETY: the numbers are atomic, and the text only serves whoever reads it.
+    unsafe {
+        var seen usize = 0
+        var turns usize = 0
+        while watch.IsOver.Load(.Acquire) == 0 {
+            sleepUntil(timeOf(1) + 10000000)
+            const now = watch.Steps.Load(.Acquire)
+            turns = if now == seen { turns + 1 } else { 0 }
+            seen = now
+            if turns == 1000 {
+                sayShown()
+                panic("nothing happens any more")
+            }
+        }
+    }
+    data
+}
+
+// Reads what the terminal shows until a text comes. What is before it is lost.
+fn awaitText(pair Pair, value String) void {
+    const size = sizeOfText(value)
+    var matched usize = 0
+    var room usize = 0
+    // SAFETY: bounds: the number has room for the byte, and the text ends in a zero.
+    unsafe {
+        while matched < size {
+            const got = readFile(pair.Typist, pointerFromAddress<*u8>(pointerAddress(addressOf(room))), 1)
+            if got != 1 {
+                sayShown()
+                panic("a terminal ended before it showed a text")
+            }
+            writeByte(pointerAddress(addressOf(watch.Shown[watch.Count % 4096])), room % 256)
+            watch.Count += 1
+            discard watch.Steps.Add(1, .Relaxed)
+            // No text here begins twice with the same letters.
+            const wanted = byteAt(pointerAddress(put(8, value)) + matched)
+            if room % 256 == wanted { matched += 1 } else {
+                matched = if room % 256 == byteAt(pointerAddress(put(8, value))) { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+// Reads until nobody has the terminal any more.
+fn drain(pair Pair) void {
+    var room [64]u8 = [0; 64]
+    // SAFETY: bounds: the room has 64 bytes.
+    unsafe { while readFile(pair.Typist, addressOf(room[0]), 64) > 0 {} }
+}
+
+fn checkTerminals() void {
+    // SAFETY: the thread uses the watch only.
+    unsafe {
+        const watcher = runThread(watching, null<*void>())
+        checkAllTerminals()
+        watch.IsOver.Store(1, .Release)
+        discard waitThread(watcher)
+    }
+}
+
+fn checkAllTerminals() void {
+    for round in none..3 {
+        discard round
+        checkLines()
+    }
+    print("native: a terminal makes lines and ends")
+    for round in none..20 {
+        discard round
+        checkKeys()
+    }
+    print("native: keys end programs, and tell those that hear them")
+    checkOwnTerminal()
+    for round in none..10 {
+        discard round
+        checkJobs()
+    }
+    print("native: jobs halt, go on in front, and wait behind")
+    for round in none..10 {
+        discard round
+        checkInner()
+    }
+    print("native: a leader within a job gives the terminal back")
+    checkHangUp()
+    print("native: all hear when nobody types any more")
+}
+
+fn checkLines() void {
+    const pair = newPair()
+    expect(isTerminal(pair.Program) && isTerminal(pair.Typist) && !isTerminal(-1), "a terminal is none")
+    const number = onTerminal(pair, "forward")
+    type(pair, "first\n")
+    // Once as it is typed, and once from the program.
+    awaitText(pair, "first\r\nfirst\r\n")
+    type(pair, "wrong")
+    awaitText(pair, "wrong")
+    for index in none..5 {
+        discard index
+        typeKey(pair, keyErase)
+    }
+    type(pair, "right\n")
+    awaitText(pair, " ")
+    awaitText(pair, "right\r\nright\r\n")
+    typeKey(pair, keyEnd)
+    const ended = ending(number)
+    expect(ended.How == 0 && ended.Code == 0, "a program did not end with its input")
+    drain(pair)
+    close(pair.Typist)
+}
+
+fn checkKeys() void {
+    // One that knows nothing about keys.
+    const pair = newPair()
+    const number = onTerminal(pair, "again")
+    expect(drive(pair.Typist, number) == 0, "nobody hears the keys")
+    awaitText(pair, "again\r\n")
+    typeKey(pair, keyInterrupt)
+    drain(pair)
+    expect(ending(number).How == 1, "a key did not end a program")
+    close(pair.Typist)
+    // One that hears them.
+    const other = newPair()
+    const hears = onTerminal(other, "hear")
+    expect(drive(other.Typist, hears) == 0, "nobody hears the keys")
+    awaitText(other, "listens 24 80\r\n")
+    typeKey(other, keyInterrupt)
+    awaitText(other, "interrupted\r\n")
+    expect(changeSize(other.Typist, 50 | 132 << 16) == 0, "a size did not change")
+    awaitText(other, "size 50 132\r\n")
+    expect(orderProgram(hears, orderTerminate) == 0, "an order did not go out")
+    awaitText(other, "over\r\n")
+    const ended = ending(hears)
+    expect(ended.How == 0 && ended.Code == 7, "a program that hears an order ended with another number")
+    close(other.Typist)
+}
+
+fn sayOf(what String, size usize) void {
+    say(what + " " + digits(size % 65536) + " " + digits((size >> 16) % 65536) + "\n")
+}
+
+fn hearing() i32 {
+    var size usize = 0
+    // SAFETY: the number has room for the size.
+    unsafe {
+        expect(listen(bit(orderInterrupt) | bit(orderSize) | bit(orderTerminate)) == 0, "to hear orders")
+        expect(terminalSize(0, addressOf(size)) == 0, "a terminal has no size")
+        sayOf("listens", size)
+        while true {
+            // A read of the terminal comes back with an order.
+            var letter usize = 0
+            expect(readFile(0, pointerFromAddress<*u8>(pointerAddress(addressOf(letter))), 1) == -4, "a read went on")
+            const bits = heard(false, 0)
+            if (bits & bit(orderInterrupt)) != 0 { say("interrupted\n") }
+            if (bits & bit(orderSize)) != 0 {
+                expect(terminalSize(0, addressOf(size)) == 0, "a terminal has no size")
+                sayOf("size", size)
+            }
+            if (bits & bit(orderTerminate)) != 0 {
+                say("over\n")
+                return 7
+            }
+        }
+    }
+    1
+}
+
+// Without lines each letter comes at once, and a time can end a read.
+fn echoing() i32 {
+    // SAFETY: bounds: the settings and the letter have the size that the calls want.
+    unsafe {
+        var settings = Settings { Input = 0 Output = 0 Control = 0 Local = 0 Letters = [0; 32] }
+        expect(settingsOf(0, addressOf(settings)) == 0, "a terminal has no settings")
+        const before = settings
+        settings.Local = 0
+        settings.Letters[5] = 1
+        settings.Letters[6] = 0
+        expect(changeSettings(0, addressOf(settings), false) == 0, "the settings did not change")
+        var letter usize = 0
+        const at = pointerFromAddress<*u8>(pointerAddress(addressOf(letter)))
+        const began = timeOf(1)
+        expect(readFile(0, at, 1) == 0, "a letter came from nowhere")
+        expect(timeOf(1) - began >= 90000000, "a read did not wait long enough")
+        settings.Letters[6] = 1
+        settings.Letters[5] = 0
+        expect(changeSettings(0, addressOf(settings), false) == 0, "the settings did not change")
+        say("ready\n")
+        expect(readFile(0, at, 1) == 1 && letter == 113, "a letter did not come at once")
+        expect(readFile(0, at, 1) == 1 && letter == keyInterrupt, "a key was more than a letter")
+        expect(changeSettings(0, addressOf(before), true) == 0, "the settings did not change back")
+        say("done\n")
+    }
+    0
+}
+
+// All three numbers are something else, but the program still belongs to its terminal.
+fn onOwnTerminal() i32 {
+    const file = good(open("/dev/tty", 2), "to open the terminal")
+    expect(isTerminal(small(file)) && !isTerminal(0) && !isTerminal(1), "the wrong files are terminals")
+    // SAFETY: the text stays until the next use of its place.
+    unsafe { expect(writeFile(small(file), put(6, "own\n"), 4) == 4, "the terminal took nothing") }
+    0
+}
+
+fn isWell(ended Ended) bool { ended.How == 0 && ended.Code == 0 }
+
+fn checkOwnTerminal() void {
+    const none i32 = small(good(open("/dev/null", 2), "to open nothing"))
+    const pair = newPair()
+    const first = good(childIn("tty", "", "", none, none, 2, 0, pair.Program), "to start a child")
+    awaitText(pair, "own\r\n")
+    expect(isWell(ending(first)), "a program has no terminal")
+    const second = onTerminal(pair, "echo")
+    awaitText(pair, "ready\r\n")
+    type(pair, "q")
+    typeKey(pair, keyInterrupt)
+    awaitText(pair, "done\r\n")
+    expect(ending(second).Code == 0, "a terminal without lines failed")
+    close(pair.Typist)
+    close(none)
+}
+
+// A small shell: one job in front, which a key halts, then behind, then in front again until a key ends it.
+fn leading() i32 {
+    const hears = bit(orderInterrupt) | bit(orderSuspend) | bit(orderHangUp) | bit(orderSize)
+    expect(lead(true) == 0 && listen(hears) == 0, "to lead the terminal")
+    const job = good(newJob(), "to make a job")
+    const number = good(childIn("again", "", "", 0, 1, 2, job, -1), "to start a job")
+    const reader = good(childIn("forward", "", "", 0, 1, 2, job, -1), "to start a job")
+    expect(putInFront(job) == 0, "to put a job in front")
+    var ended = Ended { Code = 0 How = 0 }
+    // SAFETY: the call writes to the end only.
+    unsafe {
+        for turn in none..5 {
+            discard turn
+            expect(waitProgram(number, true, addressOf(ended)) == signed(number) && ended.How == 2, "a job did not halt")
+            expect(waitProgram(reader, true, addressOf(ended)) == signed(reader) && ended.How == 2, "half a job halted")
+            expect(putInFront(0) == 0, "to come back in front")
+            say("halted\n")
+            var letter [8]u8 = [0; 8]
+            expect(readFile(0, addressOf(letter[0]), 8) == 3 && letter[0] == 102, "a leader read something else")
+            say("front\n")
+            expect(putInFront(job) == 0 && orderJob(job, orderGoOn) == 0, "to let a job go on")
+        }
+        expect(waitProgram(number, true, addressOf(ended)) == signed(number), "to wait for a job")
+        expect(ended.How == 1 && ended.Code == 2, "a job did not end by a key")
+        expect(waitProgram(reader, true, addressOf(ended)) == signed(reader) && ended.How == 1, "half a job ended")
+        expect(putInFront(0) == 0 && dropJob(job) == 0, "to forget a job")
+        // One behind waits until it is in front.
+        const later = good(newJob(), "to make a job")
+        const behind = good(childIn("forward", "", "", 0, 1, 2, later, -1), "to start a job")
+        say("behind\n")
+        var line [8]u8 = [0; 8]
+        expect(readFile(0, addressOf(line[0]), 8) == 3 && line[0] == 97, "somebody behind took a line")
+        expect(putInFront(later) == 0, "to put a job in front")
+        expect(waitProgram(behind, true, addressOf(ended)) == signed(behind) && ended.Code == 0, "a job behind failed")
+        expect(putInFront(0) == 0, "to come back in front")
+        expect(heard(false, 0) == 0, "a leader heard keys for others")
+        say("end\n")
+        expect(heard(true, 0) == bit(orderInterrupt), "a leader did not hear its key")
+        expect(lead(false) == 0, "to give the terminal back")
+    }
+    0
+}
+
+fn checkJobs() void {
+    const pair = newPair()
+    const number = onTerminal(pair, "lead")
+    for turn in none..5 {
+        discard turn
+        awaitText(pair, "again\r\nagain\r\n")
+        typeKey(pair, keySuspend)
+        awaitText(pair, "halted\r\n")
+        type(pair, "fg\n")
+        awaitText(pair, "front\r\n")
+    }
+    awaitText(pair, "again\r\n")
+    typeKey(pair, keyInterrupt)
+    awaitText(pair, "behind\r\n")
+    type(pair, "ab\n")
+    type(pair, "for it\n")
+    awaitText(pair, "for it\r\n")
+    typeKey(pair, keyEnd)
+    awaitText(pair, "end\r\n")
+    typeKey(pair, keyInterrupt)
+    const ended = ending(number)
+    expect(ended.How == 0 && ended.Code == 0, "a leader failed")
+    close(pair.Typist)
+}
+
+// A leader that starts another one in a job.
+fn innerLeading() i32 {
+    expect(lead(true) == 0 && listen(bit(orderInterrupt)) == 0, "to lead the terminal")
+    const job = good(newJob(), "to make a job")
+    const number = good(childIn("lead", "", "", 0, 1, 2, job, -1), "to start a job")
+    expect(putInFront(job) == 0, "to put a job in front")
+    expect(ending(number).Code == 0, "a leader within a job failed")
+    expect(putInFront(0) == 0, "to come back in front")
+    expect(heard(false, 0) == 0, "keys for an inner leader reached the outer one")
+    say("outer\n")
+    expect(heard(true, 0) == bit(orderInterrupt), "a leader did not hear its key")
+    say("last\n")
+    0
+}
+
+fn checkInner() void {
+    const pair = newPair()
+    const number = onTerminal(pair, "inner")
+    for turn in none..5 {
+        discard turn
+        awaitText(pair, "again\r\n")
+        typeKey(pair, keySuspend)
+        awaitText(pair, "halted\r\n")
+        type(pair, "fg\n")
+    }
+    awaitText(pair, "again\r\n")
+    typeKey(pair, keyInterrupt)
+    awaitText(pair, "behind\r\n")
+    type(pair, "ab\n")
+    typeKey(pair, keyEnd)
+    awaitText(pair, "end\r\n")
+    typeKey(pair, keyInterrupt)
+    awaitText(pair, "outer\r\n")
+    typeKey(pair, keyInterrupt)
+    awaitText(pair, "last\r\n")
+    expect(ending(number).Code == 0, "a leader failed")
+    close(pair.Typist)
+}
+
+fn checkHangUp() void {
+    const pair = newPair()
+    const number = onTerminal(pair, "again")
+    expect(drive(pair.Typist, number) == 0, "nobody hears the keys")
+    awaitText(pair, "again\r\n")
+    close(pair.Typist)
+    expect(ending(number).How != 2, "a program without a terminal halted")
+    const other = newPair()
+    const hears = onTerminal(other, "hear")
+    expect(drive(other.Typist, hears) == 0, "nobody hears the keys")
+    awaitText(other, "listens 24 80\r\n")
+    close(other.Typist)
+    expect(ending(hears).How == 1, "a program did not end with its terminal")
+    // Orders that mean nothing to a program mean nothing to its children either.
+    expect(ignore(bit(orderInterrupt)) == 0, "to hear nothing of an order")
+    const deaf = good(child("stay", "", "", 0, 1), "to start a child")
+    expect(ignore(0) == 0, "to hear all orders")
+    expect(orderProgram(deaf, orderInterrupt) == 0, "to give an order")
+    sleepUntil(timeOf(1) + 20000000)
+    var ended = Ended { Code = 0 How = 0 }
+    // SAFETY: the call writes to the end only.
+    unsafe { expect(waitProgram(deaf, false, addressOf(ended)) == 0, "an order without meaning ended a program") }
+    expect(orderProgram(deaf, orderTerminate) == 0, "to give an order")
+    ended = ending(deaf)
+    expect(ended.How == 1 && ended.Code == 15, "an order did not end a program")
+}

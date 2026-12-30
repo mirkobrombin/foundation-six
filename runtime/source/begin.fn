@@ -18,6 +18,8 @@ const clockAt usize = reportAt + 16 * page
 struct Program {
     Block *start.Block
     Report *start.Report
+    // Nobody waits for the end of this program, so it made that page itself for its orders.
+    IsOwnReport bool
     // The addresses of the words and of the variables, each list with a zero at its end.
     Words usize
     Variables usize
@@ -30,6 +32,8 @@ struct Program {
     Hidden usize
     // How many blocks of memory the lists above take.
     Lists isize
+    // The open file of the terminal that the program belongs to, or 0. No number names it.
+    Terminal usize
     // Whether a write to a pipe without readers is an error.
     HearsBroken bool
 }
@@ -55,6 +59,10 @@ extern c fn begin(address usize) never as _start {
         here.Words = listOf(address + (*block).Words, (*block).WordCount)
         here.Variables = listOf(address + (*block).Variables, (*block).VariableCount)
         takeOpens(block)
+        orders.Job = (*block).Job
+        takeTerminal(block)
+        // The core knows these from whoever started the program.
+        orders.Ignores = (*block).Ignores
         here.Lists = liveBlocks()
         const count = i32.From((*block).WordCount) else error {
             discard error
@@ -120,7 +128,7 @@ fn leave(code usize) never {
 fn leaveNow(code usize) never {
     // SAFETY: the report stays as long as the program.
     unsafe {
-        if !isNull(here.Report) {
+        if !isNull(here.Report) && !here.IsOwnReport {
             (*here.Report).Code.Store(small(code & 255), .Relaxed)
             discard (*here.Report).State.Or(small(start.Finished), .Release)
             // Whoever started this program hears of its end, so the core need not say it.

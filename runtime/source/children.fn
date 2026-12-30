@@ -18,7 +18,9 @@ const childrenAt usize = 10 << 40
 const mostChildren usize = 4096
 const reportsAt usize = childrenAt + (1 << 30)
 const programAt usize = 11 << 40
+// Where a new program finds its block, and where this one writes it, which has its own block at the first address.
 const blockAt usize = 12 << 40
+const writesAt usize = 13 << 40
 const mostBlock usize = 16 << 20
 
 // What a new program begins with. A null list means the same as this program has.
@@ -34,6 +36,10 @@ struct Plan {
     // Pairs: a number of the new program, and the number of this one whose open file it gets.
     Opens *const i32
     OpenCount usize
+    // The job of this program in which it begins, or 0 for the same one that this program is in.
+    Job usize
+    // The number of the terminal that it belongs to, or -1 for the one of this program.
+    Terminal i32
 }
 
 @layout(c)
@@ -43,15 +49,25 @@ struct Child {
     Report usize
     // Free places are listed.
     Next usize
+    // Its job, or 0, and the last order that ends it.
+    Job usize
+    Ordered usize
     IsUsed bool
+    // Whether the core halted it, and whether a wait has told so.
+    IsHalted bool
+    IsTold bool
 }
 
-// How a program ended. It gave a number, or something else ended it.
+// How a program ended. It gave a number, or an order ended it, or 0 when it failed. One of a job can also halt.
 @layout(c)
 struct Ended {
     Code u32
-    Died u32
+    How u32
 }
+
+const itLeft u32 = 0
+const itDied u32 = 1
+const itHalted u32 = 2
 
 @layout(c)
 struct Children {
@@ -164,7 +180,8 @@ fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
             if (size & isError) != 0 return size
             folder = store.Piece { From = at Size = size }
         }
-        const above = start.Find(here.Block, "purse")
+        if (*plan).Job != 0 && !isJob((*plan).Job) return isError | noChild
+        const above = if (*plan).Job != 0 { (*jobAt((*plan).Job)).Purse } else { start.Find(here.Block, "purse") }
         const limit = if (*plan).Limit != 0 { (*plan).Limit } else { valueOr(call.LookLimit(above), 0) }
         const purse = valueOr(call.NewPurse(above, limit, 0), call.None)
         if purse == call.None return isError | again
@@ -185,6 +202,7 @@ fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
             discard call.Drop(purse)
             return isError | again
         }
+        (*childAt(number)).Job = (*plan).Job
         if !furnish(plan, number, program, purse, folder) || !load.Run(loaded, blockAt) {
             forgetChild(number)
             return isError | noMemory
@@ -213,7 +231,10 @@ fn newChild(program usize, purse usize) usize {
             children.Free = number
             return 0
         }
-        *child = Child { Program = program Purse = purse Report = report Next = 0 IsUsed = true }
+        *child = Child {
+            Program = program Purse = purse Report = report Next = 0 Job = 0 Ordered = 0 IsUsed = true
+            IsHalted = false IsTold = false
+        }
         return number
     }
 }
@@ -249,6 +270,10 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize, folder st
         const token = valueOr(call.NewToken(report, 0, start.Ended), call.None)
         discard making.pass(token, 0)
         const reportThere = making.give(report, call.Read | call.Write)
+        if orders.Ignores != 0 {
+            (*reportOf(number)).Listens.Store(small(orders.Ignores), .Relaxed)
+            if !isDone(call.HearFor(program, report, start.AskedAt, orders.Ignores)) return false
+        }
         const purseThere = making.give(purse, call.Control | call.Give)
         const deskMemory = valueOr(call.NewMemory(deskSize / page), call.None)
         if deskMemory == call.None return false
@@ -266,14 +291,15 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize, folder st
         if room > mostBlock return false
         const memory = valueOr(call.NewMemory(pagesUp(room) / page), call.None)
         if memory == call.None return false
-        if !showShared(memory, blockAt, pagesUp(room)) {
+        if !showShared(memory, writesAt, pagesUp(room)) {
             discard call.Drop(memory)
             return false
         }
-        var writer = start.Begin(blockAt, room)
+        var writer = start.Begin(writesAt, room)
         writer.SetReport(reportThere, 0)
         writer.SetUser((*here.Block).User, (*here.Block).Group, here.Hidden)
         writer.SetFolder(here.Folder, folder)
+        writer.SetJob(if (*plan).Job != 0 { (*jobAt((*plan).Job)).Number } else { orders.Job }, orders.Ignores)
         var at = pointerAddress((*plan).Words)
         while load(at) != 0 {
             writer.AddWord(pieceAt(load(at)))
@@ -288,9 +314,10 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize, folder st
         writer.AddThing("files", gateThere)
         writer.AddThing("desk", deskThere)
         if clockThere != start.None { writer.AddThing("clock", clockThere) }
+        giveTerminal(&writer, &making, (*plan).Terminal)
         giveOpens(&writer, &making, plan)
         const isWhole = writer.Finish() <= room
-        discard call.TakeAway(call.None, blockAt, blockAt + pagesUp(room))
+        discard call.TakeAway(call.None, writesAt, writesAt + pagesUp(room))
         const isShown = isDone(call.Map(program, call.Stretch {
             Memory = memory Offset = 0 From = blockAt End = blockAt + pagesUp(room) Rights = call.Read
             Private = false
@@ -315,8 +342,8 @@ fn shareFiles(plan *const Plan, memory usize) usize {
         const pairs usize = if isNull((*plan).Opens) { 3 } else { (*plan).OpenCount }
         for index in none..pairs {
             if count > mostNumbers break
-            const small = i32.From(index) else { 0 }
-            const address = keep(if isNull((*plan).Opens) { small } else { *((*plan).Opens + (index * 2 + 1)) })
+            const same = i32.From(index) else { 0 }
+            const address = keep(if isNull((*plan).Opens) { same } else { *((*plan).Opens + (index * 2 + 1)) })
             if address == 0 continue
             const open = openAt(address)
             if (*open).Kind == start.Disk {
@@ -356,7 +383,7 @@ fn blockSize(plan *const Plan, folder usize) usize {
         const count = if isNull((*plan).Opens) { opens.End } else { (*plan).OpenCount }
         return sizeOf<start.Block>() + folder + 1 +
             textsSize(pointerAddress((*plan).Words)) + textsSize(variables) +
-            8 * sizeOf<start.Thing>() + count * sizeOf<start.Open>() + 64
+            9 * sizeOf<start.Thing>() + count * sizeOf<start.Open>() + 64
     }
 }
 
@@ -393,10 +420,10 @@ fn giveOpen(&writer start.BlockWriter, &making Making, number usize, file i32) v
             Number = number Kind = kind Flags = (*open).Flags File = (*open).File Memory = start.None
             Token = start.None Position = start.None PositionAt = 0
         }
-        if kind == start.Reader || kind == start.Writer {
+        if isPipe(kind) || isEnd(kind) {
             given.File = 0
             given.Memory = making.give((*open).Memory, call.All)
-            given.Token = making.give((*open).Token, call.Give)
+            if (*open).Token != call.None { given.Token = making.give((*open).Token, call.Give) }
         }
         if kind == start.Disk {
             if sharePosition(address) {
@@ -432,13 +459,16 @@ fn sharePosition(address usize) bool {
 }
 
 // Waits for a program that this one started, or with 0 for any of them. Gives its number, 0 when `waits` is false and
-// all still run, or an error when there is none. The number can name another program afterwards.
+// all still run, or an error when there is none or an order came. The number can name another program afterwards. One
+// that halted is told once each time.
 extern c fn waitProgram(number usize, waits bool, into *Ended) isize as six_wait {
     // SAFETY: the lock guards the children, and the caller has room for the end.
     unsafe {
         while true {
             var list [256]call.Expected = [call.Expected { Address = 0 Value = 0 }; 256]
             var count usize = 0
+            // Before the look at the children, since a key can halt a job.
+            if isAsked() return fail(interrupted)
             take(addressOf(children.Lock))
             const first usize = if number == 0 { 1 } else { number }
             const last = if number == 0 { children.Used } else { number }
@@ -447,22 +477,30 @@ extern c fn waitProgram(number usize, waits bool, into *Ended) isize as six_wait
                 return fail(noChild)
             }
             for each in first..(last + 1) {
-                if !(*childAt(each)).IsUsed || count == 256 continue
+                if !(*childAt(each)).IsUsed || count == 256 - mostExtra continue
                 const report = reportOf(each)
                 const seen = (*report).State.Load(.Acquire)
                 match start.HowEnded(report) {
                     Running: {
+                        const child = childAt(each)
+                        const isHalted = (*child).IsHalted || has(numberFrom(seen), start.Halts)
+                        if isHalted && !(*child).IsTold && (*child).Job != 0 {
+                            (*child).IsTold = true
+                            *into = Ended { Code = small(orderHalt) How = itHalted }
+                            drop(addressOf(children.Lock))
+                            return toSigned(each)
+                        }
                         list[count] = call.Expected { Address = pointerAddress(report) Value = numberFrom(seen) }
                         count += 1
                     }
                     Left(code): {
-                        *into = Ended { Code = code Died = 0 }
+                        *into = Ended { Code = code How = itLeft }
                         forgetChild(each)
                         drop(addressOf(children.Lock))
                         return toSigned(each)
                     }
                     Died: {
-                        *into = Ended { Code = 0 Died = 1 }
+                        *into = Ended { Code = small((*childAt(each)).Ordered) How = itDied }
                         forgetChild(each)
                         drop(addressOf(children.Lock))
                         return toSigned(each)
@@ -472,13 +510,20 @@ extern c fn waitProgram(number usize, waits bool, into *Ended) isize as six_wait
             drop(addressOf(children.Lock))
             if count == 0 return fail(noChild)
             if !waits return 0
-            discard call.WaitAny(pointerAddress(addressOf(list[0])), count, 0)
+            if pauseOnAny(pointerAddress(addressOf(list[0])), count, 0) return fail(interrupted)
         }
     }
     0
 }
 
+// The caller has the lock.
+fn isChild(number usize) bool {
+    // SAFETY: bounds: only places that were used are looked at.
+    unsafe { return number != 0 && number <= children.Used && (*childAt(number)).IsUsed }
+}
+
 const noChild usize = 10
+const orderEnd usize = 9
 
 // Ends a program that this one started, together with everything that it started itself. Waiting for it still tells
 // how it went.
@@ -486,8 +531,8 @@ extern c fn endProgram(number usize) isize as six_end {
     // SAFETY: the lock guards the children.
     unsafe {
         take(addressOf(children.Lock))
-        const isThere = number != 0 && number <= children.Used && (*childAt(number)).IsUsed
-        const good = isThere && isDone(call.TakeBack((*childAt(number)).Purse))
+        const good = isChild(number) && isDone(call.TakeBack((*childAt(number)).Purse))
+        if good { (*childAt(number)).Ordered = orderEnd }
         drop(addressOf(children.Lock))
         return if good { 0 } else { fail(noChild) }
     }

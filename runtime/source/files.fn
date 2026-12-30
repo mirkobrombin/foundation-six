@@ -97,6 +97,7 @@ fn deviceNamed(at usize, size usize) usize {
     if isText(at, size, "/dev/zero") return start.Zeros
     if isText(at, size, "/dev/random") || isText(at, size, "/dev/urandom") return start.Chance
     if isText(at, size, "/dev/full") return start.Full
+    if isText(at, size, "/dev/tty") return start.Terminal
     start.Nothing
 }
 
@@ -150,6 +151,7 @@ fn deviceFor(number usize) usize {
         0x107: start.Full
         0x108: start.Chance
         0x109: start.Chance
+        0x500: start.Terminal
         _: start.Nothing
     }
 }
@@ -181,6 +183,7 @@ extern c fn open(folder i32, name *const u8, size usize, flags u32, rights u32) 
 fn openDevice(kind usize, wishes usize) isize {
     if (wishes & wantsFolder) != 0 return fail(notFolder)
     if (wishes & (wantsNew | wantsOnlyNew)) == (wantsNew | wantsOnlyNew) return fail(exists)
+    if kind == start.Terminal return openOwnTerminal(flagsFor(wishes))
     const address = newOpen(kind, flagsFor(wishes))
     if address == 0 { fail(tooMany) } else { nameOpened(address) }
 }
@@ -354,6 +357,8 @@ fn readOpen(address usize, into usize, size usize) usize {
         if ((*open).Flags & start.MayRead) == 0 return isError | badFile
         const kind = (*open).Kind
         if kind == start.Reader return readPipe(open, into, size)
+        if kind == start.Terminal return readTerminal(open, into, size)
+        if kind == start.Typist return readShown(open, into, size)
         if kind == start.Zeros || kind == start.Full {
             bytes.Clear(into, size)
             return size
@@ -384,6 +389,8 @@ fn writeOpen(address usize, from usize, size usize) usize {
         if ((*open).Flags & start.MayWrite) == 0 return isError | badFile
         const kind = (*open).Kind
         if kind == start.Writer return writePipe(open, from, size)
+        if kind == start.Terminal return writeTerminal(open, from, size)
+        if kind == start.Typist return typeInto(open, from, size)
         if kind == start.Serial {
             sendSerial(from, size)
             return size
@@ -518,7 +525,8 @@ fn isWatched(file i32) bool {
     if address == 0 return false
     // SAFETY: the open file stays until `used`.
     unsafe {
-        const found = (*openAt(address)).Kind == start.Serial
+        const kind = (*openAt(address)).Kind
+        const found = kind == start.Serial || isEnd(kind)
         used(address)
         return found
     }
@@ -538,7 +546,7 @@ fn seekOpen(address usize, distance isize, way i32) isize {
     unsafe {
         const open = openAt(address)
         const kind = (*open).Kind
-        if kind == start.Reader || kind == start.Writer || kind == start.Serial return fail(notSeekable)
+        if isPipe(kind) || isEnd(kind) || kind == start.Serial return fail(notSeekable)
         if kind != start.Disk return 0
         var base usize = 0
         if way == 1 { base = standsAt(address) }
@@ -667,7 +675,11 @@ fn aboutOther(kind usize) paths.About {
         mode = deviceKind | 0x190
         device = 0x501
     }
-    if kind == start.Reader || kind == start.Writer { mode = pipeKind | 0x180 }
+    if isEnd(kind) {
+        mode = deviceKind | 0x190
+        device = if kind == start.Terminal { 0x8800 } else { 0x502 }
+    }
+    if isPipe(kind) { mode = pipeKind | 0x180 }
     paths.About {
         Number = kind Mode = mode Size = 0 Read = device User = 0 Group = 0 Links = 1 Seconds = 0 Nanoseconds = 0
     }

@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+import six.start
+import six.tty
+
+// What others want from the program, and what it wants from its jobs. An order is a number as Linux counts signals,
+// and stands as a bit: 1 is the lowest one. A program that hears an order finds its bit in the page of its report.
+// For all others the core does what the order says. So nothing ever interrupts the code of a program: a call that
+// waits gives an error instead, and whoever computes for long asks from time to time.
+//
+// A program that leads its terminal, such as a shell, passes on the keys that are orders, and decides which job is in
+// front. A job is a purse of its own, so an order reaches everything that was started in it.
+
+const jobsAt usize = childrenAt + (1 << 29)
+const mostJobs usize = 1024
+
+const interrupted usize = 4
+
+const orderHalt usize = 20
+
+@layout(c)
+struct Job {
+    IsUsed bool
+    Purse usize
+    // How its terminal knows it.
+    Number usize
+}
+
+@layout(c)
+struct Orders {
+    // The bits that this program hears, and those that mean nothing to it and to all that it starts.
+    Hears usize
+    Ignores usize
+    // The page that this program made itself for them, when nobody gave it one.
+    Memory usize
+    // The number of this program while it leads its terminal, or 0. Then what it takes back when it stops: the
+    // number that led before it, the job that was in front, and its own job.
+    Leads usize
+    LedBefore usize
+    FrontBefore usize
+    JobBefore usize
+    LeadToken usize
+    // The number of the job that this program belongs to.
+    Job usize
+    // The lock of the children guards the jobs as well.
+    HasJobs bool
+    LastJob usize
+}
+
+export c var orders Orders as six_runtime_orders = Orders {}
+
+fn bitOf(number usize) usize { one << number - 1 }
+
+fn has(value usize, bits usize) bool { (value & bits) != 0 }
+
+fn jobAt(index usize) *Job {
+    // SAFETY: bounds: the callers name a place below `mostJobs`, from 1 on.
+    unsafe { return pointerFromAddress<*Job>(jobsAt + index * sizeOf<Job>()) }
+}
+
+// The settings of the terminal that this program belongs to, or null.
+fn ownTerminal() *tty.Settings {
+    // SAFETY: the open file of that terminal stays as long as the program.
+    unsafe {
+        if here.Terminal == 0 return null<*tty.Settings>()
+        return tty.SettingsAt((*openAt(here.Terminal)).At)
+    }
+}
+
+// The low half of the number of the job in front, which never needs more.
+fn frontOf(terminal *tty.Settings) *atomic.Atomic<u32> {
+    // SAFETY: only an address is made here, and the low half comes first on every target.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(pointerAddress(addressOf((*terminal).Group))) }
+}
+
+// Passes on the keys that were typed, when this program leads its terminal. True when there were any.
+fn passKeys() bool {
+    // SAFETY: the terminal and the report stay as long as the program.
+    unsafe {
+        if orders.Leads == 0 return false
+        const terminal = ownTerminal()
+        // A program in front can lead for a while instead of this one.
+        if numberFrom((*terminal).Leader.Load(.Acquire)) != orders.Leads return false
+        if (*terminal).Keys.Load(.Acquire) == 0 return false
+        const bits = numberFrom((*terminal).Keys.Swap(0, .AcquireRelease))
+        const front = numberFrom((*frontOf(terminal)).Load(.Acquire))
+        if front == orders.Leads || front == 0 {
+            discard (*here.Report).Asked.Or(small(bits & orders.Hears), .AcquireRelease)
+            return bits != 0
+        }
+        take(addressOf(children.Lock))
+        for index in one..(orders.LastJob + 1) {
+            if !(*jobAt(index)).IsUsed || (*jobAt(index)).Number != front continue
+            for number in one..32 { if has(bits, bitOf(number)) { discard orderJob(index, number) } }
+        }
+        drop(addressOf(children.Lock))
+    }
+    true
+}
+
+// What an order does to a program that does not hear it.
+fn meaningOf(number usize) call.Others {
+    match number {
+        17: .Nothing
+        18: .GoOn
+        19: .Halt
+        20: .Halt
+        21: .Halt
+        22: .Halt
+        23: .Nothing
+        28: .Nothing
+        _: .End
+    }
+}
+
+// Two orders cannot be heard: the one that ends and the one that halts.
+const neverHeard usize = 1 << 8 | 1 << 18
+
+// The caller has the lock.
+fn orderJob(index usize, number usize) bool {
+    // SAFETY: the lock guards the job and the children.
+    unsafe {
+        const outcome = orderPurse((*jobAt(index)).Purse, number)
+        for each in one..(children.Used + 1) {
+            if (*childAt(each)).IsUsed && (*childAt(each)).Job == index { noteOrder(each, number) }
+        }
+        return outcome
+    }
+}
+
+fn orderPurse(purse usize, number usize) bool {
+    // Nobody hears a bit of the two that all have to follow.
+    const bits usize = if has(neverHeard, bitOf(number)) { 0 } else { bitOf(number) }
+    isDone(call.Order(purse, bits, meaningOf(number)))
+}
+
+// Remembers what an order did to a child, so that `six_wait` can tell. The caller has the lock.
+fn noteOrder(index usize, number usize) void {
+    // SAFETY: the lock guards the child, and its report is shown.
+    unsafe {
+        const child = childAt(index)
+        const report = reportOf(index)
+        const hears = has(numberFrom((*report).Listens.Load(.Acquire)) & (allBits ^ neverHeard), bitOf(number))
+        match meaningOf(number) {
+            Halt: {
+                if !hears {
+                    (*child).IsHalted = true
+                    awaitStill(report)
+                }
+            }
+            End: { if !hears { (*child).Ordered = number } }
+            GoOn: {
+                (*child).IsHalted = false
+                (*child).IsTold = false
+                const before = (*report).State.And(small(0xffffffff ^ start.Halts), .AcquireRelease)
+                if has(numberFrom(before), start.Halts) { discard call.Wake((*report).State, everybody) }
+            }
+            Nothing: {}
+        }
+    }
+}
+
+// A program that the core halts can still let go of what others wait for. What it does until then comes before
+// anything that follows here.
+fn awaitStill(report *start.Report) void {
+    // One that never lets go does not hold up this program.
+    const latest = call.Ticks() + call.TicksPerMillisecond() * 1000
+    // SAFETY: the caller has the lock, so the report stays.
+    unsafe {
+        while call.Ticks() < latest {
+            // The core asks a program only when it runs, and this one can still wait for a lock.
+            if numberFrom((*report).Busy.Load(.Acquire)) % isAwaited == 0 return
+            const seen = numberFrom((*report).Busy.Or(small(isAwaited), .AcquireRelease)) % isAwaited
+            if seen == 0 return
+            discard call.Wait((*report).Busy, small(seen + isAwaited), latest)
+        }
+    }
+}
+
+// Whether an order came that nobody has looked at.
+fn isAsked() bool {
+    // SAFETY: the report stays as long as the program.
+    unsafe {
+        discard passKeys()
+        if orders.Hears == 0 return false
+        const asked = numberFrom((*here.Report).Asked.Load(.Acquire))
+        if asked == 0 return false
+        if has(asked, orders.Hears) return true
+        discard (*here.Report).Asked.And(small(orders.Hears), .AcquireRelease)
+    }
+    false
+}
+
+// Any wait needs room for so many numbers more.
+const mostExtra usize = 3
+
+// Adds what a wait looks at because of orders. Gives how many numbers the list has then.
+fn expectOrders(list usize, count usize) usize {
+    var more = count
+    // SAFETY: bounds: the callers have the room, and the numbers stay as long as the program.
+    unsafe {
+        if orders.Hears != 0 {
+            more = expect(list, more, addressOf((*here.Report).Asked), 0)
+        }
+        if orders.Leads != 0 {
+            const terminal = ownTerminal()
+            const leader = numberFrom((*terminal).Leader.Load(.Acquire))
+            more = expect(list, more, addressOf((*terminal).Leader), leader)
+            if leader == orders.Leads { more = expect(list, more, addressOf((*terminal).Keys), 0) }
+        }
+    }
+    more
+}
+
+fn expect(list usize, count usize, number *const atomic.Atomic<u32>, value usize) usize {
+    // SAFETY: bounds: the callers have room for one more.
+    unsafe {
+        *pointerFromAddress<*call.Expected>(list + count * sizeOf<call.Expected>()) = call.Expected {
+            Address = pointerAddress(number) Value = value
+        }
+    }
+    count + 1
+}
+
+// Waits until one of some numbers is another one, or until a date. True when an order came first. The list has room
+// for `mostExtra` numbers more. The caller looks again in any case, since a key could have halted a job.
+fn pauseOnAny(list usize, count usize, until usize) bool {
+    if passKeys() || isAsked() return isAsked()
+    discard call.WaitAny(list, expectOrders(list, count), until)
+    isAsked()
+}
+
+fn pauseOn(number *const atomic.Atomic<u32>, seen u32, until usize) bool {
+    // SAFETY: lifetime: the callers name a number that stays.
+    unsafe {
+        if orders.Hears == 0 && orders.Leads == 0 {
+            discard call.Wait(*number, seen, until)
+            return false
+        }
+        var list [4]call.Expected = [call.Expected { Address = 0 Value = 0 }; 4]
+        const at = pointerAddress(addressOf(list[0]))
+        return pauseOnAny(at, expect(at, 0, number, numberFrom(seen)), until)
+    }
+}
+
+// The core knows from now on where orders for this program go, and whether it has something that others wait for.
+fn hearAll() bool {
+    // SAFETY: the block and the report stay as long as the program.
+    unsafe {
+        if isNull(here.Report) {
+            const made = valueOr(call.NewMemory(1), call.None)
+            if made == call.None || !showShared(made, reportAt, page) return false
+            here.IsOwnReport = true
+            orders.Memory = made
+            here.Report = pointerFromAddress<*start.Report>(reportAt)
+        }
+        const memory = if here.IsOwnReport { orders.Memory } else { (*here.Block).Report }
+        const at usize = if here.IsOwnReport { 0 } else { (*here.Block).ReportAt }
+        return isDone(call.Hear(memory, at + start.AskedAt, orders.Hears | orders.Ignores))
+    }
+}
+
+// Lets the program hear some orders, one bit each, in place of those that it heard before.
+extern c fn listen(bits usize) isize as six_listen {
+    if bits >= one << 31 || has(bits, neverHeard) return fail(invalid)
+    // SAFETY: the report stays as long as the program, and one thread at most changes what it hears.
+    unsafe {
+        const before = orders.Hears
+        orders.Hears = bits
+        if !hearAll() {
+            orders.Hears = before
+            return fail(unsupported)
+        }
+        (*here.Report).Listens.Store(small(bits | orders.Ignores), .Release)
+    }
+    0
+}
+
+// The orders that mean nothing to this program, nor to those that it starts from now on.
+extern c fn ignore(bits usize) isize as six_ignore {
+    if bits >= one << 31 || has(bits, neverHeard) return fail(invalid)
+    // SAFETY: one thread at most changes what the program hears.
+    unsafe {
+        const before = orders.Ignores
+        orders.Ignores = bits
+        const outcome = listen(orders.Hears)
+        if outcome < 0 { orders.Ignores = before }
+        return outcome
+    }
+}
+
+extern c fn ignored() usize as six_ignored {
+    // SAFETY: a number that one thread changes at most.
+    unsafe { return orders.Ignores }
+}
+
+// Gives the orders that came, one bit each, and forgets them. With `waits` there is at least one, unless the clock
+// that never goes back shows a time before; 0 stands for no time.
+extern c fn heard(waits bool, date usize) usize as six_heard {
+    // SAFETY: the report stays as long as the program.
+    unsafe {
+        while orders.Hears != 0 {
+            if isAsked() {
+                const bits = numberFrom((*here.Report).Asked.Swap(0, .AcquireRelease)) & orders.Hears
+                if bits != 0 return bits
+                continue
+            }
+            const until usize = if date == 0 { 0 } else { ticksAt(date) }
+            if !waits || (date != 0 && call.Ticks() >= until) return 0
+            discard pauseOn(addressOf((*here.Report).Asked), 0, until)
+        }
+    }
+    0
+}
+
+// Halts the program as if somebody had ordered it, for one that hears that order and has put its terminal right. Only
+// a program in a job can halt, since nobody would let another one go on.
+extern c fn halt() isize as six_halt {
+    // SAFETY: the report stays as long as the program.
+    unsafe {
+        if orders.Job == 0 || orders.Leads != 0 || isNull(here.Report) || here.IsOwnReport return fail(unsupported)
+        flush()
+        const state = addressOf((*here.Report).State)
+        discard (*state).Or(small(start.Halts), .AcquireRelease)
+        discard call.Wake(*state, everybody)
+        while true {
+            const seen = (*state).Load(.Acquire)
+            if !has(numberFrom(seen), start.Halts) break
+            discard call.Wait(*state, seen, 0)
+        }
+    }
+    0
+}
+
+// A job for programs that belong together, such as those of a pipeline. Gives its number for `six_start`.
+extern c fn newJob() isize as six_new_job {
+    // SAFETY: the lock guards the jobs.
+    unsafe {
+        take(addressOf(children.Lock))
+        const index = makeJob()
+        drop(addressOf(children.Lock))
+        return if index == 0 { fail(again) } else { toSigned(index) }
+    }
+}
+
+// The caller has the lock.
+fn makeJob() usize {
+    // SAFETY: the lock guards the jobs.
+    unsafe {
+        if !orders.HasJobs {
+            if !showEmpty(jobsAt, pagesUp(mostJobs * sizeOf<Job>())) return 0
+            orders.HasJobs = true
+        }
+        var index usize = 1
+        while index <= orders.LastJob && (*jobAt(index)).IsUsed { index += 1 }
+        if index == mostJobs return 0
+        const above = start.Find(here.Block, "purse")
+        const purse = valueOr(call.NewPurse(above, valueOr(call.LookLimit(above), 0), 0), call.None)
+        if purse == call.None return 0
+        if index > orders.LastJob { orders.LastJob = index }
+        *jobAt(index) = Job { IsUsed = true Purse = purse Number = nextNumber() }
+        return index
+    }
+}
+
+// A number that no other job or leader of the terminal has.
+fn nextNumber() usize {
+    const terminal = ownTerminal()
+    // SAFETY: the terminal stays as long as the program.
+    unsafe {
+        if isNull(terminal) return 1
+        return numberFrom((*terminal).Numbers.Add(1, .Relaxed)) % (one << 30) + 1
+    }
+}
+
+// The caller has the lock.
+fn isJob(index usize) bool {
+    // SAFETY: bounds: only places that were used are looked at.
+    unsafe { return index != 0 && index <= orders.LastJob && (*jobAt(index)).IsUsed }
+}
+
+// Forgets a job. Its programs go on.
+extern c fn dropJob(index usize) isize as six_drop_job {
+    // SAFETY: the lock guards the jobs and the children.
+    unsafe {
+        take(addressOf(children.Lock))
+        const isThere = isJob(index)
+        if isThere {
+            for each in one..(children.Used + 1) {
+                if (*childAt(each)).IsUsed && (*childAt(each)).Job == index { (*childAt(each)).Job = 0 }
+            }
+            discard call.Drop((*jobAt(index)).Purse)
+            (*jobAt(index)).IsUsed = false
+        }
+        drop(addressOf(children.Lock))
+        return if isThere { 0 } else { fail(noChild) }
+    }
+}
+
+// Gives an order to everything that was started in a job.
+extern c fn giveOrder(index usize, number usize) isize as six_order_job {
+    if number == 0 || number > 31 return fail(invalid)
+    // SAFETY: the lock guards the jobs.
+    unsafe {
+        take(addressOf(children.Lock))
+        const isThere = isJob(index)
+        const isGood = isThere && orderJob(index, number)
+        drop(addressOf(children.Lock))
+        return if isGood { 0 } else { fail(if isThere { notAllowed } else { noChild }) }
+    }
+}
+
+// Gives an order to a program that this one started, and to all that it started itself.
+extern c fn orderProgram(child usize, number usize) isize as six_order {
+    if number == 0 || number > 31 return fail(invalid)
+    // SAFETY: the lock guards the children.
+    unsafe {
+        take(addressOf(children.Lock))
+        const isThere = isChild(child)
+        const isGood = isThere && orderPurse((*childAt(child)).Purse, number)
+        if isGood { noteOrder(child, number) }
+        drop(addressOf(children.Lock))
+        return if isGood { 0 } else { fail(if isThere { notAllowed } else { noChild }) }
+    }
+}
+
+// Makes this program the one that passes on the keys of its terminal, or gives that back to whoever did it before. In
+// a job that is not in front it waits until it is.
+extern c fn lead(leads bool) isize as six_lead {
+    const terminal = ownTerminal()
+    // SAFETY: the terminal stays as long as the program.
+    unsafe {
+        if isNull(terminal) || !hearAll() return fail(noTerminal)
+        if leads == (orders.Leads != 0) return 0
+        if !leads {
+            discard passKeys()
+            const number = orders.Leads
+            orders.Leads = 0
+            orders.Job = orders.JobBefore
+            if numberFrom((*frontOf(terminal)).Load(.Acquire)) == number { putInFront(terminal, orders.FrontBefore) }
+            // The token says that the leader is gone, so the other one gets its name back afterwards.
+            discard call.Drop(orders.LeadToken)
+            (*terminal).Leader.Store(small(orders.LedBefore), .Release)
+            discard call.Wake((*terminal).Leader, everybody)
+            return 0
+        }
+        const open = openAt(here.Terminal)
+        // Whoever put the job of this program in front, or will do so, comes first.
+        if !waitForFront(open) return fail(interrupted)
+        const at = pointerAddress(addressOf((*terminal).Leader)) - (*open).At
+        const token = valueOr(call.NewToken((*open).Memory, at, tty.LeaderGone), call.None)
+        if token == call.None return fail(noMemory)
+        const number = nextNumber()
+        orders.LeadToken = token
+        orders.LedBefore = numberFrom((*terminal).Leader.Swap(small(number), .AcquireRelease))
+        orders.FrontBefore = numberFrom((*frontOf(terminal)).Load(.Acquire))
+        orders.JobBefore = orders.Job
+        orders.Leads = number
+        orders.Job = number
+        putInFront(terminal, number)
+        discard call.Wake((*terminal).Leader, everybody)
+    }
+    0
+}
+
+fn putInFront(terminal *tty.Settings, number usize) void {
+    // SAFETY: the terminal stays as long as the program.
+    unsafe {
+        if (*terminal).Group.Swap(number, .AcquireRelease) == number return
+        discard call.Wake(*frontOf(terminal), everybody)
+    }
+}
+
+// Lets a job use the terminal, or with 0 this program again. Only whoever leads the terminal can do that.
+extern c fn putJobInFront(index usize) isize as six_front {
+    // SAFETY: the lock guards the jobs.
+    unsafe {
+        if orders.Leads == 0 return fail(noTerminal)
+        const terminal = ownTerminal()
+        if index == 0 {
+            // A program of the job could have led, and ended or halted without giving that back.
+            if numberFrom((*terminal).Leader.Swap(small(orders.Leads), .AcquireRelease)) != orders.Leads {
+                discard call.Wake((*terminal).Leader, everybody)
+            }
+            putInFront(terminal, orders.Leads)
+            return 0
+        }
+        take(addressOf(children.Lock))
+        const isThere = isJob(index)
+        if isThere { putInFront(terminal, (*jobAt(index)).Number) }
+        drop(addressOf(children.Lock))
+        return if isThere { 0 } else { fail(noChild) }
+    }
+}

@@ -5,23 +5,31 @@ package six.native
 
 // Starts this program again with some words. The input and the output can be others.
 fn child(what String, first String, second String, input i32, output i32) isize {
+    childIn(what, first, second, input, output, 2, 0, -1)
+}
+
+// The same in a job, and with a terminal.
+fn childIn(
+    what String, first String, second String, input i32, output i32, errors i32, job usize, terminal i32
+) isize {
     // SAFETY: the texts and lists stay as long as the call.
     unsafe {
         const words [5]usize = [
             pointerAddress(put(1, "native")), pointerAddress(put(2, what)), pointerAddress(put(3, first)),
             pointerAddress(put(4, second)), 0
         ]
-        const opens [6]i32 = [0, input, 1, output, 2, 2]
+        const opens [6]i32 = [0, input, 1, output, 2, errors]
         const plan = Plan {
             Folder = here Limit = 0 Name = put(5, "/bin/native") NameSize = 11 Words = addressOf(words[0])
-            Variables = null<*const usize>() Opens = addressOf(opens[0]) OpenCount = 3
+            Variables = null<*const usize>() Opens = addressOf(opens[0]) OpenCount = 3 Job = job
+            Terminal = terminal
         }
         return startProgram(addressOf(plan))
     }
 }
 
 fn ending(number usize) Ended {
-    var ended = Ended { Code = 0 Died = 0 }
+    var ended = Ended { Code = 0 How = 0 }
     // SAFETY: the call writes to the end only.
     unsafe { expect(waitProgram(number, true, addressOf(ended)) == signed(number), "a child was not waited for") }
     ended
@@ -30,21 +38,21 @@ fn ending(number usize) Ended {
 fn checkChildren() void {
     // SAFETY: bounds: each call has room for what it writes.
     unsafe {
-        var ended = Ended { Code = 0 Died = 0 }
+        var ended = Ended { Code = 0 How = 0 }
         expect(waitProgram(0, true, addressOf(ended)) == -10, "a child came from nowhere")
         for code in none..200 {
             const number = good(child("code", digits(code), "", 0, 1), "to start a child")
             ended = ending(number)
-            expect(ended.Died == 0 && usize.From(ended.Code) == code, "a child ended with another code")
+            expect(ended.How == 0 && usize.From(ended.Code) == code, "a child ended with another code")
         }
         print("native: 200 children ended with their numbers")
         ended = ending(good(child("fault", "", "", 0, 1), "to start a child"))
-        expect(ended.Died == 1, "a fault looks like a number")
+        expect(ended.How == 1, "a fault looks like a number")
         ended = ending(good(child("panic", "", "", 0, 1), "to start a child"))
-        expect(ended.Died == 0 && ended.Code == 1, "a panic has another number")
+        expect(ended.How == 0 && ended.Code == 1, "a panic has another number")
         const staying = good(child("stay", "", "", 0, 1), "to start a child")
         expect(waitProgram(staying, false, addressOf(ended)) == 0, "a child that stays ended")
-        expect(endProgram(staying) == 0 && ending(staying).Died == 1, "a child was not ended")
+        expect(endProgram(staying) == 0 && ending(staying).How == 1, "a child was not ended")
         print("native: a fault, a panic, and an end from outside are told apart")
         // The text of a file through two children.
         var one [2]i32 = [0, 0]
@@ -139,7 +147,7 @@ fn checkKilled(room usize) void {
                     wasEnded = true
                 }
             }
-            expect(ending(lost).Died == 1 && ending(stays).Code == 0, "a child ended in another way")
+            expect(ending(lost).How == 1 && ending(stays).Code == 0, "a child ended in another way")
             expect(ending(third).Code == 0, "a child failed")
             expect(whole >= 400000 && whole % 100 == 0, "the pipe lost bytes")
             close(both[0])

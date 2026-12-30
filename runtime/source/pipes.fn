@@ -14,6 +14,8 @@ import six.start
 const pipeSize usize = start.PipeSize
 const pipeRoom usize = start.PipeRoom
 
+fn isPipe(kind usize) bool { kind == start.Reader || kind == start.Writer }
+
 fn pipeOf(open *Open) *start.Pipe {
     // SAFETY: the open file is an end of a pipe, whose memory is shown.
     unsafe { return pointerFromAddress<*start.Pipe>((*open).At) }
@@ -34,6 +36,11 @@ fn turn(pipe *start.Pipe, position usize, other usize, size usize, writes bool) 
             if first != size { bytes.Copy(data, other + first, size - first) }
         }
     }
+}
+
+fn sharedNumber(at usize) *atomic.Atomic<u32> {
+    // SAFETY: the callers name a number in memory that is shown.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(at) }
 }
 
 fn rouse(waiting *const atomic.Atomic<u32>, number *const atomic.Atomic<u32>) void {
@@ -109,22 +116,28 @@ fn readPipe(open *Open, into usize, size usize) usize {
             const seen = lookAgain(addressOf((*pipe).ForReaders))
             part = takeBytes(pipe, into, size)
             if part != 0 || (numberFrom(seen) & start.AllGone) != 0 break
-            discard call.Wait((*pipe).ForReaders, seen, 0)
+            if pauseOn(addressOf((*pipe).ForReaders), seen, 0) {
+                part = isError | interrupted
+                break
+            }
         }
         discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
     }
     part
 }
 
-// The name of this program among the writers of a pipe, as it stands in the lock. Only the first write takes a place.
-fn nameAmongWriters(open *Open, pipe *start.Pipe) usize {
+// The name of this program among those who share a lock in the memory of an open file, as it stands in the lock. The
+// lock and the places of those who share it lie so many bytes from the beginning. Only the first use takes a place.
+fn nameAmong(open *Open, lockAt usize, placesAt usize) usize {
     // SAFETY: the lock guards the open file.
     unsafe {
         if (*open).File != 0 return (*open).File
+        // Before the first lock that others can wait for.
+        discard hearAll()
         take(addressOf(opens.Lock))
         while (*open).File == 0 {
             for index in none..start.PipeWriters {
-                if takePlace(open, pipe, index) break
+                if takePlace(open, lockAt, placesAt, index) break
             }
             if (*open).File == 0 { call.Sleep(call.Ticks() + call.TicksPerMillisecond()) }
         }
@@ -134,10 +147,10 @@ fn nameAmongWriters(open *Open, pipe *start.Pipe) usize {
 }
 
 // Takes one place for good, if nobody has it.
-fn takePlace(open *Open, pipe *start.Pipe, index usize) bool {
-    // SAFETY: bounds: the places are part of the pipe, and the caller guards the open file.
+fn takePlace(open *Open, lockAt usize, placesAt usize, index usize) bool {
+    // SAFETY: bounds: the places are part of the memory, and the caller guards the open file.
     unsafe {
-        const place = addressOf((*pipe).Places[index])
+        const place = sharedNumber((*open).At + placesAt + index * 4)
         const seen = (*place).Load(.Relaxed)
         const word = numberFrom(seen)
         if (word & (start.PlaceTaken | start.PlaceLeft)) == start.PlaceTaken return false
@@ -145,22 +158,24 @@ fn takePlace(open *Open, pipe *start.Pipe, index usize) bool {
         const taken = count * start.PlaceTurn | start.PlaceTaken
         if (*place).CompareExchange(seen, small(taken), .AcquireRelease) != seen return false
         const memory = (*open).Memory
-        const token = valueOr(call.NewToken(memory, start.PlacesAt + index * 4, start.PlaceLeft), call.None)
+        const token = valueOr(call.NewToken(memory, placesAt + index * 4, start.PlaceLeft), call.None)
         if token == call.None {
             (*place).Store(small(taken - start.PlaceTaken), .Release)
             return false
         }
         (*open).PlaceToken = token
-        (*open).LeftToken = valueOr(call.NewToken(memory, start.WriteLockAt, start.WriterGone), call.None)
+        (*open).LeftToken = valueOr(call.NewToken(memory, lockAt, start.WriterGone), call.None)
         (*open).File = count << start.TurnAt | index + 1
     }
     true
 }
 
-fn takePipe(pipe *start.Pipe, name usize) void {
-    // SAFETY: bounds: a wrong number of a place is not used, and the pipe stays while this program has an end.
+// The core lets this program go on when somebody halts it while it has a lock, or waits for one.
+fn takeTogether(open *Open, lockAt usize, placesAt usize, name usize) void {
+    beginBusy()
+    // SAFETY: bounds: a wrong number of a place is not used, and the memory stays while this program has it open.
     unsafe {
-        const lock = addressOf((*pipe).WriteLock)
+        const lock = sharedNumber((*open).At + lockAt)
         // Whoever waited once cannot know whether others still do.
         var mark usize = 0
         while true {
@@ -171,7 +186,7 @@ fn takePipe(pipe *start.Pipe, name usize) void {
             const owner = word & start.WriterGone - 1
             const number = owner & (1 << start.TurnAt) - 1
             const isKnown = number != 0 && number <= start.PipeWriters
-            const watched = if isKnown { addressOf((*pipe).Places[number - 1]) } else { lock }
+            const watched = if isKnown { sharedNumber((*open).At + placesAt + (number - 1) * 4) } else { lock }
             const isLeft = isKnown && numberFrom((*watched).Load(.Acquire)) != start.PlaceOf(owner)
             if owner == 0 || isLeft {
                 // Nobody has the lock, or whoever had it is gone.
@@ -194,19 +209,43 @@ fn takePipe(pipe *start.Pipe, name usize) void {
     }
 }
 
-fn dropPipe(pipe *start.Pipe) void {
+fn dropTogether(open *Open, lockAt usize) void {
     // SAFETY: this program has the lock.
     unsafe {
-        const lock = addressOf((*pipe).WriteLock)
+        const lock = sharedNumber((*open).At + lockAt)
         if (numberFrom((*lock).Swap(0, .Release)) & start.OthersWait) != 0 { discard call.Wake(*lock, 1) }
+    }
+    endBusy()
+}
+
+// The core and whoever halts this program change the number as well, so each step is one that nobody can divide.
+fn beginBusy() void {
+    // SAFETY: the report stays as long as the program.
+    unsafe { if !isNull(here.Report) { discard (*here.Report).Busy.Add(1, .AcquireRelease) } }
+}
+
+const isAwaited usize = 1 << 31
+
+fn endBusy() void {
+    // SAFETY: the report stays as long as the program.
+    unsafe {
+        if isNull(here.Report) return
+        const busy = addressOf((*here.Report).Busy)
+        const left = numberFrom((*busy).Subtract(1, .AcquireRelease)) - 1
+        if left != isAwaited return
+        // Somebody wants to halt this program, which holds nobody up any more.
+        discard (*busy).And(~small(isAwaited), .AcquireRelease)
+        discard call.Wake(*busy, everybody)
+        call.Sleep(0)
     }
 }
 
 // Puts bytes in, as many as fit. Up to a page goes in one piece, which others cannot mix with theirs.
-fn putBytes(pipe *start.Pipe, name usize, from usize, size usize) usize {
+fn putBytes(open *Open, name usize, from usize, size usize) usize {
+    const pipe = pipeOf(open)
     // SAFETY: the pipe stays while this program has an end of it.
     unsafe {
-        takePipe(pipe, name)
+        takeTogether(open, start.WriteLockAt, start.PlacesAt, name)
         const at = (*pipe).Written.Load(.Relaxed)
         const room = pipeRoom - heldBetween((*pipe).Read.Load(.SequentiallyConsistent), at)
         const part usize = if size <= room { size } else { if size <= page { 0 } else { room } }
@@ -214,7 +253,7 @@ fn putBytes(pipe *start.Pipe, name usize, from usize, size usize) usize {
             turn(pipe, at, from, part, true)
             (*pipe).Written.Store(at + part, .SequentiallyConsistent)
         }
-        dropPipe(pipe)
+        dropTogether(open, start.WriteLockAt)
         if part != 0 { rouse(addressOf((*pipe).ReadersWait), addressOf((*pipe).ForReaders)) }
         return part
     }
@@ -223,7 +262,7 @@ fn putBytes(pipe *start.Pipe, name usize, from usize, size usize) usize {
 fn writePipe(open *Open, from usize, size usize) usize {
     const pipe = pipeOf(open)
     promise(open, start.ForReadersAt)
-    const name = nameAmongWriters(open, pipe)
+    const name = nameAmong(open, start.WriteLockAt, start.PlacesAt)
     var done usize = 0
     var waits = false
     var isBroken = false
@@ -235,7 +274,7 @@ fn writePipe(open *Open, from usize, size usize) usize {
                 isBroken = true
                 break
             }
-            const part = putBytes(pipe, name, from + done, size - done)
+            const part = putBytes(open, name, from + done, size - done)
             done += part
             if part != 0 continue
             if !waits {
@@ -244,7 +283,10 @@ fn writePipe(open *Open, from usize, size usize) usize {
                 discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
                 continue
             }
-            discard call.Wait((*pipe).ForWriters, seen, 0)
+            if pauseOn(addressOf((*pipe).ForWriters), seen, 0) {
+                if done == 0 { done = isError | interrupted }
+                break
+            }
         }
         if waits { discard (*pipe).WritersWait.Subtract(1, .Relaxed) }
         if isBroken {
