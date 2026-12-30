@@ -11,11 +11,14 @@ import six.session
 const mostHeads usize = 64
 const linkRoomFrom usize = 0x8000
 
-// The files whose first page this process sees, because it asked for one of them.
+// The files whose first page this process sees, because it asked for one of them. Such a page holds the
+// memory of its whole file.
 @layout(c)
 struct Heads {
     Lock atomic.Atomic<u32>
     Count usize
+    // Which ones, in no order.
+    All [64]usize
     Shown [4096]usize
 }
 
@@ -30,22 +33,59 @@ fn headOfRecord(index usize) usize {
     session.HeadsFrom + index * page
 }
 
+fn isShown(identity usize) bool {
+    const index = identity % session.MostFiles
+    // SAFETY: bounds: an index of a file is below the most, which are 4096 numbers of 64 bits.
+    unsafe { return (heads.Shown[index / 64] >> index % 64 & 1) != 0 }
+}
+
+// Takes one page out of the list, but not out of the memory.
+fn forgetHead(at usize) void {
+    const one usize = 1
+    // SAFETY: bounds: the place is below the count, and the caller holds the lock, or is alone.
+    unsafe {
+        const index = heads.All[at] % session.MostFiles
+        heads.Shown[index / 64] = heads.Shown[index / 64] & ~(one << index % 64)
+        heads.Count -= 1
+        heads.All[at] = heads.All[heads.Count]
+    }
+}
+
+fn forgetHeads() void {
+    // SAFETY: the caller is alone, or holds the lock.
+    unsafe { while heads.Count != 0 { forgetHead(heads.Count - 1) } }
+}
+
 // Takes the first pages of all files away. The caller holds the lock, or is alone.
 fn hideHeads() void {
-    // SAFETY: bounds: an index is below the length.
-    unsafe {
-        if heads.Count == 0 return
-        for index in none..4096 { if heads.Shown[index] != 0 { heads.Shown[index] = 0 } }
-        heads.Count = 0
-    }
+    // SAFETY: the caller sees to it.
+    unsafe { if heads.Count == 0 return }
+    forgetHeads()
     discard call.TakeAway(call.None, session.HeadsFrom, session.HeadsEnd)
 }
 
-// Shows the first page of a file, which the service gives only to be read.
+// Takes the first pages of files away that have no name any more.
+fn settleHeads() void {
+    take(headsLock())
+    // SAFETY: bounds: the place is below the count while the lock is held.
+    unsafe {
+        var at usize = 0
+        while at < heads.Count {
+            const identity = heads.All[at]
+            if isNull(session.RecordWith(identity)) {
+                const from = headOfRecord(identity % session.MostFiles)
+                forgetHead(at)
+                discard call.TakeAway(call.None, from, from + page)
+            } else { at += 1 }
+        }
+    }
+    drop(headsLock())
+}
+
+// Shows the first page of a file, which the service gives only to be read. The caller holds the lock.
 fn showHead(identity usize) bool {
     const index = identity % session.MostFiles
     const one usize = 1
-    const bit = one << index % 64
     const from = headOfRecord(index)
     var message = call.Empty()
     message.Words[0] = session.AskHead
@@ -53,17 +93,24 @@ fn showHead(identity usize) bool {
     if ask(&message) != 0 return false
     const memory = call.Attached(&message)
     if memory == call.None return false
-    // SAFETY: bounds: an index of a file is below the most, which are 4096 numbers of 64 bits.
+    // SAFETY: bounds: a place is below the most, and an index of a file as well.
     unsafe {
-        if (heads.Shown[index / 64] & bit) != 0 {
+        if isShown(identity) {
+            // An older file had the same place.
+            var at usize = 0
+            while at < heads.Count && heads.All[at] % session.MostFiles != index { at += 1 }
+            if at != heads.Count { forgetHead(at) }
             discard call.TakeAway(call.None, from, from + page)
-            heads.Count -= 1
         } else { if heads.Count == mostHeads { hideHeads() } }
         const good = fine(call.Map(call.None, call.Stretch {
             Memory = memory Offset = 0 From = from End = from + page Rights = call.Read Private = false
         }))
-        heads.Shown[index / 64] = if good { heads.Shown[index / 64] | bit } else { heads.Shown[index / 64] & ~bit }
-        if good { heads.Count += 1 }
+        if good {
+            setWord(session.DeskFrom + session.DeskKeeps, 1)
+            heads.All[heads.Count] = identity
+            heads.Shown[index / 64] = heads.Shown[index / 64] | one << index % 64
+            heads.Count += 1
+        }
         discard call.Drop(memory)
         return good
     }
@@ -71,15 +118,12 @@ fn showHead(identity usize) bool {
 
 // What the first page of a file says, which belongs to a file with memory. False when nobody knows.
 fn readHead(&found Found) bool {
-    const index = found.Identity % session.MostFiles
-    const one usize = 1
-    const bit = one << index % 64
-    const at = headOfRecord(index)
+    const at = headOfRecord(found.Identity % session.MostFiles)
     var good = false
     take(headsLock())
-    // SAFETY: bounds: an index of a file is below the most. The page is shown while the lock is held.
+    // SAFETY: the page is shown while the lock is held.
     unsafe {
-        good = (heads.Shown[index / 64] & bit) != 0 && word(at + 48) == found.Identity
+        good = isShown(found.Identity) && word(at + 48) == found.Identity
         if !good { good = showHead(found.Identity) && word(at + 48) == found.Identity }
         if good {
             found.Size = word(at)

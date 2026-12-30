@@ -6,22 +6,19 @@ import six.session
 
 // Files that were closed a moment ago. Programs often open the same ones again, such as headers, settings,
 // and libraries. The memory of a file stays the same as long as it has a name, so whoever finds that name
-// again needs nobody to open it, and what the process saw of the file stays shown.
+// again needs nobody to open it, and what the process saw of the file stays shown. The service says when a file
+// lost its last name, so that its memory does not stay.
 
 // A closed file in the table of the opened ones, which no number names.
 const isKept usize = 15
 
 const mostKept usize = 16
-// Larger files go when the process rests, so one without a name does not hold its memory for long.
-const mostKeptSize usize = 1 << 16
 
 @layout(c)
 struct Kept {
     // One more than the place in the table, or 0.
     Places [16]usize
     Next usize
-    // Whether a large one is among them.
-    Large usize
 }
 
 export c var kept Kept as six_linux_kept = Kept {}
@@ -49,8 +46,7 @@ fn keepFile(open *Open) void {
         }
         const before = kept.Places[kept.Next]
         if before != 0 { release(addressOf(files.All[before - 1])) }
-        const size = if (*open).At == 0 { (*open).Size } else { word((*open).At) }
-        if size > mostKeptSize { kept.Large = 1 }
+        setWord(session.DeskFrom + session.DeskKeeps, 1)
         (*open).Kind = isKept
         kept.Places[kept.Next] = indexOf(open) + 1
         kept.Next = (kept.Next + 1) % mostKept
@@ -76,7 +72,7 @@ fn takeKept(identity usize, writes bool) usize {
     0
 }
 
-// Lets the large files go, or all of them. The caller holds the lock of the files.
+// Lets all of them go, or those that have no name any more. The caller holds the lock of the files.
 fn dropKept(every bool) void {
     // SAFETY: bounds: an index is below the most.
     unsafe {
@@ -84,23 +80,23 @@ fn dropKept(every bool) void {
             const place = kept.Places[index]
             if place == 0 continue
             const open = addressOf(files.All[place - 1])
-            const size = if (*open).At == 0 { (*open).Size } else { word((*open).At) }
-            if every || size > mostKeptSize {
+            if every || isNull(session.RecordWith((*open).Identity)) {
                 release(open)
                 kept.Places[index] = 0
             }
         }
-        kept.Large = 0
     }
 }
 
-// Before this process rests, or takes a name away.
+// Before this process rests, and when the service woke it for this.
 fn settleKept() void {
-    // SAFETY: another thread that keeps a file now comes here before it rests as well.
-    unsafe { if volatileRead(addressOf(kept.Large)) == 0 return }
+    const gone = session.DeskFrom + session.DeskGone
+    if word(gone) == 0 return
+    setWord(gone, 0)
     take(filesLock())
     dropKept(false)
     drop(filesLock())
+    settleHeads()
 }
 
 // A copy of this process sees the same memory, but has no handles.
@@ -115,7 +111,8 @@ fn takeKeptAlong() void {
             if (*open).At == 0 {
                 (*open).Kind = isNone
                 kept.Places[index] = 0
-            }
+            } else { setWord(session.DeskFrom + session.DeskKeeps, 1) }
         }
+        if heads.Count != 0 { setWord(session.DeskFrom + session.DeskKeeps, 1) }
     }
 }

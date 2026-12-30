@@ -11,6 +11,7 @@ import six.session
 // is a node in a folder, and names a file. Processes see the memory of a file themselves, so this only
 // deals with names, and with files that nobody has opened yet.
 
+const largeFile usize = 1 << 16
 const mostNodes usize = session.MostNodes
 const mostFiles usize = session.MostFiles
 const mostName usize = session.MostName
@@ -203,12 +204,27 @@ fn endName(index usize, time usize) void {
         if (*tree()).Files[file].Node == index { (*tree()).Files[file].Node = 0 }
         if (*tree()).Files[file].Links != 0 return
         if (*tree()).Files[file].Memory != 0 {
+            tellGone((*headAt(file)).Size.Load(.Relaxed))
             discard call.TakeAway(call.None, headsFrom + file * page, headsFrom + file * page + page)
             discard call.Drop((*tree()).Files[file].Memory - 1)
         }
         if (*tree()).Files[file].Data != 0 { dropText((*tree()).Files[file].Data, (*tree()).Files[file].Size) }
         (*tree()).Files[file].Node = (*tree()).FreeFile
         (*tree()).FreeFile = file
+    }
+}
+
+// Processes that keep closed files look whether this was one of them. Those that rest look at once when much
+// memory stays only for them.
+fn tellGone(size usize) void {
+    // SAFETY: bounds: a slot is below the most, and the desk of a process that runs is shown.
+    unsafe {
+        for slot in none..state.UsedSlots {
+            const process = addressOf(state.Processes[slot])
+            if (*process).State != isRunning || word(deskOf(slot) + session.DeskKeeps) == 0 continue
+            setWord(deskOf(slot) + session.DeskGone, 1)
+            if size > largeFile { discard call.Alert(programOf(process), call.None) }
+        }
     }
 }
 

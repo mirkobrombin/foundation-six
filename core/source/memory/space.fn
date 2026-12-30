@@ -137,30 +137,40 @@ fn Leaf(root usize, address usize, make bool, &added usize) usize {
     Reach(table) + indexAt(address, 0) * 8
 }
 
-/// The first address from here on that has a table for its pages, or the end. Empty stretches cost one
-/// look for each table that is missing, however large they are.
+/// How many entries from a place on are empty, of so many at most. Eight lie in one line of the cache.
+fn EmptyFrom(place usize, most usize) usize {
+    var count usize = 0
+    while count < most {
+        const at = place + count * 8
+        if at % 64 == 0 && count + 8 <= most {
+            const first = unsafeWord(at) | unsafeWord(at + 8) | unsafeWord(at + 16) | unsafeWord(at + 24)
+            const second = unsafeWord(at + 32) | unsafeWord(at + 40) | unsafeWord(at + 48) | unsafeWord(at + 56)
+            if (first | second) == 0 {
+                count += 8
+                continue
+            }
+        }
+        if unsafeWord(at) != 0 return count
+        count += 1
+    }
+    most
+}
+
+/// The first address from here on that has a table for its pages, or the end.
 fn NextShown(root usize, from usize, end usize) usize {
     var at = from
     while at < end && at < UserEnd {
         var level usize = 3
         var table = root
         while level != 0 {
-            var index = indexAt(at, level)
-            var entry = unsafeWord(Reach(table) + index * 8)
-            if (entry & Present) == 0 {
-                const step = FrameSize << level * 9
-                while (entry & Present) == 0 && index != 511 {
-                    index += 1
-                    at = (at / step + 1) * step
-                    entry = unsafeWord(Reach(table) + index * 8)
-                }
-                if (entry & Present) == 0 {
-                    at = (at / step + 1) * step
-                    break
-                }
-                if at >= end return end
+            const index = indexAt(at, level)
+            const empty = EmptyFrom(Reach(table) + index * 8, 512 - index)
+            if empty != 0 {
+                const shift usize = level * 9 + 12
+                at = ((at >> shift) + empty) << shift
+                if index + empty == 512 || at >= end break
             }
-            table = frameOf(entry)
+            table = frameOf(unsafeWord(Reach(table) + (index + empty) * 8))
             level -= 1
         }
         if level == 0 return at
@@ -221,12 +231,10 @@ fn NoLoose() Loose {
 fn TakePages(root usize, from usize, end usize, &loose Loose) usize {
     var at = from
     var nothing usize = 0
-    while at < end {
+    while true {
         at = NextShown(root, at, end)
         if at >= end return end
         const next = at / Reached * Reached + Reached
-        const place = Leaf(root, at, false, &nothing)
-        if place == 0 return end
         if at % Reached == 0 && next <= end {
             if loose.TableCount == 8 return at
             const above = entryAt(root, at, 1, false) else error {
@@ -238,13 +246,20 @@ fn TakePages(root usize, from usize, end usize, &loose Loose) usize {
             at = next
             continue
         }
-        const entry = EntryAt(place)
-        if entry != 0 {
-            if loose.Count == 64 return at
-            loose.Entries[loose.Count] = SetEntryAt(place, 0)
+        const last = if next < end { next } else { end }
+        const place = Leaf(root, at, false, &nothing)
+        if place == 0 return end
+        var index usize = 0
+        const count = (last - at) / FrameSize
+        while index < count {
+            index += EmptyFrom(place + index * 8, count - index)
+            if index == count break
+            if loose.Count == 64 return at + index * FrameSize
+            loose.Entries[loose.Count] = SetEntryAt(place + index * 8, 0)
             loose.Count += 1
+            index += 1
         }
-        at += FrameSize
+        at = last
     }
     end
 }
@@ -277,6 +292,8 @@ fn freeLeaves(table usize) usize {
     var paid = FrameSize
     var index usize = 0
     while index < 512 {
+        index += EmptyFrom(Reach(table) + index * 8, 512 - index)
+        if index == 512 break
         paid += freeEntry(unsafeWord(Reach(table) + index * 8))
         index += 1
     }
@@ -284,25 +301,32 @@ fn freeLeaves(table usize) usize {
     paid
 }
 
-/// Gives back a part of what an ended program had, from an address on. Gives the address where the
-/// next part begins, or 0 when only empty tables are left.
-fn EndSome(root usize, from usize, &paid usize) usize {
-    var at = from
-    var parts usize = 0
-    at = NextShown(root, at, UserEnd)
-    while at < UserEnd {
-        const above = entryAt(root, at, 1, false) else error {
-            discard error
-            return 0
-        }
-        paid += freeLeaves(frameOf(EntryAt(above)))
-        discard SetEntryAt(above, 0)
-        at = at / Reached * Reached + Reached
-        parts += 1
-        if parts == 2 return at
-        at = NextShown(root, at, UserEnd)
+/// Gives back a part of the memory of an ended program, and tells how much that was. Says whether nothing is
+/// left, not even the first table.
+fn EndSome(root usize, &paid usize) bool {
+    var left usize = 4
+    endBelow(root, 3, 256, &paid, &left)
+}
+
+// Gives back what lies below a table, and the table itself when that was all.
+fn endBelow(table usize, level usize, count usize, &paid usize, &left usize) bool {
+    var index usize = 0
+    while true {
+        index += EmptyFrom(Reach(table) + index * 8, count - index)
+        if index == count break
+        if left == 0 return false
+        const place = Reach(table) + index * 8
+        const below = frameOf(unsafeWord(place))
+        if level == 1 {
+            paid += freeLeaves(below)
+            left -= 1
+        } else { if !endBelow(below, level - 1, 512, &paid, &left) return false }
+        // SAFETY: exclusivity: the program has ended, so nothing else reaches its tables.
+        unsafe { *wordAt(place) = 0 }
     }
-    0
+    FreeFrame(table)
+    paid += FrameSize
+    true
 }
 
 /// Gives back a part of a tree of tables whose entries lead to frames, and tells how many frames
@@ -312,8 +336,7 @@ fn EndTree(root usize, levels usize, &count usize) bool {
     var level = levels
     var above usize = 0
     while level > 1 {
-        var index usize = 0
-        while index < 512 && unsafeWord(Reach(table) + index * 8) == 0 { index += 1 }
+        const index = EmptyFrom(Reach(table), 512)
         if index == 512 break
         above = Reach(table) + index * 8
         table = frameOf(unsafeWord(above))
@@ -369,36 +392,6 @@ fn NewSpace(core usize) Result<usize, Refusal> {
             pointerFromAddress<*const u8>(Reach(core) + 2048), 2048)
     }
     .Ok(root)
-}
-
-/// Gives back the tables that EndSome left. Tells how much was paid.
-fn EndSpace(root usize) usize {
-    var paid = FrameSize
-    // SAFETY: exclusivity: the program has ended, so nothing else reaches these tables.
-    unsafe {
-        var index usize = 0
-        while index < 256 {
-            const entry = *wordAt(Reach(root) + index * 8)
-            if (entry & Present) != 0 { paid += endTable(frameOf(entry), 2) }
-            index += 1
-        }
-    }
-    FreeFrame(root)
-    paid
-}
-
-// A table above the last one. EndSome took the tables of pages out already.
-fn endTable(table usize, level usize) usize {
-    var paid = FrameSize
-    var index usize = 0
-    while index < 512 {
-        // SAFETY: exclusivity: the program has ended, so nothing else reaches this table.
-        const entry = unsafeWord(Reach(table) + index * 8)
-        if (entry & Present) != 0 && level > 1 { paid += endTable(frameOf(entry), level - 1) }
-        index += 1
-    }
-    FreeFrame(table)
-    paid
 }
 
 fn unsafeWord(place usize) usize {
