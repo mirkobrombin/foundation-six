@@ -25,6 +25,94 @@ struct Holds {
 
 export c var held Holds as six_linux_holds = Holds {}
 
+// One thread at a time changes the lists on the desk.
+export c const loansLock atomic.Atomic<u32> as six_linux_loans_lock = atomic.New<u32>(0)
+
+fn loanAt(index usize) *session.Loan {
+    // SAFETY: bounds: the caller names one of those on the desk.
+    unsafe { return pointerFromAddress<*session.Loan>(session.LoanAt(session.DeskFrom, index)) }
+}
+
+// Sees to a wish here, if the service left the locks of the file to this process and nobody is in the way. Gives 0,
+// or the most when the service has to look.
+fn lockHere(file usize, wish session.Lock, what usize, &message call.Message) usize {
+    // SAFETY: bounds: an index is below the most. The lock keeps other threads from the lists, and whatever the
+    // service does shows in the state.
+    unsafe {
+        var index usize = 0
+        while index < session.Loans && ((*loanAt(index)).File != file || ((*loanAt(index)).State.Load(.Acquire) & session.LoanHeld) == 0) {
+            index += 1
+        }
+        if index == session.Loans return ~none
+        take(addressOf(loansLock))
+        const said = changeLoan(loanAt(index), file, wish, what, &message)
+        drop(addressOf(loansLock))
+        return said
+    }
+}
+
+fn changeLoan(loan *session.Loan, file usize, wish session.Lock, what usize, &message call.Message) usize {
+    // SAFETY: bounds: the counts are at most the most. The caller holds the lock of the lists.
+    unsafe {
+        const state = (*loan).State.Load(.Acquire)
+        if (state & session.LoanHeld) == 0 || (*loan).File != file return ~none
+        const now = addressOf((*loan).Lists[usize.From(state & 1)])
+        const next = addressOf((*loan).Lists[usize.From(state & 1 ^ 1)])
+        const count = (*now).Count
+        if count > session.LoanLength return ~none
+        const takes = (what & session.LockNone) != 0
+        if !takes {
+            for at in none..count {
+                if session.HoldsBack((*now).All[at], wish) return ~none
+            }
+        }
+        if (what & session.LockAsks) != 0 {
+            if (*loan).State.Load(.Acquire) != state return ~none
+            message.Words[1] = session.LockNone
+            return 0
+        }
+        var whole = wish
+        var kept usize = 0
+        for at in none..count {
+            const lock = (*now).All[at]
+            const cut = session.CutLock(lock, &whole, takes)
+            for part in none..3 {
+                const stays = if part == 0 { if cut.Goes { session.NoLock() } else { lock } } else {
+                    if part == 1 { cut.Before } else { cut.After }
+                }
+                if stays.Owner == 0 continue
+                if kept == session.LoanLength return ~none
+                (*next).All[kept] = stays
+                kept += 1
+            }
+        }
+        if !takes {
+            if kept == session.LoanLength return ~none
+            (*next).All[kept] = whole
+            kept += 1
+        }
+        (*next).Count = kept
+        const after = state + 2 & session.LoanTurns | state & 1 ^ 1 | session.LoanHeld
+        return if (*loan).State.CompareExchange(state, after, .AcquireRelease) == state { 0 } else { ~none }
+    }
+}
+
+// Nobody names an opening any more. When no other process had it, its locks go at once, and otherwise the service
+// knows when the last one lets it go.
+fn endOwner(open *Open) void {
+    var message = call.Empty()
+    // SAFETY: the caller holds the lock of the files.
+    unsafe {
+        if (*open).Shared == 0 {
+            for kind in none..2 {
+                const wish = session.Lock { Owner = (*open).Mark From = 0 Last = ~none Kind = kind * session.LockFile }
+                discard lockHere((*open).Identity, wish, session.LockNone, &message)
+            }
+        }
+        discard call.Drop((*open).Owner - 1)
+    }
+}
+
 // The gate of an opening, which stands for it from now on. The caller holds the lock of the files.
 fn ownerOf(open *Open) usize {
     // SAFETY: the lock guards the opening.
@@ -32,7 +120,10 @@ fn ownerOf(open *Open) usize {
         if (*open).Owner == 0 {
             var message = call.Empty()
             message.Words[0] = session.AskOwner
-            if ask(&message) == 0 { (*open).Owner = call.Attached(&message) + 1 }
+            if ask(&message) == 0 {
+                (*open).Owner = call.Attached(&message) + 1
+                (*open).Mark = message.Words[1]
+            }
         }
         return (*open).Owner
     }
@@ -41,6 +132,15 @@ fn ownerOf(open *Open) usize {
 fn askLock(open *Open, owned bool, what usize, from usize, last usize, &message call.Message) usize {
     // SAFETY: the program keeps its number open meanwhile, and the area is that of this thread.
     unsafe {
+        // An opening that other processes have as well may be locked by them.
+        const known = !owned || (*open).Mark != 0 && (*open).Shared == 0
+        if known && (what & session.LockEnds) == 0 {
+            const wish = session.Lock {
+                Owner = if owned { (*open).Mark } else { pid() } From = from Last = last
+                Kind = what & (session.LockAlone | session.LockFile)
+            }
+            if lockHere((*open).Identity, wish, what, &message) == 0 return 0
+        }
         message = call.Empty()
         message.Words[0] = session.AskLock
         message.Words[1] = (*open).Identity
@@ -236,6 +336,9 @@ fn endHolds(identity usize) void {
         if !known && !every return
     }
     var message = call.Empty()
+    const wish = session.Lock { Owner = pid() From = 0 Last = ~none Kind = 0 }
+    if lockHere(identity, wish, session.LockNone, &message) == 0 return
+    message = call.Empty()
     message.Words[0] = session.AskLock
     message.Words[1] = identity
     message.Words[2] = session.LockNone

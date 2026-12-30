@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.session
+
+import std.atomic
+
+// Locks of files. The service keeps them, and lends those of a file to a process as long as nobody else wants any
+// there. Then the process sees to them alone. The service takes that back with one exchange, whatever the process
+// is doing, and what it finds there is only as much as the process may have.
+
+/// What somebody has or wants of a file.
+@layout(c)
+struct Lock {
+    // The number of a process, or the mark of an opening.
+    Owner usize
+    // The first and the last byte.
+    From usize
+    Last usize
+    // LockAlone, and LockFile for a lock of the whole file.
+    Kind usize
+}
+
+/// The lock of nobody.
+fn NoLock() Lock {
+    Lock { Owner = 0 From = 0 Last = 0 Kind = 0 }
+}
+
+/// Whether a lock holds back somebody who wants another one.
+fn HoldsBack(lock Lock, wish Lock) bool {
+    lock.Owner != wish.Owner && ((lock.Kind ^ wish.Kind) & LockFile) == 0 && ((lock.Kind | wish.Kind) & LockAlone) != 0 &&
+        lock.From <= wish.Last && lock.Last >= wish.From
+}
+
+/// What becomes of a lock when its owner gets another one or lets a part go.
+struct Cut {
+    // Whether it gives way. What stays of it lies before and after the part, if these have an owner.
+    Goes bool
+    Before Lock
+    After Lock
+    // Whether others may have less to wait for.
+    Eases bool
+}
+
+/// Fits a wish to a lock that is there. One of the same kind that touches it becomes a part of the wish, which grows.
+fn CutLock(lock Lock, &wish Lock, takes bool) Cut {
+    var cut = Cut { Goes = false Before = NoLock() After = NoLock() Eases = false }
+    if lock.Owner != wish.Owner || ((lock.Kind ^ wish.Kind) & LockFile) != 0 return cut
+    const joins = !takes && lock.Kind == wish.Kind
+    const touches = joins && (lock.Last != ~zero && lock.Last + 1 == wish.From || wish.Last != ~zero && wish.Last + 1 == lock.From)
+    if !touches && (lock.From > wish.Last || lock.Last < wish.From) return cut
+    cut.Goes = true
+    if joins {
+        if lock.From < wish.From { wish.From = lock.From }
+        if lock.Last > wish.Last { wish.Last = lock.Last }
+        return cut
+    }
+    cut.Eases = takes || (lock.Kind & LockAlone) != 0
+    if lock.From < wish.From {
+        cut.Before = lock
+        cut.Before.Last = wish.From - 1
+    }
+    if lock.Last > wish.Last {
+        cut.After = lock
+        cut.After.From = wish.Last + 1
+    }
+    cut
+}
+
+/// The locks of one file that a process sees to.
+const LoanLength usize = 16
+const Loans usize = 8
+const LoanStep usize = 0x600
+
+@layout(c)
+struct List {
+    Count usize
+    All [16]Lock
+}
+
+/// Which of the two lists counts is the lowest bit of the state. The process writes the other one and then changes
+/// the state, which goes up with each change. Without the upper bit the process has nothing to say here.
+@layout(c)
+struct Loan {
+    State atomic.Atomic<u32>
+    File usize
+    Lists [2]List
+}
+
+const LoanHeld u32 = 1 << 31
+/// The bits that count the changes.
+const LoanTurns u32 = 0x3ffffffe
+
+/// A loan on a desk.
+fn LoanAt(desk usize, index usize) usize {
+    desk + DeskLoans + index * LoanStep
+}
