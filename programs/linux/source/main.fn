@@ -64,6 +64,8 @@ struct Pipe {
 struct State {
     Door usize
     Processes [1024]Process
+    // No place in the table from here on was ever used.
+    UsedSlots usize
     Pipes [4096]Pipe
     NextNumber usize
     // Where the texts for the first program lie in its process.
@@ -178,6 +180,7 @@ fn newProcess(program usize, parent usize) usize {
             discard call.Drop(desk)
             return mostProcesses
         }
+        if slot >= state.UsedSlots { state.UsedSlots = slot + 1 }
         const number = state.NextNumber
         state.NextNumber += 1
         setWord(deskOf(slot) + session.DeskPid, number)
@@ -205,7 +208,7 @@ fn tellGroup(slot usize) void {
 fn slotOf(number usize) usize {
     // SAFETY: bounds: a slot is below the most.
     unsafe {
-        for slot in none..mostProcesses {
+        for slot in none..state.UsedSlots {
             if state.Processes[slot].State != isFree && state.Processes[slot].Number == number return slot
         }
     }
@@ -230,11 +233,15 @@ fn ended(slot usize) void {
         discard call.Drop((*process).Desk)
         const wasNew = (*process).State == isNew
         (*process).State = isEnded
-        for other in none..mostProcesses {
+        for other in none..state.UsedSlots {
             const child = addressOf(state.Processes[other])
             if (*child).State == isFree || (*child).Parent != (*process).Number continue
             (*child).Parent = 1
-            if (*child).State == isRunning { setWord(deskOf(other) + session.DeskParent, 1) }
+            if (*child).State == isRunning {
+                setWord(deskOf(other) + session.DeskParent, 1)
+                // Its parent ended before it could start it, so nobody else will.
+                if valueOr(call.Look((*child).Program), 0) == 1 { discard call.End((*child).Program) }
+            }
             if (*child).State == isEnded { childChanged(child) }
         }
         dropPending(slot)
@@ -316,7 +323,7 @@ fn kill(slot usize, which usize, number usize) usize {
     // SAFETY: bounds: a slot is below the most.
     unsafe {
         const caller = addressOf(state.Processes[slot])
-        for other in none..mostProcesses {
+        for other in none..state.UsedSlots {
             const process = addressOf(state.Processes[other])
             if (*process).State == isFree || !isMeant(process, which, caller) continue
             // Everybody means neither the first process nor the caller.
@@ -454,40 +461,37 @@ fn fork(slot usize, &message call.Message) usize {
             discard call.Drop(program)
             return session.Again
         }
-        state.Processes[made].Group = state.Processes[slot].Group
-        state.Processes[made].Session = state.Processes[slot].Session
+        const process = addressOf(state.Processes[made])
+        (*process).Group = state.Processes[slot].Group
+        (*process).Session = state.Processes[slot].Session
         tellGroup(made)
-        message.Words[1] = state.Processes[made].Number
+        setWord(deskOf(made) + session.DeskClock, word(deskOf(slot) + session.DeskClock))
+        copy(deskOf(made) + session.DeskTitle, deskOf(slot) + session.DeskTitle, 24)
+        copy(deskOf(made) + session.DeskWords, deskOf(slot) + session.DeskWords, wordsOf(slot))
+        if !giveDesk(program, (*process).Desk) {
+            discard call.End(program)
+            return session.Again
+        }
+        // The caller starts it without asking again.
+        (*process).State = isRunning
+        message.Words[1] = (*process).Number
         call.Attach(&message, program, call.All)
     }
     0
 }
 
-fn go(slot usize, number usize, entry usize, stack usize, first usize) usize {
+fn giveUp(slot usize, number usize) usize {
     const made = slotOf(number)
     // SAFETY: bounds: the slots are below the most.
     unsafe {
-        if made == mostProcesses return session.NoProcess
-        const process = addressOf(state.Processes[made])
-        if (*process).State != isNew || (*process).Parent != state.Processes[slot].Number {
+        if made == mostProcesses || state.Processes[made].Parent != state.Processes[slot].Number {
             return session.NoProcess
         }
-        var good = entry != 0
-        if good {
-            // The copy has the desk of its parent. It gets one of its own.
-            discard call.TakeAway((*process).Program, session.DeskFrom, session.DeskFrom + session.DeskSize)
-            setWord(deskOf(made) + session.DeskClock, word(deskOf(slot) + session.DeskClock))
-            copy(deskOf(made) + session.DeskTitle, deskOf(slot) + session.DeskTitle, 24)
-            copy(deskOf(made) + session.DeskWords, deskOf(slot) + session.DeskWords, wordsOf(slot))
-            good = giveDesk((*process).Program, (*process).Desk)
-            (*process).State = isRunning
-            good = good && fine(call.StartIn((*process).Program, entry, stack, first))
-        }
-        if !good {
-            (*process).State = isNew
-            discard call.End((*process).Program)
-            return session.NoMemory
-        }
+        const process = addressOf(state.Processes[made])
+        // Only one that never ran.
+        if (*process).State != isRunning || valueOr(call.Look((*process).Program), 0) != 1 return session.NoProcess
+        (*process).State = isNew
+        discard call.End((*process).Program)
     }
     0
 }
@@ -502,7 +506,7 @@ fn tellProcess(slot usize, which usize, after bool, &message call.Message) usize
     // SAFETY: bounds: a slot is below the most.
     unsafe {
         var found usize = mostProcesses
-        for other in none..mostProcesses {
+        for other in none..state.UsedSlots {
             const number = state.Processes[other].Number
             if state.Processes[other].State == isFree || state.Processes[other].State == isNew continue
             const meant = if after { number > which } else { number == which }
@@ -545,7 +549,7 @@ fn wait(slot usize, which usize, options usize, &message call.Message) usize {
     // SAFETY: bounds: a slot is below the most.
     unsafe {
         const caller = addressOf(state.Processes[slot])
-        for other in none..mostProcesses {
+        for other in none..state.UsedSlots {
             const child = addressOf(state.Processes[other])
             if (*child).State == isFree || (*child).Parent != (*caller).Number continue
             if !isMeant(child, which, caller) continue
@@ -607,7 +611,7 @@ fn answer(slot usize, &message call.Message) usize {
                 var count usize = 0
                 // SAFETY: bounds: a slot is below the most.
                 unsafe {
-                    for other in none..mostProcesses {
+                    for other in none..state.UsedSlots {
                         if state.Processes[other].State == isRunning { count += 1 }
                     }
                 }
@@ -667,7 +671,7 @@ fn answer(slot usize, &message call.Message) usize {
                 return 0
             }
             session.AskFork: { return fork(slot, &message) }
-            session.AskGo: { return go(slot, first, second, third, message.Words[4]) }
+            session.AskGiveUp: { return giveUp(slot, first) }
             session.AskWait: { return wait(slot, first, second, &message) }
             session.AskKill: { return kill(slot, first, second) }
             session.AskStop: { return stop(slot, first) }

@@ -468,7 +468,8 @@ fn limitEntries(root usize, from usize, end usize, rights usize) bool {
 }
 
 // What a program says about a clone: the pages from an address on that both will write to soon, up to an
-// end, and one more such page. They are copied at once, which costs less than two faults later.
+// end, and one more such page. Those of them that were written since the last clone are copied at once,
+// which costs less than two faults later.
 struct Soon {
     From usize
     End usize
@@ -498,11 +499,14 @@ fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
         const first = memory.NextShown((*program).Root, start, (*source).End)
         const most = first + memory.FrameSize * 4096
         const end = if whole || (*source).End < most { (*source).End } else { most }
+        const there = regionFrom(to, start)
+        const has = !isNull(there) && (*there).From <= start && (*there).End >= end
         if !isFree(to, start, end) {
             memory.Drop(addressOf((*to).Lock))
             memory.Drop(addressOf((*program).Lock))
             freeRegion(to, region)
-            return refused(Wrong)
+            // What the new program has already it keeps.
+            return if has { end } else { refused(Wrong) }
         }
         *region = *source
         (*region).From = start
@@ -591,13 +595,16 @@ fn shareEntry(to *Program, at usize, place usize, target usize, entry usize, &wa
     const paid = (entry & memory.Paid) != 0
     if paid && !pay(to, memory.FrameSize) return false
     const soon = (at >= walk.Soon.From && at < walk.Soon.End) || at == walk.Soon.Page
-    if paid && soon && (walk.Rights & RightWrite) != 0 {
+    // What was not written since the last copy will rather stay as it is.
+    if paid && soon && (walk.Rights & RightWrite) != 0 && (entry & memory.Written) != 0 {
         const copy = memory.CopyFrame(memory.FrameOf(entry)) else error {
             discard error
             refund(to, memory.FrameSize)
             return false
         }
         discard memory.SetEntryAt(target, entryFrom(copy, walk.Rights, memory.Paid))
+        discard memory.SetEntryAt(place, entry & ~memory.Written)
+        walk.Changed = true
         return true
     }
     const still = if walk.Whole { entry } else { entry & ~memory.Write }

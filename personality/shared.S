@@ -160,16 +160,35 @@ timeofday:
     ret
 timeofdayEnd:
 
+// Seconds change rarely, so the last answer stays. It holds from the tick where its second begins for the
+// ticks of a second. Both are a little late, never early, so that no other clock is behind this one.
 .balign 32
 seconds:
-    sinceStart
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov lastSecond(%rip), %rcx
+    mov six_linux_second_ticks, %rdx
+    mov %rcx, %r8
+    sub six_linux_second_first, %r8
+    imul %rdx, %r8
+    add six_linux_second_begin, %r8
+    mov %rax, %r9
+    sub %r8, %r9
+    cmp %rdx, %r9
+    jae 2f
+    mov %rcx, %rax
+1:  test %rdi, %rdi
+    jz 3f
+    mov %rax, (%rdi)
+3:  ret
+2:  mulq six_linux_scale
+    shrd $32, %rdx, %rax
     add CLOCK, %rax
     split
     mov %rdx, %rax
-    test %rdi, %rdi
-    jz 1f
-    mov %rax, (%rdi)
-1:  ret
+    mov %rax, lastSecond(%rip)
+    jmp 1b
 secondsEnd:
 
 .balign 32
@@ -209,5 +228,10 @@ getcpu:
 getcpuEnd:
 .balign 4096
 end:
+
+.section .bss.shared, "aw", @nobits
+.balign 8
+lastSecond:
+    .skip 8
 
 .section .note.GNU-stack, "", @progbits
