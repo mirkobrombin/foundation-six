@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.call
+
+// What std.text, std.map, std.env, and std.prelude ask for: parts of texts, hashes, variables, and names by chance.
+
+// Puts a copy of some bytes in the place of a text, which loses what it had.
+fn putText(result *bare.TextValue, from usize, length usize) void {
+    // SAFETY: ownership: the place belongs to the caller, and the bytes may be a part of the old text.
+    unsafe {
+        const before = *result
+        *result = if length == 0 {
+            bare.TextValue { Data = null<*const u8>() Length = 0 State = 0 }
+        } else { ownText(from, length) }
+        if before.State == 1 { giveBack(pointerAddress(before.Data)) }
+    }
+}
+
+fn isSameAt(left usize, right usize, length usize) bool {
+    var place usize = 0
+    while length - place >= 8 {
+        if load(left + place) != load(right + place) return false
+        place += 8
+    }
+    while place < length {
+        if byteAt(left + place) != byteAt(right + place) return false
+        place += 1
+    }
+    true
+}
+
+extern c fn matchesAt(
+    value *const bare.TextValue,
+    place usize,
+    other *const bare.TextValue
+) bool as foundation_runtime_string_matches_at {
+    const found = partOf(value)
+    const wanted = partOf(other)
+    place <= found.length && wanted.length <= found.length - place &&
+        isSameAt(found.from + place, wanted.from, wanted.length)
+}
+
+// Hashes. A map gives two secret numbers, so that nobody outside can make keys that meet.
+
+@layout(c)
+struct Mixed {
+    First usize
+    Second usize
+    Third usize
+    Fourth usize
+}
+
+fn mix(state *Mixed) void {
+    // SAFETY: the callers own the state.
+    unsafe {
+        (*state).First = addWord((*state).First, (*state).Second)
+        (*state).Third = addWord((*state).Third, (*state).Fourth)
+        (*state).Second = turnLeft((*state).Second, 13) ^ (*state).First
+        (*state).Fourth = turnLeft((*state).Fourth, 16) ^ (*state).Third
+        (*state).First = turnLeft((*state).First, 32)
+        (*state).Third = addWord((*state).Third, (*state).Second)
+        (*state).First = addWord((*state).First, (*state).Fourth)
+        (*state).Second = turnLeft((*state).Second, 17) ^ (*state).Third
+        (*state).Fourth = turnLeft((*state).Fourth, 21) ^ (*state).First
+        (*state).Third = turnLeft((*state).Third, 32)
+    }
+}
+
+// Up to eight bytes as one number, the first one lowest.
+fn firstOf(from usize, length usize) usize {
+    if length == 8 return load(from)
+    var word usize = 0
+    var place = length
+    while place != 0 {
+        place -= 1
+        word = word << 8 | byteAt(from + place)
+    }
+    word
+}
+
+extern c fn hashText(value *const bare.TextValue, first usize, second usize) usize as foundation_runtime_hash_text {
+    const found = partOf(value)
+    var state = Mixed {
+        First = first ^ (0x736f6d65 << 32 | 0x70736575)
+        Second = second ^ (0x646f7261 << 32 | 0x6e646f6d)
+        Third = first ^ (0x6c796765 << 32 | 0x6e657261)
+        Fourth = second ^ (0x74656462 << 32 | 0x79746573)
+    }
+    // SAFETY: the state stays here.
+    unsafe {
+        const held = addressOf(state)
+        var place usize = 0
+        while true {
+            const isLast = found.length - place < 8
+            const word usize = if isLast {
+                (found.length & 255) << 56 | firstOf(found.from + place, found.length - place)
+            } else { firstOf(found.from + place, 8) }
+            state.Fourth = state.Fourth ^ word
+            mix(held)
+            state.First = state.First ^ word
+            if isLast break
+            place += 8
+        }
+        state.Third = state.Third ^ 255
+        for turn in none..3 {
+            discard turn
+            mix(held)
+        }
+    }
+    state.First ^ state.Second ^ state.Third ^ state.Fourth
+}
+
+// A short text as one number. All others have the same one.
+extern c fn wordOf(value *const bare.TextValue) usize as foundation_runtime_text_word {
+    const found = partOf(value)
+    if found.length > 7 return ~none
+    found.length << 56 | firstOf(found.from, found.length)
+}
+
+extern c fn hashWord(value usize, first usize, second usize) usize as foundation_runtime_hash_word {
+    const product = multiplyWide(value ^ first, second)
+    product.High ^ product.Low
+}
+
+// The compiler asks for a signed number, which has the same bits.
+extern c fn hashNumber(value usize, first usize, second usize) usize as foundation_runtime_hash_number {
+    hashWord(value, first, second)
+}
+
+// One bit for each of 16 bytes that is the same as a given one.
+extern c fn sameBytes(from usize, wanted usize) usize as foundation_runtime_same_bytes {
+    var found usize = 0
+    for index in none..16 {
+        if byteAt(from + index) == (wanted & 255) { found = found | one << index }
+    }
+    found
+}
+
+@layout(c)
+struct Secrets {
+    Lock atomic.Atomic<u32>
+    IsMade bool
+    First usize
+    Second usize
+    // The name that came last, whose upper half has the time.
+    High usize
+    Low usize
+}
+
+export c var secrets Secrets as six_runtime_secrets = Secrets {}
+
+extern c fn hashSeed(first *usize, second *usize) void as foundation_runtime_hash_seed {
+    // SAFETY: the lock guards the numbers, and the compiler gives two places.
+    unsafe {
+        take(addressOf(secrets.Lock))
+        if !secrets.IsMade {
+            secrets.First = anyNumber()
+            secrets.Second = anyNumber()
+            secrets.IsMade = true
+        }
+        *first = secrets.First
+        *second = secrets.Second
+        drop(addressOf(secrets.Lock))
+    }
+}
+
+const fifteen usize = 15
+const lowerPart usize = (1 << 62) - 1
+const upperMark usize = 1 << 63
+
+extern c fn nameByChance(high *usize, low *usize) void as foundation_runtime_uuid_v4 {
+    // SAFETY: the compiler gives two places.
+    unsafe {
+        *high = anyNumber() & ~(fifteen << 12) | 4 << 12
+        *low = anyNumber() & lowerPart | upperMark
+    }
+}
+
+// A name that begins with the time. Each is larger than the one before.
+extern c fn nameByTime(high *usize, low *usize) void as foundation_runtime_uuid_v7 {
+    const now = timeNow() / 1000000
+    // SAFETY: the lock guards the last name, and the compiler gives two places.
+    unsafe {
+        take(addressOf(secrets.Lock))
+        if now > secrets.High >> 16 {
+            secrets.High = now << 16 | 7 << 12 | anyNumber() & 4095
+            secrets.Low = anyNumber() & lowerPart | upperMark
+        } else if (secrets.Low & lowerPart) != lowerPart {
+            secrets.Low += 1
+        } else {
+            if (secrets.High & 4095) == 4095 { panic("too many names in one moment") }
+            secrets.High += 1
+            secrets.Low = upperMark
+        }
+        *high = secrets.High
+        *low = secrets.Low
+        drop(addressOf(secrets.Lock))
+    }
+}
+
+// Variables.
+
+fn isName(name part) bool {
+    if name.length == 0 return false
+    for index in none..name.length {
+        const letter = byteAt(name.from + index)
+        if letter == 0 || letter == 61 return false
+    }
+    true
+}
+
+// Where the entry of a variable lies in the list, or the end of the list.
+fn variablePlace(name part) usize {
+    // SAFETY: the list ends in a zero, and each entry too.
+    unsafe {
+        var place = here.Variables
+        while load(place) != 0 {
+            const entry = load(place)
+            var index usize = 0
+            while index < name.length && byteAt(entry + index) == byteAt(name.from + index) { index += 1 }
+            if index == name.length && byteAt(entry + index) == 61 return place
+            place += 8
+        }
+        return place
+    }
+}
+
+fn lengthTo0(from usize) usize {
+    var length usize = 0
+    while byteAt(from + length) != 0 { length += 1 }
+    length
+}
+
+extern c fn readVariable(
+    name *const bare.TextValue,
+    result *bare.TextValue
+) i32 as foundation_runtime_env_read {
+    const found = partOf(name)
+    if !isName(found) || !isWellFormed(found.from, found.length) {
+        putText(result, 0, 0)
+        return 2
+    }
+    // SAFETY: the lock guards the list.
+    unsafe {
+        take(addressOf(secrets.Lock))
+        const entry = load(variablePlace(found))
+        const from = entry + found.length + 1
+        const length = if entry == 0 { none } else { lengthTo0(from) }
+        const isGood = entry == 0 || isWellFormed(from, length)
+        putText(result, from, if isGood { length } else { 0 })
+        drop(addressOf(secrets.Lock))
+        if !isGood return 3
+        return if entry == 0 { 0 } else { 1 }
+    }
+}
+
+extern c fn setVariable(
+    name *const bare.TextValue,
+    value *const bare.TextValue
+) i32 as foundation_runtime_env_set {
+    const found = partOf(name)
+    const given = partOf(value)
+    if !isName(found) || !isWellFormed(found.from, found.length) return 2
+    if !isWellFormed(given.from, given.length) return 3
+    for index in none..given.length { if byteAt(given.from + index) == 0 return 3 }
+    const entry = needed(found.length + given.length + 2)
+    // SAFETY: bounds: the entry has room for both, an equals sign, and a zero. The lock guards the list.
+    unsafe {
+        bytes.Copy(found.from, entry, found.length)
+        putByte(entry + found.length, 61)
+        bytes.Copy(given.from, entry + found.length + 1, given.length)
+        putByte(entry + found.length + 1 + given.length, 0)
+        take(addressOf(secrets.Lock))
+        const place = variablePlace(found)
+        const before = load(place)
+        if before == 0 {
+            const count = (place - here.Variables) / 8
+            const list = needed(count * 8 + 16)
+            bytes.Copy(here.Variables, list, count * 8)
+            store(list + count * 8, entry)
+            store(list + count * 8 + 8, 0)
+            giveBack(here.Variables)
+            here.Variables = list
+            here.Lists += 1
+        } else {
+            store(place, entry)
+            // The first ones lie in the block of the program, and later ones in the heap.
+            if before >= heapAt && before < heapAt + heapRoom { giveBack(before) } else { here.Lists += 1 }
+        }
+        drop(addressOf(secrets.Lock))
+    }
+    0
+}
+
+extern c fn architecture(result *bare.TextValue) void as foundation_runtime_system_architecture {
+    putLetters(result, architectureName, 5)
+}
+
+// Up to eight letters of a number, the first one in the lowest byte.
+fn putLetters(result *bare.TextValue, word usize, length usize) void {
+    var held = word
+    // SAFETY: the number stays until the copy is made.
+    unsafe { putText(result, pointerAddress(addressOf(held)), length) }
+}
+
+extern c fn machineInfo(
+    name *bare.TextValue,
+    kind *bare.TextValue,
+    processors *usize
+) i32 as foundation_runtime_system_info {
+    putLetters(name, 0x786973, 3)
+    putLetters(kind, architectureName, 5)
+    // SAFETY: the compiler gives the place.
+    unsafe { *processors = call.Processors() }
+    0
+}
+
+const architectureName usize = 0x34 << 32 | 0x36646d61
+
+// Waiting before another try, and limits for how much work runs at once.
+
+extern c fn isFinite(value f64) bool as foundation_runtime_resiliency_finite { !isSpecial(patternOf(value)) }

@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.bare
+
+// Texts as numbers, for the package std.parse, and numbers with a point as whole ones and back.
+
+const isRead i32 = 0
+const isEmpty i32 = 1
+const isWrong i32 = 2
+const isTooLarge i32 = 3
+
+const everyPair usize = 0x00ff00ff << 32 | 0x00ff00ff
+const everyFour usize = 0x0000ffff << 32 | 0x0000ffff
+
+@layout(c)
+struct Whole {
+    Status i32
+    Value usize
+}
+
+// Reads eight digits at once, the first one in the lowest byte. Gives `noByte` moved up for anything else.
+fn eightDigits(word usize) usize {
+    const digits = word ^ everyByte * 48
+    // The top bit of a byte is set for whatever is above nine.
+    if (((digits & sevenOfEach) + everyByte * 118 | digits) & everyTop) != 0 return ~none
+    const pairs = (digits & everyPair) * 10 + (digits >> 8 & everyPair)
+    const fours = (pairs & everyFour) * 100 + (pairs >> 16 & everyFour)
+    (fours & 0xffffffff) * 10000 + (fours >> 32)
+}
+
+// Reads a text of digits alone, up to a largest value.
+fn wholeOf(from usize, length usize, most usize) Whole {
+    const wrong = Whole { Status = isWrong Value = 0 }
+    if length == 0 return wrong
+    var value usize = 0
+    var place usize = 0
+    // 16 digits always fit.
+    while place < 16 && length - place >= 8 {
+        const group = eightDigits(load(from + place))
+        if group == ~none return wrong
+        value = value * 100000000 + group
+        place += 8
+    }
+    var isOver = false
+    while place < length {
+        const letter = byteAt(from + place)
+        if !isDigit(letter) return wrong
+        const digit = letter - 48
+        // The first digit too many decides, whatever comes behind it.
+        if value > most / 10 || value == most / 10 && digit > most % 10 {
+            isOver = true
+            break
+        }
+        value = value * 10 + digit
+        place += 1
+    }
+    if isOver return Whole { Status = isTooLarge Value = 0 }
+    Whole { Status = isRead Value = value }
+}
+
+extern c fn readU64(value *const bare.TextValue, result *usize) i32 as foundation_runtime_parse_u64 {
+    const text = partOf(value)
+    if text.length == 0 return isEmpty
+    const found = wholeOf(text.from, text.length, ~none)
+    // SAFETY: the compiler gives the place.
+    unsafe { if found.Status == isRead { *result = found.Value } }
+    found.Status
+}
+
+extern c fn readI64(value *const bare.TextValue, result *usize) i32 as foundation_runtime_parse_i64 {
+    const text = partOf(value)
+    if text.length == 0 return isEmpty
+    const isBelow = byteAt(text.from) == 45
+    const skipped usize = if isBelow { 1 } else { 0 }
+    const found = wholeOf(text.from + skipped, text.length - skipped, signBit - 1 + skipped)
+    // SAFETY: the compiler gives the place. A number below zero has the bits of its size turned, and one more.
+    unsafe {
+        if found.Status == isRead {
+            *result = if isBelow && found.Value != 0 { ~(found.Value - 1) } else { found.Value }
+        }
+    }
+    found.Status
+}
+
+// Up to eight numbers with a byte between them, from a place on.
+extern c fn readRecords(
+    value *const bare.TextValue,
+    separator u8,
+    place *usize,
+    results *usize,
+    count *usize
+) i32 as foundation_runtime_parse_u64_records {
+    const text = partOf(value)
+    const between = usize.From(separator)
+    // SAFETY: bounds: the compiler gives room for eight results.
+    unsafe {
+        var at = *place
+        if at > text.length || between >= 128 || isDigit(between) return isWrong
+        var done usize = 0
+        var status = isRead
+        while done < eight && at < text.length {
+            var end = at
+            while end < text.length && byteAt(text.from + end) != between { end += 1 }
+            const found = wholeOf(text.from + at, end - at, ~none)
+            status = found.Status
+            if status != isRead break
+            store(pointerAddress(results) + done * 8, found.Value)
+            at = if end < text.length { end + 1 } else { end }
+            done += 1
+        }
+        *count = done
+        *place = at
+        return if done == 0 { status } else { isRead }
+    }
+}
+
+// Numbers with a point. The result is always the nearest one there is, and exactly a half goes to the even one.
+
+@layout(c)
+struct Binary {
+    IsGood bool
+    // Without a sign.
+    Pattern usize
+}
+
+@layout(c)
+struct Width {
+    // How many bits the whole part of a number has, with the first one that is not written.
+    Bits usize
+    // How much is added to the exponent.
+    Bias usize
+}
+
+fn wide() Width { Width { Bits = 53 Bias = 1023 } }
+fn narrow() Width { Width { Bits = 24 Bias = 127 } }
+
+// The nearest number to `value` times two to the power of `power`. More is set when the true value is a bit larger.
+// The value has at least 62 bits then, or all of them.
+fn nearest(value usize, power isize, isMore bool, width Width) Binary {
+    if value == 0 return Binary { IsGood = true Pattern = 0 }
+    const shift = leadingZeros(value)
+    const whole = value << shift
+    // The exponent of the first bit.
+    const top = power + 63 - toSigned(shift)
+    const lowest isize = 1 - toSigned(width.Bias)
+    if top > toSigned(width.Bias) return Binary { IsGood = false Pattern = 0 }
+    var kept = toSigned(width.Bits)
+    if top < lowest { kept = kept - (lowest - top) }
+    if kept < 0 return Binary { IsGood = true Pattern = 0 }
+    const keep = magnitude(kept)
+    var made usize = if keep == 0 { 0 } else { whole >> 64 - keep }
+    const rest = if keep == 0 { whole } else { whole & (one << 64 - keep) - 1 }
+    const half = one << 63 - keep
+    if rest > half || rest == half && (isMore || made % 2 == 1) { made += 1 }
+    // Rounding up to the next power of two moves on to the next exponent by itself.
+    const pattern = if top < lowest { made } else {
+        (magnitude(top - lowest) << width.Bits - 1) + made
+    }
+    const largest = width.Bias * 2 + 1 << width.Bits - 1
+    Binary { IsGood = pattern < largest Pattern = pattern }
+}
+
+// The powers of five that fit in 64 bits.
+fn five(power usize) usize {
+    var made usize = 1
+    var base usize = 5
+    var left = power
+    while left != 0 {
+        if left % 2 == 1 { made = made * base }
+        left = left / 2
+        if left != 0 { base = base * base }
+    }
+    made
+}
+
+const mostFives usize = 27
+
+// `value` times ten to the power of `power`, where the power of five fits in a word. All steps are exact.
+fn exactly(value usize, power isize, width Width) Binary {
+    const fives = five(magnitude(power))
+    if power >= 0 {
+        const product = multiplyWide(value, fives)
+        const shift = leadingZeros(product.High)
+        if shift == 64 return nearest(product.Low, power, false, width)
+        const whole = product.High << shift | (if shift == 0 { 0 } else { product.Low >> 64 - shift })
+        const rest = product.Low & (~none >> shift)
+        return nearest(whole, power + 64 - toSigned(shift), rest != 0, width)
+    }
+    const up = leadingZeros(value)
+    const upFives = leadingZeros(fives)
+    const above = value << up
+    const found = divideWide(above >> 1, (above & 1) << 63, fives << upFives)
+    nearest(found.Quotient, toSigned(upFives) - toSigned(up) - 63 + power, found.Rest != 0, width)
+}
+
+// A whole number of any size in parts of 32 bits, the lowest first. The longest one that is needed has 2600 bits:
+// 769 digits, or ten to the power of 1100 without its twos.
+@layout(c)
+struct Large {
+    Items [88]usize
+    Count usize
+}
+
+const partMask usize = 0xffffffff
+
+// Multiplies by a factor of 32 bits and adds a number.
+fn growWhole(number *Large, factor usize, more usize) void {
+    var carry = more
+    // SAFETY: bounds: the comment at Large says why the room is enough.
+    unsafe {
+        for index in none..(*number).Count {
+            const product = (*number).Items[index] * factor + carry
+            (*number).Items[index] = product & partMask
+            carry = product >> 32
+        }
+        if carry != 0 {
+            (*number).Items[(*number).Count] = carry
+            (*number).Count += 1
+        }
+    }
+}
+
+fn growFives(number *Large, power usize) void {
+    var left = power
+    while left >= 13 {
+        growWhole(number, 1220703125, 0)
+        left -= 13
+    }
+    growWhole(number, five(left), 0)
+}
+
+fn bitsOf(number *const Large) usize {
+    // SAFETY: the callers give a number above zero.
+    unsafe {
+        const top = (*number).Count - 1
+        return top * 32 + 64 - leadingZeros((*number).Items[top])
+    }
+}
+
+fn shiftUp(number *Large, by usize) void {
+    const parts = by / 32
+    // SAFETY: bounds: the comment at Large says why the room is enough.
+    unsafe {
+        if parts != 0 {
+            var index = (*number).Count
+            while index != 0 {
+                index -= 1
+                (*number).Items[index + parts] = (*number).Items[index]
+            }
+            for low in none..parts { (*number).Items[low] = 0 }
+            (*number).Count += parts
+        }
+    }
+    growWhole(number, one << by % 32, 0)
+}
+
+// Takes the second number from the first one if it fits.
+fn tryTake(number *Large, other *const Large) bool {
+    // SAFETY: bounds: only parts below the counts are read.
+    unsafe {
+        if (*number).Count < (*other).Count return false
+        if (*number).Count == (*other).Count {
+            var index = (*number).Count
+            while index != 0 {
+                index -= 1
+                const left = (*number).Items[index]
+                const right = (*other).Items[index]
+                if left < right return false
+                if left > right break
+            }
+        }
+        var missing usize = 0
+        for index in none..(*number).Count {
+            const right = (if index < (*other).Count { (*other).Items[index] } else { 0 }) + missing
+            const left = (*number).Items[index]
+            missing = if left < right { 1 } else { 0 }
+            (*number).Items[index] = left + (missing << 32) - right
+        }
+        while (*number).Count != 0 && (*number).Items[(*number).Count - 1] == 0 { (*number).Count -= 1 }
+    }
+    true
+}
+
+@layout(c)
+struct Shape {
+    IsGood bool
+    IsBelow bool
+    IsHex bool
+    // The digits before and behind the point, and the point.
+    From usize
+    To usize
+    Exponent isize
+    // Where the number ends.
+    End usize
+}
+
+const underscore usize = 95
+const point usize = 46
+
+fn isDigitOf(letter usize, isHex bool) bool {
+    const lower = letter | 32
+    isDigit(letter) || isHex && letter < 128 && lower >= 97 && lower <= 102
+}
+
+@layout(c)
+struct Digits {
+    IsGood bool
+    Count usize
+    End usize
+}
+
+// Digits with underscores between them. A loose one takes no notice of underscores.
+fn digitsFrom(text part, from usize, isHex bool, mayBegin bool, isLoose bool) Digits {
+    var place = from
+    var count usize = 0
+    var wasDigit = mayBegin
+    while place < text.length {
+        const letter = byteAt(text.from + place)
+        if isDigitOf(letter, isHex) {
+            count += 1
+            wasDigit = true
+        } else if letter == underscore {
+            if !isLoose {
+                if !wasDigit || !isDigitOf(letterAt(text, place + 1), isHex) {
+                    return Digits { IsGood = false Count = count End = place }
+                }
+                wasDigit = false
+            }
+        } else { break }
+        place += 1
+    }
+    Digits { IsGood = true Count = count End = place }
+}
+
+const mostExponent isize = 1000000000
+
+fn shapeOf(text part, isLoose bool) Shape {
+    var place usize = 0
+    var shape = Shape { IsGood = false IsBelow = false IsHex = false From = 0 To = 0 Exponent = 0 End = 0 }
+    if isLoose { while place < text.length && (byteAt(text.from + place) == 32 || byteAt(text.from + place) - 9 < 5) { place += 1 } }
+    const sign = letterAt(text, place)
+    if sign == 43 || sign == 45 {
+        shape.IsBelow = sign == 45
+        place += 1
+    }
+    if letterAt(text, place) == 48 && (letterAt(text, place + 1) | 32) == 120 &&
+        (!isLoose || isDigitOf(letterAt(text, place + 2), true) ||
+            letterAt(text, place + 2) == point && isDigitOf(letterAt(text, place + 3), true)) {
+        shape.IsHex = true
+        place += 2
+    }
+    const isHex = shape.IsHex && true
+    shape.From = place
+    const before = digitsFrom(text, place, isHex, isHex, isLoose)
+    if !before.IsGood return shape
+    place = before.End
+    var count = before.Count
+    if letterAt(text, place) == point {
+        const behind = digitsFrom(text, place + 1, isHex, false, isLoose)
+        if !behind.IsGood return shape
+        count += behind.Count
+        place = behind.End
+    }
+    if count == 0 return shape
+    shape.To = place
+    shape.End = place
+    const wanted usize = if isHex { 112 } else { 101 }
+    if (letterAt(text, place) | 32) == wanted {
+        var at = place + 1
+        const mark = letterAt(text, at)
+        if mark == 43 || mark == 45 { at += 1 }
+        const digits = digitsFrom(text, at, false, false, isLoose)
+        if !digits.IsGood || digits.Count == 0 {
+            shape.IsGood = isLoose
+            return shape
+        }
+        var exponent isize = 0
+        while at < digits.End {
+            const letter = byteAt(text.from + at)
+            if letter != underscore && exponent < mostExponent { exponent = exponent * 10 + toSigned(letter - 48) }
+            at += 1
+        }
+        shape.Exponent = if mark == 45 { 0 - exponent } else { exponent }
+        shape.End = digits.End
+    } else if isHex && !isLoose { return shape }
+    shape.IsGood = isLoose || shape.End == text.length
+    shape
+}
+
+fn valueOf(text part, shape Shape, width Width) Binary {
+    if shape.IsHex return hexValueOf(text, shape, width)
+    var value usize = 0
+    var taken usize = 0
+    var power = shape.Exponent
+    var isBehind = false
+    var isMore = false
+    for place in shape.From..shape.To {
+        const letter = byteAt(text.from + place)
+        if letter == underscore continue
+        if letter == point {
+            isBehind = true
+            continue
+        }
+        const digit = letter - 48
+        if taken < 19 {
+            value = value * 10 + digit
+            if value != 0 { taken += 1 }
+            if isBehind { power -= 1 }
+        } else {
+            if digit != 0 { isMore = true }
+            if !isBehind { power += 1 }
+        }
+    }
+    if value == 0 return Binary { IsGood = true Pattern = 0 }
+    // No number is that large or that small.
+    if power + toSigned(taken) > 310 return Binary { IsGood = false Pattern = 0 }
+    if power + toSigned(taken) < -330 return Binary { IsGood = true Pattern = 0 }
+    if magnitude(power) <= mostFives {
+        const found = exactly(value, power, width)
+        if !isMore return found
+        // The true value lies between this one and the next, and mostly the same number is the nearest to both.
+        const next = exactly(value + 1, power, width)
+        if found.IsGood == next.IsGood && found.Pattern == next.Pattern return found
+    }
+    slowValueOf(text, shape, width)
+}
+
+// The same for all other numbers: divides by the power of five bit by bit, in as many parts as it needs.
+fn slowValueOf(text part, shape Shape, width Width) Binary {
+    var number = Large { Items = [none; 88] Count = 0 }
+    var by = Large { Items = [none; 88] Count = 1 }
+    by.Items[0] = 1
+    var power = shape.Exponent
+    var isBehind = false
+    var isMore = false
+    var taken usize = 0
+    var quotient usize = 0
+    // SAFETY: lifetime: both numbers stay as long as this function.
+    unsafe {
+        const above = addressOf(number)
+        const below = addressOf(by)
+        for place in shape.From..shape.To {
+            const letter = byteAt(text.from + place)
+            if letter == underscore continue
+            if letter == point {
+                isBehind = true
+                continue
+            }
+            // What lies between two numbers ends after 767 digits. Behind them it only counts that there is more.
+            if taken < 768 {
+                growWhole(above, 10, letter - 48)
+                if (*above).Count != 0 { taken += 1 }
+                if isBehind { power -= 1 }
+            } else {
+                if letter != 48 { isMore = true }
+                if !isBehind { power += 1 }
+            }
+        }
+        if isMore {
+            growWhole(above, 10, 1)
+            power -= 1
+        }
+        if power >= 0 { growFives(above, magnitude(power)) } else { growFives(below, magnitude(power)) }
+        const first = bitsOf(above)
+        const second = bitsOf(below)
+        if first < second { shiftUp(above, second - first) } else { shiftUp(below, first - second) }
+        power = power + toSigned(first) - toSigned(second) - 63
+        for step in none..64 {
+            discard step
+            const fits = tryTake(above, below)
+            quotient = quotient << 1 | (if fits { one } else { none })
+            growWhole(above, 2, 0)
+        }
+        return nearest(quotient, power + 0, (*above).Count != 0, width)
+    }
+}
+
+fn hexValueOf(text part, shape Shape, width Width) Binary {
+    var value usize = 0
+    var power = shape.Exponent
+    var isBehind = false
+    var isMore = false
+    for place in shape.From..shape.To {
+        const letter = byteAt(text.from + place)
+        if letter == underscore continue
+        if letter == point {
+            isBehind = true
+            continue
+        }
+        const digit = if isDigit(letter) { letter - 48 } else { (letter | 32) - 87 }
+        if value >> 60 == 0 {
+            value = value << 4 | digit
+            if isBehind { power -= 4 }
+        } else {
+            if digit != 0 { isMore = true }
+            if !isBehind { power += 4 }
+        }
+    }
+    nearest(value, power + 0, isMore, width)
+}
+
+// Whether a text is a word, in large or small letters.
+fn isWordIn(text part, word usize, length usize) bool {
+    if text.length != length return false
+    for index in none..length {
+        const letter = byteAt(text.from + index)
+        if letter >= 128 || (letter | 32) != (word >> index * 8 & 255) return false
+    }
+    true
+}
+
+const wordNan usize = 0x6e616e
+const wordInf usize = 0x666e69
+const wordInfinity usize = 0x7974696e << 32 | 0x69666e69
+
+@layout(c)
+struct Read {
+    Status i32
+    IsBelow bool
+    Pattern usize
+}
+
+fn readNumber(text part, width Width) Read {
+    if text.length == 0 return Read { Status = isEmpty IsBelow = false Pattern = 0 }
+    const sign = byteAt(text.from)
+    if isDigit(sign) || sign == 43 || sign == 45 || sign == point {
+        const shape = shapeOf(text, false)
+        if shape.IsGood {
+            const found = valueOf(text, shape, width)
+            const status = if found.IsGood { isRead } else { isTooLarge }
+            return Read { Status = status IsBelow = shape.IsBelow Pattern = found.Pattern }
+        }
+    }
+    const top = width.Bias * 2 + 1 << width.Bits - 1
+    if isWordIn(text, wordNan, 3) {
+        return Read { Status = isRead IsBelow = false Pattern = top | one << width.Bits - 2 }
+    }
+    const skipped usize = if sign == 43 || sign == 45 { 1 } else { 0 }
+    const word = part { from = text.from + skipped length = text.length - skipped }
+    if isWordIn(word, wordInf, 3) || isWordIn(word, wordInfinity, 8) {
+        return Read { Status = isRead IsBelow = sign == 45 Pattern = top }
+    }
+    Read { Status = isWrong IsBelow = false Pattern = 0 }
+}
+
+extern c fn readF64(value *const bare.TextValue, result *usize) i32 as foundation_runtime_parse_f64 {
+    const found = readNumber(partOf(value), wide())
+    // SAFETY: the compiler gives a place for a number, which has the size of a word.
+    unsafe { if found.Status == isRead { *result = found.Pattern | (if found.IsBelow { signBit } else { 0 }) } }
+    found.Status
+}
+
+extern c fn readF32(value *const bare.TextValue, result *u32) i32 as foundation_runtime_parse_f32 {
+    const found = readNumber(partOf(value), narrow())
+    if found.Status != isRead return found.Status
+    const pattern = u32.From(found.Pattern | (if found.IsBelow { one << 31 } else { 0 })) else { return isWrong }
+    // SAFETY: the compiler gives a place for a number of 32 bits.
+    unsafe { *result = pattern }
+    found.Status
+}
+
+// Reads the number at the beginning of a text, and gives how many bytes it has without underscores.
+extern c fn readBeginning(value *const bare.TextValue, result *usize) usize as foundation_runtime_parse_f64_prefix {
+    const text = partOf(value)
+    const shape = shapeOf(text, true)
+    var end = shape.End
+    var pattern usize = 0
+    if shape.IsGood {
+        const found = valueOf(text, shape, wide())
+        pattern = (if found.IsGood { found.Pattern } else { endless }) | (if shape.IsBelow { signBit } else { 0 })
+    } else {
+        // The longest word fits first.
+        const at = shape.From
+        end = 0
+        for length in [infinityLength, wordLength] {
+            if end != 0 || at > text.length || length > text.length - at continue
+            const word = part { from = text.from + at length = length }
+            if isWordIn(word, wordInfinity, 8) || isWordIn(word, wordInf, 3) || isWordIn(word, wordNan, 3) {
+                end = at + length
+                pattern = (if isWordIn(word, wordNan, 3) { endless | one << 51 } else { endless }) |
+                    (if shape.IsBelow { signBit } else { 0 })
+            }
+        }
+    }
+    // SAFETY: the compiler gives a place for a number, which has the size of a word.
+    unsafe { *result = pattern }
+    var size usize = 0
+    for place in none..end { if byteAt(text.from + place) != underscore { size += 1 } }
+    size
+}
+
+const infinityLength usize = 8
+const wordLength usize = 3
+
+// The fewest digits that read back as the same number.
+extern c fn shortestText(value f64) bare.TextValue as foundation_runtime_format_f64_shortest {
+    const signed = patternOf(value)
+    const pattern = signed & signBit - 1
+    if isSpecial(signed) return specialText(signed)
+    var whole = Decimal { Digits = [0; 792] Count = 0 Point = 0 }
+    var number = Decimal { Digits = [0; 792] Count = 0 Point = 0 }
+    var text = Written { Bytes = [0; 448] Size = 0 }
+    // SAFETY: lifetime: all three stay as long as this function.
+    unsafe {
+        const from = addressOf(number)
+        const into = addressOf(text)
+        decimalOf(pattern, addressOf(whole))
+        // 15 digits always survive, so fewer need no try unless the number has lost some of its bits.
+        var wanted usize = if pattern >> 52 == 0 { 1 } else { 15 }
+        const digits = pointerAddress(addressOf((*from).Digits[0]))
+        while true {
+            number = whole
+            round(from, toSigned(wanted))
+            if wanted == 17 || isReadBack(from, pattern) break
+            wanted += 1
+        }
+        while (*from).Count > 1 && byteAt(digits + (*from).Count - 1) == 48 { (*from).Count -= 1 }
+        if signed >= signBit { writeByte(into, 45) }
+        const power = (*from).Point - 1
+        const count = toSigned((*from).Count)
+        if power < -6 || power >= 21 {
+            writeDigit(into, from, 0)
+            if count > 1 { writeByte(into, 46) }
+            for index in 1..(*from).Count { writeDigit(into, from, toSigned(index)) }
+            writeByte(into, 101)
+            writeByte(into, if power < 0 { 45 } else { 43 })
+            const size = magnitude(power)
+            if size >= 100 { writeByte(into, 48 + size / 100) }
+            writeByte(into, 48 + size / 10 % 10)
+            writeByte(into, 48 + size % 10)
+            return asOwn(into)
+        }
+        var place isize = if power < 0 { power } else { 0 }
+        const end = if count > power + 1 { count } else { power + 1 }
+        while place < end {
+            if place == power + 1 && place > 0 || place == power + 1 && power < 0 { writeByte(into, 46) }
+            writeDigit(into, from, place)
+            place += 1
+        }
+        return asOwn(into)
+    }
+}
+
+fn isReadBack(number *const Decimal, pattern usize) bool {
+    var text = Written { Bytes = [0; 448] Size = 0 }
+    // SAFETY: lifetime: the text stays as long as this function, and it has at most 17 digits.
+    unsafe {
+        const into = addressOf(text)
+        for index in none..(*number).Count { writeDigit(into, number, toSigned(index)) }
+        const size = (*into).Size
+        const shape = Shape {
+            IsGood = true
+            IsBelow = false
+            IsHex = false
+            From = 0
+            To = size
+            Exponent = (*number).Point - toSigned(size)
+            End = size
+        }
+        const found = valueOf(part { from = pointerAddress(addressOf((*into).Bytes[0])) length = size }, shape, wide())
+        return found.IsGood && found.Pattern == pattern
+    }
+}
+
+// The number with a pattern.
+fn numberWith(pattern usize) f64 {
+    var held = pattern
+    // SAFETY: the number has the size of a word, whose bits are given.
+    unsafe { return *pointerCast<*const f64>(addressOf(held)) }
+}
+
+extern c fn wholeOfF64(value f64) isize as foundation_runtime_f64_to_i64 {
+    const pattern = patternOf(value)
+    const field = pattern >> 52 & 2047
+    const isBelow = pattern >= signBit
+    if field < 1023 || (pattern & signBit - 1) > endless return 0
+    if field >= 1086 return if isBelow { ~(toSigned(signBit - 1)) } else { toSigned(signBit - 1) }
+    const whole = pattern & (one << 52) - 1 | one << 52
+    const size = toSigned(if field >= 1075 { whole << field - 1075 } else { whole >> 1075 - field })
+    if isBelow { 0 - size } else { size }
+}
+
+extern c fn f64OfSigned(value isize) f64 as foundation_runtime_f64_from_i64 {
+    const size = if value < 0 { magnitude(value + 1) + 1 } else { magnitude(value) }
+    numberWith(nearest(size, 0, false, wide()).Pattern | (if value < 0 { signBit } else { 0 }))
+}
+
+extern c fn f64OfWhole(value usize) f64 as foundation_runtime_f64_from_u64 { numberWith(nearest(value, 0, false, wide()).Pattern) }
+
+// Whole numbers near a number with a point.
+
+fn isWholeAlready(pattern usize) bool { (pattern >> 52 & 2047) >= 1075 }
+
+// Cuts off what is behind the point.
+extern c fn trunc(value f64) f64 as trunc {
+    const pattern = patternOf(value)
+    const field = pattern >> 52 & 2047
+    if isWholeAlready(pattern) return value
+    if field < 1023 return numberWith(pattern & signBit)
+    numberWith(pattern & ~((one << 1075 - field) - 1))
+}
+
+extern c fn floor(value f64) f64 as floor {
+    const cut = trunc(value)
+    if cut > value { cut - 1.0 } else { cut }
+}
+
+extern c fn ceil(value f64) f64 as ceil {
+    const cut = trunc(value)
+    // What lies between -1 and 0 goes to the zero below.
+    if cut < value { cut + 1.0 } else { cut }
+}
+
+// Exactly a half goes away from zero.
+extern c fn round64(value f64) f64 as round {
+    const cut = trunc(value)
+    const rest = fabs(value - cut)
+    if isWholeAlready(patternOf(value)) || rest < 0.5 return cut
+    if patternOf(value) >= signBit { cut - 1.0 } else { cut + 1.0 }
+}
+
+extern c fn fabs(value f64) f64 as fabs { numberWith(patternOf(value) & signBit - 1) }
+
+// The root, one bit after the other, and rounded with what is left.
+extern c fn sqrt(value f64) f64 as sqrt {
+    const pattern = patternOf(value)
+    if (pattern & signBit - 1) == 0 || pattern == endless || (pattern & signBit - 1) > endless return value
+    if pattern >= signBit return numberWith(endless | one << 51)
+    const field = pattern >> 52
+    const shift = if field == 0 { leadingZeros(pattern) - 11 } else { 0 }
+    var whole = if field == 0 { pattern << shift } else { pattern & (one << 52) - 1 | one << 52 }
+    var power = toSigned(if field == 0 { 1 } else { field }) - toSigned(shift) - 1075
+    if magnitude(power) % 2 == 1 {
+        whole = whole << 1
+        power -= 1
+    }
+    // The root of the number times 2 to the power of 54 has 54 bits, so one more than is kept.
+    var root usize = 0
+    var rest usize = 0
+    for step in none..54 {
+        const pair = if step < 27 { whole >> 52 - step * 2 & 3 } else { 0 }
+        rest = rest << 2 | pair
+        const wanted = root << 2 | 1
+        root = root << 1
+        if rest >= wanted {
+            rest -= wanted
+            root += 1
+        }
+    }
+    numberWith(nearest(root << 9 | (if rest != 0 { one } else { none }), power / 2 - 36, false, wide()).Pattern)
+}

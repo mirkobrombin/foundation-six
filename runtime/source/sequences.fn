@@ -12,13 +12,6 @@ const mostRandom usize = 16 << 20
 const insideMark u64 = 1 << 63
 
 @layout(c)
-struct Sequence {
-    Data usize
-    Length usize
-    Room usize
-}
-
-@layout(c)
 struct Growing {
     Data usize
     Length usize
@@ -26,6 +19,7 @@ struct Growing {
     Limit usize
 }
 
+@layout(c)
 struct part {
     from usize
     length usize
@@ -45,9 +39,9 @@ fn giveBack(at usize) void {
     unsafe { if at != 0 { release(pointerFromAddress<*void>(at)) } }
 }
 
-fn sequence(handle usize) *Sequence {
+fn sequence(handle usize) *bytes.Sequence {
     // SAFETY: a handle is the address of a sequence, or 0.
-    unsafe { return pointerFromAddress<*Sequence>(handle) }
+    unsafe { return pointerFromAddress<*bytes.Sequence>(handle) }
 }
 
 fn growing(handle usize) *Growing {
@@ -56,17 +50,9 @@ fn growing(handle usize) *Growing {
 }
 
 // The bytes come right behind the sequence, in the same block.
-fn newSequence(length usize) *Sequence {
-    const at = needed(headSize + length)
-    // SAFETY: initialization: the block is new and has room for both.
-    unsafe {
-        const made = pointerFromAddress<*Sequence>(at)
-        *made = Sequence { Data = at + headSize Length = length Room = length }
-        return made
-    }
+fn newSequence(length usize) *bytes.Sequence {
+    bytes.NewSequence(needed(bytes.SequenceHead + length), length, length)
 }
-
-const headSize usize = 32
 
 fn copied(from usize, length usize) usize {
     const made = newSequence(length)
@@ -81,7 +67,7 @@ fn closeSequence(handle usize) void {
     unsafe {
         const found = sequence(handle)
         bytes.Clear((*found).Data, (*found).Room)
-        if (*found).Data != pointerAddress(found) + headSize { giveBack((*found).Data) }
+        if !(*found).IsInside { giveBack((*found).Data) }
         giveBack(pointerAddress(found))
     }
 }
@@ -251,7 +237,7 @@ extern c fn closeHandle(&handle usize) void as foundation_runtime_bytes_close {
 }
 
 extern c fn openBuilder(limit usize, &result usize) i32 as foundation_runtime_bytes_builder_open {
-    const at = needed(headSize)
+    const at = needed(sizeOf<Growing>())
     // SAFETY: initialization: the block is new and has room for a builder.
     unsafe {
         *pointerFromAddress<*Growing>(at) = Growing { Data = 0 Length = 0 Room = 0 Limit = limit }
@@ -268,7 +254,7 @@ fn grow(builder *Growing, more usize) bool {
         if more > (*builder).Limit - length return false
         const wanted = length + more
         if wanted <= (*builder).Room return true
-        var room = if (*builder).Room < 32 { headSize } else { (*builder).Room }
+        var room usize = if (*builder).Room < 32 { 32 } else { (*builder).Room }
         while room < wanted { room = if room > heapRoom { wanted } else { room * 2 } }
         if room > (*builder).Limit { room = (*builder).Limit }
         const block = needed(room)
@@ -335,7 +321,9 @@ extern c fn finish(&handle usize, &result usize) i32 as foundation_runtime_bytes
     unsafe {
         const made = newSequence(0)
         if (*builder).Data != 0 {
-            *made = Sequence { Data = (*builder).Data Length = (*builder).Length Room = (*builder).Room }
+            *made = bytes.Sequence {
+                Data = (*builder).Data Length = (*builder).Length Room = (*builder).Room IsInside = false
+            }
         }
         giveBack(pointerAddress(builder))
         handle = 0
@@ -356,16 +344,25 @@ extern c fn closeBuilder(&handle usize) void as foundation_runtime_bytes_builder
     }
 }
 
-// Memory that is all zeros, for packages of the language that ask for it by the name from C.
+// Memory that is all zeros, for packages of the language that ask for it by the name from C. Such a block is not one
+// of those that have to be back when the program ends: only `free` takes it.
 extern c fn zeroed(count usize, size usize) *void as calloc {
     // SAFETY: bounds: the block has the length that is cleared.
     unsafe {
         if size != 0 && count > heapRoom / size return null<*void>()
         const length = count * size
         const block = allocate(if length == 0 { 1 } else { length }, 16)
-        if !isNull(block) { bytes.Clear(pointerAddress(block), length) }
+        if !isNull(block) {
+            bytes.Clear(pointerAddress(block), length)
+            (*mine()).Live -= 1
+        }
         return block
     }
 }
 
-extern c fn releaseBlock(block *void) void as free { giveBack(pointerAddress(block)) }
+extern c fn releaseBlock(block *void) void as free {
+    if isNull(block) return
+    // SAFETY: each thread counts for itself.
+    unsafe { (*mine()).Live += 1 }
+    giveBack(pointerAddress(block))
+}

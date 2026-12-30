@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.store
+import six.sums
+
+// What std.bytes asks for besides sequences: Base64, digests, and values that are cleared before they go.
+
+// Clears memory in a way that stays even when nobody reads it again.
+fn forget(from usize, length usize) void {
+    bytes.Clear(from, length)
+    // SAFETY: nothing runs; the compiler only has to believe that somebody reads the memory.
+    unsafe { asm("", "r,~memory", from) }
+}
+
+fn pieceOf(handle usize) store.Piece {
+    const found = sequence(handle)
+    // SAFETY: the callers keep the sequence.
+    unsafe { return store.Piece { From = (*found).Data Size = (*found).Length } }
+}
+
+// The letters of Base64 by calculation, so that no table and no place in one tells what the bytes are.
+fn letterOf64(value usize, last usize, lastBut usize) usize {
+    if value < 26 { value + 65 } else if value < 52 { value + 71 } else if value < 62 { value - 4 } else if value == 62 {
+        lastBut
+    } else { last }
+}
+
+fn encode64(handle usize, result *bare.TextValue, isUrl bool) i32 {
+    if handle == 0 return 1
+    const piece = pieceOf(handle)
+    const last usize = if isUrl { 95 } else { 47 }
+    const lastBut usize = if isUrl { 45 } else { 43 }
+    const groups = piece.Size / 3
+    const rest = piece.Size % 3
+    const length = groups * 4 + (if rest == 0 { none } else if isUrl { rest + 1 } else { four })
+    const block = needed(length)
+    var into = block
+    var from = piece.From
+    for group in none..groups {
+        discard group
+        const word = byteAt(from) << 16 | byteAt(from + 1) << 8 | byteAt(from + 2)
+        putByte(into, letterOf64(word >> 18, last, lastBut))
+        putByte(into + 1, letterOf64(word >> 12 & 63, last, lastBut))
+        putByte(into + 2, letterOf64(word >> 6 & 63, last, lastBut))
+        putByte(into + 3, letterOf64(word & 63, last, lastBut))
+        from += 3
+        into += 4
+    }
+    if rest != 0 {
+        const second = if rest == 2 { byteAt(from + 1) } else { 0 }
+        const word = byteAt(from) << 16 | second << 8
+        putByte(into, letterOf64(word >> 18, last, lastBut))
+        putByte(into + 1, letterOf64(word >> 12 & 63, last, lastBut))
+        if rest == 2 { putByte(into + 2, letterOf64(word >> 6 & 63, last, lastBut)) }
+        if !isUrl {
+            if rest == 1 { putByte(into + 2, 61) }
+            putByte(into + 3, 61)
+        }
+    }
+    putText(result, block, length)
+    giveBack(block)
+    0
+}
+
+const four usize = 4
+
+extern c fn encodeUrl(handle usize, result *bare.TextValue) i32 as foundation_runtime_base64url_encode {
+    encode64(handle, result, true)
+}
+
+extern c fn encodeUsual(handle usize, result *bare.TextValue) i32 as foundation_runtime_base64_encode {
+    encode64(handle, result, false)
+}
+
+const noDigit usize = 64
+
+fn digitOf64(letter usize, isUrl bool) usize {
+    if letter >= 65 && letter <= 90 return letter - 65
+    if letter >= 97 && letter <= 122 return letter - 71
+    if isDigit(letter) return letter + 4
+    if letter == (if isUrl { 45 } else { 43 }) return 62
+    if letter == (if isUrl { 95 } else { 47 }) return 63
+    noDigit
+}
+
+// The letters are whole groups of four, but for a last one of two or three.
+fn decode64(text part, isUrl bool, result *usize) i32 {
+    const groups = text.length / 4
+    const rest = text.length % 4
+    if rest == 1 return 2
+    const made = newSequence(groups * 3 + (if rest == 0 { none } else { rest - 1 }))
+    var from = text.from
+    var isGood = true
+    // SAFETY: bounds: four letters give three bytes, and the caller gives the place for the result.
+    unsafe {
+        var into = (*made).Data
+        for group in none..groups {
+            discard group
+            const first = digitOf64(byteAt(from), isUrl)
+            const second = digitOf64(byteAt(from + 1), isUrl)
+            const third = digitOf64(byteAt(from + 2), isUrl)
+            const fourth = digitOf64(byteAt(from + 3), isUrl)
+            if ((first | second | third | fourth) & noDigit) != 0 {
+                isGood = false
+                break
+            }
+            putByte(into, first << 2 | second >> 4)
+            putByte(into + 1, second << 4 | third >> 2)
+            putByte(into + 2, third << 6 | fourth)
+            from += 4
+            into += 3
+        }
+        if isGood && rest != 0 {
+            const first = digitOf64(byteAt(from), isUrl)
+            const second = digitOf64(byteAt(from + 1), isUrl)
+            const third = if rest == 3 { digitOf64(byteAt(from + 2), isUrl) } else { 0 }
+            // The bits that no byte takes are zeros, so each sequence has one text only.
+            const unused = if rest == 3 { third & 3 } else { second & 15 }
+            isGood = ((first | second | third) & noDigit) == 0 && unused == 0
+            putByte(into, first << 2 | second >> 4)
+            if rest == 3 { putByte(into + 1, second << 4 | third >> 2) }
+        }
+        if !isGood {
+            closeSequence(pointerAddress(made))
+            return 2
+        }
+        *result = pointerAddress(made)
+    }
+    0
+}
+
+extern c fn decodeUrl(value *const bare.TextValue, result *usize) i32 as foundation_runtime_base64url_decode {
+    // SAFETY: the compiler gives the place.
+    unsafe { *result = 0 }
+    decode64(partOf(value), true, result)
+}
+
+extern c fn decodeUsual(value *const bare.TextValue, result *usize) i32 as foundation_runtime_base64_decode_sdk {
+    const text = partOf(value)
+    // SAFETY: the compiler gives the place.
+    unsafe { *result = 0 }
+    if text.length % 4 != 0 return 2
+    var length = text.length
+    if length != 0 && byteAt(text.from + length - 1) == 61 {
+        length -= if byteAt(text.from + length - 2) == 61 { 2 } else { 1 }
+    }
+    decode64(part { from = text.from length = length }, false, result)
+}
+
+// Digests.
+
+const digestSize usize = 32
+
+fn sumAt(handle usize) *sums.Sum256 {
+    // SAFETY: a handle is the address of a sum.
+    unsafe { return pointerFromAddress<*sums.Sum256>(handle) }
+}
+
+// Ends a sum in a new sequence.
+fn finished(sum *sums.Sum256) usize {
+    const made = newSequence(digestSize)
+    // SAFETY: bounds: the sequence has room for a digest.
+    unsafe {
+        (*sum).Finish((*made).Data)
+        return pointerAddress(made)
+    }
+}
+
+extern c fn digestOf(handle usize, result *u8) i32 as foundation_runtime_sha256_sum_sdk {
+    if handle == 0 return 1
+    var sum = sums.New256()
+    sum.Add(pieceOf(handle))
+    // SAFETY: bounds: the compiler gives room for a digest.
+    unsafe { sum.Finish(pointerAddress(result)) }
+    0
+}
+
+extern c fn openDigest() usize as foundation_runtime_sha256_open {
+    const at = needed(sizeOf<sums.Sum256>())
+    // SAFETY: initialization: the block is new and has room for a sum.
+    unsafe { *sumAt(at) = sums.New256() }
+    at
+}
+
+extern c fn addText(handle usize, value *const bare.TextValue) i32 as foundation_runtime_sha256_update_text {
+    if handle == 0 return 1
+    const text = partOf(value)
+    // SAFETY: the caller has the sum.
+    unsafe { (*sumAt(handle)).Add(store.Piece { From = text.from Size = text.length }) }
+    0
+}
+
+extern c fn addBytes(handle usize, value usize) i32 as foundation_runtime_sha256_update_bytes {
+    if handle == 0 || value == 0 return 1
+    // SAFETY: the caller has the sum.
+    unsafe { (*sumAt(handle)).Add(pieceOf(value)) }
+    0
+}
+
+extern c fn finishDigest(handle *usize, result *usize) i32 as foundation_runtime_sha256_finish {
+    // SAFETY: ownership: the caller gives the sum up.
+    unsafe {
+        *result = 0
+        const at = *handle
+        if at == 0 return 1
+        *result = finished(sumAt(at))
+    }
+    // SAFETY: ownership: the caller gives the sum up.
+    unsafe { closeDigest(handle) }
+    0
+}
+
+extern c fn closeDigest(handle *usize) void as foundation_runtime_sha256_close {
+    // SAFETY: ownership: the caller gives the sum up.
+    unsafe {
+        const at = *handle
+        *handle = 0
+        if at == 0 return
+        forget(at, sizeOf<sums.Sum256>())
+        giveBack(at)
+    }
+}
+
+// The two sums of a key, each with one block of it, lie one after the other in a block that is cleared at the end.
+const keyRoom usize = 64
+
+fn outerOf(key usize) *sums.Sum256 { sumAt(key + sizeOf<sums.Sum256>()) }
+
+fn openKey(key store.Piece) usize {
+    const made = needed(sizeOf<sums.Sum256>() * 2)
+    var room [64]u8 = [0; 64]
+    // SAFETY: bounds: a digest and a short key fit in the block, and both sums in theirs.
+    unsafe {
+        const at = pointerAddress(addressOf(room[0]))
+        if key.Size > keyRoom {
+            var sum = sums.New256()
+            sum.Add(key)
+            sum.Finish(at)
+        } else { bytes.Copy(key.From, at, key.Size) }
+        for index in none..keyRoom { putByte(at + index, byteAt(at + index) ^ 0x36) }
+        *sumAt(made) = sums.New256()
+        (*sumAt(made)).Add(store.Piece { From = at Size = keyRoom })
+        // What is there has the first mark, so this puts the second one in its place.
+        for index in none..keyRoom { putByte(at + index, byteAt(at + index) ^ (0x36 ^ 0x5c)) }
+        *outerOf(made) = sums.New256()
+        (*outerOf(made)).Add(store.Piece { From = at Size = keyRoom })
+        forget(at, keyRoom)
+    }
+    made
+}
+
+fn closeKey(key usize) void {
+    forget(key, sizeOf<sums.Sum256>() * 2)
+    giveBack(key)
+}
+
+fn seal(key usize, value store.Piece, into usize) void {
+    // SAFETY: bounds: the callers have room for a digest.
+    unsafe {
+        var inner = *sumAt(key)
+        inner.Add(value)
+        inner.Finish(into)
+        var outer = *outerOf(key)
+        outer.Add(store.Piece { From = into Size = digestSize })
+        outer.Finish(into)
+    }
+}
+
+extern c fn sealOf(key usize, value usize, result *usize) i32 as foundation_runtime_hmac_sha256 {
+    // SAFETY: the compiler gives the place, and the key goes before this function ends.
+    unsafe {
+        *result = 0
+        if key == 0 || value == 0 return 1
+        const opened = openKey(pieceOf(key))
+        const made = newSequence(digestSize)
+        seal(opened, pieceOf(value), (*made).Data)
+        *result = pointerAddress(made)
+        closeKey(opened)
+    }
+    0
+}
+
+const mostRounds usize = 10000000
+
+// A key from a password, where many rounds make each try expensive.
+extern c fn keyFromPassword(
+    password usize,
+    salt usize,
+    rounds usize,
+    result *usize
+) i32 as foundation_runtime_pbkdf2_sha256 {
+    // SAFETY: the compiler gives the place, and all that is secret goes before this function ends.
+    unsafe {
+        *result = 0
+        if password == 0 || salt == 0 return 1
+        if rounds == 0 || rounds > mostRounds return 2
+        const key = openKey(pieceOf(password))
+        const piece = pieceOf(salt)
+        // The salt with the number of the only part, four bytes with the highest first.
+        const start = needed(piece.Size + 4)
+        bytes.Copy(piece.From, start, piece.Size)
+        for index in none..four { putByte(start + piece.Size + index, index / 3) }
+        const made = newSequence(digestSize)
+        const into = (*made).Data
+        var held [4]usize = [none; 4]
+        const at = pointerAddress(addressOf(held[0]))
+        seal(key, store.Piece { From = start Size = piece.Size + 4 }, at)
+        bytes.Copy(at, into, digestSize)
+        for round in 1..rounds {
+            discard round
+            seal(key, store.Piece { From = at Size = digestSize }, at)
+            for index in none..four { store(into + index * 8, load(into + index * 8) ^ load(at + index * 8)) }
+        }
+        forget(at, digestSize)
+        forget(start, piece.Size + 4)
+        giveBack(start)
+        closeKey(key)
+        *result = pointerAddress(made)
+    }
+    0
+}
+
+// Takes as long for any two sequences of a length, wherever they differ.
+extern c fn isSameSecret(left usize, right usize) bool as foundation_runtime_bytes_constant_time_equal {
+    if left == 0 || right == 0 return false
+    const first = pieceOf(left)
+    const second = pieceOf(right)
+    if first.Size != second.Size return false
+    var difference usize = 0
+    for index in none..first.Size {
+        difference = difference | byteAt(first.From + index) ^ byteAt(second.From + index)
+    }
+    difference == 0
+}
+
+// Secrets with names, which several threads share.
+
+@layout(c)
+struct Secret {
+    Next usize
+    Name part
+    Value part
+}
+
+@layout(c)
+struct Vault {
+    Lock atomic.Atomic<u32>
+    Users usize
+    First usize
+}
+
+fn vaultAt(at usize) *Vault {
+    // SAFETY: a handle is the address of a vault.
+    unsafe { return pointerFromAddress<*Vault>(at) }
+}
+
+fn secretAt(at usize) *Secret {
+    // SAFETY: the callers name an entry that is there.
+    unsafe { return pointerFromAddress<*Secret>(at) }
+}
+
+fn copyOfPart(from usize, length usize) part {
+    const made = needed(length)
+    bytes.Copy(from, made, length)
+    part { from = made length = length }
+}
+
+fn dropSecret(value part) void {
+    forget(value.from, value.length)
+    giveBack(value.from)
+}
+
+extern c fn openVault() usize as foundation_runtime_secret_memory_open {
+    const at = needed(sizeOf<Vault>())
+    // SAFETY: initialization: the block is new and has room for a vault.
+    unsafe {
+        bytes.Clear(at, sizeOf<Vault>())
+        (*vaultAt(at)).Users = 1
+    }
+    at
+}
+
+extern c fn shareVault(handle usize) usize as foundation_runtime_secret_memory_retain {
+    if handle == 0 return 0
+    // SAFETY: the lock guards the count.
+    unsafe {
+        take(addressOf((*vaultAt(handle)).Lock))
+        (*vaultAt(handle)).Users += 1
+        drop(addressOf((*vaultAt(handle)).Lock))
+    }
+    handle
+}
+
+fn isSecretName(name part) bool {
+    for index in none..name.length { if byteAt(name.from + index) == 0 return false }
+    name.length != 0
+}
+
+// The place that has the address of an entry, or the end of the list.
+fn secretPlace(vault *Vault, name part) *usize {
+    // SAFETY: the callers have the lock.
+    unsafe {
+        var place = addressOf((*vault).First)
+        while *place != 0 {
+            const entry = secretAt(*place)
+            const other = (*entry).Name
+            if other.length == name.length && isSameAt(other.from, name.from, name.length) return place
+            place = addressOf((*entry).Next)
+        }
+        return place
+    }
+}
+
+extern c fn putSecret(
+    handle usize,
+    name *const bare.TextValue,
+    value usize
+) i32 as foundation_runtime_secret_memory_set {
+    if handle == 0 || value == 0 return 1
+    const text = partOf(name)
+    if !isSecretName(text) return 3
+    const piece = pieceOf(value)
+    const copy = copyOfPart(piece.From, piece.Size)
+    // SAFETY: the lock guards the list.
+    unsafe {
+        const vault = vaultAt(handle)
+        take(addressOf((*vault).Lock))
+        const place = secretPlace(vault, text)
+        if *place == 0 {
+            const made = needed(sizeOf<Secret>())
+            *secretAt(made) = Secret { Next = 0 Name = copyOfPart(text.from, text.length) Value = copy }
+            *place = made
+        } else {
+            const entry = secretAt(*place)
+            dropSecret((*entry).Value)
+            (*entry).Value = copy
+        }
+        drop(addressOf((*vault).Lock))
+    }
+    0
+}
+
+extern c fn getSecret(
+    handle usize,
+    name *const bare.TextValue,
+    result *usize
+) i32 as foundation_runtime_secret_memory_get {
+    // SAFETY: the lock guards the list, and the compiler gives the place.
+    unsafe {
+        *result = 0
+        if handle == 0 return 1
+        const text = partOf(name)
+        if !isSecretName(text) return 3
+        const vault = vaultAt(handle)
+        take(addressOf((*vault).Lock))
+        const at = *secretPlace(vault, text)
+        if at != 0 { *result = copied((*secretAt(at)).Value.from, (*secretAt(at)).Value.length) }
+        drop(addressOf((*vault).Lock))
+        return if at == 0 { 2 } else { 0 }
+    }
+}
+
+fn endSecret(at usize) void {
+    // SAFETY: ownership: the callers took the entry out of the list.
+    unsafe {
+        dropSecret((*secretAt(at)).Name)
+        dropSecret((*secretAt(at)).Value)
+    }
+    giveBack(at)
+}
+
+extern c fn deleteSecret(handle usize, name *const bare.TextValue) i32 as foundation_runtime_secret_memory_delete {
+    if handle == 0 return 1
+    const text = partOf(name)
+    if !isSecretName(text) return 3
+    // SAFETY: the lock guards the list.
+    unsafe {
+        const vault = vaultAt(handle)
+        take(addressOf((*vault).Lock))
+        const place = secretPlace(vault, text)
+        const at = *place
+        if at != 0 { *place = (*secretAt(at)).Next }
+        drop(addressOf((*vault).Lock))
+        if at != 0 { endSecret(at) }
+    }
+    0
+}
+
+extern c fn closeVault(handle *usize) void as foundation_runtime_secret_memory_close {
+    // SAFETY: ownership: whoever is the last one has the vault alone.
+    unsafe {
+        const at = *handle
+        *handle = 0
+        if at == 0 return
+        const vault = vaultAt(at)
+        take(addressOf((*vault).Lock))
+        (*vault).Users -= 1
+        const isLast = (*vault).Users == 0
+        drop(addressOf((*vault).Lock))
+        if !isLast return
+        var entry = (*vault).First
+        while entry != 0 {
+            const next = (*secretAt(entry)).Next
+            endSecret(entry)
+            entry = next
+        }
+        giveBack(at)
+    }
+}

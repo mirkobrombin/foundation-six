@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+// Calculations with whole words that leave their 64 bits. The package std.bits has them for programs with a system.
+
+// Adds and drops what leaves the 64 bits.
+fn addWord(left usize, right usize) usize {
+    ((left & signBit - 1) + (right & signBit - 1)) ^ ((left ^ right) & signBit)
+}
+
+fn turnLeft(value usize, by usize) usize { value >> 64 - by | (value & (one << 64 - by) - 1) << by }
+
+fn leadingZeros(value usize) usize {
+    if value == 0 return 64
+    var left = value
+    var count usize = 0
+    var step usize = 32
+    while step != 0 {
+        if left >> 64 - step == 0 {
+            count += step
+            left = left << step
+        }
+        step = step / 2
+    }
+    count
+}
+
+@layout(c)
+struct Wide {
+    High usize
+    Low usize
+}
+
+const lowPart usize = 0xffffffff
+
+fn multiplyWide(left usize, right usize) Wide {
+    const low = (left & lowPart) * (right & lowPart)
+    const first = (left >> 32) * (right & lowPart) + (low >> 32)
+    const second = (left & lowPart) * (right >> 32) + (first & lowPart)
+    Wide {
+        High = (left >> 32) * (right >> 32) + (first >> 32) + (second >> 32)
+        Low = (second & lowPart) << 32 | low & lowPart
+    }
+}
+
+@layout(c)
+struct Divided {
+    Quotient usize
+    Rest usize
+}
+
+// Divides a number of 128 bits. The divisor has its highest bit set and is above the higher word.
+fn divideWide(high usize, low usize, by usize) Divided {
+    var rest = high
+    var quotient usize = 0
+    for step in none..64 {
+        const isOver = rest >= signBit
+        rest = (rest & signBit - 1) << 1 | low >> 63 - step & 1
+        quotient = quotient << 1
+        if isOver || rest >= by {
+            // What left the word on the way up comes back with this difference.
+            rest = if isOver { rest + (~by + 1) } else { rest - by }
+            quotient += 1
+        }
+    }
+    Divided { Quotient = quotient Rest = rest }
+}

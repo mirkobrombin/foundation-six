@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.bare
+import six.bytes
+
+// What std.json asks for: finding the parts of a text in JSON, and a document whose parts are listed once and found
+// by number. A scan changes the place that the caller gives, and most of them only when they succeed.
+
+const quote usize = 34
+const comma usize = 44
+const slash usize = 92
+const noByte usize = 256
+// How many values the scans for lists read at once.
+const eight usize = 8
+
+fn letterAt(text part, place usize) usize { if place < text.length { byteAt(text.from + place) } else { noByte } }
+
+fn isDigit(letter usize) bool { letter >= 48 && letter <= 57 }
+
+// The next place without space.
+fn skipSpace(text part, from usize) usize {
+    var place = from
+    while place < text.length {
+        const letter = byteAt(text.from + place)
+        if letter != 32 && letter != 10 && letter != 13 && letter != 9 return place
+        place += 1
+    }
+    place
+}
+
+const everyByte usize = 0x01010101 << 32 | 0x01010101
+const everyTop usize = 0x80808080 << 32 | 0x80808080
+
+// The next quote, backslash, or control byte. Eight bytes go at once as long as there is none.
+fn skipLetters(text part, from usize) usize {
+    var place = from
+    while place + 8 <= text.length {
+        const word = load(text.from + place)
+        // The top bit of a byte is set where the byte is what we look for, or where it is no plain letter.
+        const plain = word & sevenOfEach
+        const quotes = (plain ^ everyByte * quote) + sevenOfEach
+        const slashes = (plain ^ everyByte * slash) + sevenOfEach
+        const controls = plain + everyByte * 96
+        if ((~quotes | ~slashes | ~controls) & ~word & everyTop) != 0 break
+        place += 8
+    }
+    while place < text.length {
+        const letter = byteAt(text.from + place)
+        if letter == quote || letter == slash || letter < 32 return place
+        place += 1
+    }
+    place
+}
+
+fn skipDigits(text part, from usize) usize {
+    var place = from
+    while place < text.length && isDigit(byteAt(text.from + place)) { place += 1 }
+    place
+}
+
+@layout(c)
+struct Scanned {
+    IsGood bool
+    // The end of the number, or the place where it stops to be one.
+    End usize
+}
+
+fn scanNumber(text part, from usize) Scanned {
+    var place = from
+    if letterAt(text, place) == 45 { place += 1 }
+    const first = letterAt(text, place)
+    if !isDigit(first) return Scanned { IsGood = false End = place }
+    place += 1
+    if first == 48 {
+        if isDigit(letterAt(text, place)) return Scanned { IsGood = false End = place }
+    } else { place = skipDigits(text, place) }
+    if letterAt(text, place) == 46 {
+        const start = place + 1
+        place = skipDigits(text, start)
+        if place == start return Scanned { IsGood = false End = place }
+    }
+    if (letterAt(text, place) | 32) == 101 {
+        place += 1
+        const sign = letterAt(text, place)
+        if sign == 43 || sign == 45 { place += 1 }
+        const start = place
+        place = skipDigits(text, start)
+        if place == start return Scanned { IsGood = false End = place }
+    }
+    Scanned { IsGood = true End = place }
+}
+
+extern c fn nextByte(value *const bare.TextValue, place *usize) usize as foundation_runtime_string_next_json_byte {
+    const text = partOf(value)
+    // SAFETY: the compiler gives the place.
+    unsafe {
+        *place = skipSpace(text, *place)
+        return letterAt(text, *place)
+    }
+}
+
+extern c fn nextStop(value *const bare.TextValue, place *usize) usize as foundation_runtime_string_next_json_string_byte {
+    const text = partOf(value)
+    // SAFETY: the compiler gives the place.
+    unsafe {
+        if *place >= text.length return 0
+        *place = skipLetters(text, *place)
+        return if *place < text.length { byteAt(text.from + *place) } else { 0 }
+    }
+}
+
+extern c fn numberEnd(value *const bare.TextValue, place *usize) bool as foundation_runtime_json_scan_number {
+    // SAFETY: the compiler gives the place.
+    unsafe {
+        const found = scanNumber(partOf(value), *place)
+        *place = found.End
+        return found.IsGood
+    }
+}
+
+// Words as numbers, with the first letter in the lowest byte.
+const wordNull usize = 0x6c6c756e
+const wordTrue usize = 0x65757274
+const wordFalse usize = 0x65 << 32 | 0x736c6166
+
+fn isWordAt(text part, place usize, word usize, length usize) bool {
+    if place > text.length || length > text.length - place return false
+    firstOf(text.from + place, length) == word
+}
+
+// Eight times null, false, or true, as two bits each.
+extern c fn wordBlock(value *const bare.TextValue, place *usize, found *u16) bool as foundation_runtime_json_literal_block {
+    const text = partOf(value)
+    // SAFETY: the compiler gives both places.
+    unsafe {
+        var at = *place
+        var packed usize = 0
+        for slot in none..eight {
+            var tag usize = 0
+            if isWordAt(text, at, wordNull, 4) {
+                tag = 1
+                at += 4
+            } else if isWordAt(text, at, wordTrue, 4) {
+                tag = 3
+                at += 4
+            } else if isWordAt(text, at, wordFalse, 5) {
+                tag = 2
+                at += 5
+            } else { return false }
+            packed = packed | tag << slot * 2
+            at = skipSpace(text, at)
+            const letter = letterAt(text, at)
+            if slot == eight - 1 {
+                if letter != comma && letter != 93 return false
+            } else {
+                if letter != comma return false
+                at = skipSpace(text, at + 1)
+            }
+        }
+        const made = u16.From(packed) else { return false }
+        *found = made
+        *place = at
+    }
+    true
+}
+
+extern c fn numberBlock(
+    value *const bare.TextValue,
+    place *usize,
+    first *bare.TextValue,
+    second *bare.TextValue,
+    third *bare.TextValue,
+    fourth *bare.TextValue,
+    fifth *bare.TextValue,
+    sixth *bare.TextValue,
+    seventh *bare.TextValue,
+    eighth *bare.TextValue
+) bool as foundation_runtime_json_read_number_block {
+    const text = partOf(value)
+    const results [8]*bare.TextValue = [first, second, third, fourth, fifth, sixth, seventh, eighth]
+    var starts [8]usize = [none; 8]
+    var ends [8]usize = [none; 8]
+    // SAFETY: the compiler gives all places. They stay as they are unless all eight numbers are there.
+    unsafe {
+        var at = *place
+        for slot in none..eight {
+            starts[slot] = at
+            const found = scanNumber(text, at)
+            if !found.IsGood return false
+            at = found.End
+            ends[slot] = at
+            if slot != eight - 1 {
+                at = skipSpace(text, at)
+                if letterAt(text, at) != comma return false
+                at = skipSpace(text, at + 1)
+            }
+        }
+        for slot in none..eight { putText(results[slot], text.from + starts[slot], ends[slot] - starts[slot]) }
+        *place = at
+    }
+    true
+}
+
+extern c fn textBlock(
+    value *const bare.TextValue,
+    place *usize,
+    first *bare.TextValue,
+    second *bare.TextValue,
+    third *bare.TextValue,
+    fourth *bare.TextValue,
+    fifth *bare.TextValue,
+    sixth *bare.TextValue,
+    seventh *bare.TextValue,
+    eighth *bare.TextValue
+) bool as foundation_runtime_json_read_string_block {
+    const text = partOf(value)
+    const results [8]*bare.TextValue = [first, second, third, fourth, fifth, sixth, seventh, eighth]
+    var starts [8]usize = [none; 8]
+    var ends [8]usize = [none; 8]
+    // SAFETY: the compiler gives all places. They stay as they are unless all eight texts are there. A text with
+    // an escape goes the usual way.
+    unsafe {
+        var at = *place
+        for slot in none..eight {
+            if letterAt(text, at) != quote return false
+            starts[slot] = at + 1
+            at = skipLetters(text, at + 1)
+            if letterAt(text, at) != quote return false
+            ends[slot] = at
+            at += 1
+            if slot != eight - 1 {
+                at = skipSpace(text, at)
+                if letterAt(text, at) != comma return false
+                at = skipSpace(text, at + 1)
+            }
+        }
+        for slot in none..eight { putText(results[slot], text.from + starts[slot], ends[slot] - starts[slot]) }
+        *place = at
+    }
+    true
+}
+
+// Reads up to the quote at the end. Gives the byte that stopped it.
+extern c fn plainText(
+    value *const bare.TextValue,
+    place *usize,
+    result *bare.TextValue
+) usize as foundation_runtime_json_read_plain_string {
+    const text = partOf(value)
+    // SAFETY: the compiler gives the places.
+    unsafe {
+        const start = *place
+        const end = if start < text.length { skipLetters(text, start) } else { start }
+        *place = end
+        if end >= text.length return noByte
+        const letter = byteAt(text.from + end)
+        if letter != quote return letter
+        putText(result, text.from + start, end - start)
+        *place = end + 1
+        return letter
+    }
+}
+
+// Documents.
+
+const asNull usize = 0
+const asFalse usize = 1
+const asTrue usize = 2
+const asNumber usize = 3
+const asText usize = 4
+const asKey usize = 5
+const asList usize = 6
+const asObject usize = 7
+
+const deepest usize = 128
+const largestDocument usize = (1 << 29) - 1
+
+// One value, key, list, or object.
+@layout(c)
+struct Token {
+    Kind usize
+    // Where it begins in the source and how many bytes it has there.
+    From usize
+    Size usize
+    // The bytes of the text without escapes, or for a list and an object the number of the token behind it.
+    Value usize
+}
+
+@layout(c)
+struct Document {
+    Text usize
+    Length usize
+    Place usize
+    Tokens usize
+    Count usize
+    Room usize
+}
+
+fn documentAt(at usize) *Document {
+    // SAFETY: a handle is the address of a document.
+    unsafe { return pointerFromAddress<*Document>(at) }
+}
+
+fn sourceOf(document *const Document) part {
+    // SAFETY: the callers have the document.
+    unsafe { return part { from = (*document).Text length = (*document).Length } }
+}
+
+fn tokenAt(document *const Document, index usize) *Token {
+    // SAFETY: bounds: the callers stay below the count.
+    unsafe { return pointerFromAddress<*Token>((*document).Tokens + index * sizeOf<Token>()) }
+}
+
+fn addToken(document *Document, kind usize, from usize, size usize, value usize) void {
+    // SAFETY: ownership: the document is being read here only.
+    unsafe {
+        if (*document).Count == (*document).Room {
+            const room usize = if (*document).Room == 0 { 32 } else { (*document).Room * 2 }
+            const tokens = needed(room * sizeOf<Token>())
+            bytes.Copy((*document).Tokens, tokens, (*document).Count * sizeOf<Token>())
+            giveBack((*document).Tokens)
+            (*document).Tokens = tokens
+            (*document).Room = room
+        }
+        *tokenAt(document, (*document).Count) = Token { Kind = kind From = from Size = size Value = value }
+        (*document).Count += 1
+    }
+}
+
+const noLetter usize = 0xffffffff
+
+fn hexAt(text part, place usize) usize {
+    var value usize = 0
+    for index in none..4 {
+        const letter = letterAt(text, place + index)
+        const lower = letter | 32
+        if isDigit(letter) { value = value * 16 + letter - 48 } else if letter != noByte && lower >= 97 && lower <= 102 {
+            value = value * 16 + lower - 87
+        } else { return noLetter }
+    }
+    value
+}
+
+@layout(c)
+struct Letter {
+    Code usize
+    Size usize
+}
+
+// The character of an escape, whose backslash is at the place. The code is `noLetter` for a wrong one.
+fn escapeAt(text part, place usize) Letter {
+    const letter = letterAt(text, place + 1)
+    const wrong = Letter { Code = noLetter Size = 0 }
+    if letter == quote || letter == slash || letter == 47 return Letter { Code = letter Size = 2 }
+    if letter == 98 return Letter { Code = 8 Size = 2 }
+    if letter == 102 return Letter { Code = 12 Size = 2 }
+    if letter == 110 return Letter { Code = 10 Size = 2 }
+    if letter == 114 return Letter { Code = 13 Size = 2 }
+    if letter == 116 return Letter { Code = 9 Size = 2 }
+    if letter != 117 return wrong
+    const first = hexAt(text, place + 2)
+    if first == noLetter || first >= 0xdc00 && first <= 0xdfff return wrong
+    if first < 0xd800 || first > 0xdbff return Letter { Code = first Size = 6 }
+    if letterAt(text, place + 6) != slash || letterAt(text, place + 7) != 117 return wrong
+    const second = hexAt(text, place + 8)
+    if second < 0xdc00 || second > 0xdfff return wrong
+    Letter { Code = 0x10000 + (first - 0xd800 << 10) + second - 0xdc00 Size = 12 }
+}
+
+fn sizeOfLetter(code usize) usize { if code < 128 { 1 } else if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 } }
+
+fn readText(document *Document, kind usize) bool {
+    const text = sourceOf(document)
+    // SAFETY: ownership: the document is being read here only.
+    unsafe {
+        if letterAt(text, (*document).Place) != quote return false
+        const start = (*document).Place + 1
+        var place = start
+        var size usize = 0
+        while true {
+            const stop = skipLetters(text, place)
+            size += stop - place
+            place = stop
+            const letter = letterAt(text, place)
+            if letter == quote break
+            if letter != slash return false
+            const found = escapeAt(text, place)
+            if found.Code == noLetter return false
+            size += sizeOfLetter(found.Code)
+            place += found.Size
+        }
+        addToken(document, kind, start, place - start, size)
+        (*document).Place = place + 1
+    }
+    true
+}
+
+fn readKey(document *Document) bool {
+    if !readText(document, asKey) return false
+    // SAFETY: ownership: the document is being read here only.
+    unsafe {
+        const place = skipSpace(sourceOf(document), (*document).Place)
+        (*document).Place = place + 1
+        return letterAt(sourceOf(document), place) == 58
+    }
+}
+
+fn readPlain(document *Document) bool {
+    const text = sourceOf(document)
+    // SAFETY: ownership: the document is being read here only.
+    unsafe {
+        const start = (*document).Place
+        if letterAt(text, start) == quote return readText(document, asText)
+        var kind usize = asNumber
+        var end = start
+        if isWordAt(text, start, wordNull, 4) {
+            kind = asNull
+            end = start + 4
+        } else if isWordAt(text, start, wordFalse, 5) {
+            kind = asFalse
+            end = start + 5
+        } else if isWordAt(text, start, wordTrue, 4) {
+            kind = asTrue
+            end = start + 4
+        } else {
+            const found = scanNumber(text, start)
+            if !found.IsGood return false
+            end = found.End
+        }
+        addToken(document, kind, start, end - start, 0)
+        (*document).Place = end
+    }
+    true
+}
+
+fn readDocument(document *Document) bool {
+    const text = sourceOf(document)
+    var open [128]usize = [none; 128]
+    var depth usize = 0
+    // SAFETY: ownership: the document is being read here only.
+    unsafe {
+        while true {
+            const start = skipSpace(text, (*document).Place)
+            (*document).Place = start
+            const letter = letterAt(text, start)
+            if letter == 91 || letter == 123 {
+                if depth == deepest return false
+                open[depth] = (*document).Count
+                depth += 1
+                addToken(document, if letter == 123 { asObject } else { asList }, start, 0, 0)
+                const next = skipSpace(text, start + 1)
+                (*document).Place = next
+                // The end of a list or an object is two above its beginning.
+                if letterAt(text, next) != letter + 2 {
+                    if letter == 123 && !readKey(document) return false
+                    continue
+                }
+            } else if !readPlain(document) { return false }
+            while depth != 0 {
+                const place = skipSpace(text, (*document).Place)
+                const token = tokenAt(document, open[depth - 1])
+                const isObject = (*token).Kind == asObject
+                const next = letterAt(text, place)
+                (*document).Place = place + 1
+                if next == comma {
+                    if isObject {
+                        (*document).Place = skipSpace(text, place + 1)
+                        if !readKey(document) return false
+                    }
+                    break
+                }
+                if next != (if isObject { 125 } else { 93 }) return false
+                (*token).Size = place + 1 - (*token).From
+                (*token).Value = (*document).Count
+                depth -= 1
+            }
+            if depth == 0 return skipSpace(text, (*document).Place) == text.length
+        }
+    }
+    false
+}
+
+// The character at a place of a text in the source, escaped or not.
+fn letterOf(text part, place usize) Letter {
+    const first = byteAt(text.from + place)
+    if first == slash return escapeAt(text, place)
+    if first < 128 return Letter { Code = first Size = 1 }
+    const size usize = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    var code = first & (one << 7 - size) - 1
+    for index in 1..size { code = code << 6 | byteAt(text.from + place + index) & 63 }
+    Letter { Code = code Size = size }
+}
+
+fn textOfToken(document *const Document, token *const Token) part {
+    // SAFETY: the callers have both.
+    unsafe { return part { from = (*document).Text + (*token).From length = (*token).Size } }
+}
+
+fn isSameKey(document *const Document, left *const Token, right *const Token) bool {
+    // SAFETY: the callers have both tokens.
+    unsafe {
+        if (*left).Value != (*right).Value return false
+        const first = textOfToken(document, left)
+        const second = textOfToken(document, right)
+        if first.length == second.length && first.length == (*left).Value {
+            return isSameAt(first.from, second.from, first.length)
+        }
+        var from usize = 0
+        var to usize = 0
+        while from < first.length && to < second.length {
+            const one = letterOf(first, from)
+            const other = letterOf(second, to)
+            if one.Code != other.Code return false
+            from += one.Size
+            to += other.Size
+        }
+        return from == first.length && to == second.length
+    }
+}
+
+fn hashKey(document *const Document, token *const Token, first usize, second usize) usize {
+    const text = textOfToken(document, token)
+    var hash = first
+    var place usize = 0
+    while place < text.length {
+        const letter = letterOf(text, place)
+        hash = hashWord(hash, letter.Code, second | 1)
+        place += letter.Size
+    }
+    hash + 0
+}
+
+// Whether no object has a key twice. An object with many keys gets a table, so that a long one stays quick, and its
+// secret keeps others from making keys that meet.
+fn hasOwnKeys(document *const Document) bool {
+    // SAFETY: the document was read here.
+    unsafe {
+        for index in none..(*document).Count {
+            const object = tokenAt(document, index)
+            if (*object).Kind != asObject continue
+            const end = (*object).Value
+            var count usize = 0
+            var key = index + 1
+            while key < end {
+                count += 1
+                key = behind(document, key + 1)
+            }
+            if !hasOwnKeysIn(document, index + 1, end, count) return false
+        }
+    }
+    true
+}
+
+// The number of the token behind a value.
+fn behind(document *const Document, value usize) usize {
+    const token = tokenAt(document, value)
+    // SAFETY: the callers name a value of the document.
+    unsafe { return if (*token).Kind >= asList { (*token).Value } else { value + 1 } }
+}
+
+fn hasOwnKeysIn(document *const Document, from usize, end usize, count usize) bool {
+    if count < 2 return true
+    var room usize = 8
+    while room < count * 2 { room = room * 2 }
+    const table = needed(room * 8)
+    var first usize = 0
+    var second usize = 0
+    var isGood = true
+    // SAFETY: bounds: the table has more places than there are keys.
+    unsafe {
+        hashSeed(addressOf(first), addressOf(second))
+        bytes.Clear(table, room * 8)
+        var key = from
+        while key < end && isGood {
+            var place = hashKey(document, tokenAt(document, key), first + 0, second + 0) & room - 1
+            while true {
+                const found = load(table + place * 8)
+                if found == 0 break
+                if isSameKey(document, tokenAt(document, found), tokenAt(document, key)) { isGood = false }
+                place = place + 1 & room - 1
+            }
+            // The object itself comes before its keys, so no key has the number 0.
+            store(table + place * 8, key)
+            key = behind(document, key + 1)
+        }
+    }
+    giveBack(table)
+    isGood
+}
+
+extern c fn openDocument(value *const bare.TextValue) usize as foundation_runtime_json_document_open {
+    const text = partOf(value)
+    if text.length > largestDocument || !isWellFormed(text.from, text.length) return 0
+    const at = needed(sizeOf<Document>())
+    // SAFETY: initialization: the block is new and has room for a document.
+    unsafe {
+        const copy = needed(text.length)
+        bytes.Copy(text.from, copy, text.length)
+        *documentAt(at) = Document { Text = copy Length = text.length Place = 0 Tokens = 0 Count = 0 Room = 0 }
+        if readDocument(documentAt(at)) && hasOwnKeys(documentAt(at)) return at
+    }
+    closeDocument(at)
+    0
+}
+
+extern c fn documentEntry(handle usize, index usize) usize as foundation_runtime_json_document_entry {
+    // SAFETY: the caller has the document.
+    unsafe {
+        if handle == 0 || index >= (*documentAt(handle)).Count return ~none
+        const token = tokenAt(documentAt(handle), index)
+        return (*token).Kind << 32 | (if (*token).Kind == asNumber { (*token).Size } else { (*token).Value })
+    }
+}
+
+extern c fn documentText(handle usize, index usize, result *bare.TextValue) bool as foundation_runtime_json_document_text {
+    // SAFETY: the caller has the document and the place for the text.
+    unsafe {
+        if handle == 0 || index >= (*documentAt(handle)).Count return false
+        const token = tokenAt(documentAt(handle), index)
+        if (*token).Kind < asNumber || (*token).Kind > asKey return false
+        const text = textOfToken(documentAt(handle), token)
+        if (*token).Kind == asNumber || (*token).Value == text.length {
+            putText(result, text.from, text.length)
+            return true
+        }
+        const made = needed((*token).Value)
+        var into = made
+        var place usize = 0
+        while place < text.length {
+            const letter = letterOf(text, place)
+            into += writeLetter(into, letter.Code)
+            place += letter.Size
+        }
+        putText(result, made, (*token).Value)
+        giveBack(made)
+    }
+    true
+}
+
+// The same for the texts that the language uses itself.
+extern c fn documentWords(handle usize, index usize, result *bare.TextValue) bool as foundation_text_json {
+    // SAFETY: the caller gives what the function asks for.
+    unsafe { return documentText(handle, index, result) }
+}
+
+// Writes a character as UTF-8 and gives its size.
+fn writeLetter(into usize, code usize) usize {
+    const size = sizeOfLetter(code)
+    var left = code
+    var index = size
+    while index > 1 {
+        index -= 1
+        putByte(into + index, 128 | left & 63)
+        left = left >> 6
+    }
+    putByte(into, if size == 1 { left } else { 256 - (one << 8 - size) | left })
+    size
+}
+
+extern c fn closeDocument(handle usize) void as foundation_runtime_json_document_close {
+    if handle == 0 return
+    // SAFETY: ownership: the caller gives the document up.
+    unsafe {
+        giveBack((*documentAt(handle)).Tokens)
+        giveBack((*documentAt(handle)).Text)
+    }
+    giveBack(handle)
+}
