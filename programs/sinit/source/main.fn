@@ -3,6 +3,7 @@ package six.sinit
 
 import six.archive
 import six.call
+import six.house
 import six.load
 import six.release
 import six.store
@@ -23,6 +24,7 @@ const page usize = 4096
 
 const bundleAt usize = 1 << 40
 const fileAt usize = 2 << 40
+const clockAt usize = 3 << 40
 
 const mostServices usize = 16
 const mostThings usize = 8
@@ -30,6 +32,8 @@ const mostThings usize = 8
 // A service that lived so long starts from the shortest delay again.
 const goodMilliseconds usize = 10000
 const longestDelay usize = 5000
+// How long a service has to finish when the system ends.
+const endMilliseconds usize = 3000
 
 @layout(c)
 struct Service {
@@ -44,6 +48,8 @@ struct Service {
     ThingCount usize
     // A door that stays when the service starts again, or `call.None`.
     Door usize
+    // A gate to it that tells the service about the end of the system.
+    Last usize
     // It failed too often and does not start again. Whoever calls it hears that nobody is there.
     IsAway bool
     Purse usize
@@ -65,6 +71,8 @@ struct System {
     Marks usize
     News usize
     Gate usize
+    // Memory with the time of day.
+    Clock usize
 }
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
@@ -139,6 +147,7 @@ fn noService() Service {
         Things = [store.NoPiece(); 8]
         ThingCount = 0
         Door = call.None
+        Last = call.None
         IsAway = false
         Purse = 0
         Handle = 0
@@ -179,7 +188,10 @@ methods System {
             if one.ThingCount == mostThings { panic("a service needs too many things") }
             one.Things[one.ThingCount] = thing
             one.ThingCount += 1
-            if startsWith(thing, "door") { one.Door = must(call.NewDoor(), "a door") }
+            if startsWith(thing, "door") {
+                one.Door = must(call.NewDoor(), "a door")
+                one.Last = must(call.NewGate(one.Door, house.End), "a gate")
+            }
         }
         if one.Patience == 0 { self.Jobs += 1 }
         one.Timer = must(call.NewTimer(self.Gate, 1 << mostServices + self.Count), "a timer")
@@ -194,15 +206,19 @@ methods System {
         const more usize = if isLoose { call.Give } else { 0 }
         if isText(thing, "board") return isDone(call.GiveTo(program, board, call.Control | more))
         if isText(thing, "door") return isDone(call.GiveTo(program, door, call.Serve | more))
-        if startsWith(thing, "gate:") {
-            const wanted = thing.Part(5, thing.Size - 5)
+        if isText(thing, "clock") return isDone(call.GiveTo(program, self.Clock, call.Read | more))
+        const mayChange = startsWith(thing, "change:")
+        if startsWith(thing, "gate:") || mayChange {
+            const start usize = if mayChange { 7 } else { 5 }
+            const wanted = thing.Part(start, thing.Size - start)
             for at in none..self.Count {
                 const other = self.Services[at]
                 if !other.Name.Same(wanted) || other.Door == call.None && !other.IsAway { continue }
                 self.Marks += 1
                 // A door that is gone again at once tells the program that nobody is there.
                 const listened = if other.IsAway { must(call.NewDoor(), "a door") } else { other.Door }
-                const gate = call.NewGate(listened, self.Marks) else error {
+                const mark = self.Marks | if mayChange { house.MayChange } else { 0 }
+                const gate = call.NewGate(listened, mark) else error {
                     discard error
                     return false
                 }
@@ -269,6 +285,32 @@ methods System {
         discard must(call.Drop(one.Purse), "to forget a purse")
     }
 
+    // Lets a service finish what it began. One that does not leave after a while ends all the same.
+    fn finish(&self, index usize) void {
+        const one = self.Services[index]
+        if one.Last == call.None || !isDone(call.Drop(one.Last)) return
+        const date = call.Ticks() + call.TicksPerMillisecond() * endMilliseconds
+        discard must(call.SetTimer(one.Timer, date, 0), "to set a timer")
+        var message = call.Empty()
+        while true {
+            match call.Listen(self.News, &message) {
+                Ok(mark): {
+                    discard mark
+                    panic("somebody calls the first program")
+                }
+                Err(error): { if error != .Noted { panic("no news of the services") } }
+            }
+            const news = message.Words[0]
+            if (news >> index & 1) != 0 return
+            if (news >> mostServices + index & 1) != 0 {
+                call.Say("sinit: ")
+                sayPiece(one.Name)
+                call.Say(" does not end by itself\n")
+                return
+            }
+        }
+    }
+
     // A program ended. A job is over then, and a service starts again after a while.
     fn hear(&self, index usize) void {
         const one = self.Services[index]
@@ -287,7 +329,11 @@ methods System {
             call.Say(" failed too often and stays away\n")
             self.Services[index].IsAway = true
             self.Services[index].Door = call.None
-            if one.Door != call.None { discard call.Drop(one.Door) }
+            self.Services[index].Last = call.None
+            if one.Door != call.None {
+                discard call.Drop(one.Last)
+                discard call.Drop(one.Door)
+            }
             return
         }
         call.Say(" ended and starts again\n")
@@ -310,6 +356,17 @@ fn isDone(outcome Result<usize, call.Refusal>) bool {
             false
         }
     }
+}
+
+// A page with the time of day, for services that need it.
+fn clockPage() usize {
+    const memory = must(call.NewMemory(1), "a page")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = clockAt End = clockAt + page Rights = call.Read | call.Write
+        Private = false
+    }), "to show a page")
+    house.PutTime(clockAt, house.TimeOfDay(board))
+    memory
 }
 
 // A copy of a file that a service can read.
@@ -367,6 +424,7 @@ extern c fn begin(size usize) never as _start {
     unsafe {
         here.News = must(call.NewDoor(), "a door")
         here.Gate = must(call.NewGate(here.News, 1), "a gate")
+        here.Clock = clockPage()
         here.read(pieceOf(archive.Find(system, "services")))
         for index in none..here.Count { here.start(system, index) }
         var message = call.Empty()
@@ -390,7 +448,9 @@ extern c fn begin(size usize) never as _start {
         var left = here.Count
         while left > 0 {
             left -= 1
-            if here.Services[left].IsRunning { here.end(left) }
+            if !here.Services[left].IsRunning { continue }
+            here.finish(left)
+            here.end(left)
         }
     }
     call.Say("sinit: all jobs are done\n")
