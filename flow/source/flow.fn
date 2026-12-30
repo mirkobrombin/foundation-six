@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.flow
+
+import std.atomic
+import six.bytes
+import six.store
+
+// A stream of bytes in shared memory from one program to another, without a call. Both sides count the bytes that
+// they put in or took out since the beginning. Each writes only its own count, so a program that writes nonsense
+// there harms nobody but itself.
+
+/// How many bytes the two counts take. They lie in different lines of the cache.
+const CounterRoom usize = 128
+const tookAt usize = 64
+
+/// One end of a stream.
+@layout(c)
+struct Flow {
+    bytes usize
+    /// How many bytes there is room for, a power of two.
+    Size usize
+    counters usize
+    /// How many bytes this side put in or took out.
+    Count usize
+    // The other count as it was read last.
+    other usize
+    isGiver bool
+    /// The other side wrote a count that cannot be.
+    IsBroken bool
+}
+
+fn load(at usize) usize {
+    // SAFETY: the callers stay within the shared memory.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn keep(at usize, value usize) void {
+    // SAFETY: the callers stay within the shared memory.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn end(from usize, size usize, counters usize, isGiver bool) Flow {
+    if size == 0 || (size & size - 1) != 0 { panic("a stream has a wrong size") }
+    Flow {
+        bytes = from
+        Size = size
+        counters = counters
+        Count = 0
+        other = 0
+        isGiver = isGiver
+        IsBroken = false
+    }
+}
+
+/// The end that puts bytes in. The counters are zeros in the beginning.
+fn Giver(from usize, size usize, counters usize) Flow { end(from, size, counters, true) }
+
+/// The end that takes them out.
+fn Taker(from usize, size usize, counters usize) Flow { end(from, size, counters, false) }
+
+methods Flow {
+    // How many bytes are in the stream.
+    fn filled(&self) usize {
+        self.other = load(self.counters + if self.isGiver { tookAt } else { 0 })
+        const from = if self.isGiver { self.other } else { self.Count }
+        const to = if self.isGiver { self.Count } else { self.other }
+        if to < from || to - from > self.Size {
+            self.IsBroken = true
+            return if self.isGiver { self.Size } else { 0 }
+        }
+        to - from
+    }
+
+    /// How many bytes can be put in.
+    fn Room(&self) usize {
+        if self.IsBroken return 0
+        const left = self.Size - self.filled()
+        // What is written next must not come before the other side read the old bytes.
+        atomic.Fence(.Acquire)
+        left
+    }
+
+    /// How many bytes can be taken out.
+    fn Waiting(&self) usize {
+        if self.IsBroken return 0
+        const count = self.filled()
+        atomic.Fence(.Acquire)
+        count
+    }
+
+    /// Writes bytes at a place, which is a count, without telling the other side. The place has to lie in the room.
+    fn Write(self, place usize, piece store.Piece) void {
+        const at = place & self.Size - 1
+        const near = if piece.Size < self.Size - at { piece.Size } else { self.Size - at }
+        // SAFETY: bounds: the room is part of the shared memory, and both parts lie within it.
+        bytes.Copy(piece.From, self.bytes + at, near)
+        bytes.Copy(piece.From + near, self.bytes, piece.Size - near)
+    }
+
+    /// Reads bytes from a place without taking them out.
+    ///
+    /// SAFETY: the caller owns the memory where they go.
+    fn Read(self, place usize, into usize, size usize) void {
+        const at = place & self.Size - 1
+        const near = if size < self.Size - at { size } else { self.Size - at }
+        // SAFETY: bounds: both parts lie within the shared memory.
+        bytes.Copy(self.bytes + at, into, near)
+        bytes.Copy(self.bytes, into + near, size - near)
+    }
+
+    /// Tells the other side that so many bytes more were put in or taken out.
+    fn Advance(&self, size usize) void {
+        atomic.Fence(.Release)
+        self.Count += size
+        keep(self.counters + if self.isGiver { 0 } else { tookAt }, self.Count)
+    }
+
+    /// Puts in as many bytes as there is room for, and gives how many.
+    fn Put(&self, piece store.Piece) usize {
+        const room = self.Room()
+        const size = if piece.Size < room { piece.Size } else { room }
+        if size == 0 return 0
+        self.Write(self.Count, piece.Part(0, size))
+        self.Advance(size)
+        size
+    }
+
+    /// Takes out as many bytes as there are, up to a size, and gives how many.
+    ///
+    /// SAFETY: the caller owns the memory where they go.
+    fn Take(&self, into usize, most usize) usize {
+        const waiting = self.Waiting()
+        const size = if most < waiting { most } else { waiting }
+        if size == 0 return 0
+        self.Read(self.Count, into, size)
+        self.Advance(size)
+        size
+    }
+}

@@ -1,0 +1,1054 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.inet
+
+import six.flow
+import six.store
+
+// One TCP connection (RFC 9293) with everything that it knows. It does not know packets, only segments.
+//
+// Every byte of a direction has a place that never wraps around: the first one is that of the beginning (SYN), then
+// come the bytes, and the end (FIN) has the last place. On the wire a place has its lower 32 bits plus a start that
+// nobody can guess.
+
+/// Nothing is there.
+const Free usize = 0
+/// It waits in a listener for somebody who calls.
+const Posted usize = 1
+/// It asked the other side and waits for the answer.
+const Asking usize = 2
+/// The other side asked, and got an answer.
+const Asked usize = 3
+const Open usize = 4
+/// Both ends are over. Late packets still get an answer for a while.
+const Resting usize = 5
+/// It is over. `Reason` says why.
+const Over usize = 6
+
+/// Why a connection is over: both sides ended it, the other side broke it off, nobody answered, or the network said
+/// that there is no way.
+const Ended usize = 0
+const Broken usize = 1
+const Silent usize = 2
+const NoWay usize = 3
+
+const finish usize = 1
+const synchronize usize = 2
+const reset usize = 4
+const push usize = 8
+const acknowledge usize = 16
+
+const isFirst usize = 1
+const isLast usize = 2
+const isKnown usize = 4
+const isLost usize = 8
+const isAgain usize = 16
+
+const second usize = 1000000
+const leastWait usize = 200000
+const mostWait usize = second * 60
+const restTime usize = second * 60
+const lateAck usize = 40000
+const mostTries usize = 12
+const mostAsks usize = 6
+const mostRanges usize = 32
+const tcpHead usize = 20
+
+// A stretch of places that was sent at once. The parts of a connection lie in a ring, one behind the other.
+@layout(c)
+struct Part {
+    From usize
+    Size usize
+    Time usize
+    Flags usize
+}
+
+// Bytes that came before others which are still missing.
+@layout(c)
+struct Range {
+    From usize
+    To usize
+}
+
+// What the head of a segment says.
+struct Segment {
+    Flags usize
+    // Only the 32 bits of the wire.
+    Place usize
+    Known usize
+    Window usize
+    Data store.Piece
+    // Options: 0 when they are missing.
+    Most usize
+    Scale usize
+    HasScale bool
+    TakesRanges bool
+    HasStamp bool
+    Stamp usize
+    Echo usize
+    Ranges [4]Range
+    RangeCount usize
+}
+
+@layout(c)
+struct Connection {
+    State usize
+    Reason usize
+    Peer usize
+    PeerPort usize
+    Port usize
+    /// The other side sends no more bytes.
+    HasPeerEnded bool
+    // The listener that it came from plus one, and lists of the stack.
+    listener usize
+    chain usize
+    posted usize
+    date usize
+    after usize
+    before usize
+    slot usize
+    // Its program is gone, so nobody has to hear when it is over.
+    isAlone bool
+
+    // Sending. All of these are places.
+    out flow.Flow
+    start usize
+    known usize
+    next usize
+    furthest usize
+    allowed usize
+    windowPlace usize
+    windowKnown usize
+    largestWindow usize
+    peerScale usize
+    most usize
+    endAt usize
+    isEager bool
+    // The parts on the way: where the ring lies, its size, and the first and the next one, counted from the beginning.
+    parts usize
+    partCount usize
+    firstPart usize
+    nextPart usize
+    flight usize
+    lostCount usize
+    knownCount usize
+    repeats usize
+    wantsProbe bool
+    didProbe bool
+    wantsTouch bool
+
+    // Times in microseconds.
+    trip usize
+    tripDeviation usize
+    leastTrip usize
+    wait usize
+    tries usize
+    newestTime usize
+    newestEnd usize
+    lastTrip usize
+    lastSent usize
+
+    // How much may be on the way (CUBIC, RFC 9438).
+    flightMost usize
+    slowUntil usize
+    isMending bool
+    mendTo usize
+    peak usize
+    epoch usize
+    peakAfter usize
+    gentle usize
+
+    // Receiving.
+    into flow.Flow
+    peerStart usize
+    received usize
+    edge usize
+    peerEndAt usize
+    ranges [32]Range
+    rangeCount usize
+    scale usize
+    hasScale bool
+    hasRanges bool
+    hasStamps bool
+    stamp usize
+    unanswered usize
+    quick usize
+    wantsAnswer bool
+
+    answerDate usize
+    resendDate usize
+    orderDate usize
+    restDate usize
+}
+
+// A stream that nobody has, which never has bytes or room.
+fn noFlow() flow.Flow {
+    var none = flow.Giver(0, 1, 0)
+    none.IsBroken = true
+    none
+}
+
+fn newConnection(out flow.Flow, into flow.Flow, parts usize, partCount usize) Connection {
+    Connection {
+        State = Free
+        Reason = Ended
+        Peer = 0
+        PeerPort = 0
+        Port = 0
+        HasPeerEnded = false
+        listener = 0
+        chain = 0
+        posted = 0
+        date = 0
+        after = 0
+        before = 0
+        slot = 0
+        isAlone = false
+        out = out
+        start = 0
+        known = 0
+        next = 0
+        furthest = 0
+        allowed = 1
+        windowPlace = 0
+        windowKnown = 0
+        largestWindow = 0
+        peerScale = 0
+        most = 536
+        endAt = 0
+        isEager = false
+        parts = parts
+        partCount = partCount
+        firstPart = 0
+        nextPart = 0
+        flight = 0
+        lostCount = 0
+        knownCount = 0
+        repeats = 0
+        wantsProbe = false
+        didProbe = false
+        wantsTouch = false
+        trip = 0
+        tripDeviation = 0
+        leastTrip = 0
+        wait = second
+        tries = 0
+        newestTime = 0
+        newestEnd = 0
+        lastTrip = 0
+        lastSent = 0
+        flightMost = 0
+        slowUntil = 1 << 40
+        isMending = false
+        mendTo = 0
+        peak = 0
+        epoch = 0
+        peakAfter = 0
+        gentle = 0
+        into = into
+        peerStart = 0
+        received = 0
+        edge = 0
+        peerEndAt = 0
+        ranges = [Range { From = 0 To = 0 }; 32]
+        rangeCount = 0
+        scale = 0
+        hasScale = false
+        hasRanges = false
+        hasStamps = false
+        stamp = 0
+        unanswered = 0
+        quick = 8
+        wantsAnswer = false
+        answerDate = 0
+        resendDate = 0
+        orderDate = 0
+        restDate = 0
+    }
+}
+
+// The place with these 32 bits that is nearest to another place, or none when it would lie before the beginning.
+fn nearest(bits usize, start usize, to usize) usize {
+    const wire = start + to & low
+    const ahead = (bits | 1 << 32) - wire & low
+    if ahead < 0x80000000 return to + ahead
+    const back = aroundWire - ahead
+    if back > to { none } else { to - back }
+}
+
+methods Connection {
+    fn partAt(self, index usize) Part {
+        // SAFETY: bounds: the index goes around within the ring.
+        unsafe { return *pointerFromAddress<*Part>(self.parts + (index & self.partCount - 1) * 32) }
+    }
+
+    fn setPart(self, index usize, part Part) void {
+        // SAFETY: bounds: the index goes around within the ring.
+        unsafe { *pointerFromAddress<*Part>(self.parts + (index & self.partCount - 1) * 32) = part }
+    }
+
+    // The place behind the last byte that the program gave.
+    fn given(&self) usize {
+        if self.endAt != 0 return self.endAt
+        const waiting = self.out.Waiting()
+        self.out.Count + 1 + waiting
+    }
+
+    fn end(&self, reason usize) void {
+        self.State = Over
+        self.Reason = reason
+        self.answerDate = 0
+        self.resendDate = 0
+        self.orderDate = 0
+        self.restDate = 0
+        self.wantsAnswer = false
+        self.wantsProbe = false
+        self.wantsTouch = false
+    }
+
+    // The next time when something has to happen without a packet.
+    fn nextDate(self) usize {
+        var first usize = 0
+        for date in [self.answerDate, self.resendDate, self.orderDate, self.restDate] {
+            if date != 0 && (first == 0 || date < first) { first = date }
+        }
+        first
+    }
+
+    // How long to wait for an answer before something is sent again.
+    fn patience(self) usize {
+        const by = if self.tries < 8 { self.tries } else { 8 }
+        const long = self.wait << by
+        if long < mostWait { long } else { mostWait }
+    }
+
+    fn setResend(&self, now usize) void {
+        if self.known == self.next {
+            self.resendDate = 0
+            return
+        }
+        // When the last packets of a stream are lost nothing tells of it, so one goes out again early (RFC 8985).
+        const isQuiet = self.State == Open && !self.isMending && self.lostCount == 0 && self.tries == 0 &&
+            self.trip != 0 && !self.didProbe && self.nextPart - self.firstPart > 1
+        const early = self.trip * 2 + 2000
+        const long = self.patience()
+        self.resendDate = now + if isQuiet && early < long { early } else { long }
+    }
+
+    fn noteTrip(&self, sample usize) void {
+        const trip usize = if sample == 0 { 1 } else { sample }
+        self.lastTrip = trip
+        if self.leastTrip == 0 || trip < self.leastTrip { self.leastTrip = trip }
+        if self.trip == 0 {
+            self.trip = trip
+            self.tripDeviation = trip / 2
+        } else {
+            const apart = if trip > self.trip { trip - self.trip } else { self.trip - trip }
+            self.tripDeviation = (self.tripDeviation * 3 + apart) / 4
+            self.trip = (self.trip * 7 + trip) / 8
+        }
+        const wait = self.trip + larger(self.tripDeviation * 4, 1000)
+        self.wait = smaller(larger(wait, leastWait), mostWait)
+    }
+
+    // A packet was lost: less may be on the way from now on.
+    fn slowDown(&self) void {
+        const segments = self.flightMost / self.most
+        self.peak = if segments < self.peak { segments * 17 / 20 } else { segments }
+        self.slowUntil = larger(self.flightMost * 7 / 10, self.most * 2)
+        self.epoch = 0
+    }
+
+    fn startMending(&self) void {
+        if self.isMending return
+        self.isMending = true
+        self.mendTo = self.next
+        self.slowDown()
+        self.flightMost = self.slowUntil
+    }
+
+    // Bytes arrived on the other side, so more may be on the way.
+    fn speedUp(&self, size usize, now usize) void {
+        if self.flightMost < self.slowUntil {
+            self.flightMost += smaller(size, self.most * 2)
+            return
+        }
+        if self.epoch == 0 {
+            self.epoch = now
+            const segments = self.flightMost / self.most
+            if self.peak < segments { self.peak = segments }
+            // The time until the old peak in milliseconds: the cube root of the way back over 0.4.
+            self.peakAfter = cubeRoot((self.peak - segments) * 2500000000)
+            self.gentle = self.flightMost
+        }
+        const past = smaller((now - self.epoch + self.trip) / 1000, 100000)
+        const isBefore = past < self.peakAfter
+        const apart = smaller(if isBefore { self.peakAfter - past } else { past - self.peakAfter }, 100000)
+        const change = apart * apart * apart / 2500000 * self.most / 1000
+        const top = self.peak * self.most
+        const goal = if !isBefore { top + change } else if change < top { top - change } else { 0 }
+        self.gentle += size * self.most * 9 / 17 / larger(self.gentle, 1)
+        const aim = smaller(larger(goal, self.gentle), self.flightMost + self.flightMost / 2)
+        if aim > self.flightMost {
+            self.flightMost += larger((aim - self.flightMost) * size / self.flightMost, 1)
+        }
+    }
+
+    fn lose(&self, index usize) void {
+        var part = self.partAt(index)
+        if (part.Flags & (isKnown | isLost)) != 0 return
+        part.Flags = part.Flags | isLost
+        self.setPart(index, part)
+        self.flight -= smaller(part.Size, self.flight)
+        self.lostCount += 1
+    }
+
+    // Parts that were sent well before one that arrived are lost (RFC 8985).
+    fn findLost(&self, now usize) void {
+        self.orderDate = 0
+        const slack = smaller(self.leastTrip / 4, self.trip) + 1
+        var first usize = 0
+        for index in self.firstPart..self.nextPart {
+            const part = self.partAt(index)
+            if (part.Flags & (isKnown | isLost)) != 0 { continue }
+            const isOlder = part.Time < self.newestTime || part.Time == self.newestTime && part.From < self.newestEnd
+            if !isOlder { continue }
+            const date = part.Time + self.lastTrip + slack
+            if date <= now {
+                self.lose(index)
+            } else if first == 0 || date < first {
+                first = date
+            }
+        }
+        self.orderDate = first
+        if self.lostCount != 0 { self.startMending() }
+    }
+
+    fn arrived(&self, part Part, now usize) void {
+        const trip = now - part.Time
+        // The answer may be for the first time that it was sent.
+        if (part.Flags & isAgain) != 0 && trip < self.leastTrip return
+        const end = part.From + part.Size
+        if part.Time > self.newestTime || part.Time == self.newestTime && end > self.newestEnd {
+            self.newestTime = part.Time
+            self.newestEnd = end
+            self.lastTrip = trip
+        }
+    }
+
+    // The other side has everything before a place.
+    fn learn(&self, place usize, echo usize, now usize) void {
+        const before = self.flight
+        var sample usize = 0
+        var hasSample = false
+        var isUnsure = false
+        while self.firstPart != self.nextPart {
+            var part = self.partAt(self.firstPart)
+            if part.From >= place { break }
+            const end = part.From + part.Size
+            const isWhole = end <= place
+            const size = if isWhole { part.Size } else { place - part.From }
+            if (part.Flags & isKnown) == 0 {
+                if (part.Flags & isLost) == 0 { self.flight -= smaller(size, self.flight) }
+                if isWhole { self.arrived(part, now) }
+                sample = now - part.Time
+                hasSample = true
+                if (part.Flags & isAgain) != 0 { isUnsure = true }
+            }
+            if !isWhole {
+                part.From = place
+                part.Size -= size
+                self.setPart(self.firstPart, part)
+                break
+            }
+            if (part.Flags & isLost) != 0 { self.lostCount -= 1 }
+            if (part.Flags & isKnown) != 0 { self.knownCount -= 1 }
+            self.firstPart += 1
+        }
+        // Nobody knows which one of several arrived (RFC 6298). The time that the other side sends back tells it.
+        const echoed = now / 1000 + aroundWire - echo & low
+        if isUnsure || !hasSample {
+            if self.hasStamps && echo != 0 && echoed < 60000 { self.noteTrip(echoed * 1000) }
+        } else {
+            self.noteTrip(sample)
+        }
+        const size = place - self.known
+        // Only bytes count here, not the beginning and the end.
+        const from usize = if self.known == 0 { 1 } else { self.known }
+        const to = if self.endAt != 0 && place > self.endAt { self.endAt } else { place }
+        if to > from { self.out.Advance(to - from) }
+        self.known = place
+        if self.next < place { self.next = place }
+        self.tries = 0
+        self.repeats = 0
+        self.didProbe = false
+        if self.isMending {
+            if place >= self.mendTo {
+                self.isMending = false
+            } else if !self.hasRanges && self.firstPart != self.nextPart {
+                // Without ranges a part of an answer says that the next one is lost as well (RFC 6582).
+                self.lose(self.firstPart)
+            }
+        } else if self.State == Open && before + self.most * 2 >= self.flightMost ||
+            self.flightMost < self.slowUntil && before * 2 >= self.flightMost {
+            self.speedUp(size, now)
+        }
+    }
+
+    fn learnRanges(&self, segment Segment, now usize) void {
+        var isNew = false
+        for which in none..segment.RangeCount {
+            const range = segment.Ranges[which]
+            const from = nearest(range.From, self.start, self.known)
+            const to = nearest(range.To, self.start, self.known)
+            if from <= self.known || to <= from || to > self.furthest { continue }
+            for index in self.firstPart..self.nextPart {
+                var part = self.partAt(index)
+                if part.From >= to { break }
+                if part.From < from || part.From + part.Size > to || (part.Flags & isKnown) != 0 { continue }
+                if (part.Flags & isLost) != 0 {
+                    self.lostCount -= 1
+                } else {
+                    self.flight -= smaller(part.Size, self.flight)
+                }
+                self.arrived(part, now)
+                part.Flags = (part.Flags | isKnown) & (255 ^ isLost)
+                self.setPart(index, part)
+                self.knownCount += 1
+                isNew = true
+            }
+        }
+        if isNew || self.knownCount != 0 { self.findLost(now) }
+    }
+
+    // Everything goes out again, from the first missing place on.
+    fn sendAllAgain(&self) void {
+        self.firstPart = self.nextPart
+        self.next = self.known
+        self.flight = 0
+        self.lostCount = 0
+        self.knownCount = 0
+        self.orderDate = 0
+    }
+
+    // The way takes only smaller packets.
+    fn shrink(&self, most usize) void {
+        if most >= self.most || most < 88 return
+        self.most = most
+        if self.State == Open { self.sendAllAgain() }
+    }
+
+    // A time has come.
+    fn tick(&self, now usize) void {
+        if self.restDate != 0 && now >= self.restDate {
+            self.end(Ended)
+            return
+        }
+        if self.answerDate != 0 && now >= self.answerDate {
+            self.answerDate = 0
+            self.wantsAnswer = true
+        }
+        if self.orderDate != 0 && now >= self.orderDate { self.findLost(now) }
+        if self.resendDate == 0 || now < self.resendDate return
+        if self.known == self.next {
+            // The other side has no room. A question from time to time finds out when it has.
+            self.tries += 1
+            if self.tries > mostTries {
+                self.end(Silent)
+                return
+            }
+            self.wantsTouch = true
+            self.resendDate = now + self.patience()
+            return
+        }
+        const isQuiet = self.State == Open && !self.isMending && self.lostCount == 0 && self.tries == 0
+        if isQuiet && !self.didProbe && self.trip != 0 && self.nextPart - self.firstPart > 1 {
+            self.wantsProbe = true
+            self.didProbe = true
+            self.resendDate = now + self.patience()
+            return
+        }
+        self.tries += 1
+        const isBeginning = self.State == Asking || self.State == Asked
+        if self.tries > (if isBeginning { mostAsks } else { mostTries }) {
+            self.end(Silent)
+            return
+        }
+        if self.tries == 1 && !isBeginning { self.slowDown() }
+        // The other side may forget what it had behind a gap (RFC 2018), so everything counts as lost.
+        for index in self.firstPart..self.nextPart {
+            var part = self.partAt(index)
+            part.Flags = (part.Flags | isLost) & (255 ^ isKnown)
+            self.setPart(index, part)
+        }
+        self.lostCount = self.nextPart - self.firstPart
+        self.knownCount = 0
+        self.flight = 0
+        self.isMending = !isBeginning
+        self.mendTo = self.next
+        self.flightMost = self.most
+        self.resendDate = now + self.patience()
+    }
+
+    // How many bytes the program may still get from the other side.
+    fn room(&self) usize { self.into.Room() }
+
+    // Whether the other side should hear that there is room again.
+    fn hasNewRoom(&self) bool {
+        if self.State != Open || self.HasPeerEnded return false
+        const edge = self.received + self.room()
+        edge > self.edge && edge - self.edge >= self.into.Size / 4
+    }
+
+    // Writes the head of a segment and gives its size.
+    fn head(&self, at usize, place usize, flags usize, now usize) usize {
+        const isBeginning = (flags & synchronize) != 0
+        putHalf(at, self.Port)
+        putHalf(at + 2, self.PeerPort)
+        putWord(at + 4, self.start + place & low)
+        const answers = (flags & acknowledge) != 0
+        putWord(at + 8, if answers { self.peerStart + self.received & low } else { 0 })
+        var size = tcpHead
+        if isBeginning {
+            putWord(at + size, 0x02040000 | self.ownMost())
+            size += 4
+            // The answer only has what the other side asked for.
+            if self.State == Asking || self.hasScale {
+                putWord(at + size, 0x01030300 | self.scale)
+                size += 4
+            }
+            if self.State == Asking || self.hasRanges {
+                putWord(at + size, 0x01010402)
+                size += 4
+            }
+        }
+        if self.State == Asking || self.hasStamps {
+            putWord(at + size, 0x0101080a)
+            putWord(at + size + 4, now / 1000 & low)
+            putWord(at + size + 8, self.stamp)
+            size += 12
+        }
+        if answers && !isBeginning && self.rangeCount != 0 && self.hasRanges {
+            const count = smaller(self.rangeCount, 3)
+            putWord(at + size, 0x01010500 | 2 + count * 8)
+            size += 4
+            for index in none..count {
+                const range = self.ranges[index]
+                putWord(at + size, self.peerStart + range.From & low)
+                putWord(at + size + 4, self.peerStart + range.To & low)
+                size += 8
+            }
+        }
+        const room = self.room()
+        const by usize = if isBeginning { 0 } else { self.scale }
+        const window = smaller(room >> by, 65535)
+        if self.received + (window << by) > self.edge { self.edge = self.received + (window << by) }
+        putHalf(at + 12, size / 4 << 12 | flags)
+        putHalf(at + 14, window)
+        putWord(at + 16, 0)
+        if answers {
+            self.unanswered = 0
+            self.answerDate = 0
+            self.wantsAnswer = false
+        }
+        size
+    }
+
+    // The largest segment that this side takes. Its head has twenty bytes, without the options.
+    fn ownMost(self) usize { 1460 }
+
+    fn sendPart(&self, part Part, at usize, now usize) usize {
+        var flags usize = if self.State == Asking { 0 } else { acknowledge }
+        if (part.Flags & isFirst) != 0 { flags = flags | synchronize }
+        if (part.Flags & isLast) != 0 { flags = flags | finish }
+        const size = part.Size - (if (part.Flags & (isFirst | isLast)) != 0 { 1 } else { 0 })
+        const head = self.head(at, part.From, flags, now)
+        if size != 0 {
+            self.out.Read(part.From - 1, at + head, size)
+            if part.From + size == self.given() { putHalf(at + 12, head / 4 << 12 | flags | push) }
+        }
+        self.lastSent = now
+        head + size
+    }
+
+    // The next segment that has to go out now, written to a place with room for it, or 0. Options of the head take
+    // from the bytes that fit.
+    fn fill(&self, at usize, now usize) usize {
+        if self.State == Free || self.State == Posted || self.State == Over return 0
+        if self.State == Resting {
+            if !self.wantsAnswer return 0
+            return self.head(at, self.next, acknowledge, now)
+        }
+        // What was lost goes first.
+        if self.lostCount != 0 && (self.flight == 0 || self.flight + self.most <= self.flightMost) {
+            for index in self.firstPart..self.nextPart {
+                var part = self.partAt(index)
+                if (part.Flags & isLost) == 0 { continue }
+                part.Flags = (part.Flags | isAgain) & (255 ^ isLost)
+                part.Time = now
+                self.setPart(index, part)
+                self.lostCount -= 1
+                self.flight += part.Size
+                if self.resendDate == 0 { self.setResend(now) }
+                return self.sendPart(part, at, now)
+            }
+            self.lostCount = 0
+        }
+        if self.State == Open {
+            const size = self.fillNew(at, now)
+            if size != 0 return size
+        }
+        if self.wantsProbe {
+            self.wantsProbe = false
+            if self.nextPart != self.firstPart {
+                var part = self.partAt(self.nextPart - 1)
+                if (part.Flags & (isKnown | isLost)) == 0 {
+                    part.Flags = part.Flags | isAgain
+                    part.Time = now
+                    self.setPart(self.nextPart - 1, part)
+                    return self.sendPart(part, at, now)
+                }
+            }
+        }
+        if self.wantsTouch {
+            // A place that the other side has already: it has to say what it knows.
+            self.wantsTouch = false
+            return self.head(at, self.known - 1, acknowledge, now)
+        }
+        if self.State == Open && (self.wantsAnswer || self.hasNewRoom()) {
+            return self.head(at, self.next, acknowledge, now)
+        }
+        0
+    }
+
+    fn fillNew(&self, at usize, now usize) usize {
+        if self.nextPart - self.firstPart == self.partCount return 0
+        const end = self.given()
+        const isEnding = self.endAt != 0 && self.next <= self.endAt
+        const left = if end > self.next { end - self.next } else { 0 }
+        if left == 0 && !isEnding return 0
+        // After a pause the way may have changed (RFC 5681).
+        if self.known == self.next && self.lastSent != 0 && now - self.lastSent > self.wait {
+            self.flightMost = smaller(self.flightMost, self.most * 10)
+        }
+        const byWindow = if self.allowed > self.next { self.allowed - self.next } else { 0 }
+        const byFlight = if self.flightMost > self.flight { self.flightMost - self.flight } else { 0 }
+        // A probe may go beyond what may be on the way.
+        const isFree = self.wantsProbe
+        if !isFree && byFlight < self.most && self.flight != 0 return 0
+        const extra usize = (if self.hasStamps { 12 } else { 0 }) +
+            (if self.rangeCount != 0 && self.hasRanges { smaller(self.rangeCount, 3) * 8 + 4 } else { 0 })
+        const most = self.most - extra
+        const size = smaller(smaller(left, byWindow), most)
+        const isAll = size == left
+        if size == 0 && !(isEnding && isAll) {
+            if left != 0 && self.known == self.next && self.resendDate == 0 { self.resendDate = now + self.patience() }
+            return 0
+        }
+        // A small packet waits until the one before it arrived, unless there is a reason to hurry.
+        const canGo = size == most || isAll && (isEnding || self.isEager || self.known == self.next) ||
+            size * 2 >= self.largestWindow
+        if !canGo {
+            if !isAll && self.known == self.next && self.resendDate == 0 { self.resendDate = now + self.patience() }
+            return 0
+        }
+        const isEnd = isEnding && isAll
+        const part = Part {
+            From = self.next
+            Size = size + (if isEnd { 1 } else { 0 })
+            Time = now
+            Flags = if isEnd { isLast } else { 0 }
+        }
+        self.setPart(self.nextPart, part)
+        self.nextPart += 1
+        self.next += part.Size
+        if self.next > self.furthest { self.furthest = self.next }
+        self.flight += part.Size
+        self.wantsProbe = false
+        if self.resendDate == 0 || self.nextPart - self.firstPart == 1 { self.setResend(now) }
+        self.sendPart(part, at, now)
+    }
+
+    // The beginning of this side.
+    fn ask(&self, start usize) void {
+        self.start = start
+        self.setPart(0, Part {
+            From = 0
+            Size = 1
+            Time = 0
+            Flags = isFirst | isLost
+        })
+        self.firstPart = 0
+        self.nextPart = 1
+        self.lostCount = 1
+        self.next = 1
+        self.furthest = 1
+        self.flightMost = 10 * 1460
+        // The largest scale that this buffer needs.
+        while self.into.Size >> self.scale > 65535 { self.scale += 1 }
+    }
+
+    fn adopt(&self, segment Segment) void {
+        self.most = smaller(if segment.Most == 0 { 536 } else { larger(segment.Most, 88) }, self.ownMost())
+        self.hasScale = segment.HasScale
+        if segment.HasScale { self.peerScale = smaller(segment.Scale, 14) } else { self.scale = 0 }
+        self.hasRanges = segment.TakesRanges
+        self.hasStamps = segment.HasStamp
+        self.stamp = segment.Stamp
+        self.peerStart = segment.Place
+        self.received = 1
+        self.edge = 1
+        self.flightMost = self.most * 10
+    }
+
+    fn setWindow(&self, segment Segment, place usize, known usize) void {
+        const isNewer = place > self.windowPlace || place == self.windowPlace && known >= self.windowKnown
+        if !isNewer return
+        const by usize = if (segment.Flags & synchronize) != 0 { 0 } else { self.peerScale }
+        const window = segment.Window << by
+        self.windowPlace = place
+        self.windowKnown = known
+        self.allowed = known + window
+        if window > self.largestWindow { self.largestWindow = window }
+    }
+
+    // A segment came for this connection. Gives true when it needs a reset as its answer.
+    fn take(&self, segment Segment, now usize) bool {
+        if self.State == Asking return self.takeFirst(segment, now)
+        const isReset = (segment.Flags & reset) != 0
+        const isBeginning = (segment.Flags & synchronize) != 0
+        const place = nearest(segment.Place, self.peerStart, self.received)
+        const data = segment.Data
+        const room = self.room()
+        const apart = segment.Stamp + aroundWire - self.stamp & low
+        const isLate = self.hasStamps && segment.HasStamp && apart > 0x80000000
+        if isReset {
+            // Only the exact place counts (RFC 5961). Another one within the window makes the other side say it again.
+            if place == self.received {
+                self.end(Broken)
+            } else if place > self.received && place < self.received + room {
+                self.wantsAnswer = true
+            }
+            return false
+        }
+        if isBeginning && self.State == Asked && place == 0 {
+            // The question came twice, so the answer was lost.
+            for index in self.firstPart..self.nextPart { self.lose(index) }
+            return false
+        }
+        if isBeginning || isLate {
+            self.wantsAnswer = true
+            return false
+        }
+        const end = place + data.Size
+        const isFine = if data.Size == 0 {
+            place == self.received || place > self.received && place < self.received + room
+        } else {
+            end > self.received && place < self.received + larger(room, 1)
+        }
+        if !isFine {
+            // Something old or too far: say again what this side has. The other side still tries, so stay a while.
+            if self.State == Resting { self.restDate = now + restTime }
+            self.wantsAnswer = true
+            // An old segment can still say what the other side has.
+            if place > self.received || (segment.Flags & acknowledge) == 0 return false
+        }
+        if (segment.Flags & acknowledge) == 0 return false
+        const known = nearest(segment.Known, self.start, self.known)
+        if known > self.furthest {
+            if self.State == Asked return true
+            self.wantsAnswer = true
+            return false
+        }
+        if self.hasStamps && segment.HasStamp && place <= self.received { self.stamp = segment.Stamp }
+        if self.State == Asked {
+            if known == 0 return true
+            self.State = Open
+        }
+        self.takeKnown(segment, place, known, now)
+        if self.State == Resting || self.State == Over return false
+        if isFine { self.takeData(place, data, (segment.Flags & finish) != 0, now) }
+        // Both ends are over, and the other side knows it.
+        if self.HasPeerEnded && self.endAt != 0 && self.known > self.endAt {
+            self.State = Resting
+            self.restDate = now + restTime
+            self.resendDate = 0
+            self.orderDate = 0
+            self.answerDate = 0
+        }
+        false
+    }
+
+    fn takeKnown(&self, segment Segment, place usize, known usize, now usize) void {
+        const oldAllowed = self.allowed
+        self.setWindow(segment, place, known)
+        if known > self.known {
+            self.learn(known, if segment.HasStamp { segment.Echo } else { none }, now)
+            if self.hasRanges { self.learnRanges(segment, now) }
+            self.setResend(now)
+        } else if known == self.known && self.next > known {
+            if self.hasRanges && segment.RangeCount != 0 {
+                self.learnRanges(segment, now)
+            } else if !self.hasRanges && segment.Data.Size == 0 && self.allowed == oldAllowed &&
+                (segment.Flags & finish) == 0 {
+                // The same answer three times means that a packet is missing (RFC 5681).
+                self.repeats += 1
+                if self.repeats == 3 && !self.isMending {
+                    self.lose(self.firstPart)
+                    self.startMending()
+                } else if self.repeats > 3 {
+                    // Each more says that another packet has left the way.
+                    self.flight -= smaller(self.most, self.flight)
+                }
+            }
+        }
+        if self.known == self.next {
+            // An answer to the question whether there is room.
+            if self.allowed > self.next { self.resendDate = 0 }
+            self.tries = 0
+        }
+    }
+
+    fn takeData(&self, from usize, piece store.Piece, hasEnd bool, now usize) void {
+        var place = from
+        var data = piece
+        if hasEnd && self.peerEndAt == 0 { self.peerEndAt = from + data.Size }
+        if data.Size == 0 && !hasEnd return
+        if place < self.received {
+            const old = smaller(self.received - place, data.Size)
+            data = data.Part(old, data.Size - old)
+            place += old
+        }
+        const last = self.received + self.room()
+        if place + data.Size > last { data = data.Part(0, if last > place { last - place } else { 0 }) }
+        if data.Size != 0 && !self.HasPeerEnded && self.hasPlaceFor(place, place + data.Size) {
+            const wasEmpty = self.rangeCount == 0
+            self.into.Write(place - 1, data)
+            const isNext = place == self.received
+            if isNext && wasEmpty {
+                self.into.Advance(data.Size)
+                self.received += data.Size
+            } else {
+                self.addRange(place, place + data.Size)
+            }
+            self.unanswered += data.Size
+            const isMany = self.unanswered >= self.most * 2 || self.quick != 0
+            if self.quick != 0 { self.quick -= 1 }
+            if !isNext || !wasEmpty || isMany {
+                self.wantsAnswer = true
+            } else if self.answerDate == 0 {
+                self.answerDate = now + lateAck
+            }
+        }
+        if self.peerEndAt != 0 && self.received == self.peerEndAt && !self.HasPeerEnded {
+            self.received += 1
+            self.HasPeerEnded = true
+            self.wantsAnswer = true
+        } else if hasEnd {
+            self.wantsAnswer = true
+        }
+    }
+
+    // Whether bytes behind a gap can be remembered. They have to be, once the other side has heard of them.
+    fn hasPlaceFor(self, from usize, to usize) bool {
+        if self.rangeCount < mostRanges || from <= self.received return true
+        for index in none..self.rangeCount {
+            const other = self.ranges[index]
+            if other.To >= from && other.From <= to return true
+        }
+        false
+    }
+
+    // Remembers bytes behind a gap, and takes all that have none any more. The newest range stands first, as the
+    // other side wants to hear it.
+    fn addRange(&self, from usize, to usize) void {
+        var one = Range {
+            From = from
+            To = to
+        }
+        var kept usize = 0
+        for index in none..self.rangeCount {
+            const other = self.ranges[index]
+            if other.To < one.From || other.From > one.To {
+                self.ranges[kept] = other
+                kept += 1
+                continue
+            }
+            one.From = smaller(one.From, other.From)
+            one.To = larger(one.To, other.To)
+        }
+        self.rangeCount = kept
+        if one.From <= self.received {
+            const size = one.To - self.received
+            self.into.Advance(size)
+            self.received += size
+            return
+        }
+        var index = kept
+        while index > 0 {
+            self.ranges[index] = self.ranges[index - 1]
+            index -= 1
+        }
+        self.ranges[0] = one
+        self.rangeCount = kept + 1
+    }
+
+    // The answer to the question of this side.
+    fn takeFirst(&self, segment Segment, now usize) bool {
+        const answers = (segment.Flags & acknowledge) != 0
+        const isRight = answers && segment.Known == (self.start + 1 & low)
+        if answers && !isRight return (segment.Flags & reset) == 0
+        if (segment.Flags & reset) != 0 {
+            if isRight { self.end(Broken) }
+            return false
+        }
+        if (segment.Flags & synchronize) == 0 return false
+        self.adopt(segment)
+        self.wantsAnswer = true
+        if !answers {
+            // Both asked at the same time.
+            self.State = Asked
+            for index in self.firstPart..self.nextPart { self.lose(index) }
+            return false
+        }
+        self.State = Open
+        self.learn(1, segment.Echo, now)
+        self.windowPlace = 0
+        self.windowKnown = 1
+        self.allowed = segment.Window + 1
+        self.largestWindow = segment.Window
+        self.resendDate = 0
+        false
+    }
+
+    // Somebody asks for this connection.
+    fn takeCall(&self, segment Segment, start usize) void {
+        self.State = Asked
+        while self.into.Size >> self.scale > 65535 { self.scale += 1 }
+        const scale = self.scale
+        self.ask(start)
+        self.scale = scale
+        self.adopt(segment)
+        self.allowed = segment.Window + 1
+        self.largestWindow = segment.Window
+        self.windowKnown = 0
+    }
+
+    // The program gives no more bytes.
+    fn close(&self) void {
+        if self.endAt != 0 return
+        const end = self.given()
+        self.endAt = end
+    }
+}
+
+// The largest number whose cube is not above a value.
+fn cubeRoot(value usize) usize {
+    var root usize = 0
+    var bit usize = 1 << 20
+    while bit != 0 {
+        const next = root + bit
+        if next * next * next <= value { root = next }
+        bit = bit >> 1
+    }
+    root
+}

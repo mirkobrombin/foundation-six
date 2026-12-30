@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.inet
+
+import six.flow
+import six.store
+
+// Messages (UDP), and how this side gets an address from the network (DHCP, RFC 2131).
+
+const lookPort usize = 68
+const givePort usize = 67
+const leaseSize usize = 300
+const cookie usize = 0x63825363
+
+const idle usize = 0
+const looking usize = 1
+const wanting usize = 2
+const having usize = 3
+
+/// What the network lent to this side.
+struct Lease {
+    state usize
+    number usize
+    offered usize
+    giver usize
+    date usize
+    tries usize
+    // When it has to be asked for again, and when it is over.
+    renewDate usize
+    endDate usize
+    isDue bool
+}
+
+fn noLease() Lease {
+    Lease {
+        state = idle
+        number = 0
+        offered = 0
+        giver = 0
+        date = 0
+        tries = 0
+        renewDate = 0
+        endDate = 0
+        isDue = false
+    }
+}
+
+fn optionIn(options store.Piece, wanted usize) store.Piece {
+    var at usize = 0
+    while at + 2 <= options.Size {
+        const kind = options.Byte(at)
+        if kind == 255 { break }
+        if kind == 0 {
+            at += 1
+            continue
+        }
+        const size = options.Byte(at + 1)
+        if kind == wanted return options.Part(at + 2, size)
+        at += size + 2
+    }
+    store.NoPiece()
+}
+
+methods Stack {
+    /// Asks the network for an address. `Address` has it when somebody gave one.
+    fn AskForAddress(&self, now usize) void {
+        self.lease = noLease()
+        self.lease.state = looking
+        self.lease.number = mixed(self.secret0, self.secret1, self.Card, now) & low
+        self.lease.isDue = true
+    }
+
+    fn tickLease(&self, now usize) void {
+        if self.lease.date == 0 || now < self.lease.date return
+        self.lease.tries += 1
+        if self.lease.state == having {
+            if now >= self.lease.endDate {
+                self.Address = 0
+                self.AskForAddress(now)
+                return
+            }
+            self.lease.isDue = true
+            self.lease.date = smaller(now + larger((self.lease.endDate - now) / 2, second * 60), self.lease.endDate)
+            return
+        }
+        // Nobody answered: everything from the beginning.
+        if self.lease.tries > 3 { self.lease.state = looking }
+        self.lease.isDue = true
+    }
+
+    fn fillLease(&self, at usize, now usize) usize {
+        if !self.lease.isDue || self.lease.state == idle return 0
+        self.lease.isDue = false
+        const lease = self.lease
+        if lease.state != having {
+            const by = smaller(lease.tries, 4)
+            self.lease.date = now + (second << by)
+        }
+        const place = at + cardHead + packetHead + messageHead
+        store.Clear(place, leaseSize)
+        putWord(place, 0x01010600)
+        putWord(place + 4, lease.number)
+        const isRenewing = lease.state == having
+        // Without an address only a packet to everybody arrives.
+        if isRenewing { putWord(place + 12, self.Address) } else { putHalf(place + 10, 0x8000) }
+        putCard(place + 28, self.Card)
+        putWord(place + 236, cookie)
+        var to = place + 240
+        store.PutByte(to, 53)
+        store.PutByte(to + 1, 1)
+        store.PutByte(to + 2, if lease.state == looking { 1 } else { 3 })
+        to += 3
+        if lease.state == wanting {
+            store.PutByte(to, 50)
+            store.PutByte(to + 1, 4)
+            putWord(to + 2, lease.offered)
+            store.PutByte(to + 6, 54)
+            store.PutByte(to + 7, 4)
+            putWord(to + 8, lease.giver)
+            to += 12
+        }
+        store.PutByte(to, 55)
+        store.PutByte(to + 1, 3)
+        store.PutByte(to + 2, 1)
+        store.PutByte(to + 3, 3)
+        store.PutByte(to + 4, 6)
+        store.PutByte(to + 5, 255)
+        const mine = if isRenewing { self.Address } else { none }
+        self.wrapMessage(at, allCards, mine, lookPort, everybody, givePort, leaseSize)
+    }
+
+    fn takeLease(&self, inner store.Piece, now usize) void {
+        const isMine = inner.Size > 240 && inner.Byte(0) == 2 && wordIn(inner, 4) == self.lease.number &&
+            cardIn(inner, 28) == self.Card && wordIn(inner, 236) == cookie
+        if !isMine || self.lease.state == idle return
+        const options = inner.Part(240, inner.Size - 240)
+        const kind = optionIn(options, 53).Byte(0)
+        const offered = wordIn(inner, 16)
+        if kind == 2 && self.lease.state == looking {
+            self.lease.offered = offered
+            self.lease.giver = wordIn(optionIn(options, 54), 0)
+            self.lease.state = wanting
+            self.lease.tries = 0
+            self.lease.isDue = true
+        } else if kind == 5 && (self.lease.state == wanting || self.lease.state == having) {
+            const seconds = larger(wordIn(optionIn(options, 51), 0), 60)
+            self.lease.state = having
+            self.lease.tries = 0
+            self.lease.endDate = now + seconds * second
+            self.lease.date = now + seconds * second / 2
+            self.Address = offered
+            const mask = wordIn(optionIn(options, 1), 0)
+            self.Mask = if mask == 0 { 0xffffff00 } else { mask }
+            self.Gateway = wordIn(optionIn(options, 3), 0)
+            self.Names = wordIn(optionIn(options, 6), 0)
+            for index in none..self.highest {
+                if self.Look(index).State != Free { self.Touch(index) }
+            }
+        } else if kind == 6 {
+            self.Address = 0
+            self.AskForAddress(now)
+        }
+    }
+
+    // Writes the heads of a message whose bytes lie in place already.
+    fn wrapMessage(self, at usize, card usize, from usize, fromPort usize, to usize, port usize, size usize) usize {
+        const place = at + cardHead + packetHead
+        putHalf(place, fromPort)
+        putHalf(place + 2, port)
+        putHalf(place + 4, messageHead + size)
+        putHalf(place + 6, 0)
+        const sum = sealed(added(self.outerSum(from, to, 17, messageHead + size), pieceAt(place, messageHead + size)))
+        // Nothing would mean that there is no sum.
+        store.PutHalf(place + 6, if sum == 0 { 0xffff } else { sum })
+        self.wrap(at, card, from, to, 17, messageHead + size)
+    }
+
+    fn takeMessage(&self, from usize, to usize, inner store.Piece, now usize) void {
+        const size = halfIn(inner, 4)
+        if inner.Size < messageHead || size < messageHead || size > inner.Size return
+        const whole = inner.Part(0, size)
+        if inner.Half(6) != 0 && sealed(added(self.outerSum(from, to, 17, size), whole)) != 0 {
+            self.Refused += 1
+            return
+        }
+        const bytes = whole.Part(messageHead, size - messageHead)
+        const port = halfIn(inner, 2)
+        if port == lookPort && self.lease.state != idle {
+            self.takeLease(bytes, now)
+            return
+        }
+        if self.Address == 0 || to != self.Address return
+        for index in none..MostPorts {
+            if self.ports[index].Number != port || port == 0 { continue }
+            var into = self.ports[index].Into
+            // A message for which there is no room is lost, as on the way.
+            if into.Room() >= MessageMark + bytes.Size {
+                var mark [2]usize = [bytes.Size | halfIn(inner, 0) << 32, from]
+                // SAFETY: the mark lives as long as the call.
+                unsafe { into.Write(into.Count, pieceAt(pointerAddress(addressOf(mark[0])), MessageMark)) }
+                into.Write(into.Count + MessageMark, bytes)
+                into.Advance(MessageMark + bytes.Size)
+            }
+            self.ports[index].Into = into
+            self.changedPorts = self.changedPorts | unit << index
+            return
+        }
+    }
+
+    fn fillMessage(&self, at usize, now usize) usize {
+        for index in none..MostPorts {
+            if self.ports[index].Number == 0 { continue }
+            var out = self.ports[index].Out
+            if out.Waiting() < MessageMark { continue }
+            var mark [2]usize = [0; 2]
+            // SAFETY: the mark lives as long as the call.
+            unsafe { out.Read(out.Count, pointerAddress(addressOf(mark[0])), MessageMark) }
+            const size = mark[0] & low
+            const port = mark[0] >> 32 & 0xffff
+            const to = mark[1] & low
+            const whole = size + packetHead + messageHead
+            const isFine = whole <= PacketRoom - cardHead && whole <= self.Carries
+            if out.Waiting() < MessageMark + size && isFine { continue }
+            const card = if isFine { self.cardOf(if to == everybody { to } else { self.wayTo(to) }, now) } else { 0 }
+            if card == 0 && isFine && self.neighborOf(self.wayTo(to)).Tries < 3 {
+                self.park(now)
+                if self.question == 0 { continue }
+                const address = self.question + 0
+                self.question = 0
+                return self.putAsk(at, 1, allCards, 0, address)
+            }
+            if isFine && card != 0 { out.Read(out.Count + MessageMark, at + cardHead + packetHead + messageHead, size) }
+            // One that is too large breaks the stream, and its end is the end of what is there.
+            out.Advance(if isFine { MessageMark + size } else { out.Waiting() })
+            self.ports[index].Out = out
+            self.changedPorts = self.changedPorts | unit << index
+            if !isFine || card == 0 { continue }
+            return self.wrapMessage(at, card, self.Address, self.ports[index].Number, to, port, size)
+        }
+        0
+    }
+
+    /// Opens a port for messages, or with 0 any that is free. Gives its place in the list.
+    fn OpenPort(&self, number usize, out flow.Flow, into flow.Flow) Option<usize> {
+        var wanted = number
+        while wanted == 0 || number == 0 && self.isPortTaken(wanted) {
+            self.lastPort = (self.lastPort + 1) % 16384
+            wanted = self.lastPort + 49152
+        }
+        if self.isPortTaken(wanted) || wanted == lookPort return .None
+        for index in none..MostPorts {
+            if self.ports[index].Number != 0 { continue }
+            self.ports[index] = Port {
+                Number = wanted
+                Out = out
+                Into = into
+            }
+            return .Some(index)
+        }
+        .None
+    }
+
+    fn isPortTaken(self, number usize) bool {
+        for index in none..MostPorts { if self.ports[index].Number == number { return true } }
+        false
+    }
+
+    fn ClosePort(&self, index usize) void {
+        if index < MostPorts { self.ports[index].Number = 0 }
+    }
+
+    /// The number of an open port, or 0.
+    fn NumberOf(self, index usize) usize { self.ports[index].Number }
+
+    /// The ports whose programs should look, one bit for each. The next time they are others.
+    fn TakeChangedPorts(&self) usize {
+        const all = self.changedPorts + 0
+        self.changedPorts = 0
+        all
+    }
+}

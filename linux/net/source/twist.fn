@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.nettool
+
+import six.chance
+import six.flow
+import six.inet
+import six.store
+import six.system
+
+// Two stacks with a network between them that loses packets, sends them twice, changes their order, and turns bits.
+// Time is only a number here, so that hours take seconds and every run can be repeated.
+
+const none usize = 0
+const unit usize = 1
+const ourCard usize = 0x0200 << 32 | 1
+const theirCard usize = 0x0200 << 32 | 2
+// Two hours.
+const mostTime usize = 7200 << 20
+const places usize = 4096
+const placeSize usize = 2048
+const streamSize usize = 65536
+const most usize = 32
+
+struct Talker {
+    // Which connection it is in the stack, plus one, or 0.
+    index usize
+    out flow.Flow
+    into flow.Flow
+    total usize
+    peerTotal usize
+    given usize
+    taken usize
+    hasClosed bool
+    isDone bool
+}
+
+fn noTalker() Talker {
+    Talker {
+        index = 0
+        out = flow.Giver(0, 1, 0)
+        into = flow.Taker(0, 1, 0)
+        total = 0
+        peerTotal = 0
+        given = 0
+        taken = 0
+        hasClosed = false
+        isDone = false
+    }
+}
+
+struct World {
+    // Packets with nonsense in them and right sums: nothing arrives as it should, and nobody may fail.
+    isEvil bool
+    now usize
+    dice usize
+    loss usize
+    delay usize
+    jitter usize
+    twice usize
+    turn usize
+    // The packets on the way. Each place begins with its date, its size and the side it goes to.
+    air usize
+    flying usize
+    order usize
+    sent usize
+    lost usize
+    scratch usize
+    // How many microseconds a packet of full size takes on the line, in 1024ths.
+    slow usize
+    busyUntil [2]usize
+}
+
+fn load(at usize) usize {
+    // SAFETY: the callers stay within memory of the test.
+    unsafe { return *pointerFromAddress<*usize>(at) }
+}
+
+fn keep(at usize, value usize) void {
+    // SAFETY: the callers stay within memory of the test.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn letter(which usize, side usize, place usize) usize {
+    place * 7 + place / 251 + which * 31 + side * 101 & 255
+}
+
+// Adds up numbers of two bytes as the internet does.
+fn sumOf(first usize, piece store.Piece) usize {
+    var sum = first
+    var at usize = 0
+    while at + 1 < piece.Size {
+        sum += piece.Byte(at) << 8 | piece.Byte(at + 1)
+        at += 2
+    }
+    if at < piece.Size { sum += piece.Byte(at) << 8 }
+    while sum > 65535 { sum = (sum & 65535) + (sum >> 16) }
+    65535 - sum
+}
+
+fn putBig(at usize, value usize) void {
+    store.PutByte(at, value >> 8)
+    store.PutByte(at + 1, value)
+}
+
+// Writes other bytes into a packet and makes its sums right again, as somebody evil would.
+fn spoil(&dice usize, piece store.Piece) void {
+    if piece.Byte(12) != 8 || piece.Byte(13) != 0 return
+    const most = if piece.Size - 14 < 60 { piece.Size - 14 } else { 60 }
+    for turn in none..chance.Below(&dice, 4) + 1 {
+        discard turn
+        const at = piece.From + 14 + chance.Below(&dice, most)
+        const kind = chance.Below(&dice, 4)
+        store.PutByte(at, [chance.Below(&dice, 256), none, 255, load(at) + 1 & 255][kind])
+    }
+    const head = (piece.Byte(14) & 15) * 4
+    const size = piece.Byte(16) << 8 | piece.Byte(17)
+    if head < 20 || size < head || size + 14 > piece.Size || chance.Below(&dice, 20) == 0 return
+    putBig(piece.From + 24, 0)
+    putBig(piece.From + 24, sumOf(none, piece.Part(14, head)))
+    const kind = piece.Byte(23)
+    const place usize = if kind == 6 { 16 } else if kind == 17 { 6 } else { 2 }
+    const inner = piece.Part(head + 14, size - head)
+    if inner.Size < place + 2 || kind != 6 && kind != 17 && kind != 1 return
+    putBig(inner.From + place, 0)
+    // The addresses, the kind and the size count as well, except for echoes.
+    const outer = if kind == 1 { none } else { 65535 - sumOf(kind + inner.Size, piece.Part(26, 8)) }
+    putBig(inner.From + place, sumOf(outer, inner))
+}
+
+methods World {
+    fn chance(&self, of usize) bool { of != 0 && chance.Below(&self.dice, 1000) < of }
+
+    fn throwOne(&self, from usize, size usize, to usize) void {
+        self.sent += 1
+        if self.chance(self.loss) {
+            self.lost += 1
+            return
+        }
+        // The line carries one packet after the other, and one that would wait too long is lost.
+        const other = unit - to
+        const begin = if self.busyUntil[other] > self.now { self.busyUntil[other] } else { self.now }
+        if begin - self.now > 60000 {
+            self.lost += 1
+            return
+        }
+        self.busyUntil[other] = begin + size * self.slow / 1024
+        if self.flying < places {
+            // The list begins with the places in use, and those behind them are free.
+            const at = self.air + load(self.order + self.flying * 8) * placeSize
+            const range = self.jitter + 1
+            const late = chance.Below(&self.dice, range)
+            keep(at, self.busyUntil[other] + self.delay + late + 1)
+            keep(at + 8, size)
+            keep(at + 16, to)
+            const piece = store.Piece {
+                From = from
+                Size = size
+            }
+            piece.CopyTo(at + 32)
+            // A question for an address has no sum that would find a turned bit.
+            if self.chance(self.turn) && piece.Byte(12) == 8 && piece.Byte(13) == 0 {
+                const place = chance.Below(&self.dice, size - 14) + 14
+                const bit = chance.Below(&self.dice, 8)
+                store.PutByte(at + place + 32, piece.Byte(place) ^ unit << bit)
+            }
+            if self.isEvil && self.chance(300) {
+                spoil(&self.dice, store.Piece {
+                    From = at + 32
+                    Size = size
+                })
+            }
+            self.flying += 1
+            return
+        }
+        self.lost += 1
+    }
+
+    fn throwPacket(&self, from usize, size usize, to usize) void {
+        self.throwOne(from, size, to)
+        if self.chance(self.twice) { self.throwOne(from, size, to) }
+    }
+
+    fn sendAll(&self, &stack inet.Stack, to usize) void {
+        while true {
+            const size = stack.Fill(self.scratch, self.now)
+            if size == 0 { break }
+            self.throwPacket(self.scratch, size, to)
+        }
+    }
+
+    fn placeAt(self, which usize) usize { self.air + load(self.order + which * 8) * placeSize }
+
+    fn nextArrival(self) usize {
+        var first usize = 0
+        for which in none..self.flying {
+            const date = load(self.placeAt(which))
+            if first == 0 || date < first { first = date }
+        }
+        first
+    }
+
+    // Hands in everything that has arrived by now, the earliest first.
+    fn deliver(&self, &one inet.Stack, &other inet.Stack) void {
+        while self.flying != 0 {
+            var best usize = 0
+            for which in none..self.flying {
+                if load(self.placeAt(which)) < load(self.placeAt(best)) { best = which }
+            }
+            const at = self.placeAt(best)
+            if load(at) > self.now return
+            const piece = store.Piece {
+                From = at + 32
+                Size = load(at + 8)
+            }
+            const to = load(at + 16)
+            const answer = if to == 0 { one.Take(piece, self.scratch, self.now) } else {
+                other.Take(piece, self.scratch, self.now)
+            }
+            self.flying -= 1
+            const free = load(self.order + best * 8)
+            keep(self.order + best * 8, load(self.order + self.flying * 8))
+            keep(self.order + self.flying * 8, free)
+            if answer != 0 { self.throwPacket(self.scratch, answer, 1 - to) }
+        }
+    }
+}
+
+// A program at one end: gives and takes some bytes, and looks whether they are right.
+fn act(&world World, &stack inet.Stack, &one Talker, which usize, side usize) void {
+    if one.index == 0 || one.isDone return
+    const state = stack.Look(one.index - 1)
+    if state.State == inet.Over {
+        if state.Reason != inet.Ended || one.taken != one.peerTotal || one.given != one.total {
+            // With a very bad line the other side may be gone before the last answer arrives.
+            const isLate = world.loss >= 200 && one.taken == one.peerTotal && one.given == one.total
+            if !world.isEvil && !isLate { fail("a connection ended too early", which, side, state.Reason) }
+        }
+        one.isDone = true
+        discard stack.Release(one.index - 1, none, world.now)
+        return
+    }
+    var didSome = false
+    if one.given < one.total && chance.Below(&world.dice, 3) != 0 {
+        const isSmall = chance.Below(&world.dice, 2) == 0
+        const wish = chance.Below(&world.dice, if isSmall { 100 } else { 20000 }) + 1
+        const left = one.total - one.given
+        const size = if wish < left { wish } else { left }
+        for at in none..size { store.PutByte(world.scratch + at, letter(which, side, one.given + at)) }
+        const put = one.out.Put(store.Piece {
+            From = world.scratch
+            Size = size
+        })
+        one.given += put
+        didSome = put != 0
+    }
+    if one.given == one.total && !one.hasClosed {
+        one.hasClosed = true
+        stack.Close(one.index - 1)
+    }
+    if chance.Below(&world.dice, 3) != 0 {
+        const wish = chance.Below(&world.dice, 30000) + 1
+        const got = one.into.Take(world.scratch, wish)
+        const piece = store.Piece {
+            From = world.scratch
+            Size = got
+        }
+        for at in none..got {
+            if piece.Byte(at) != letter(which, 1 - side, one.taken + at) && !world.isEvil {
+                fail("a byte is another one", which, side, one.taken + at)
+            }
+        }
+        one.taken += got
+        if one.taken > one.peerTotal && !world.isEvil { fail("there are too many bytes", which, side, one.taken) }
+        if got != 0 { didSome = true }
+    }
+    if didSome { stack.Touch(one.index - 1) }
+    // Both ends are over, so only late packets are left.
+    if state.State == inet.Resting && one.taken == one.peerTotal && one.given == one.total {
+        one.isDone = true
+        discard stack.Release(one.index - 1, none, world.now)
+    }
+}
+
+fn fail(what String, which usize, side usize, value usize) void {
+    system.Say("WRONG: ")
+    system.Say(what)
+    for number in [which, side, value] {
+        system.Say(" ")
+        system.SayNumber(number)
+    }
+    system.Say("\n")
+    system.Leave(1)
+}
+
+fn tellSight(one inet.Sight) void {
+    for value in [one.State, one.Known, one.Sent, one.Received, one.Trip, one.Wait, one.Most, one.Flight, one.Allowed] {
+        system.SayNumber(value)
+        system.Say(" ")
+    }
+    system.Say(if one.HasPeerEnded { "ended\n" } else { "open\n" })
+}
+
+fn forgetChanges(&stack inet.Stack) void {
+    while true {
+        match stack.NextChanged() {
+            Some(index): { discard index }
+            None: { return }
+        }
+    }
+}
+
+fn newStack(card usize, address usize, seed usize) inet.Stack {
+    const memory = system.Memory(inet.SizeFor(128))
+    var stack = inet.NewStack(memory, 128, card, 1500, seed, seed + 99, 1)
+    stack.Address = address
+    stack.Mask = 0xffffff00
+    stack
+}
+
+fn twist(seed usize, connections usize, size usize, loss usize, delay usize, jitter usize, isEvil bool) void {
+    var world = World {
+        isEvil = isEvil
+        now = 1000
+        dice = seed * 7919 + 1
+        loss = loss
+        delay = delay
+        jitter = jitter
+        twice = loss / 2
+        turn = loss / 2
+        air = system.Memory(places * placeSize)
+        flying = 0
+        order = system.Memory(places * 8)
+        sent = 0
+        lost = 0
+        scratch = system.Memory(streamSize)
+        slow = 1024 * 12 / 1500
+        busyUntil = [0; 2]
+    }
+    for index in none..places { keep(world.order + index * 8, index) }
+    var here = newStack(ourCard, 0x0a000001, seed)
+    var there = newStack(theirCard, 0x0a000002, seed + 5)
+    var ours [32]Talker = [noTalker(); 32]
+    var theirs [32]Talker = [noTalker(); 32]
+    const listener = there.Listen(7) else {
+        fail("nobody can listen", none, none, none)
+        return
+    }
+    var total usize = 0
+    for which in none..connections {
+        for side in none..2 {
+            const memory = system.Memory(streamSize * 4)
+            const counters = system.Memory(4096)
+            const back = memory + streamSize * 2
+            var one = noTalker()
+            one.out = flow.Giver(memory, streamSize, counters)
+            one.into = flow.Taker(back, streamSize, counters + 1024)
+            const out = flow.Taker(memory, streamSize, counters)
+            const into = flow.Giver(back, streamSize, counters + 1024)
+            one.total = chance.Below(&world.dice, size)
+            total += one.total
+            if side == 0 {
+                match here.Connect(0x0a000002, 7, out, into, world.now) {
+                    Some(index): { one.index = index + 1 }
+                    None: { fail("there is no place", which, side, none) }
+                }
+                ours[which] = one
+            } else {
+                match there.Post(listener, out, into) {
+                    Some(index): { one.index = index + 1 }
+                    None: { fail("there is no place", which, side, none) }
+                }
+                theirs[which] = one
+            }
+        }
+    }
+    // Which one of theirs answered which one of ours is known by the port of the caller.
+    var isPaired [32]bool = [false; 32]
+    var steps usize = 0
+    const start = world.now
+    while true {
+        steps += 1
+        var open usize = 0
+        for which in none..connections {
+            if !isPaired[which] {
+                const mine = here.Look(ours[which].index - 1)
+                if mine.State == inet.Over && mine.Reason == inet.NoWay && loss > 100 && !isEvil {
+                    // So bad that even the question for the address was lost each time.
+                    system.Say("no way\n")
+                    return
+                }
+                if world.isEvil && (steps > 20 || mine.State == inet.Over) {
+                    isPaired[which] = true
+                    ours[which].peerTotal = theirs[which].total
+                    theirs[which].peerTotal = ours[which].total
+                    continue
+                }
+                if mine.State == inet.Over { fail("nobody answered", which, none, mine.Reason) }
+                for other in which..connections {
+                    const peer = there.Look(theirs[other].index - 1)
+                    if peer.State != inet.Open && peer.State != inet.Resting || peer.PeerPort != mine.Port { continue }
+                    const swapped = theirs[which]
+                    theirs[which] = theirs[other]
+                    theirs[other] = swapped
+                    ours[which].peerTotal = theirs[which].total
+                    theirs[which].peerTotal = ours[which].total
+                    isPaired[which] = true
+                    break
+                }
+            }
+            if isPaired[which] {
+                act(&world, &here, &ours[which], which, 0)
+                act(&world, &there, &theirs[which], which, 1)
+            }
+            if !ours[which].isDone || !theirs[which].isDone { open += 1 }
+        }
+        forgetChanges(&here)
+        forgetChanges(&there)
+        world.sendAll(&here, 1)
+        world.sendAll(&there, 0)
+        if open == 0 || isEvil && steps > 20000 { break }
+        var next = world.now + chance.Below(&world.dice, 3000) + 1000
+        for date in [world.nextArrival(), here.NextDate(), there.NextDate()] {
+            if date != 0 && date < next { next = date }
+        }
+        world.now = if next > world.now { next } else { world.now + 1 }
+        world.deliver(&here, &there)
+        here.Tick(world.now)
+        there.Tick(world.now)
+        if world.now - start > mostTime {
+            if loss >= 200 {
+                // This side heard an answer, but the other one gave up before it heard of that.
+                system.Say("no way\n")
+                return
+            }
+            for which in none..connections {
+                tellSight(here.Look(ours[which].index - 1))
+                tellSight(there.Look(theirs[which].index - 1))
+            }
+            fail("it takes hours", open, none, steps)
+        }
+    }
+    system.Say("seed ")
+    system.SayNumber(seed)
+    system.Say(": bytes ")
+    system.SayNumber(total)
+    system.Say(", packets ")
+    system.SayNumber(world.sent)
+    system.Say(", lost ")
+    system.SayNumber(world.lost)
+    system.Say(", refused ")
+    system.SayNumber(here.Refused + there.Refused)
+    system.Say(", milliseconds ")
+    system.SayNumber((world.now - start) / 1000)
+    system.Say("\n")
+}

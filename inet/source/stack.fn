@@ -1,0 +1,1063 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.inet
+
+import six.flow
+import six.store
+
+// The internet above one card of Ethernet: who has which address (ARP), packets (IPv4), echoes (ICMP), messages
+// (UDP), and connections (TCP). It has no memory of its own and never waits. Whoever has the card hands in what came,
+// asks for what has to go out, and says what time it is in microseconds, which begin above 0.
+
+/// The most bytes of a packet with its head of Ethernet.
+const PacketRoom usize = 1514
+const cardHead usize = 14
+const packetHead usize = 20
+const messageHead usize = 8
+const everybody usize = 0xffffffff
+const allCards usize = 0xffff << 32 | 0xffffffff
+
+const connectionSize usize = 1280
+const partsOfOne usize = 512
+const partRoom usize = partsOfOne * 32
+const chains usize = 4096
+const neighbors usize = 256
+const neighborSize usize = 32
+const wheelSlots usize = 4096
+const wheelWords usize = 64
+const mostListeners usize = 64
+/// The most ports for messages.
+const MostPorts usize = 64
+/// In front of each message in a stream: its size in four bytes, its port in four, and its address in eight.
+const MessageMark usize = 16
+
+const listsSize usize = chains * 4 + neighbors * neighborSize + wheelSlots * 4 + wheelWords * 8 +
+    mostListeners * 32
+
+/// How much memory a number of connections needs. It has to be zeros. Only the part that is used is touched.
+fn SizeFor(connections usize) usize {
+    listsSize + connections * (connectionSize + partRoom + 16)
+}
+
+@layout(c)
+struct listener {
+    Port usize
+    // The first and the last of the connections that wait for somebody, plus one.
+    First usize
+    Last usize
+    spare usize
+}
+
+@layout(c)
+struct neighbor {
+    Address usize
+    Card usize
+    // When it was heard or asked last, and how often it was asked in vain.
+    Date usize
+    Tries usize
+}
+
+/// A port for messages.
+@layout(c)
+struct Port {
+    Number usize
+    Out flow.Flow
+    Into flow.Flow
+}
+
+/// What a program sees of a connection.
+struct Sight {
+    State usize
+    Reason usize
+    Peer usize
+    PeerPort usize
+    Port usize
+    HasPeerEnded bool
+    /// Which place the other side has, and which one was sent and received last.
+    Known usize
+    Sent usize
+    Received usize
+    /// How long an answer takes in microseconds, and how long this side waits before it sends again.
+    Trip usize
+    Wait usize
+    /// How many bytes may be on the way, how many are, and how much the other side takes.
+    Most usize
+    Flight usize
+    Allowed usize
+}
+
+struct Stack {
+    /// The address of the card as one number.
+    Card usize
+    /// The own address, or 0 as long as nobody gave one.
+    Address usize
+    Mask usize
+    Gateway usize
+    /// Who knows the addresses of names.
+    Names usize
+    /// The most bytes of a packet behind the head of Ethernet.
+    Carries usize
+    /// Packets that came with a wrong sum or a head that makes no sense.
+    Refused usize
+    secret0 usize
+    secret1 usize
+    memory usize
+    connections usize
+    lastPort usize
+    // Free places that were used before, as a list of numbers plus one, and how many were ever used.
+    free usize
+    highest usize
+    // Connections that may have something to send, and those whose programs should look, as rings of numbers.
+    readyFirst usize
+    readyNext usize
+    changedFirst usize
+    changedNext usize
+    wheelDate usize
+    // A question about an address that has to go out.
+    question usize
+    hasParked bool
+    // When packets that wait for the card of an address try again.
+    parkDate usize
+    changedPorts usize
+    ports [64]Port
+    lease Lease
+}
+
+fn small(at usize) usize {
+    // SAFETY: bounds: the callers stay within the lists.
+    unsafe { return usize.From(*pointerFromAddress<*u32>(at)) }
+}
+
+fn setSmall(at usize, value usize) void { store.PutWord(at, value) }
+
+fn long(at usize) usize {
+    // SAFETY: bounds: the callers stay within the lists.
+    unsafe { return *pointerFromAddress<*usize>(at) }
+}
+
+fn setLong(at usize, value usize) void {
+    // SAFETY: bounds: the callers stay within the lists.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+/// A stack for a card. The secret is 16 bytes that nobody can guess.
+///
+/// SAFETY: the memory has `SizeFor` bytes, all zeros.
+fn NewStack(memory usize, connections usize, card usize, carries usize, secret0 usize, secret1 usize,
+    now usize) Stack {
+    if (connections & connections - 1) != 0 { panic("the number of connections is no power of two") }
+    if sizeOf<Connection>() > connectionSize { panic("a connection does not fit into its place") }
+    Stack {
+        Card = card
+        Address = 0
+        Mask = 0
+        Gateway = 0
+        Names = 0
+        Carries = carries
+        Refused = 0
+        secret0 = secret0
+        secret1 = secret1
+        memory = memory
+        connections = connections
+        lastPort = mixed(secret0, secret1, 1, 1) % 16384
+        free = 0
+        highest = 0
+        readyFirst = 0
+        readyNext = 0
+        changedFirst = 0
+        changedNext = 0
+        wheelDate = now / 1000
+        question = 0
+        hasParked = false
+        parkDate = 0
+        changedPorts = 0
+        ports = [Port { Number = 0 Out = noFlow() Into = noFlow() }; 64]
+        lease = noLease()
+    }
+}
+
+methods Stack {
+    fn chainAt(self, chain usize) usize { self.memory + chain * 4 }
+
+    fn neighborAt(self, address usize) usize {
+        self.memory + chains * 4 + (address ^ address >> 8) % neighbors * neighborSize
+    }
+
+    fn wheelAt(self, slot usize) usize { self.memory + chains * 4 + neighbors * neighborSize + slot * 4 }
+
+    fn marksAt(self, slot usize) usize { self.wheelAt(wheelSlots) + slot / 64 * 8 }
+
+    fn listenerAt(self, index usize) usize { self.wheelAt(wheelSlots) + wheelWords * 8 + index * 32 }
+
+    fn connectionAt(self, index usize) usize { self.memory + listsSize + index * connectionSize }
+
+    fn readyAt(self, count usize) usize {
+        self.connectionAt(self.connections) + (count & self.connections - 1) * 4
+    }
+
+    fn changedAt(self, count usize) usize {
+        self.readyAt(0) + (self.connections + (count & self.connections - 1)) * 4
+    }
+
+    // Whether a connection already stands in one of the two rings.
+    fn flagsAt(self, index usize) usize { self.readyAt(0) + self.connections * 8 + index * 8 }
+
+    fn partsAt(self, index usize) usize { self.readyAt(0) + self.connections * 16 + index * partRoom }
+
+    // SAFETY: the index is below the number of connections.
+    fn here(self, index usize) *Connection {
+        // SAFETY: bounds: the callers give an index of the table.
+        unsafe { return pointerFromAddress<*Connection>(self.connectionAt(index)) }
+    }
+
+    /// What a program may know of a connection.
+    fn Look(self, index usize) Sight {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            return Sight {
+                State = (*one).State
+                Reason = (*one).Reason
+                Peer = (*one).Peer
+                PeerPort = (*one).PeerPort
+                Port = (*one).Port
+                HasPeerEnded = (*one).HasPeerEnded
+                Known = (*one).known
+                Sent = (*one).furthest
+                Received = (*one).received
+                Trip = (*one).trip
+                Wait = (*one).patience()
+                Most = (*one).flightMost
+                Flight = (*one).flight
+                Allowed = (*one).allowed
+            }
+        }
+    }
+
+    fn put(self, index usize, one Connection) void {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe { *self.here(index) = one }
+    }
+
+    fn listenerOf(self, index usize) listener {
+        // SAFETY: bounds: the index is below the number of listeners.
+        unsafe { return *pointerFromAddress<*listener>(self.listenerAt(index)) }
+    }
+
+    fn putListener(self, index usize, one listener) void {
+        // SAFETY: bounds: the index is below the number of listeners.
+        unsafe { *pointerFromAddress<*listener>(self.listenerAt(index)) = one }
+    }
+
+    fn neighborOf(self, address usize) neighbor {
+        // SAFETY: bounds: the place is one of the neighbors.
+        unsafe { return *pointerFromAddress<*neighbor>(self.neighborAt(address)) }
+    }
+
+    fn putNeighbor(self, one neighbor) void {
+        // SAFETY: bounds: the place is one of the neighbors.
+        unsafe { *pointerFromAddress<*neighbor>(self.neighborAt(one.Address)) = one }
+    }
+
+    /// Says that a connection may have something to send, for example after its program gave more bytes.
+    fn Touch(&self, index usize) void {
+        const flags = small(self.flagsAt(index))
+        if (flags & 1) != 0 return
+        setSmall(self.flagsAt(index), flags | 1)
+        setSmall(self.readyAt(self.readyNext), index)
+        self.readyNext += 1
+    }
+
+    fn noteChange(&self, index usize) void {
+        const flags = small(self.flagsAt(index))
+        if (flags & 2) != 0 return
+        setSmall(self.flagsAt(index), flags | 2)
+        setSmall(self.changedAt(self.changedNext), index)
+        self.changedNext += 1
+    }
+
+    /// The next connection whose program should look at it: bytes came or left, or its state is another one.
+    fn NextChanged(&self) Option<usize> {
+        if self.changedFirst == self.changedNext return .None
+        const index = small(self.changedAt(self.changedFirst))
+        self.changedFirst += 1
+        setSmall(self.flagsAt(index), small(self.flagsAt(index)) & 1)
+        .Some(index)
+    }
+
+    fn chainOf(self, peer usize, peerPort usize, port usize) usize {
+        mixed(self.secret0, self.secret1, peer, peerPort << 16 | port) % chains
+    }
+
+    fn enter(&self, index usize) void {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            const chain = self.chainAt(self.chainOf((*one).Peer, (*one).PeerPort, (*one).Port))
+            (*one).chain = small(chain)
+            setSmall(chain, index + 1)
+        }
+    }
+
+    fn leave(&self, index usize) void {
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            const one = self.here(index)
+            const chain = self.chainAt(self.chainOf((*one).Peer, (*one).PeerPort, (*one).Port))
+            var before = small(chain)
+            if before == index + 1 {
+                setSmall(chain, (*one).chain)
+                return
+            }
+            while before != 0 {
+                const other = self.here(before - 1)
+                if (*other).chain == index + 1 {
+                    (*other).chain = (*one).chain
+                    return
+                }
+                before = (*other).chain
+            }
+        }
+    }
+
+    // The connection between two ends plus one, or 0.
+    fn find(self, peer usize, peerPort usize, port usize) usize {
+        var at = small(self.chainAt(self.chainOf(peer, peerPort, port)))
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            while at != 0 {
+                const one = self.here(at - 1)
+                if (*one).Peer == peer && (*one).PeerPort == peerPort && (*one).Port == port return at
+                at = (*one).chain
+            }
+        }
+        0
+    }
+
+    // Puts a connection where its next date finds it.
+    fn setDate(&self, index usize) void {
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            const one = self.here(index)
+            const date = (*one).nextDate()
+            const next = self.wheelDate + 1
+            const place = if date == 0 { none } else { larger((date + 999) / 1000, next) }
+            if place == (*one).date return
+            self.takeOffWheel(index)
+            if place == 0 return
+            // A date beyond the wheel is looked at again when the wheel has turned once.
+            const slot = smaller(place, self.wheelDate + wheelSlots - 1) % wheelSlots
+            const first = small(self.wheelAt(slot))
+            (*one).date = place
+            (*one).after = first
+            (*one).before = 0
+            (*one).slot = slot
+            if first != 0 { (*self.here(first - 1)).before = index + 1 }
+            setSmall(self.wheelAt(slot), index + 1)
+            setLong(self.marksAt(slot), long(self.marksAt(slot)) | unit << slot % 64)
+        }
+    }
+
+    fn takeOffWheel(&self, index usize) void {
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            const one = self.here(index)
+            if (*one).date == 0 return
+            const slot = (*one).slot
+            const before = (*one).before
+            const after = (*one).after
+            if before == 0 {
+                setSmall(self.wheelAt(slot), after)
+                if after == 0 {
+                    const marks = long(self.marksAt(slot))
+                    setLong(self.marksAt(slot), marks ^ (marks & unit << slot % 64))
+                }
+            } else {
+                (*self.here(before - 1)).after = after
+            }
+            if after != 0 { (*self.here(after - 1)).before = before }
+            (*one).date = 0
+            (*one).after = 0
+            (*one).before = 0
+        }
+    }
+
+    /// When `Tick` has something to do next, or 0.
+    fn NextDate(self) usize {
+        const lease = earlier(self.lease.date, self.parkDate)
+        var at usize = 1
+        while at < wheelSlots {
+            const slot = (self.wheelDate + at) % wheelSlots
+            const marks = long(self.marksAt(slot)) >> slot % 64
+            if marks == 0 {
+                at += 64 - slot % 64
+                continue
+            }
+            if (marks & 1) != 0 {
+                const date = (self.wheelDate + at) * 1000
+                return earlier(date, lease)
+            }
+            at += 1
+        }
+        lease
+    }
+
+    /// Does what the time asks for.
+    fn Tick(&self, now usize) void {
+        self.tickLease(now)
+        if self.parkDate != 0 && now >= self.parkDate { self.unpark() }
+        const end = now / 1000
+        if end > self.wheelDate + wheelSlots { self.wheelDate = end - wheelSlots }
+        while self.wheelDate < end {
+            self.wheelDate += 1
+            const slot = self.wheelDate % wheelSlots
+            const marks = long(self.marksAt(slot))
+            if (marks >> slot % 64 & 1) == 0 {
+                // Whole words without a mark go at once.
+                if slot % 64 == 0 && marks == 0 && self.wheelDate + 63 <= end { self.wheelDate += 63 }
+                continue
+            }
+            while small(self.wheelAt(slot)) != 0 {
+                const index = small(self.wheelAt(slot)) - 1
+                self.takeOffWheel(index)
+                // SAFETY: bounds: the lists hold only indexes of the table.
+                unsafe {
+                    const one = self.here(index)
+                    const old = (*one).State
+                    (*one).tick(now)
+                    self.settle(index, old)
+                }
+                self.Touch(index)
+            }
+        }
+    }
+
+    // Has to follow whatever happened to a connection.
+    fn settle(&self, index usize, old usize) void {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            const state = (*one).State
+            if state != old { self.noteChange(index) }
+            if state == Over && old != Over {
+                self.takeOffWheel(index)
+                self.leave(index)
+                if (*one).isAlone {
+                    self.dropPlace(index)
+                } else if (*one).listener != 0 && old == Asked {
+                    // Nobody heard of it yet, so its place waits for the next one who calls.
+                    self.repost((*one).listener - 1, index)
+                }
+                return
+            }
+        }
+        self.setDate(index)
+    }
+
+    // The own address and the next one on the way to another one.
+    fn wayTo(self, address usize) usize {
+        if (address & self.Mask) == (self.Address & self.Mask) || self.Gateway == 0 { address } else { self.Gateway }
+    }
+
+    // The card of an address nearby, or 0 when it is not known yet.
+    fn cardOf(&self, address usize, now usize) usize {
+        if address == everybody return allCards
+        const known = self.neighborOf(address)
+        const isHere = known.Address == address
+        if isHere && known.Card != 0 {
+            // From time to time it is asked again, while the old answer still counts.
+            if now - known.Date > 30 * second && now - known.Date < 31 * second { self.question = address }
+            if now - known.Date < 60 * second return known.Card
+        }
+        if !isHere || now - known.Date > second {
+            self.question = address
+            self.putNeighbor(neighbor {
+                Address = address
+                Card = 0
+                Date = now
+                Tries = if isHere && known.Card == 0 { known.Tries + 1 } else { 1 }
+            })
+        }
+        0
+    }
+
+    fn learnCard(&self, address usize, card usize, now usize) void {
+        self.putNeighbor(neighbor {
+            Address = address
+            Card = card
+            Date = now
+            Tries = 0
+        })
+        self.unpark()
+    }
+
+    fn park(&self, now usize) void {
+        self.hasParked = true
+        if self.parkDate == 0 { self.parkDate = now + second + 1000 }
+    }
+
+    fn unpark(&self) void {
+        if !self.hasParked return
+        self.hasParked = false
+        self.parkDate = 0
+        for index in none..self.highest {
+            const state = self.Look(index).State
+            if state != Free && state != Posted && state != Over { self.Touch(index) }
+        }
+    }
+
+    fn putCards(self, at usize, to usize, kind usize) void {
+        putCard(at, to)
+        putCard(at + 6, self.Card)
+        putHalf(at + 12, kind)
+    }
+
+    fn putAsk(self, at usize, what usize, toCard usize, card usize, address usize) usize {
+        self.putCards(at, toCard, 0x0806)
+        putWord(at + 14, 0x00010800)
+        putWord(at + 18, 0x06040000 | what)
+        putCard(at + 22, self.Card)
+        putWord(at + 28, self.Address)
+        putCard(at + 32, card)
+        putWord(at + 38, address)
+        cardHead + 28
+    }
+
+    // Writes the heads in front of what lies in a packet already. Gives the size of the whole.
+    fn wrap(self, at usize, card usize, from usize, to usize, kind usize, size usize) usize {
+        self.putCards(at, card, 0x0800)
+        const ip = at + cardHead
+        putWord(ip, 0x45000000 | packetHead + size)
+        // It must not be cut on the way, so it needs no number.
+        putWord(ip + 4, 0x4000)
+        putWord(ip + 8, 64 << 24 | kind << 16)
+        putWord(ip + 12, from)
+        putWord(ip + 16, to)
+        store.PutHalf(ip + 10, sealed(added(0, pieceAt(ip, packetHead))))
+        cardHead + packetHead + size
+    }
+
+    // The part of the sum that comes from the addresses, the kind, and the size.
+    fn outerSum(self, from usize, to usize, kind usize, size usize) usize {
+        swapHalf(from >> 16) + swapHalf(from & 0xffff) + swapHalf(to >> 16) + swapHalf(to & 0xffff) +
+            (kind << 8) + swapHalf(size)
+    }
+
+    fn wrapSegment(self, at usize, card usize, to usize, size usize) usize {
+        const place = at + cardHead + packetHead
+        const sum = self.outerSum(self.Address, to, 6, size)
+        store.PutHalf(place + 16, sealed(added(sum, pieceAt(place, size))))
+        self.wrap(at, card, self.Address, to, 6, size)
+    }
+
+    /// Writes the next packet that has to go out to a place with `PacketRoom` bytes, and gives its size, or 0.
+    fn Fill(&self, at usize, now usize) usize {
+        if self.question != 0 {
+            const address = self.question + 0
+            self.question = 0
+            return self.putAsk(at, 1, allCards, 0, address)
+        }
+        const asked = self.fillLease(at, now)
+        if asked != 0 return asked
+        if self.Address == 0 return 0
+        while self.readyFirst != self.readyNext {
+            const index = small(self.readyAt(self.readyFirst))
+            self.readyFirst += 1
+            setSmall(self.flagsAt(index), small(self.flagsAt(index)) & 2)
+            const sight = self.Look(index)
+            if sight.State == Free || sight.State == Posted || sight.State == Over { continue }
+            const way = self.wayTo(sight.Peer)
+            const card = self.cardOf(way, now)
+            // SAFETY: bounds: the index is below the number of connections.
+            unsafe {
+                const one = self.here(index)
+                if card == 0 {
+                    self.park(now)
+                    if sight.State == Asking && self.neighborOf(way).Tries > 4 {
+                        (*one).end(NoWay)
+                        self.settle(index, sight.State)
+                    }
+                    // The question goes out in place of the packet.
+                    if self.question != 0 return self.Fill(at, now)
+                    continue
+                }
+                const size = (*one).fill(at + cardHead + packetHead, now)
+                self.settle(index, sight.State)
+                if size == 0 { continue }
+                self.Touch(index)
+                return self.wrapSegment(at, card, sight.Peer, size)
+            }
+        }
+        self.fillMessage(at, now)
+    }
+
+    /// Takes a packet that came. An answer that has to go out at once is written to `reply`, a place with `PacketRoom`
+    /// bytes, or left out when that is 0. Gives the size of the answer, or 0.
+    fn Take(&self, packet store.Piece, reply usize, now usize) usize {
+        if packet.Size < cardHead return 0
+        const to = cardIn(packet, 0)
+        if to != self.Card && (to >> 40 & 1) == 0 return 0
+        const kind = halfIn(packet, 12)
+        if kind == 0x0806 return self.takeAsk(packet, reply, now)
+        if kind != 0x0800 return 0
+        const head = packet.Part(cardHead, packet.Size - cardHead)
+        const headSize = (head.Byte(0) & 15) * 4
+        const size = halfIn(head, 2)
+        const isRight = head.Size >= packetHead && head.Byte(0) >> 4 == 4 && headSize >= packetHead &&
+            size >= headSize && size <= head.Size && sealed(added(0, head.Part(0, headSize))) == 0
+        if !isRight {
+            self.Refused += 1
+            return 0
+        }
+        // Parts of larger packets are left out, because nobody here asks for any.
+        if (halfIn(head, 6) & 0x3fff) != 0 return 0
+        const from = wordIn(head, 12)
+        const mine = wordIn(head, 16)
+        const inner = head.Part(headSize, size - headSize)
+        const what = head.Byte(9)
+        if what == 17 {
+            self.takeMessage(from, mine, inner, now)
+            return 0
+        }
+        // Nobody can have a connection with everybody.
+        if self.Address == 0 || mine != self.Address || (from >> 28) >= 14 || from == 0 return 0
+        if what == 1 return self.takeEcho(packet, from, inner, reply, now)
+        if what != 6 return 0
+        self.takeSegment(packet, from, inner, reply, now)
+    }
+
+    fn takeAsk(&self, packet store.Piece, reply usize, now usize) usize {
+        if packet.Size < cardHead + 28 || wordIn(packet, 14) != 0x00010800 || halfIn(packet, 18) != 0x0604 return 0
+        const what = halfIn(packet, 20)
+        const card = cardIn(packet, 22)
+        const from = wordIn(packet, 28)
+        const wanted = wordIn(packet, 38)
+        if from == 0 || (card >> 40 & 1) != 0 || self.Address == 0 return 0
+        const known = self.neighborOf(from)
+        // Only an answer to a question counts, or a question to this side.
+        const isAsked = known.Address == from && (known.Card == 0 || known.Card == card || what == 2)
+        if isAsked || what == 1 && wanted == self.Address { self.learnCard(from, card, now) }
+        if what != 1 || wanted != self.Address || reply == 0 return 0
+        self.putAsk(reply, 2, card, card, from)
+    }
+
+    fn takeEcho(&self, packet store.Piece, from usize, inner store.Piece, reply usize, now usize) usize {
+        if inner.Size < 8 || sealed(added(0, inner)) != 0 {
+            self.Refused += 1
+            return 0
+        }
+        const what = inner.Byte(0)
+        if what == 3 { self.takeTrouble(inner) }
+        if what != 8 || reply == 0 return 0
+        const place = reply + cardHead + packetHead
+        if inner.Size > PacketRoom - cardHead - packetHead return 0
+        // SAFETY: bounds: the reply has room for a whole packet.
+        inner.CopyTo(place)
+        store.PutHalf(place, 0)
+        store.PutHalf(place + 2, 0)
+        store.PutHalf(place + 2, sealed(added(0, pieceAt(place, inner.Size))))
+        self.wrap(reply, cardIn(packet, 6), self.Address, from, 1, inner.Size)
+    }
+
+    // Something on the way could not go on with a packet of this side. It tells the beginning of that packet.
+    fn takeTrouble(&self, inner store.Piece) void {
+        const old = inner.Part(8, inner.Size - 8)
+        const headSize = (old.Byte(0) & 15) * 4
+        if headSize < packetHead || old.Size < headSize + 8 || old.Byte(9) != 6 return
+        const segment = old.Part(headSize, 8)
+        const found = self.find(wordIn(old, 16), halfIn(segment, 2), halfIn(segment, 0))
+        if found == 0 || wordIn(old, 12) != self.Address return
+        const index = found - 1
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            const one = self.here(index)
+            // Only somebody who saw a packet that is on the way knows its place.
+            const place = nearest(wordIn(segment, 4), (*one).start, (*one).known)
+            if place < (*one).known || place >= (*one).furthest return
+            const code = inner.Byte(1)
+            const state = (*one).State
+            if code == 4 {
+                const carries = halfIn(inner, 6)
+                if carries >= 128 { (*one).shrink(carries - packetHead - tcpHead) }
+            } else if state == Asking {
+                (*one).end(NoWay)
+            }
+            self.settle(index, state)
+        }
+        self.Touch(index)
+    }
+
+    fn takeSegment(&self, packet store.Piece, from usize, inner store.Piece, reply usize, now usize) usize {
+        const headSize = (inner.Byte(12) >> 4) * 4
+        const isWhole = inner.Size >= tcpHead && headSize >= tcpHead && headSize <= inner.Size
+        if !isWhole || sealed(added(self.outerSum(from, self.Address, 6, inner.Size), inner)) != 0 {
+            self.Refused += 1
+            return 0
+        }
+        const segment = segmentIn(inner, headSize)
+        const peerPort = halfIn(inner, 0)
+        const port = halfIn(inner, 2)
+        const found = self.find(from, peerPort, port)
+        const isCall = (segment.Flags & (synchronize | acknowledge | reset)) == synchronize
+        if found != 0 {
+            const index = found - 1
+            // SAFETY: bounds: the lists hold only indexes of the table.
+            unsafe {
+                const one = self.here(index)
+                const old = (*one).State
+                const isAgain = old == Resting && isCall &&
+                    nearest(segment.Place, (*one).peerStart, (*one).received) > (*one).received
+                if !isAgain {
+                    const count = (*one).into.Count + (*one).out.Count
+                    const hadEnded = (*one).HasPeerEnded
+                    const needsReset = (*one).take(segment, now)
+                    const state = (*one).State
+                    if (*one).into.Count + (*one).out.Count != count || (*one).HasPeerEnded != hadEnded {
+                        self.noteChange(index)
+                    }
+                    if old != Open && state == Open { self.learnCard(self.wayTo(from), cardIn(packet, 6), now) }
+                    self.settle(index, old)
+                    self.Touch(index)
+                    return if needsReset { self.refuse(packet, from, inner, segment, reply) } else { none }
+                }
+                // The same two ends begin again while the old connection only waits for late packets.
+                (*one).end(Ended)
+                self.settle(index, old)
+            }
+        }
+        if isCall && self.answerCall(packet, from, peerPort, port, segment, now) return 0
+        self.refuse(packet, from, inner, segment, reply)
+    }
+
+    // Somebody calls. Gives false when nobody listens there.
+    fn answerCall(&self, packet store.Piece, from usize, peerPort usize, port usize, segment Segment, now usize) bool {
+        for at in none..mostListeners {
+            var one = self.listenerOf(at)
+            if one.Port != port { continue }
+            // Without a free place this call is left out, and the other side asks again.
+            if one.First == 0 return true
+            const index = one.First - 1
+            const start = self.startFor(from, peerPort, port, now)
+            // SAFETY: bounds: the lists hold only indexes of the table.
+            unsafe {
+                const next = self.here(index)
+                one.First = (*next).posted
+                if one.First == 0 { one.Last = 0 }
+                self.putListener(at, one)
+                (*next).posted = 0
+                (*next).Peer = from
+                (*next).PeerPort = peerPort
+                (*next).Port = port
+                (*next).takeCall(segment, start)
+            }
+            self.learnCard(self.wayTo(from), cardIn(packet, 6), now)
+            self.enter(index)
+            self.setDate(index)
+            self.Touch(index)
+            return true
+        }
+        false
+    }
+
+    // The first place on the wire: it grows with time and differs for each pair of ends (RFC 6528).
+    fn startFor(self, peer usize, peerPort usize, port usize, now usize) usize {
+        (mixed(self.secret1, self.secret0, peer, peerPort << 16 | port) & low) + now / 4 & low
+    }
+
+    // Says that there is no such connection.
+    fn refuse(self, packet store.Piece, from usize, inner store.Piece, segment Segment, reply usize) usize {
+        if (segment.Flags & reset) != 0 || reply == 0 return 0
+        const at = reply + cardHead + packetHead
+        store.Clear(at, tcpHead)
+        putHalf(at, halfIn(inner, 2))
+        putHalf(at + 2, halfIn(inner, 0))
+        if (segment.Flags & acknowledge) != 0 {
+            putWord(at + 4, segment.Known)
+            putHalf(at + 12, 0x5000 | reset)
+        } else {
+            const more usize = if (segment.Flags & (synchronize | finish)) != 0 { 1 } else { 0 }
+            putWord(at + 8, segment.Place + segment.Data.Size + more & low)
+            putHalf(at + 12, 0x5000 | reset | acknowledge)
+        }
+        self.wrapSegment(reply, cardIn(packet, 6), from, tcpHead)
+    }
+
+    // A place for a connection plus one, or 0.
+    fn takePlace(&self) usize {
+        const found = self.free + 0
+        if found != 0 {
+            // SAFETY: bounds: the list holds only indexes of the table.
+            unsafe { self.free = (*self.here(found - 1)).chain }
+            return found
+        }
+        if self.highest == self.connections return 0
+        self.highest += 1
+        self.highest + 0
+    }
+
+    fn dropPlace(&self, index usize) void {
+        self.put(index, newConnection(noFlow(), noFlow(), 0, 0))
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe { (*self.here(index)).chain = self.free }
+        self.free = index + 1
+    }
+
+    fn prepare(&self, out flow.Flow, into flow.Flow) usize {
+        var found = self.takePlace()
+        if found == 0 {
+            // One that only waits for late packets makes room when nothing else is left.
+            for index in none..self.highest {
+                // SAFETY: bounds: the index is below the number of connections.
+                unsafe {
+                    const one = self.here(index)
+                    if (*one).isAlone {
+                        (*one).end(Ended)
+                        self.settle(index, Resting)
+                        found = self.takePlace()
+                        break
+                    }
+                }
+            }
+        }
+        if found == 0 return 0
+        self.put(found - 1, newConnection(out, into, self.partsAt(found - 1), partsOfOne))
+        found
+    }
+
+    /// Calls another address. The streams belong to the connection from now on. Gives its number.
+    fn Connect(&self, address usize, port usize, out flow.Flow, into flow.Flow, now usize) Option<usize> {
+        var mine usize = 0
+        for turn in 0..16384 {
+            discard turn
+            self.lastPort = (self.lastPort + 1) % 16384
+            if self.find(address, port, self.lastPort + 49152) != 0 { continue }
+            mine = self.lastPort + 49152
+            break
+        }
+        if mine == 0 return .None
+        const found = self.prepare(out, into)
+        if found == 0 return .None
+        const index = found - 1
+        const start = self.startFor(address, port, mine, now)
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            (*one).Peer = address
+            (*one).PeerPort = port
+            (*one).Port = mine
+            (*one).State = Asking
+            (*one).ask(start)
+        }
+        self.enter(index)
+        self.setDate(index)
+        self.Touch(index)
+        .Some(index)
+    }
+
+    /// Lets others call a port. Gives the number of the listener, or nothing when the port is taken.
+    fn Listen(&self, port usize) Option<usize> {
+        var free = mostListeners
+        for at in none..mostListeners {
+            const one = self.listenerOf(at)
+            if one.Port == port return .None
+            if one.Port == 0 && free == mostListeners { free = at }
+        }
+        if free == mostListeners || port == 0 return .None
+        self.putListener(free, listener {
+            Port = port
+            First = 0
+            Last = 0
+            spare = 0
+        })
+        .Some(free)
+    }
+
+    /// Gives a listener the streams for the next one who calls. Gives the number of the connection that this becomes.
+    fn Post(&self, at usize, out flow.Flow, into flow.Flow) Option<usize> {
+        if at >= mostListeners || self.listenerOf(at).Port == 0 return .None
+        const found = self.prepare(out, into)
+        if found == 0 return .None
+        self.repost(at, found - 1)
+        .Some(found - 1)
+    }
+
+    fn repost(&self, at usize, index usize) void {
+        var all = self.listenerOf(at)
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            const old = self.here(index)
+            var one = newConnection((*old).out, (*old).into, (*old).parts, (*old).partCount)
+            one.State = Posted
+            one.listener = at + 1
+            one.Port = all.Port
+            self.put(index, one)
+            if all.Last == 0 {
+                all.First = index + 1
+            } else {
+                (*self.here(all.Last - 1)).posted = index + 1
+            }
+        }
+        all.Last = index + 1
+        self.putListener(at, all)
+    }
+
+    /// Nobody can call any more. The connections that still waited are over.
+    fn Unlisten(&self, at usize) void {
+        if at >= mostListeners return
+        const one = self.listenerOf(at)
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            var next = one.First
+            while next != 0 {
+                const waiting = self.here(next - 1)
+                const index = next - 1
+                next = (*waiting).posted
+                (*waiting).posted = 0
+                (*waiting).listener = 0
+                (*waiting).end(Ended)
+                self.noteChange(index)
+            }
+            // Those that are just being answered do not come back to it.
+            for index in none..self.highest {
+                const other = self.here(index)
+                if (*other).listener == at + 1 { (*other).listener = 0 }
+            }
+        }
+        self.putListener(at, listener {
+            Port = 0
+            First = 0
+            Last = 0
+            spare = 0
+        })
+    }
+
+    /// The program gives no more bytes. What it gave still goes out.
+    fn Close(&self, index usize) void {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            const state = (*one).State
+            if state == Asking || state == Asked || state == Open { (*one).close() }
+        }
+        self.Touch(index)
+    }
+
+    /// A small packet does not wait for others any more.
+    fn SetEager(&self, index usize, isEager bool) void {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe { (*self.here(index)).isEager = isEager }
+        self.Touch(index)
+    }
+
+    /// The program does not use the streams any more, and their memory can go. Writes a last packet to a place with
+    /// `PacketRoom` bytes when the other side has to hear of it, and gives its size, or 0.
+    fn Release(&self, index usize, at usize, now usize) usize {
+        const sight = self.Look(index)
+        const state = sight.State
+        if state == Free return 0
+        var size usize = 0
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            if state == Resting {
+                // It goes on alone until late packets are gone.
+                (*one).out = noFlow()
+                (*one).into = noFlow()
+                (*one).isAlone = true
+                return 0
+            }
+            self.takeOffWheel(index)
+            if state == Posted {
+                self.unpost(index)
+            } else if state != Over {
+                const card = self.cardOf(self.wayTo(sight.Peer), now)
+                if (state == Open || state == Asked) && card != 0 && at != 0 {
+                    const head = (*one).head(at + cardHead + packetHead, (*one).next, reset | acknowledge, now)
+                    size = self.wrapSegment(at, card, sight.Peer, head)
+                }
+                self.leave(index)
+            }
+        }
+        self.dropPlace(index)
+        size
+    }
+
+    fn unpost(&self, index usize) void {
+        // SAFETY: bounds: the lists hold only indexes of the table.
+        unsafe {
+            const one = self.here(index)
+            const at = (*one).listener - 1
+            var all = self.listenerOf(at)
+            var before usize = 0
+            var next = all.First
+            while next != 0 && next != index + 1 {
+                before = next
+                next = (*self.here(next - 1)).posted
+            }
+            if next == 0 return
+            if before == 0 {
+                all.First = (*one).posted
+            } else {
+                (*self.here(before - 1)).posted = (*one).posted
+            }
+            if all.Last == index + 1 { all.Last = before }
+            self.putListener(at, all)
+        }
+    }
+}
+
+// The first of two dates, where 0 is none.
+fn earlier(one usize, other usize) usize {
+    if one == 0 || other != 0 && other < one { other } else { one }
+}
+
+fn segmentIn(inner store.Piece, headSize usize) Segment {
+    var segment = Segment {
+        Flags = inner.Byte(13) & 63
+        Place = wordIn(inner, 4)
+        Known = wordIn(inner, 8)
+        Window = halfIn(inner, 14)
+        Data = inner.Part(headSize, inner.Size - headSize)
+        Most = 0
+        Scale = 0
+        HasScale = false
+        TakesRanges = false
+        HasStamp = false
+        Stamp = 0
+        Echo = 0
+        Ranges = [Range { From = 0 To = 0 }; 4]
+        RangeCount = 0
+    }
+    var at = tcpHead + 0
+    while at < headSize {
+        const kind = inner.Byte(at)
+        if kind == 0 { break }
+        if kind == 1 {
+            at += 1
+            continue
+        }
+        const size = inner.Byte(at + 1)
+        if size < 2 || at + size > headSize { break }
+        if kind == 2 && size == 4 { segment.Most = halfIn(inner, at + 2) }
+        if kind == 3 && size == 3 {
+            segment.HasScale = true
+            segment.Scale = inner.Byte(at + 2)
+        }
+        if kind == 4 && size == 2 { segment.TakesRanges = true }
+        if kind == 8 && size == 10 {
+            segment.HasStamp = true
+            segment.Stamp = wordIn(inner, at + 2)
+            segment.Echo = wordIn(inner, at + 6)
+        }
+        if kind == 5 && size % 8 == 2 && size <= 34 {
+            segment.RangeCount = size / 8
+            for index in none..size / 8 {
+                segment.Ranges[index] = Range {
+                    From = wordIn(inner, at + 2 + index * 8)
+                    To = wordIn(inner, at + 6 + index * 8)
+                }
+            }
+        }
+        at += size
+    }
+    segment
+}

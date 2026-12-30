@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.inet
+
+import six.store
+
+// Numbers in packets, which have their highest byte first, and the sum of the internet (RFC 1071).
+
+const none usize = 0
+const unit usize = 1
+// How many places the 32 bits of the wire have.
+const aroundWire usize = 1 << 32
+// How SipHash ends sixteen bytes.
+const sixteenBytes usize = 16 << 56
+const low usize = 0xffffffff
+
+fn swapHalf(value usize) usize { (value & 255) << 8 | value >> 8 & 255 }
+
+fn halfIn(piece store.Piece, at usize) usize { swapHalf(piece.Half(at)) }
+
+fn wordIn(piece store.Piece, at usize) usize { halfIn(piece, at) << 16 | halfIn(piece, at + 2) }
+
+// An address of Ethernet as one number.
+fn cardIn(piece store.Piece, at usize) usize { halfIn(piece, at) << 32 | wordIn(piece, at + 2) }
+
+fn putHalf(at usize, value usize) void { store.PutHalf(at, swapHalf(value)) }
+
+fn putWord(at usize, value usize) void {
+    putHalf(at, value >> 16 & 0xffff)
+    putHalf(at + 2, value & 0xffff)
+}
+
+fn putCard(at usize, value usize) void {
+    putHalf(at, value >> 32 & 0xffff)
+    putWord(at + 2, value & low)
+}
+
+// Adds the bytes to a sum. The order of the two bytes does not matter as long as it is the same everywhere, so this
+// takes them as they lie.
+fn added(sum usize, piece store.Piece) usize {
+    var all = sum
+    var at usize = 0
+    while at + 8 <= piece.Size {
+        const long = piece.Long(at)
+        all += (long & low) + (long >> 32)
+        at += 8
+    }
+    while at + 2 <= piece.Size {
+        all += piece.Half(at)
+        at += 2
+    }
+    if at < piece.Size { all += piece.Byte(at) }
+    all
+}
+
+// What has to stand in the packet so that everything adds up to nothing.
+fn sealed(sum usize) usize {
+    var all = sum
+    while all > 0xffff { all = (all & 0xffff) + (all >> 16) }
+    0xffff - all
+}
+
+fn pieceAt(from usize, size usize) store.Piece {
+    store.Piece {
+        From = from
+        Size = size
+    }
+}
+
+fn smaller(one usize, other usize) usize { if one < other { one } else { other } }
+
+fn larger(one usize, other usize) usize { if one > other { one } else { other } }
+
+// A sum of two numbers that forgets what does not fit in 64 bits.
+fn plus(one usize, other usize) usize {
+    const lower = (one & low) + (other & low)
+    const upper = (one >> 32) + (other >> 32) + (lower >> 32) & low
+    upper << 32 | lower & low
+}
+
+fn turned(value usize, by usize) usize {
+    (value & (unit << 64 - by) - 1) << by | value >> 64 - by
+}
+
+struct Mixer {
+    a usize
+    b usize
+    c usize
+    d usize
+}
+
+methods Mixer {
+    fn round(&self) void {
+        self.a = plus(self.a, self.b)
+        self.b = turned(self.b, 13) ^ self.a
+        self.a = turned(self.a, 32)
+        self.c = plus(self.c, self.d)
+        self.d = turned(self.d, 16) ^ self.c
+        self.a = plus(self.a, self.d)
+        self.d = turned(self.d, 21) ^ self.a
+        self.c = plus(self.c, self.b)
+        self.b = turned(self.b, 17) ^ self.c
+        self.c = turned(self.c, 32)
+    }
+}
+
+// A number that nobody can guess without the secret: SipHash-2-4 over sixteen bytes.
+fn mixed(key0 usize, key1 usize, first usize, second usize) usize {
+    var mixer = Mixer {
+        a = key0 ^ (0x736f6d65 << 32 | 0x70736575)
+        b = key1 ^ (0x646f7261 << 32 | 0x6e646f6d)
+        c = key0 ^ (0x6c796765 << 32 | 0x6e657261)
+        d = key1 ^ (0x74656462 << 32 | 0x79746573)
+    }
+    for word in [first, second, sixteenBytes] {
+        mixer.d = mixer.d ^ word
+        mixer.round()
+        mixer.round()
+        mixer.a = mixer.a ^ word
+    }
+    mixer.c = mixer.c ^ 255
+    for turn in 0..4 {
+        discard turn
+        mixer.round()
+    }
+    mixer.a ^ mixer.b ^ mixer.c ^ mixer.d
+}

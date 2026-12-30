@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.nettool
+
+import six.chance
+import six.flow
+import six.inet
+import six.store
+import six.system
+
+// The stack at a card of Linux (a tap), so that the kernel of Linux is the other end. Port 7 sends everything back,
+// port 9 forgets it, and port 19 gives bytes without end.
+
+const roomOfOne usize = 1 << 20
+const echoPort usize = 7
+const sinkPort usize = 9
+const sourcePort usize = 19
+
+struct Job {
+    index usize
+    port usize
+    listener usize
+    // Both sides of the two streams: what the program gives and takes, and what the stack uses.
+    memory usize
+    counters usize
+    out flow.Flow
+    into flow.Flow
+    hasClosed bool
+}
+
+struct Tap {
+    file usize
+    loss usize
+    dice usize
+    packet usize
+    reply usize
+}
+
+fn now() usize { system.Clock() / 1000 + 1 }
+
+fn ends(memory usize, counters usize, isProgram bool) [2]flow.Flow {
+    const back = memory + roomOfOne
+    if isProgram return [flow.Giver(memory, roomOfOne, counters), flow.Taker(back, roomOfOne, counters + 1024)]
+    [flow.Taker(memory, roomOfOne, counters), flow.Giver(back, roomOfOne, counters + 1024)]
+}
+
+methods Tap {
+    fn loses(&self) bool { self.loss != 0 && chance.Below(&self.dice, 1000) < self.loss }
+
+    fn write(&self, from usize, size usize) void {
+        if self.loses() return
+        discard system.Ask(1, self.file, from, size, 0, 0)
+    }
+
+    // Moves everything that goes, and gives whether something did.
+    fn pump(&self, &stack inet.Stack) bool {
+        var didSome = false
+        stack.Tick(now())
+        for turn in 0..64 {
+            discard turn
+            const size = system.Ask(0, self.file, self.packet, 2048, 0, 0)
+            if system.Failed(size) { break }
+            didSome = true
+            if self.loses() { continue }
+            const answer = stack.Take(store.Piece {
+                From = self.packet
+                Size = size
+            }, self.reply, now())
+            if answer != 0 { self.write(self.reply, answer) }
+        }
+        for turn in 0..256 {
+            discard turn
+            const size = stack.Fill(self.reply, now())
+            if size == 0 { break }
+            didSome = true
+            self.write(self.reply, size)
+        }
+        didSome
+    }
+
+    fn sleep(self, stack inet.Stack) void {
+        const date = stack.NextDate()
+        const time = now()
+        const milliseconds usize = if date == 0 { 1000 } else if date <= time { 0 } else { (date - time) / 1000 + 1 }
+        var question [1]usize = [self.file | 1 << 32]
+        // SAFETY: the question lives as long as the call.
+        unsafe { discard system.Ask(7, pointerAddress(addressOf(question[0])), 1, milliseconds, 0, 0) }
+    }
+}
+
+fn newTap(file usize, loss usize, seed usize) Tap {
+    Tap {
+        file = file
+        loss = loss
+        dice = seed * 7919 + 1
+        packet = system.Memory(4096)
+        reply = system.Memory(4096)
+    }
+}
+
+fn tapStack() inet.Stack {
+    var stack = newStack(theirCard, 0x0a090002, system.Clock())
+    stack.Gateway = 0x0a090001
+    stack
+}
+
+fn post(&stack inet.Stack, &job Job) void {
+    store.Clear(job.counters, 4096)
+    const mine = ends(job.memory, job.counters, true)
+    const other = ends(job.memory, job.counters, false)
+    job.out = mine[0]
+    job.into = mine[1]
+    job.hasClosed = false
+    match stack.Post(job.listener, other[0], other[1]) {
+        Some(index): { job.index = index + 1 }
+        None: { fail("there is no place", job.port, none, none) }
+    }
+}
+
+// Does the work of one connection.
+fn work(&stack inet.Stack, &job Job, scratch usize) void {
+    const index = job.index - 1
+    const sight = stack.Look(index)
+    if sight.State == inet.Over {
+        discard stack.Release(index, none, now())
+        post(&stack, &job)
+        return
+    }
+    if sight.State != inet.Open && sight.State != inet.Resting return
+    var didSome = false
+    while true {
+        var size usize = 0
+        if job.port == sourcePort {
+            size = job.out.Room()
+            if job.hasClosed || size < 65536 { break }
+            size = job.out.Put(store.Piece { From = scratch Size = 65536 })
+        } else if job.port == sinkPort {
+            size = job.into.Take(scratch, 65536)
+        } else {
+            const room = job.out.Room()
+            size = job.into.Take(scratch, if room < 65536 { room } else { 65536 })
+            discard job.out.Put(store.Piece { From = scratch Size = size })
+        }
+        if size == 0 { break }
+        didSome = true
+    }
+    if sight.HasPeerEnded && job.into.Waiting() == 0 && !job.hasClosed {
+        job.hasClosed = true
+        stack.Close(index)
+    }
+    if didSome { stack.Touch(index) }
+    if sight.State == inet.Resting && job.into.Waiting() == 0 {
+        discard stack.Release(index, none, now())
+        post(&stack, &job)
+    }
+}
+
+fn serveTap(file usize, loss usize, seed usize) void {
+    var tap = newTap(file, loss, seed)
+    var stack = tapStack()
+    const scratch = system.Memory(65536)
+    var jobs [32]Job = [Job {
+        index = 0
+        port = 0
+        listener = 0
+        memory = 0
+        counters = 0
+        out = flow.Giver(0, 1, 0)
+        into = flow.Taker(0, 1, 0)
+        hasClosed = false
+    }; 32]
+    var listeners [3]usize = [0; 3]
+    for which in none..3 {
+        match stack.Listen([echoPort, sinkPort, sourcePort][which]) {
+            Some(index): { listeners[which] = index }
+            None: { fail("nobody can listen", which, none, none) }
+        }
+    }
+    for which in none..32 {
+        const kind = if which < 24 { none } else if which < 28 { unit } else { unit + 1 }
+        jobs[which].port = [echoPort, sinkPort, sourcePort][kind]
+        jobs[which].listener = listeners[kind]
+        jobs[which].memory = system.Memory(2 * roomOfOne)
+        jobs[which].counters = system.Memory(4096)
+        post(&stack, &jobs[which])
+    }
+    // One port for messages, which sends them back.
+    const words = system.Memory(2 * roomOfOne)
+    const counters = system.Memory(4096)
+    var mine = ends(words, counters, true)
+    const other = ends(words, counters, false)
+    const port = stack.OpenPort(echoPort, other[0], other[1]) else {
+        fail("there is no port", none, none, none)
+        return
+    }
+    discard port
+    var owner [128]usize = [0; 128]
+    while true {
+        const didSome = tap.pump(&stack)
+        for which in none..32 { owner[jobs[which].index - 1] = which }
+        var isMore = true
+        while isMore {
+            match stack.NextChanged() {
+                Some(index): {
+                    const which = owner[index]
+                    if jobs[which].index == index + 1 { work(&stack, &jobs[which], scratch) }
+                }
+                None: { isMore = false }
+            }
+        }
+        if stack.TakeChangedPorts() != 0 {
+            while mine[1].Waiting() != 0 && mine[0].Room() > 4096 {
+                discard mine[1].Take(scratch, inet.MessageMark)
+                const size = load(scratch) & 0xffff
+                discard mine[1].Take(scratch + inet.MessageMark, size)
+                discard mine[0].Put(store.Piece { From = scratch Size = size + inet.MessageMark })
+            }
+        }
+        if !didSome { tap.sleep(stack) }
+    }
+}
+
+// Calls Linux many times at once and checks what comes back.
+fn callTap(file usize, loss usize, seed usize, port usize, count usize, size usize) void {
+    var tap = newTap(file, loss, seed)
+    var stack = tapStack()
+    const scratch = system.Memory(65536)
+    var talkers [32]Talker = [noTalker(); 32]
+    var begun usize = 0
+    var ended usize = 0
+    var total usize = 0
+    var memories [32]usize = [0; 32]
+    for at in none..32 { memories[at] = system.Memory(2 * roomOfOne + 4096) }
+    const from = now()
+    while ended < count {
+        for at in none..32 {
+            if talkers[at].index == 0 {
+                if begun == count { continue }
+                const counters = memories[at] + 2 * roomOfOne
+                store.Clear(counters, 4096)
+                const mine = ends(memories[at], counters, true)
+                const other = ends(memories[at], counters, false)
+                var one = noTalker()
+                one.out = mine[0]
+                one.into = mine[1]
+                one.total = chance.Below(&tap.dice, size)
+                match stack.Connect(0x0a090001, port, other[0], other[1], now()) {
+                    Some(index): { one.index = index + 1 }
+                    None: { continue }
+                }
+                begun += 1
+                total += one.total
+                talkers[at] = one
+            }
+            if step(&stack, &talkers[at], at, scratch) {
+                talkers[at] = noTalker()
+                ended += 1
+            }
+        }
+        forgetChanges(&stack)
+        if !tap.pump(&stack) { tap.sleep(stack) }
+    }
+    system.Say("calls ")
+    system.SayNumber(count)
+    system.Say(", all bytes right, ")
+    system.SayNumber(total)
+    system.Say(" there and back in ")
+    system.SayNumber((now() - from) / 1000)
+    system.Say(" ms\n")
+}
+
+// Gives whether the connection is done.
+fn step(&stack inet.Stack, &one Talker, which usize, scratch usize) bool {
+    const index = one.index - 1
+    const sight = stack.Look(index)
+    if sight.State == inet.Asking return false
+    var didSome = false
+    while one.given < one.total && one.out.Room() != 0 {
+        const left = one.total - one.given
+        const size = if left < 65536 { left } else { 65536 }
+        for at in none..size { store.PutByte(scratch + at, letter(which, none, one.given + at)) }
+        const put = one.out.Put(store.Piece { From = scratch Size = size })
+        one.given += put
+        didSome = true
+    }
+    if one.given == one.total && !one.hasClosed {
+        one.hasClosed = true
+        stack.Close(index)
+    }
+    while true {
+        const size = one.into.Take(scratch, 65536)
+        if size == 0 { break }
+        const piece = store.Piece { From = scratch Size = size }
+        for at in none..size {
+            if piece.Byte(at) != letter(which, none, one.taken + at) {
+                fail("a byte is another one", which, none, one.taken + at)
+            }
+        }
+        one.taken += size
+        didSome = true
+    }
+    if didSome { stack.Touch(index) }
+    if sight.State == inet.Over && sight.Reason != inet.Ended { fail("a call broke", which, sight.Reason, one.taken) }
+    if !sight.HasPeerEnded || one.into.Waiting() != 0 || sight.State == inet.Open return false
+    if one.taken != one.total { fail("bytes are missing", which, one.total, one.taken) }
+    discard stack.Release(index, none, now())
+    true
+}
