@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.chips
+import six.session
+import six.virtual
+
+// Virtual machines as programs for Linux use them: /dev/kvm, after the text "The Definitive KVM API Documentation".
+// The chips of a guest and what stops it are in the package `chips`. This part keeps what a machine needs, and puts
+// numbers where such a program expects them.
+
+const machinesFrom usize = (0x61 << 40) + (1 << 39)
+const machineStep usize = 1 << 32
+const partStep usize = 1 << 20
+const mostMachines usize = 64
+const machinePages usize = 4
+const hostedAt usize = machinePages * page
+const processorPages usize = 4
+const stateAt usize = processorPages * page
+const runAt usize = stateAt + page
+const runPages usize = 3
+// Where the marks of the pages lie that a guest wrote to, and where memory is copied.
+const marksAt usize = 256 * partStep
+const copyAt usize = 1 << 31
+const mostMarked usize = 1 << 35
+const version usize = 12
+
+@layout(c)
+struct Machines {
+    Lock atomic.Atomic<u32>
+    // A bit for each place that is taken.
+    Taken usize
+}
+
+export c var machines Machines as six_linux_machines = Machines {}
+
+// What a machine needs besides its chips.
+@layout(c)
+struct Hosted {
+    // The machine and its processors, as long as a number names them.
+    Users usize
+    // One more than the handles: of each piece of memory, and of what each processor shares with the program.
+    Memories [64]usize
+    Runs [32]usize
+}
+
+fn machinesLock() *const atomic.Atomic<u32> {
+    // SAFETY: the data of this part stays.
+    unsafe { return addressOf(machines.Lock) }
+}
+
+fn machineAt(from usize) *chips.Machine {
+    // SAFETY: the memory stays as long as a number names the machine.
+    unsafe { return pointerFromAddress<*chips.Machine>(from) }
+}
+
+fn hostedIn(from usize) *Hosted {
+    // SAFETY: the memory stays as long as a number names the machine.
+    unsafe { return pointerFromAddress<*Hosted>(from + hostedAt) }
+}
+
+fn processorIn(from usize) *chips.Processor {
+    // SAFETY: the memory stays as long as a number names the machine.
+    unsafe { return pointerFromAddress<*chips.Processor>(from) }
+}
+
+// The machine that something of it belongs to.
+fn machineOf(at usize) usize {
+    at / machineStep * machineStep
+}
+
+// Whether this machine can run others.
+fn canHost() bool {
+    const guest = valueOr(call.NewGuest(), call.None)
+    if guest == call.None return false
+    discard call.Drop(guest)
+    true
+}
+
+// Shows new memory at an address. Gives its handle, or none.
+fn newMemoryAt(from usize, pages usize) usize {
+    const memory = valueOr(call.NewMemory(pages), call.None)
+    if memory == call.None return call.None
+    if fine(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page Rights = call.Read | call.Write Private = false
+    })) return memory
+    discard call.Drop(memory)
+    call.None
+}
+
+fn openOf(kind usize, at usize, index usize) usize {
+    take(filesLock())
+    const made = number(0, Open {
+        Kind = kind Users = 1 Size = index Mode = 0x180 Identity = 0 Flags = flagBoth Position = 0 Shared = 0 At = at
+        End = 0 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0
+    }, true)
+    drop(filesLock())
+    made
+}
+
+fn makeMachine() usize {
+    const guest = valueOr(call.NewGuest(), call.None)
+    if guest == call.None return fail(session.NoMemory)
+    take(machinesLock())
+    var slot usize = 0
+    // SAFETY: the lock guards the places.
+    unsafe {
+        while slot < mostMachines && (machines.Taken >> slot & 1) != 0 { slot += 1 }
+        if slot < mostMachines { machines.Taken = machines.Taken | bitOf(slot + 1) }
+    }
+    drop(machinesLock())
+    if slot == mostMachines {
+        discard call.Drop(guest)
+        return fail(session.TooMany)
+    }
+    const from = machinesFrom + slot * machineStep
+    const memory = newMemoryAt(from, machinePages + 1)
+    if memory == call.None {
+        discard call.Drop(guest)
+        freePlace(from)
+        return fail(session.NoMemory)
+    }
+    discard call.Drop(memory)
+    chips.BeginMachine(machineAt(from), guest)
+    // SAFETY: nobody else knows the machine yet.
+    unsafe { (*hostedIn(from)).Users = 1 }
+    const made = openOf(isMachine, from, 0)
+    if failed(made) { endMachine(from) }
+    made
+}
+
+fn freePlace(from usize) void {
+    take(machinesLock())
+    // SAFETY: the lock guards the places.
+    unsafe { machines.Taken = machines.Taken & ~bitOf((from - machinesFrom) / machineStep + 1) }
+    drop(machinesLock())
+}
+
+// One number less names a machine or a processor of it. The machine ends with the last one.
+fn leaveMachine(open *Open) void {
+    // SAFETY: the caller holds the lock of the files, and no number names the opening.
+    unsafe {
+        if (*open).At == 0 return
+        const from = machineOf((*open).At)
+        const hosted = hostedIn(from)
+        take(machinesLock())
+        (*hosted).Users -= 1
+        const isLast = (*hosted).Users == 0
+        drop(machinesLock())
+        if isLast { endMachine(from) }
+    }
+}
+
+fn endMachine(from usize) void {
+    // SAFETY: bounds: the lists have as many places. No number names the machine any more.
+    unsafe {
+        const hosted = hostedIn(from)
+        for index in none..chips.MostProcessors {
+            if (*hosted).Runs[index] == 0 continue
+            discard call.Drop((*hosted).Runs[index] - 1)
+            discard call.Drop((*processorIn(from + (index + 1) * partStep)).Handle)
+        }
+        for slot in none..chips.MostSlots {
+            if (*hosted).Memories[slot] != 0 { discard call.Drop((*hosted).Memories[slot] - 1) }
+        }
+        discard call.Drop((*machineAt(from)).Guest)
+    }
+    discard call.TakeAway(call.None, from, from + machineStep)
+    freePlace(from)
+}
+
+fn makeProcessor(from usize, index usize) usize {
+    if index >= chips.MostProcessors return fail(session.Invalid)
+    const at = from + (index + 1) * partStep
+    // SAFETY: bounds: the index is below the most. The lock keeps two threads from making the same one.
+    unsafe {
+        const hosted = hostedIn(from)
+        take(machinesLock())
+        const isThere = (*hosted).Runs[index] != 0
+        if !isThere {
+            (*hosted).Runs[index] = ~none
+            (*hosted).Users += 1
+        }
+        drop(machinesLock())
+        if isThere return fail(session.Exists)
+        const body = newMemoryAt(at, processorPages)
+        const state = newMemoryAt(at + stateAt, 1)
+        const run = newMemoryAt(at + runAt, runPages)
+        var handle = call.None
+        if state != call.None { handle = valueOr(call.NewVirtual((*machineAt(from)).Guest, state), call.None) }
+        if body != call.None { discard call.Drop(body) }
+        if state != call.None { discard call.Drop(state) }
+        if body == call.None || run == call.None || handle == call.None {
+            if run != call.None { discard call.Drop(run) }
+            if handle != call.None { discard call.Drop(handle) }
+            discard call.TakeAway(call.None, at, at + partStep)
+            take(machinesLock())
+            (*hosted).Runs[index] = 0
+            (*hosted).Users -= 1
+            drop(machinesLock())
+            return fail(session.NoMemory)
+        }
+        (*hosted).Runs[index] = run + 1
+        chips.BeginProcessor(machineAt(from), processorIn(at), index, handle, at + stateAt)
+    }
+    const made = openOf(isProcessor, at, index)
+    if failed(made) {
+        // The processor stays until its machine ends, and nobody can name it.
+        take(machinesLock())
+        // SAFETY: the lock guards the count, and the caller has the machine open.
+        unsafe { (*hostedIn(from)).Users -= 1 }
+        drop(machinesLock())
+    }
+    made
+}
+
+// The memory that a processor shares with the program, for a stretch of the program.
+fn shareRun(open *Open) Shown {
+    var memory = fail(session.InputOutput)
+    // SAFETY: bounds: the index is that of the processor. The program keeps its number open meanwhile.
+    unsafe {
+        if (*open).At != 0 {
+            const run = (*hostedIn(machineOf((*open).At))).Runs[(*open).Size] - 1
+            memory = valueOr(call.Copy(run, call.Read | call.Write), fail(session.NoMemory))
+        }
+    }
+    Shown { Memory = memory Size = runPages * page Zeros = false Before = 0 Identity = 0 }
+}
+
+// What a program asks of the first number, of a machine, and of a processor.
+
+const makerType usize = 0xae
+
+fn controlMachines(open *Open, asked usize, value usize) usize {
+    const what = asked & 0xffff
+    if what >> 8 != makerType return fail(session.NotTerminal)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if (*open).Kind == isMaker return controlMaker(what, value)
+        // Another process made it.
+        if (*open).At == 0 return fail(session.InputOutput)
+        return if (*open).Kind == isMachine { controlMachine((*open).At, what, value) } else {
+            controlProcessor((*open).At, what, value)
+        }
+    }
+}
+
+fn controlMaker(what usize, value usize) usize {
+    match what {
+        0xae00: version
+        0xae01: if value == 0 { makeMachine() } else { fail(session.Invalid) }
+        0xae03: hasAbility(value)
+        0xae04: runPages * page
+        0xae05: putSupported(value)
+        _: fail(session.NotTerminal)
+    }
+}
+
+// Which of the numbered abilities there are.
+fn hasAbility(which usize) usize {
+    match which {
+        // The chips, waiting, memory, and the places that some processors need.
+        0: 1
+        1: 1
+        3: 1
+        4: 1
+        7: 1
+        9: chips.MostProcessors
+        10: chips.MostSlots
+        14: 1
+        16: 1
+        21: 1
+        25: 1
+        33: 1
+        41: 1
+        61: 1
+        66: chips.MostProcessors
+        72: 1
+        77: 1
+        81: 1
+        128: chips.MostProcessors
+        136: 1
+        _: 0
+    }
+}
+
+fn putSupported(at usize) usize {
+    const most = half(at)
+    var list [80]chips.Feature = [chips.Feature { Words = [0; 10] }; 80]
+    // SAFETY: bounds: the list has as many places as the count is at most.
+    unsafe {
+        const count = chips.Supported(addressOf(list[0]), chips.MostFeatures)
+        setHalf(at, count)
+        if most < count return fail(session.TooLong)
+        copy(at + 8, pointerAddress(addressOf(list[0])), count * sizeOf<chips.Feature>())
+    }
+    0
+}
+
+fn controlMachine(from usize, what usize, value usize) usize {
+    const machine = machineAt(from)
+    match what {
+        0xae03: { return hasAbility(value) }
+        0xae41: { return makeProcessor(from, value) }
+        0xae46: { return setMemory(from, value) }
+        0xae42: { return takeMarks(from, half(value), word(value + 8)) }
+        // The places that some processors need for old code. Those that run guests here do without.
+        0xae47: { return 0 }
+        0xae48: { return 0 }
+        0xae60: {
+            // SAFETY: bounds: the machine has a first processor or not.
+            unsafe {
+                if (*machine).HasChips != 0 return fail(session.Exists)
+                for index in none..chips.MostProcessors {
+                    if (*hostedIn(from)).Runs[index] != 0 return fail(session.Invalid)
+                }
+            }
+            chips.AddChips(machine)
+            return 0
+        }
+        0xae61: { return setLineOf(machine, value) }
+        0xae67: {
+            const said = setLineOf(machine, value)
+            if said == 0 { setHalf(value, 1) }
+            return said
+        }
+        0xae40: { return if hasChips(machine) { 0 } else { fail(session.NoFile) } }
+        0xae77: { return if hasChips(machine) { 0 } else { fail(session.NoFile) } }
+        0xaea5: {
+            if !hasChips(machine) return fail(session.Invalid)
+            chips.SendMessage(machine, half(value), half(value + 8))
+            return 1
+        }
+        0xaea3: { return rate() }
+        _: { return fail(session.NotTerminal) }
+    }
+}
+
+fn hasChips(machine *chips.Machine) bool {
+    // SAFETY: the number changes once.
+    unsafe { return (*machine).HasChips != 0 }
+}
+
+fn setLineOf(machine *chips.Machine, at usize) usize {
+    if !hasChips(machine) return fail(session.NoDevice)
+    chips.SetLine(machine, half(at), half(at + 4) != 0)
+    0
+}
+
+// Gives a guest memory of the program, or takes it away.
+fn setMemory(from usize, at usize) usize {
+    const number = half(at)
+    const how = half(at + 4)
+    const guestAt = word(at + 8)
+    const size = word(at + 16)
+    const mine = word(at + 24)
+    if number >= chips.MostSlots || how > 3 || (guestAt | size | mine) % page != 0 || size > 1 << 40 ||
+        guestAt > 1 << 46 return fail(session.Invalid)
+    const isMarked = (how & 1) != 0
+    const isFixed = (how & 2) != 0
+    if isMarked && size > mostMarked return fail(session.Invalid)
+    var memory = call.None
+    var offset usize = 0
+    if size != 0 {
+        memory = memoryFor(from, mine, size, isFixed)
+        if memory == call.None return fail(session.Invalid)
+        offset = valueOr(call.LookStretch(call.None, mine, call.StretchOffset), 0)
+    }
+    const marks = from + marksAt + number * partStep
+    if isMarked && size != 0 {
+        const kept = newMemoryAt(marks, pagesUp((size / page + 63) / 64 * 8) / page)
+        if kept == call.None {
+            discard call.Drop(memory)
+            return fail(session.NoMemory)
+        }
+        discard call.Drop(kept)
+    }
+    const good = chips.SetSlot(machineAt(from), number, chips.Slot {
+        From = if size == 0 { 0 } else { guestAt } End = if size == 0 { 0 } else { guestAt + size } At = mine
+        Memory = memory Offset = offset Fixed = if isFixed { 1 } else { 0 }
+        Written = if isMarked && size != 0 { marks } else { 0 }
+    })
+    if !good {
+        if memory != call.None { discard call.Drop(memory) }
+        return fail(session.Exists)
+    }
+    // SAFETY: bounds: the number is below the most. Nobody gives the old memory to the guest any more.
+    unsafe {
+        const hosted = hostedIn(from)
+        if (*hosted).Memories[number] != 0 { discard call.Drop((*hosted).Memories[number] - 1) }
+        (*hosted).Memories[number] = if memory == call.None { 0 } else { memory + 1 }
+    }
+    0
+}
+
+const isPrivate usize = 8
+
+// A handle for the memory that the program shows at an address. What it has for itself alone becomes memory that a
+// guest can see as well, at the same address.
+fn memoryFor(from usize, mine usize, size usize, isFixed bool) usize {
+    const every = call.Read | if isFixed { 0 } else { call.Write }
+    if mine < lowest || mine > highest - size || isOurs(mine, mine + size) return call.None
+    const how = valueOr(call.LookStretch(call.None, mine, call.StretchRights), isPrivate)
+    const end = valueOr(call.LookStretch(call.None, mine, call.StretchEnd), 0)
+    const start = valueOr(call.LookStretch(call.None, mine, call.StretchFrom), ~none)
+    if (how & isPrivate) == 0 && start <= mine && end >= mine + size return valueOr(call.HandleAt(mine, every), call.None)
+    if (how & isPrivate) == 0 || (how & 3) != 3 return call.None
+    const memory = valueOr(call.NewMemory(size / page), call.None)
+    if memory == call.None return call.None
+    var done usize = 0
+    while done < size {
+        const part = if size - done > partStep { partStep } else { size - done }
+        const good = fine(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = done / page From = from + copyAt End = from + copyAt + part
+            Rights = call.Read | call.Write Private = false
+        }))
+        if !good {
+            discard call.Drop(memory)
+            return call.None
+        }
+        var at usize = 0
+        while at < part {
+            if !isEmpty(mine + done + at) { copy(from + copyAt + at, mine + done + at, page) }
+            at += page
+        }
+        discard call.TakeAway(call.None, from + copyAt, from + copyAt + part)
+        done += part
+    }
+    take(spaceLock())
+    const good = fine(call.TakeAway(call.None, mine, mine + size)) && fine(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = mine End = mine + size Rights = call.Read | call.Write Private = false
+    }))
+    drop(spaceLock())
+    if good return memory
+    discard call.Drop(memory)
+    call.None
+}
+
+fn isEmpty(at usize) bool {
+    for index in none..page / 8 { if word(at + index * 8) != 0 return false }
+    true
+}
+
+fn takeMarks(from usize, number usize, to usize) usize {
+    if chips.TakeWritten(machineAt(from), number, to) { 0 } else { fail(session.NoFile) }
+}
+
+fn controlProcessor(at usize, what usize, value usize) usize {
+    const processor = processorIn(at)
+    match what {
+        0xae80: { return runProcessor(at) }
+        0xae81: { return registers(processor, value, false) }
+        0xae82: { return registers(processor, value, true) }
+        0xae83: { return systemRegisters(processor, value, false) }
+        0xae84: { return systemRegisters(processor, value, true) }
+        0xae90: {
+            // SAFETY: the program has as many answers behind the count.
+            unsafe {
+                const list = pointerFromAddress<*const chips.Feature>(value + 8)
+                return if chips.SetFeatures(processor, list, half(value)) { 0 } else { fail(session.TooLong) }
+            }
+        }
+        0xae88: { return models(processor, value, false) }
+        0xae89: { return models(processor, value, true) }
+        0xae98: {
+            setHalf(value, chips.LifeOf(processor))
+            return 0
+        }
+        0xae99: { return if chips.SetLife(processor, half(value)) { 0 } else { fail(session.Invalid) } }
+        0xae9a: {
+            chips.SendNmi(processor)
+            return 0
+        }
+        0xae86: { return if chips.GiveInterrupt(processor, half(value)) { 0 } else { fail(session.Exists) } }
+        0xaea2: { return if value == rate() { 0 } else { fail(session.Invalid) } }
+        0xaea3: { return rate() }
+        _: { return fail(session.NotTerminal) }
+    }
+}
+
+// Registers by their numbers: how many there are, and then each one with its value.
+fn models(processor *chips.Processor, at usize, writes bool) usize {
+    const count = half(at)
+    if count > 256 return fail(session.TooLong)
+    for index in none..count {
+        const place = at + 8 + index * 16
+        if writes {
+            if !chips.SetModel(processor, half(place), word(place + 8)) return index
+        } else {
+            const value = chips.ModelOf(processor, half(place)) else { return index }
+            setWord(place + 8, value)
+        }
+    }
+    count
+}
+
+// The place of each register in the structure of Linux, in the order that the processor has for them.
+fn registerPlace(index usize) usize {
+    match index {
+        1: 2
+        2: 3
+        3: 1
+        4: 6
+        5: 7
+        6: 4
+        7: 5
+        _: index
+    }
+}
+
+fn registers(processor *chips.Processor, at usize, writes bool) usize {
+    // SAFETY: bounds: each place is below 16. The program does not run the processor meanwhile.
+    unsafe {
+        const state = (*processor).State
+        for index in none..16 {
+            const place = at + registerPlace(index) * 8
+            if writes { (*state).Registers[index] = word(place) } else { setWord(place, (*state).Registers[index]) }
+        }
+        if writes {
+            (*state).Rip = word(at + 128)
+            (*state).Flags = word(at + 136) | 2
+        } else {
+            setWord(at + 128, (*state).Rip)
+            setWord(at + 136, (*state).Flags)
+        }
+    }
+    0
+}
+
+// Which segment stands where: cs, ds, es, fs, gs, ss, the task, the local table.
+fn segmentPlace(index usize) usize {
+    match index {
+        0: 1
+        1: 3
+        2: 0
+        3: 4
+        4: 5
+        5: 2
+        6: 7
+        _: 6
+    }
+}
+
+fn systemRegisters(processor *chips.Processor, at usize, writes bool) usize {
+    chips.Look(processor)
+    // SAFETY: bounds: each place is below 8. The program does not run the processor meanwhile.
+    unsafe {
+        const state = (*processor).State
+        for index in none..8 {
+            const place = at + index * 24
+            const segment = addressOf((*state).Segments[segmentPlace(index)])
+            if writes { *segment = segmentFrom(place) } else { putSegment(place, *segment) }
+        }
+        if writes {
+            (*state).TableBase = word(at + 192)
+            (*state).TableLimit = word(at + 200) & 0xffff
+            (*state).VectorBase = word(at + 208)
+            (*state).VectorLimit = word(at + 216) & 0xffff
+            (*state).Cr0 = word(at + 224) | 0x10
+            (*state).Cr2 = word(at + 232)
+            (*state).Cr3 = word(at + 240)
+            (*state).Cr4 = word(at + 248)
+            (*processor).Chip.Priority = (word(at + 256) & 15) << 4
+            (*state).Efer = word(at + 264)
+            chips.Changed(processor)
+            if !chips.SetModel(processor, 0x1b, word(at + 272)) return fail(session.Invalid)
+            for index in none..4 {
+                const bits = word(at + 280 + index * 8)
+                if bits != 0 && !chips.GiveInterrupt(processor, index * 64 + lowestBit(bits)) return fail(session.Exists)
+            }
+            return 0
+        }
+        setWord(at + 192, (*state).TableBase)
+        setWord(at + 200, (*state).TableLimit)
+        setWord(at + 208, (*state).VectorBase)
+        setWord(at + 216, (*state).VectorLimit)
+        setWord(at + 224, (*state).Cr0)
+        setWord(at + 232, (*state).Cr2)
+        setWord(at + 240, (*state).Cr3)
+        setWord(at + 248, (*state).Cr4)
+        setWord(at + 256, (*processor).Chip.Priority >> 4)
+        setWord(at + 264, (*state).Efer)
+        setWord(at + 272, (*processor).Chip.Base)
+        clear(at + 280, 32)
+    }
+    0
+}
+
+fn putSegment(at usize, segment virtual.Segment) void {
+    const rights = segment.Word >> 16
+    setWord(at, segment.Base)
+    setHalf(at + 8, segment.Limit)
+    setHalf(at + 12, segment.Word & 0xffff | (rights & 15) << 16 | (rights >> 7 & 1) << 24)
+    setHalf(at + 16, rights >> 5 & 3 | (rights >> 14 & 1) << 8 | (rights >> 4 & 1) << 16 | (rights >> 13 & 1) << 24)
+    setHalf(at + 20, rights >> 15 & 1 | (rights >> 12 & 1) << 8 | (rights >> 16 & 1) << 16)
+}
+
+fn segmentFrom(at usize) virtual.Segment {
+    const isThere = byte(at + 15) & 1
+    const rights = byte(at + 14) & 15 | (byte(at + 18) & 1) << 4 | (byte(at + 16) & 3) << 5 | isThere << 7 |
+        (byte(at + 21) & 1) << 12 | (byte(at + 19) & 1) << 13 | (byte(at + 17) & 1) << 14 | (byte(at + 20) & 1) << 15
+    const isMissing usize = if isThere == 0 || byte(at + 22) != 0 { 1 << 16 } else { 0 }
+    virtual.Segment { Base = word(at) Limit = half(at + 8) Word = half(at + 12) & 0xffff | (rights | isMissing) << 16 }
+}
+
+// The numbers for why a processor came back.
+const cameForPort usize = 2
+const cameForHalt usize = 5
+const cameForMemory usize = 6
+const cameForShutdown usize = 8
+const cameForEntry usize = 9
+const cameForSignal usize = 10
+const cameForTrouble usize = 17
+
+fn runProcessor(at usize) usize {
+    const processor = processorIn(at)
+    const run = at + runAt
+    // SAFETY: only one thread runs a processor. The rest of the shared memory is the program's.
+    unsafe {
+        if chips.Awaits(processor) {
+            takeAnswer(processor, run)
+            if byte(run + 1) != 0 && chips.Finish(processor) return tellAsked(processor, run)
+        }
+        if (*processor).Asked.IsPort == 0 && (*(*processor).Machine).HasChips == 0 {
+            (*processor).Chip.Priority = (word(run + 16) & 15) << 4
+        }
+        (*processor).Thread = areaAt((*area()).Slot)
+        while true {
+            if byte(run + 1) != 0 || hasSignal() {
+                setHalf(run + 8, cameForSignal)
+                tellState(processor, run)
+                return fail(session.Interrupted)
+            }
+            match chips.Run(processor) {
+                Asks: { return tellAsked(processor, run) }
+                Alerted: { lookAlarms() }
+                Rests: { return cameBack(processor, run, cameForHalt) }
+                Ended: { return cameBack(processor, run, cameForShutdown) }
+                Broken: {
+                    setWord(run + 32, 0x80000021)
+                    return cameBack(processor, run, cameForEntry)
+                }
+                Unknown: {
+                    // An instruction that nobody here can finish.
+                    setHalf(run + 32, 1)
+                    setHalf(run + 36, 0)
+                    return cameBack(processor, run, cameForTrouble)
+                }
+            }
+        }
+    }
+    0
+}
+
+fn tellState(processor *chips.Processor, run usize) void {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const takes = (*(*processor).State).Flags >> 9 & 1
+        const isReady = takes != 0 && ((*(*processor).State).Shadow & 3) == 0
+        setHalf(run + 12, if isReady { 1 } else { 0 } | takes << 8)
+        setWord(run + 16, (*processor).Chip.Priority >> 4)
+        setWord(run + 24, (*processor).Chip.Base)
+    }
+}
+
+fn cameBack(processor *chips.Processor, run usize, why usize) usize {
+    setHalf(run + 8, why)
+    tellState(processor, run)
+    0
+}
+
+// A port has its value in the second page, and memory next to its address.
+fn tellAsked(processor *chips.Processor, run usize) usize {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const asked = (*processor).Asked
+        if asked.IsPort != 0 {
+            setByte(run + 32, asked.Writes)
+            setByte(run + 33, asked.Size)
+            setByte(run + 34, asked.Place)
+            setByte(run + 35, asked.Place >> 8)
+            setHalf(run + 36, 1)
+            setWord(run + 40, page)
+            if asked.Writes != 0 { setWord(run + page, asked.Value) }
+            return cameBack(processor, run, cameForPort)
+        }
+        setWord(run + 32, asked.Place)
+        setWord(run + 40, if asked.Writes != 0 { asked.Value } else { 0 })
+        setHalf(run + 48, asked.Size)
+        setByte(run + 52, asked.Writes)
+        return cameBack(processor, run, cameForMemory)
+    }
+}
+
+fn takeAnswer(processor *chips.Processor, run usize) void {
+    // SAFETY: the guest does not run while its thread is here.
+    unsafe {
+        const asked = (*processor).Asked
+        if asked.Writes != 0 return
+        (*processor).Asked.Value = if asked.IsPort != 0 { word(run + page) } else { word(run + 40) }
+    }
+}

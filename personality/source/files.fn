@@ -27,6 +27,10 @@ const isSet usize = 10
 const isRandom usize = 11
 const isFull usize = 12
 const isSignals usize = 14
+// Virtual machines: the way to make one, a machine, and a processor of it.
+const isMaker usize = 20
+const isMachine usize = 21
+const isProcessor usize = 22
 
 @layout(c)
 struct Open {
@@ -325,6 +329,7 @@ fn deviceKind(number usize) usize {
         0x107: isFull
         0x108: isRandom
         0x109: isRandom
+        0xae8: isMaker
         0x500: isTerminal
         0x501: isTerminal
         0x502: isMaster
@@ -348,7 +353,11 @@ fn refuseFound(found Found) void {
 // Opens a file by its name. Gives its number.
 fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     const writes = (flags & 3) != 0 && (flags & flagPath) == 0
-    if (flags & 3) == 3 || (flags & flagNoName) == flagNoName return fail(session.Invalid)
+    if (flags & 3) == 3 return fail(session.Invalid)
+    if (flags & flagNoName) != 0 && (flags & flagPath) == 0 {
+        if (flags & flagDirectory) == 0 || !writes return fail(session.Invalid)
+        return openUnnamed(folder, name, flags, masked(mode))
+    }
     const follow usize = if (flags & flagNoFollow) == 0 { session.WishFollow } else { 0 }
     const makes usize = if (flags & flagCreate) != 0 && (flags & flagPath) == 0 { session.WishNew } else { 0 }
     const only usize = if makes != 0 && (flags & flagOnlyNew) != 0 { session.WishOnlyNew } else { 0 }
@@ -362,7 +371,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     var opened = if directory { isDirectory } else { isFile }
     if kind == session.KindDevice {
         opened = deviceKind(found.Size)
-        if opened == isNone { why = session.NoDevice }
+        if opened == isNone || (opened == isMaker && !canHost()) { why = session.NoDevice }
     }
     if (flags & flagDirectory) != 0 && !directory { why = session.NoDirectory }
     if directory && (writes || makes != 0) { why = session.IsDirectory }
@@ -401,6 +410,32 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
         }
     }
     at
+}
+
+// A file without a name, which ends with its last number and its last stretch.
+fn openUnnamed(folder usize, name usize, flags usize, mode usize) usize {
+    const found = askOpen(folder, name, session.WishFollow | session.WishMemory | session.WishWrite |
+        session.WishNoName, mode)
+    if found.Why != 0 return found.Why
+    take(filesLock())
+    const at = number(0, Open {
+        Kind = isFile Users = 1 Size = 0 Mode = found.Mode Identity = found.Identity
+        Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose | flagNoName) Position = 0 Shared = 0
+        At = 0 End = found.Memory + 1 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0
+    }, (flags & flagClose) != 0)
+    drop(filesLock())
+    if failed(at) { refuseFound(found) }
+    at
+}
+
+// memfd_create. Such a file cannot be locked against changes: a program that asks for that later hears no.
+fn makeMemoryFile(name usize, flags usize) usize {
+    if flags > 0x1b || (flags & 4) != 0 || (flags & 0x18) == 0x18 || textLength(name) > 249 {
+        return fail(session.Invalid)
+    }
+    const how = flagBoth | if (flags & 1) != 0 { flagClose } else { 0 }
+    // SAFETY: the text stays.
+    unsafe { return openUnnamed(here(), pointerAddress(cString("/")), how, 0x1ff) }
 }
 
 // The first page of an open file, which lies before its bytes. Null when there is no room for it.
@@ -473,39 +508,32 @@ struct Shown {
     Memory usize
     Size usize
     Zeros bool
+    // How many pages lie before the bytes of the file.
+    Before usize
     Identity usize
-    // Whether there is no page of ours before the bytes.
-    Whole bool
 }
 
 fn memoryOf(number usize) Shown {
     const open = openAt(number)
     // SAFETY: the program keeps its number open meanwhile, or gets what it asked for.
     unsafe {
-        if isNull(open) return Shown {
-            Memory = fail(session.BadNumber) Size = 0 Zeros = false Identity = 0 Whole = false
-        }
-        if (*open).Kind == isZeros return Shown {
-            Memory = call.None Size = 0 Zeros = true Identity = 0 Whole = false
-        }
+        if isNull(open) return Shown { Memory = fail(session.BadNumber) Size = 0 Zeros = false Identity = 0 Before = 1 }
+        if (*open).Kind == isZeros return Shown { Memory = call.None Size = 0 Zeros = true Identity = 0 Before = 1 }
         if (*open).Kind == isDesk return Shown {
             Memory = valueOr(call.Copy(gateOf(open), call.Read | call.Write), fail(session.NoDevice)) Size = 0
-            Zeros = false Identity = 0 Whole = true
+            Zeros = false Identity = 0 Before = 0
         }
+        if (*open).Kind == isProcessor return shareRun(open)
         if (*open).Kind != isFile || !canRead(open) && ((*open).Flags & flagBoth) == 0 {
-            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false Identity = 0 Whole = false }
+            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false Identity = 0 Before = 1 }
         }
         const every = call.Read | call.Write | call.Run
         const said = if (*open).End != 0 { call.Copy((*open).End - 1, every) } else {
             call.HandleAt((*open).At, every)
         }
         const memory = valueOr(said, call.None)
-        if memory == call.None return Shown {
-            Memory = fail(session.NoMemory) Size = 0 Zeros = false Identity = 0 Whole = false
-        }
-        return Shown {
-            Memory = memory Size = sizeOfOpen(open) Zeros = false Identity = (*open).Identity Whole = false
-        }
+        if memory == call.None return Shown { Memory = fail(session.NoMemory) Size = 0 Zeros = false Identity = 0 Before = 1 }
+        return Shown { Memory = memory Size = sizeOfOpen(open) Zeros = false Identity = (*open).Identity Before = 1 }
     }
 }
 
@@ -567,6 +595,7 @@ fn endOpen(open *Open) void {
         }
         if hasEnd(open) { leaveEnd(open) }
         if hasOwnHandle((*open).Kind) && (*open).End != 0 { discard call.Drop((*open).End - 1) }
+        if (*open).Kind == isMachine || (*open).Kind == isProcessor { leaveMachine(open) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
             discard call.TakeAway(call.None, (*open).At, (*open).At + sizeOfShared((*open).Kind))
         }

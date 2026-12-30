@@ -100,6 +100,25 @@ fn prepareEvent(processor *Processor) void {
     }
 }
 
+/// Whether the guest waits for the end of what it asked for.
+fn Awaits(processor *Processor) bool {
+    // SAFETY: the guest does not run.
+    unsafe { return (*processor).Stage != 0 }
+}
+
+/// Ends what the guest asked for, as `Run` does first, but does not let it go on. Says whether it asks for more.
+fn Finish(processor *Processor) bool {
+    // SAFETY: the guest does not run.
+    unsafe {
+        const value = (*processor).Asked.Value
+        return match (*processor).Stage {
+            askedToRead: finishRead(processor, value) == asks
+            askedToWrite: finishWrite(processor) == asks
+            _: false
+        }
+    }
+}
+
 /// Runs a processor until whoever runs it has to do something. When the guest reads something from outside, the
 /// value has to stand in `Asked` before this is called again. Only one thread at a time may do this, and it began
 /// with the number that stands in `Thread`.
@@ -203,4 +222,57 @@ fn stopped(processor *Processor) usize {
         }
     }
     goesOn
+}
+
+/// Whether a processor runs (0), waits until another one starts it (1), or waits for an interrupt (3).
+fn LifeOf(processor *Processor) usize {
+    // SAFETY: the guest does not run.
+    unsafe { return if (*processor).Life == waits { 1 } else { if (*processor).Life == rests { 3 } else { 0 } } }
+}
+
+fn SetLife(processor *Processor, life usize) bool {
+    if life > 3 return false
+    // SAFETY: the guest does not run.
+    unsafe {
+        (*processor).Life = match life {
+            0: lives
+            3: rests
+            _: waits
+        }
+    }
+    true
+}
+
+/// Gives a processor an NMI. Everybody may do this.
+fn SendNmi(processor *Processor) void { order(processor, orderNmi, 0) }
+
+/// Gives the guest an interrupt before its next instruction. Says whether there is room for it.
+fn GiveInterrupt(processor *Processor, vector usize) bool {
+    if vector > 255 return false
+    // SAFETY: the guest does not run.
+    unsafe {
+        const state = (*processor).State
+        if ((*state).Event & isEvent) != 0 return false
+        (*state).Event = isEvent | vector
+        (*processor).Life = lives
+    }
+    true
+}
+
+/// A register with a number, as the guest would read it.
+fn ModelOf(processor *Processor, number usize) Option<usize> {
+    look(processor)
+    readModel(processor, number)
+}
+
+/// Changes a register with a number, as the guest would. Says whether it may.
+fn SetModel(processor *Processor, number usize, value usize) bool {
+    look(processor)
+    if number == 0x6e0 {
+        setDeadline(processor, value)
+        return true
+    }
+    if number >= 0x800 && number < 0x900 { writeNew(processor, number, value) } else {
+        writeModel(processor, number, value)
+    }
 }

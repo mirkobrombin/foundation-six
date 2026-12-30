@@ -356,6 +356,7 @@ fn beginDevices() void {
     addDevice(folder, "full", 1 << 8 | 7)
     addDevice(folder, "random", 1 << 8 | 8)
     addDevice(folder, "urandom", 1 << 8 | 9)
+    addDevice(folder, "kvm", 10 << 8 | 232)
     addDevice(folder, "tty", 5 << 8)
     addDevice(folder, "console", 5 << 8 | 1)
     addDevice(folder, "ptmx", 5 << 8 | 2)
@@ -492,6 +493,13 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
     // SAFETY: bounds: all numbers are those of nodes and files.
     unsafe {
         var file usize = 0
+        if (wishes & session.WishNoName) != 0 {
+            if found.Why != 0 return found.Why
+            if ((*tree()).Files[(*tree()).Nodes[found.Node].File].Mode & session.KindMask) != session.KindDirectory {
+                return session.NoDirectory
+            }
+            return openUnnamed(mode, time, &message)
+        }
         if found.Why != 0 {
             if (wishes & session.WishNew) == 0 || found.Folder == 0 return found.Why
             if byte(found.Name + found.Length) == 47 return session.IsDirectory
@@ -515,6 +523,19 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
             rights | if (wishes & session.WishWrite) != 0 { call.Write } else { 0 })
     }
     0
+}
+
+// Makes a file without a name. The memory leaves with the answer, as if its last name were gone already.
+fn openUnnamed(mode usize, time usize, &message call.Message) usize {
+    const file = newFile(session.KindFile | mode & 0xfff, 0, 0, time)
+    if file == 0 return session.NoSpace
+    const memory = memoryOf(file)
+    if memory != call.None {
+        tell(file, &message)
+        call.Hand(&message, memory, call.Read | call.Write | call.Run | call.Give)
+    }
+    endFile(file)
+    if memory == call.None { session.NoSpace } else { 0 }
 }
 
 // Gives back the place of a file that never got a name.
