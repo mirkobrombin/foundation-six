@@ -11,6 +11,7 @@ import six.wayland
 const noWindow usize = 1 << 32
 
 const listedLarge usize = 0
+const listedAway usize = 1
 const listedActive usize = 2
 const listedWhole usize = 3
 
@@ -93,6 +94,7 @@ methods Desktop {
     fn tellState(&self, client usize, id usize, version usize, window usize) void {
         var states = array.New<usize>()
         if self.windows[window].IsLarge { states.Push(listedLarge) }
+        if self.windows[window].IsAway { states.Push(listedAway) }
         if self.windows[window].IsActive { states.Push(listedActive) }
         if self.windows[window].IsWhole && version >= 2 { states.Push(listedWhole) }
         self.begin(client, id, wayland.OnWlrForeignToplevelHandleState)
@@ -104,6 +106,17 @@ methods Desktop {
     fn endEntry(&self, client usize, id usize) void {
         self.begin(client, id, wayland.OnWlrForeignToplevelHandleDone)
         self.end(client)
+    }
+
+    fn hasList(self) bool {
+        for client in none..len(self.clients) { if len(self.all(client, wayland.WlrForeignToplevelManager)) != 0 return true }
+        false
+    }
+
+    // Without the last list all windows come back that were put away.
+    fn keepReachable(&self) void {
+        if self.hasList() return
+        for at in none..len(self.windows) { if self.windows[at].IsUsed && self.windows[at].IsAway { self.bringBack(at) } }
     }
 
     // A window came to the screen.
@@ -151,6 +164,7 @@ methods Desktop {
             self.begin(client, id, wayland.OnWlrForeignToplevelManagerFinished)
             self.end(client)
             self.remove(client, id)
+            self.keepReachable()
             return
         }
         const code = request.Code
@@ -170,7 +184,12 @@ methods Desktop {
             self.fix(window, isLarge, true)
         } else if code == wayland.WlrForeignToplevelHandleUnsetFullscreen {
             self.fix(window, isLarge, false)
+        } else if code == wayland.WlrForeignToplevelHandleMinimize {
+            self.putAway(window)
+        } else if code == wayland.WlrForeignToplevelHandleUnsetMinimize {
+            self.bringBack(window)
         } else if code == wayland.WlrForeignToplevelHandleActivate {
+            self.bringBack(window)
             self.raise(self.windows[window].Surface)
             self.offerKeys(self.windows[window].Surface)
             self.point()

@@ -132,8 +132,15 @@ class Screen:
             self.said.append(line)
         sys.exit(f"the machine ended before `{word}`")
 
+    def ask(self, what, **arguments):
+        """Asks the machine from outside. When it is gone, its last lines say why."""
+        try:
+            return self.monitor.ask(what, **arguments)
+        except (OSError, ValueError):
+            sys.exit(f"the machine ended before `{what}`: {self.end()}\nits code is {self.machine.returncode}")
+
     def send(self, *events):
-        said = self.monitor.ask("input-send-event", events=list(events))
+        said = self.ask("input-send-event", events=list(events))
         if "error" in said:
             sys.exit(said["error"]["desc"])
         time.sleep(0.015)
@@ -171,7 +178,7 @@ class Screen:
     def shoot(self):
         """The points of the screen as red, green, and blue, or nothing while there is none."""
         path = os.path.join(self.folder, "now.ppm")
-        if "error" in self.monitor.ask("screendump", filename=path, device="card"):
+        if "error" in self.ask("screendump", filename=path, device="card"):
             return None
         with open(path, "rb") as file:
             kind, size, depth, points = file.read().split(b"\n", 3)
