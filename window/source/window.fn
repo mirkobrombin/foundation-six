@@ -47,6 +47,8 @@ enum News {
     Wheel(isize)
     /// The window got the keys, or lost them.
     Active(bool)
+    /// The text is there that `Paste` asked for. `Taken` gives it.
+    Pasted
     /// Somebody wants the window to close.
     Close
     /// The date came.
@@ -93,11 +95,14 @@ struct Window {
     out wayland.Events = wayland.Events {}
     heard array.Array<u8> = array.New<u8>()
     news array.Array<News> = array.New<News>()
+    // What came along with events that were not heard yet.
+    gifts array.Array<lines.Gift> = array.New<lines.Gift>()
+    board Clipboard = Clipboard {}
     // The numbers of objects that are free again, and the first one that was never used.
     free array.Array<usize> = array.New<usize>()
     next usize = firstFree
     // The objects of the desktop, 0 for one that it does not have.
-    globals [4]usize = [0; 4]
+    globals [5]usize = [0; 5]
     call usize = 0
     surface usize = 0
     general usize = 0
@@ -122,11 +127,14 @@ const atCompositor usize = 0
 const atShm usize = 1
 const atSeat usize = 2
 const atShell usize = 3
+// A desktop can be without this one.
+const atExchange usize = 4
+const mostGlobals usize = 5
 
 fn kindOf(at usize) usize {
-    if at == atCompositor { wayland.Compositor } else if at == atShm { wayland.Shm } else if at == atSeat { wayland.Seat } else {
+    if at == atCompositor { wayland.Compositor } else if at == atShm { wayland.Shm } else if at == atSeat { wayland.Seat } else if at == atShell {
         wayland.XdgWmBase
-    }
+    } else { wayland.DataDeviceManager }
 }
 
 fn versionOf(at usize) usize { if at == atCompositor { 4 } else if at == atSeat { 5 } else { 1 } }
@@ -186,9 +194,9 @@ methods Window {
         self.out.End()
     }
 
-    fn send(&self, handles array.Array<usize>) void {
+    fn send(&self, gifts array.Array<lines.Gift>) void {
         const bytes = self.out.Take()
-        if len(bytes) != 0 { self.line.Send(bytes, handles) }
+        if len(bytes) != 0 { self.line.Send(bytes, gifts) }
     }
 
     fn begin(&self, until usize) bool {
@@ -198,7 +206,11 @@ methods Window {
         while self.call != 0 {
             if !self.wait(until) return false
         }
-        for at in none..4 { if self.globals[at] == 0 return false }
+        for at in none..atExchange { if self.globals[at] == 0 return false }
+        if self.globals[atExchange] != 0 {
+            self.board.device = self.made()
+            self.ask(self.globals[atExchange], wayland.DataDeviceManagerGetDataDevice, [self.board.device, self.globals[atSeat]])
+        }
         self.surface = self.made()
         self.ask(self.globals[atCompositor], wayland.CompositorCreateSurface, [self.surface])
         self.general = self.made()
@@ -258,10 +270,9 @@ methods Window {
             self.pictures[at] = picture { id = self.made() from = from + at * one }
             self.ask(self.pool, wayland.ShmPoolCreateBuffer, [self.pictures[at].id, at * one, across, down, across * 4, 0])
         }
-        var handles = array.New<usize>()
-        handles.Push(memory)
-        self.send(handles)
-        discard call.Drop(memory)
+        var gifts = array.New<lines.Gift>()
+        gifts.Push(lines.Whole(memory))
+        self.send(gifts)
         true
     }
 
@@ -294,7 +305,7 @@ methods Window {
         self.ask(self.surface, wayland.SurfaceSetInputRegion, [region])
         self.ask(region, wayland.RegionDestroy, [])
         self.ask(self.surface, wayland.SurfaceCommit, [])
-        self.send(array.New<usize>())
+        self.send(array.New<lines.Gift>())
         true
     }
 
@@ -302,7 +313,7 @@ methods Window {
     fn Move(&self) void {
         if self.isOver return
         self.ask(self.level, wayland.XdgToplevelMove, [self.globals[atSeat], self.serial])
-        self.send(array.New<usize>())
+        self.send(array.New<lines.Gift>())
     }
 
     /// Waits for the next thing that happens, until a date in ticks, or for ever when that is 0.
@@ -320,27 +331,31 @@ methods Window {
             self.ask(self.level, wayland.XdgToplevelDestroy, [])
             self.ask(self.general, wayland.XdgSurfaceDestroy, [])
             self.ask(self.surface, wayland.SurfaceDestroy, [])
-            self.send(array.New<usize>())
+            self.send(array.New<lines.Gift>())
         }
         self.isOver = true
+        self.endFlows()
         self.line.Close()
     }
 
     // Waits for bytes and reads them. Gives false after the date, or when the desktop is gone.
     fn wait(&self, until usize) bool {
         if self.isOver return false
-        self.send(array.New<usize>())
-        const word = self.line.Await()
-        if !self.line.IsBusy() && self.line.State() == .Open {
-            // SAFETY: the number lives as long as the call.
-            unsafe { discard call.WaitAny(pointerAddress(addressOf(word)), 1, until) }
+        self.send(array.New<lines.Gift>())
+        var list = array.New<call.Expected>()
+        list.Push(self.line.Await())
+        const date = self.awaitFlows(&list, until)
+        if !self.line.IsBusy() && !self.areFlowsBusy() && self.line.State() == .Open {
+            // SAFETY: the list lives as long as the call.
+            unsafe { discard call.WaitAny(pointerAddress(addressOf(list[0])), len(list), date) }
         }
         self.line.Rest()
+        self.restFlows()
+        self.moveFlows()
         self.line.Go()
         var gifts = array.New<lines.Gift>()
         const more = self.line.Take(&gifts)
-        // The keymap is the only one, and the keys have their numbers.
-        for at in none..len(gifts) { discard call.Drop(gifts[at].Handle) }
+        for at in none..len(gifts) { self.gifts.Push(gifts[at]) }
         for at in none..len(more) { self.heard.Push(more[at]) }
         var at usize = 0
         while true {
@@ -356,7 +371,7 @@ methods Window {
         for left in at..len(self.heard) { rest.Push(self.heard[left]) }
         self.heard = $rest
         if self.line.State() == .Over { self.isOver = true }
-        self.send(array.New<usize>())
+        self.send(array.New<lines.Gift>())
         !self.isOver && (until == 0 || call.Ticks() < until)
     }
 
@@ -399,22 +414,32 @@ methods Window {
             self.ask(self.general, wayland.XdgSurfaceAckConfigure, [self.word(at, 0)])
             self.isTold = true
             self.take()
+        } else if object == self.board.device && object != 0 {
+            self.hearDevice(code, at)
         } else if object == self.pointer {
             self.hearPointer(code, at)
         } else if object == self.keyboard {
+            // The keys have their numbers, so nobody needs the map.
+            if code == wayland.OnKeyboardKeymap { lines.Drop(self.takeGift()) }
+            if code == wayland.OnKeyboardEnter || code == wayland.OnKeyboardKey { self.board.serial = self.word(at, 0) }
             if code == wayland.OnKeyboardEnter { self.news.Push(.Active(true)) }
             if code == wayland.OnKeyboardLeave { self.news.Push(.Active(false)) }
             if code == wayland.OnKeyboardKey {
                 self.news.Push(.Key(Press { Code = self.word(at, 2) IsDown = self.word(at, 3) == 1 }))
             }
-        } else if code == wayland.OnBufferRelease {
-            for place in none..2 {
-                if self.pictures[place].id != object continue
-                self.pictures[place].isFree = true
-                if self.isWaiting { self.news.Push(.Room) }
-                self.isWaiting = false
-            }
+        } else if code != wayland.OnBufferRelease || !self.freePicture(object) { self.hearExchange(object, code, at) }
+    }
+
+    // The desktop needs a picture no more. Gives false when the object is none.
+    fn freePicture(&self, object usize) bool {
+        for place in none..2 {
+            if self.pictures[place].id != object continue
+            self.pictures[place].isFree = true
+            if self.isWaiting { self.news.Push(.Room) }
+            self.isWaiting = false
+            return true
         }
+        false
     }
 
     fn hearPointer(&self, code usize, at usize) void {
@@ -423,6 +448,7 @@ methods Window {
         if code == wayland.OnPointerLeave { self.news.Push(.Left) }
         if code == wayland.OnPointerButton {
             self.serial = self.word(at, 0)
+            self.board.serial = self.serial
             self.news.Push(.Button(Press { Code = self.word(at, 2) IsDown = self.word(at, 3) == 1 }))
         }
         // The second word is 0 for the wheel that goes up and down.
@@ -444,7 +470,7 @@ methods Window {
     // Binds an object that the desktop offers, if it is one of those that a window needs.
     fn meet(&self, at usize) void {
         const size = self.word(at, 1)
-        for place in none..4 {
+        for place in none..mostGlobals {
             if self.globals[place] != 0 || !self.isText(at + 16, size, wayland.NameOf(kindOf(place))) continue
             const offered = self.word(at, 2 + (size + 3) / 4)
             self.globals[place] = self.made()

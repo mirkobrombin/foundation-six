@@ -45,7 +45,7 @@ const mostMemories usize = 4096
 const keysPlace usize = 0
 
 struct Shown {
-    Handle usize
+    Gift lines.Gift
     Size usize
 }
 
@@ -53,8 +53,6 @@ struct Caller {
     IsHere bool = false
     Client usize = 0
     Line lines.Line
-    // Handles that are on their way to the program.
-    Lent array.Array<usize> = array.New<usize>()
 }
 
 struct House {
@@ -88,6 +86,25 @@ fn isDone(outcome Result<usize, call.Refusal>) bool {
             false
         }
     }
+}
+
+// How many pages memory has, or 0 for a handle of something else.
+fn pagesOf(memory usize) usize {
+    const pages = call.Look(memory) else error {
+        discard error
+        return 0
+    }
+    pages
+}
+
+// A handle for another program.
+fn lent(handle usize) usize {
+    if handle == call.None return handle
+    const copied = call.Copy(handle, call.Read | call.Write | call.Give) else error {
+        discard error
+        return call.None
+    }
+    copied
 }
 
 fn show(memory usize, at usize, size usize, rights usize) bool {
@@ -181,15 +198,15 @@ methods House {
     fn arrive(&self, client usize, gift lines.Gift) bool {
         const handle = gift.Handle
         var place = len(self.memories)
-        for at in keysPlace + 1..len(self.memories) { if self.memories[at].Handle == call.None { place = at } }
+        for at in keysPlace + 1..len(self.memories) { if self.memories[at].Gift.Handle == call.None { place = at } }
         if place == mostMemories {
-            discard call.Drop(handle)
+            lines.Drop(gift)
             return false
         }
-        // What is no memory only goes on to another program, such as the end of a pipe that the clipboard fills.
-        const pages = call.Look(handle) else error {
-            discard error
-            self.keep(place, Shown { Handle = handle Size = 0 })
+        // What is no memory only goes on to another program, such as a way for the bytes of the clipboard.
+        const pages usize = if gift.Token != call.None { 0 } else { pagesOf(handle) }
+        if pages == 0 {
+            self.keep(place, Shown { Gift = gift Size = 0 })
             self.desk.Arrive(client, desktop.Memory { Name = place From = 0 Size = 0 })
             return true
         }
@@ -201,7 +218,7 @@ methods House {
             discard call.Drop(handle)
             return false
         }
-        self.keep(place, Shown { Handle = handle Size = size })
+        self.keep(place, Shown { Gift = gift Size = size })
         self.desk.Arrive(client, desktop.Memory { Name = place From = at + gift.From Size = size - gift.From })
         true
     }
@@ -214,24 +231,15 @@ methods House {
     fn answer(&self, at usize) void {
         const client = self.callers[at].Client
         const names = self.desk.TakeGifts(client)
-        var gifts = array.New<usize>()
+        var gifts = array.New<lines.Gift>()
         for index in none..len(names) {
             // The desktop can forget memory before the line has room for it.
-            const lent = call.Copy(self.memories[names[index]].Handle, call.Read | call.Write | call.Give) else error {
-                discard error
-                call.None
-            }
-            gifts.Push(lent)
-            if lent != call.None { self.callers[at].Lent.Push(lent) }
+            var gift = self.memories[names[index]].Gift
+            gift.Handle = lent(gift.Handle)
+            gift.Token = lent(gift.Token)
+            gifts.Push(gift)
         }
-        const data = self.desk.TakeEvents(client)
-        self.callers[at].Line.Send(data, gifts)
-        if !self.callers[at].Line.HasWaiting() { self.giveBack(at) }
-    }
-
-    fn giveBack(&self, at usize) void {
-        for index in none..len(self.callers[at].Lent) { discard call.Drop(self.callers[at].Lent[index]) }
-        self.callers[at].Lent.Clear()
+        self.callers[at].Line.Send(self.desk.TakeEvents(client), gifts)
     }
 
     fn answerAll(&self) void {
@@ -243,7 +251,6 @@ methods House {
             if isOver || self.desk.IsOver(self.callers[at].Client) {
                 self.desk.Leave(self.callers[at].Client)
                 self.callers[at].Line.Close()
-                self.giveBack(at)
                 self.callers[at].IsHere = false
             }
         }
@@ -255,8 +262,8 @@ methods House {
         const shown = self.memories[place]
         const at = memoryAt + place * memoryStep
         discard call.TakeAway(call.None, at, at + shown.Size)
-        discard call.Drop(shown.Handle)
-        self.memories[place] = Shown { Handle = call.None Size = 0 }
+        lines.Drop(shown.Gift)
+        self.memories[place] = Shown { Gift = lines.Whole(call.None) Size = 0 }
     }
 
     // Listens to all programs. Gives false when none of them had anything to say.
@@ -438,7 +445,7 @@ fn main(args [String]) i32 {
     var desk = desktop.New(screen.Width, screen.Height)
     var house = House { desk = $desk screen = $screen meets = meets }
     const keys = if len(args) > 1 { readKeys(args[1]) } else { desktop.Memory { Name = call.None From = 0 Size = 0 } }
-    house.memories.Push(Shown { Handle = keys.Name Size = 0 })
+    house.memories.Push(Shown { Gift = lines.Whole(keys.Name) Size = 0 })
     house.desk.Keys = desktop.Memory { Name = keysPlace From = keys.From Size = keys.Size }
     house.run()
     0

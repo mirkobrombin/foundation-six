@@ -22,6 +22,10 @@ const mostOutside usize = 16
 const outsideRoom usize = 65536
 // More than this nobody sends with one handle to a program for Linux.
 const largestGift usize = 1 << 24
+// More room than this a way for bytes from outside does not have.
+const mostWay usize = 1 << 20
+// From here on the numbers in the lock of a pipe stand for programs outside.
+const guestMark usize = 1 << 30
 // A program outside that is not there yet, or failed and begins anew, gets so many milliseconds until its callers hear
 // that nobody is there.
 const patience usize = 5000
@@ -191,8 +195,15 @@ fn packOutside(index usize, handle usize, &message call.Message) usize {
                 endParcel(ticket % mostParcels)
                 return session.NoMemory
             }
-            const isAdded = addPart(ticket, wordsIn(&message), handle)
-            const isPacked = isAdded && isDone(machineFiles().Pack(key, paths.Part {
+            const memory = if kind == session.PartWriter { memoryOfEnd(handle) } else { call.None }
+            var isPacked = addPart(ticket, wordsIn(&message), handle)
+            if isPacked && memory != call.None {
+                isPacked = isDone(machineFiles().Pack(key, paths.Part {
+                    Words = [pairs.FlowPart, guestName(ticket), 0, 0] File = paths.Root Rights = 0 Handle = memory
+                }))
+            }
+            dropSome(memory)
+            isPacked = isPacked && isDone(machineFiles().Pack(key, paths.Part {
                 Words = [0, 0, 0, 0] File = paths.Root Rights = 0 Handle = gate
             }))
             // The parcel ends with the gate, also when that went nowhere.
@@ -238,6 +249,30 @@ fn wordsIn(&message call.Message) [5]usize {
     var words [5]usize = [0; 5]
     for word in none..5 { words[word] = message.Words[2 + word] }
     words
+}
+
+// The memory of a pipe, for a program outside that gets the end where one writes. It writes there as programs for Linux do,
+// and needs no help from here.
+fn memoryOfEnd(gate usize) usize {
+    // SAFETY: bounds: the mark is one that this program gave.
+    unsafe {
+        const mark = valueOr(call.LookGate(gate, state.Door), 0)
+        if mark < pipeMark || mark >= terminalMark || mark % 2 == 0 return call.None
+        const memory = state.Pipes[pipeWith(mark)].Memory
+        return if memory == 0 { call.None } else { valueOr(call.Copy(memory - 1, call.Read | call.Write | call.Give), call.None) }
+    }
+}
+
+// The number of a program outside in the lock of a pipe. Processes have lower ones.
+fn guestName(ticket usize) usize { guestMark | ticket & (guestMark - 1) }
+
+// Whether a program outside still has the end of a pipe that it got with such a number.
+fn livesOutside(name usize) bool {
+    // SAFETY: bounds: the place is below the most.
+    unsafe {
+        const key = sockets.Parcels[name % mostParcels].Key
+        return key != 0 && guestName(key) == name
+    }
 }
 
 // Nobody outside has a gate any more that stood for a file.
@@ -294,6 +329,16 @@ fn parcelFrom(index usize, key usize) usize {
             }
             if part.File != paths.Root { discard machineFiles().LetGo(part.File) }
             if part.Handle == call.None continue
+            if part.Words[0] == pairs.FlowPart && left != 0 {
+                const end = machineFiles().Unpack(key, &left) else why {
+                    discard why
+                    discard call.Drop(part.Handle)
+                    return made
+                }
+                if end.File != paths.Root { discard machineFiles().LetGo(end.File) }
+                takeWay(made, part.Handle, part.Words[1], end.Handle)
+                continue
+            }
             const mark = valueOr(call.LookGate(part.Handle, state.Door), 0)
             if mark >= ticketMark {
                 openTicket(made, mark - ticketMark)
@@ -305,6 +350,51 @@ fn parcelFrom(index usize, key usize) usize {
             discard call.Drop(part.Handle)
         }
         return made
+    }
+}
+
+// Puts a way for bytes from outside into a parcel, which then has the two handles. The end of a pipe that comes back is
+// that one again, and a pair is a socket, where the program writes as into a pipe.
+fn takeWay(parcel usize, memory usize, name usize, end usize) void {
+    if end == call.None {
+        discard call.Drop(memory)
+        return
+    }
+    var mark usize = 0
+    // SAFETY: the door stays.
+    unsafe { mark = valueOr(call.LookGate(end, state.Door), 0) }
+    const room = if name == 0 { pairs.RoomOf(memory) } else { 0 }
+    if mark >= ticketMark || room == 0 || room > mostWay {
+        if mark >= ticketMark { openTicket(parcel, mark - ticketMark) }
+        discard call.Drop(memory)
+        discard call.Drop(end)
+        return
+    }
+    const index = newSocket(session.SocketStream, 0)
+    const common = valueOr(call.NewMemory(1), call.None)
+    const position = valueOr(call.NewMemory(1), call.None)
+    var gate = call.None
+    // SAFETY: bounds: the socket is a new one.
+    unsafe {
+        if index != mostSockets {
+            sockets.All[index].Memory = memory
+            sockets.All[index].State = isJoined
+            gate = valueOr(call.NewGate(state.Door, socketMark + index), call.None)
+        }
+        if gate == call.None || common == call.None || position == call.None {
+            if index == mostSockets { discard call.Drop(memory) } else if gate == call.None { endSocket(index) }
+            for handle in [gate, common, position, end] { dropSome(handle) }
+            return
+        }
+        // Whoever gets it both reads and writes, as with every socket.
+        var flags usize = 2
+        const word = call.Part { Offset = 8 To = pointerAddress(addressOf(flags)) Size = 8 }
+        discard call.WriteMemory(position, addressOf(word), 1, 0)
+        const number = sockets.All[index].Number
+        discard addPart(parcel, [session.PartSocket, flags, 0, session.KindSocket | 0x1ff, number], gate) &&
+            addPart(parcel, [session.PartPosition, 0, 0, 0, 0], position) &&
+            addPart(parcel, [session.PartLine, session.SocketStream, isJoined | pairs.Second << 8, 0, 0], common) &&
+            addPart(parcel, [session.PartToken, 0, 0, 0, 0], end)
     }
 }
 

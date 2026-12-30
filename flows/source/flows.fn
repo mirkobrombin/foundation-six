@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.flows
+
+import std.atomic
+import six.bytes
+import six.call
+import six.pairs
+import six.store
+import six.tty
+
+// Bytes that one program sends to another one that it does not know, such as what somebody copies and pastes. The reader
+// makes the way and hands its far end on, and whoever gets that writes there. Such an end is memory together with a
+// handle, and the reader hears when nobody has that handle any more. Two kinds of memory come: that of a pair, and the
+// ring of a pipe, when the reader is a program for Linux. Nothing here waits.
+
+const none usize = 0
+const page usize = store.PageSize
+/// How many bytes are on their way at most, when the reader made a pair.
+const Room usize = 65536
+/// A pair with more room than this is refused.
+const mostRoom usize = 1 << 20
+/// How many bytes of addresses an end needs at most.
+const Shown usize = 4 << 20
+
+// No count of bytes goes so far.
+const mostCount usize = 1 << 62
+const waited u32 = 1 << 31
+// How long somebody else may hold the lock of a pipe. A program for Linux takes it over after the same time, when the one
+// who had it is gone.
+const patience usize = 20000
+
+/// The far end, as it goes to the writer.
+struct End {
+    Memory usize
+    /// Whoever has it can still write.
+    Token usize
+    /// 0 for a pair. For a pipe it is the number that the writer puts into its lock.
+    Name usize
+}
+
+enum Trouble {
+    /// There is no room now. `Await` tells what to wait for.
+    Full
+    /// Nobody reads any more.
+    Over
+}
+
+/// The end that writes.
+struct Writer {
+    given End
+    at usize
+    pair pairs.End
+    isWaiting bool = false
+    // Somebody else has the lock of the pipe, since this date, and the lock has this number.
+    since usize = 0
+    seen usize = 0
+}
+
+/// The end that reads, and the way that it made.
+struct Reader {
+    pair pairs.End
+}
+
+/// Begins to write. The handles belong to the writer afterwards, also when it gives nothing. It needs `Shown` free bytes at
+/// an address.
+fn Open(given End, at usize) Option<Writer> {
+    if given.Name == 0 {
+        const room = pairs.RoomOf(given.Memory)
+        if room != 0 && room <= mostRoom {
+            const pair = pairs.Open(given.Memory, call.None, given.Token, pairs.Second, .Stream, at) else {
+                drop(given)
+                return .None
+            }
+            return .Some(Writer { given = given at = at pair = pair })
+        }
+    } else if given.Name < usize.From(waited) && pagesOf(given.Memory) == tty.RingRoom / page + 1 {
+        const shown = call.Map(call.None, call.Stretch {
+            Memory = given.Memory Offset = 0 From = at End = at + page + tty.RingRoom Rights = call.Read | call.Write Private = false
+        })
+        if isDone(shown) return .Some(Writer { given = given at = at pair = pairs.NoEnd() })
+    }
+    drop(given)
+    .None
+}
+
+/// Makes a way for bytes, and gives its far end, which the caller hands on and drops. It needs `Shown` free bytes at an
+/// address.
+fn NewReader(at usize, &far End) Option<Reader> {
+    const nothing = End { Memory = call.None Token = call.None Name = 0 }
+    far = nothing
+    const memory = numberOf(pairs.NewPair(Room))
+    if memory == call.None return .None
+    const near = numberOf(pairs.NewToken(memory, pairs.First))
+    const made = End {
+        Memory = numberOf(call.Copy(memory, call.Read | call.Write | call.Give))
+        Token = numberOf(pairs.NewToken(memory, pairs.Second)) Name = 0
+    }
+    if near != call.None && made.Token != call.None && made.Memory != call.None {
+        match pairs.Open(memory, call.None, near, pairs.First, .Stream, at) {
+            Some(pair): {
+                far = made
+                return .Some(Reader { pair = pair })
+            }
+            None: {}
+        }
+    }
+    drop(End { Memory = memory Token = near Name = 0 })
+    drop(made)
+    .None
+}
+
+/// What stands for a reader where there is none.
+fn NoReader() Reader { Reader { pair = pairs.NoEnd() } }
+
+fn drop(end End) void { for handle in [end.Memory, end.Token] { if handle != call.None { discard call.Drop(handle) } } }
+
+fn numberOf(outcome Result<usize, call.Refusal>) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.None
+        }
+    }
+}
+
+fn isDone(outcome Result<usize, call.Refusal>) bool { numberOf(outcome) != call.None }
+
+fn pagesOf(memory usize) usize {
+    const pages = numberOf(call.Look(memory))
+    if pages == call.None { 0 } else { pages }
+}
+
+fn wake(number *atomic.Atomic<u32>, most usize) void {
+    // SAFETY: the memory is shown as long as the end is open.
+    unsafe { discard call.Wake(*number, most) }
+}
+
+methods Writer {
+    fn ring(self) *tty.Ring {
+        // SAFETY: the ring is shown as long as the end is open.
+        unsafe { return pointerFromAddress<*tty.Ring>(self.at) }
+    }
+
+    /// Writes as many bytes as there is room for, and gives how many.
+    fn Write(&self, piece store.Piece) Result<usize, Trouble> {
+        if self.given.Name != 0 return self.put(piece)
+        match self.pair.Put(piece, 0) {
+            Ok(size): { return .Ok(size) }
+            Err(trouble): { return .Err(if trouble == .Nothing { Trouble.Full } else { Trouble.Over }) }
+        }
+    }
+
+    fn put(&self, piece store.Piece) Result<usize, Trouble> {
+        const ring = self.ring()
+        // SAFETY: the ring is shown, and both parts of the copy lie within it, whatever others wrote into the counts.
+        unsafe {
+            if (*ring).NoReaders.Load(.SequentiallyConsistent) != 0 return .Err(.Over)
+            if !self.lock() return .Err(if call.Ticks() - self.since > patience * call.TicksPerMillisecond() { Trouble.Over } else { Trouble.Full })
+            const written = (*ring).Written.Load(.Relaxed)
+            // Nobody writes so much, and more cannot be counted.
+            const room = if written < mostCount { self.room() } else { 0 }
+            const size = if piece.Size < room { piece.Size } else { room }
+            if size != 0 {
+                const from = written % tty.RingRoom
+                const first = if size < tty.RingRoom - from { size } else { tty.RingRoom - from }
+                bytes.Copy(piece.From, self.at + page + from, first)
+                if first != size { bytes.Copy(piece.From + first, self.at + page, size - first) }
+                (*ring).Written.Store(written + size, .SequentiallyConsistent)
+            }
+            if ((*ring).WriteLock.Swap(0, .Release) & waited) != 0 { wake(addressOf((*ring).WriteLock), 1) }
+            if size == 0 return .Err(.Full)
+            if (*ring).ReadersWait.Load(.SequentiallyConsistent) != 0 {
+                discard (*ring).ForReaders.Add(1, .SequentiallyConsistent)
+                wake(addressOf((*ring).ForReaders), 1 << 20)
+            }
+            return .Ok(size)
+        }
+    }
+
+    fn room(self) usize {
+        const ring = self.ring()
+        // SAFETY: the ring is shown.
+        unsafe {
+            const read = (*ring).Read.Load(.SequentiallyConsistent)
+            const written = (*ring).Written.Load(.SequentiallyConsistent)
+            if written < read return tty.RingRoom
+            return if written - read < tty.RingRoom { tty.RingRoom - (written - read) } else { 0 }
+        }
+    }
+
+    // Takes the lock of the pipe. When somebody else has it, that one is told to wake this program.
+    fn lock(&self) bool {
+        const ring = self.ring()
+        const name = u32.From(self.given.Name) else { return false }
+        // Whoever waited does not know who else does.
+        const mine = if self.since == 0 { name } else { name | waited }
+        // SAFETY: the ring is shown.
+        unsafe {
+            const place = addressOf((*ring).WriteLock)
+            var seen = (*place).CompareExchange(0, mine, .Acquire)
+            while seen != 0 {
+                if (seen & waited) != 0 || (*place).CompareExchange(seen, seen | waited, .Relaxed) == seen {
+                    if self.since == 0 { self.since = call.Ticks() }
+                    self.seen = usize.From(seen | waited)
+                    return false
+                }
+                seen = (*place).CompareExchange(0, mine, .Acquire)
+            }
+        }
+        self.since = 0
+        true
+    }
+
+    /// Whether `Write` has something to say now.
+    fn IsBusy(self) bool {
+        if self.given.Name == 0 return self.pair.CanWrite(1)
+        const ring = self.ring()
+        // SAFETY: the ring is shown.
+        unsafe {
+            if (*ring).NoReaders.Load(.SequentiallyConsistent) != 0 return true
+            if self.since != 0 return usize.From((*ring).WriteLock.Load(.SequentiallyConsistent)) != self.seen
+        }
+        self.room() != 0
+    }
+
+    /// Says that this thread will wait, and gives the number to wait for. Look once more at `IsBusy` before that. `Rest`
+    /// ends it.
+    fn Await(&self) call.Expected {
+        if self.given.Name == 0 return self.pair.Await()
+        const ring = self.ring()
+        // SAFETY: the ring is shown.
+        unsafe {
+            if self.since != 0 return call.Expected { Address = pointerAddress(addressOf((*ring).WriteLock)) Value = self.seen }
+            if !self.isWaiting { discard (*ring).WritersWait.Add(1, .SequentiallyConsistent) }
+            self.isWaiting = true
+            return call.Expected {
+                Address = self.at + tty.ForWritersAt
+                Value = usize.From((*ring).ForWriters.Load(.SequentiallyConsistent))
+            }
+        }
+    }
+
+    fn Rest(&self) void {
+        if self.given.Name == 0 { self.pair.Rest() } else if self.isWaiting {
+            // SAFETY: the ring is shown.
+            unsafe { discard (*self.ring()).WritersWait.Subtract(1, .Relaxed) }
+            self.isWaiting = false
+        }
+    }
+
+    /// The date when `Write` is worth another try in any case, or 0.
+    fn Date(self) usize { if self.since == 0 { 0 } else { self.since + (patience + 1) * call.TicksPerMillisecond() } }
+
+    /// Ends it. The reader gets all that was written, and then hears that this was all.
+    fn Close(&self) void {
+        self.Rest()
+        if self.given.Name == 0 {
+            self.pair.Close()
+            return
+        }
+        // Somebody woke this program to take the lock, and it does not.
+        // SAFETY: the ring is shown.
+        unsafe { if self.since != 0 { wake(addressOf((*self.ring()).WriteLock), 1) } }
+        discard call.TakeAway(call.None, self.at, self.at + page + tty.RingRoom)
+        drop(self.given)
+    }
+}
+
+methods Reader {
+    /// Takes what came, up to a size, to an address. `Full` means that nothing is there, and `Over` that nothing comes any
+    /// more.
+    ///
+    /// SAFETY: the caller owns the memory where the bytes go.
+    fn Take(self, into usize, most usize) Result<usize, Trouble> {
+        const got = self.pair.Take(into, most, false) else trouble {
+            return .Err(if trouble == .Nothing { Trouble.Full } else { Trouble.Over })
+        }
+        .Ok(got.Size)
+    }
+
+    fn IsBusy(self) bool { self.pair.CanRead() }
+
+    /// The same as for a writer.
+    fn Await(self) call.Expected { self.pair.Await() }
+
+    fn Rest(self) void { self.pair.Rest() }
+
+    fn Close(self) void { self.pair.Close() }
+}

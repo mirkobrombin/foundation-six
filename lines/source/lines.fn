@@ -9,7 +9,7 @@ import six.store
 // The line between a program with windows and the desktop: a stream of bytes, and handles of memory that go with them. For
 // programs with the runtime. Nobody waits here, `Await` gives the number to wait for.
 
-extern c fn makeParcel(pair usize, handles *const usize, count usize) usize as six_parcel
+extern c fn makeParcel(pair usize, handles *const usize, words *const usize, count usize) usize as six_parcel
 extern c fn unpackOne(key usize, left *usize, words *usize) usize as six_unpack
 
 const none usize = 0
@@ -28,20 +28,31 @@ enum State {
     Over
 }
 
-/// Memory that came from the other side. Its bytes begin at a place within, and are as many as it says, or 0 for all.
-@layout(c)
+/// Something that goes along with bytes. It belongs to whoever has it.
 struct Gift {
+    /// Memory. Its bytes begin at a place within, and are as many as it says, or 0 for all.
     Handle usize
-    From usize
-    Size usize
+    From usize = 0
+    Size usize = 0
+    /// With this handle it is a way for bytes: `flows.Open` writes them, and `Name` is a part of what that needs.
+    Token usize = call.None
+    Name usize = 0
 }
+
+/// Memory from its first byte on.
+fn Whole(memory usize) Gift { Gift { Handle = memory } }
+
+/// Drops the handles of a gift.
+fn Drop(gift Gift) void { for handle in [gift.Handle, gift.Token] { if handle != call.None { discard call.Drop(handle) } } }
 
 struct Line {
     end pairs.End
     pair usize
     waits array.Array<u8>
     from usize
+    // Two words for each handle.
     gives array.Array<usize>
+    words array.Array<usize>
     isOver bool
 }
 
@@ -50,7 +61,7 @@ struct Line {
 fn New(pair usize, token usize, side usize, at usize) Option<Line> {
     if pairs.RoomOf(pair) != Room return .None
     const end = pairs.Open(pair, call.None, token, side, .Stream, at) else { return .None }
-    .Some(Line { end = end pair = pair waits = array.New<u8>() from = 0 gives = array.New<usize>() isOver = false })
+    .Some(Line { end = end pair = pair waits = array.New<u8>() from = 0 gives = array.New<usize>() words = array.New<usize>() isOver = false })
 }
 
 methods Line {
@@ -68,11 +79,27 @@ methods Line {
 
     fn HasWaiting(self) bool { self.from < len(self.waits) }
 
-    /// Sends bytes, and handles that the other side gets not later than them. This program keeps its handles.
-    fn Send(&self, bytes array.Array<u8>, handles array.Array<usize>) void {
+    /// Sends bytes, and gifts that the other side gets not later than them. These belong to the line now.
+    fn Send(&self, bytes array.Array<u8>, gifts array.Array<Gift>) void {
         for at in none..len(bytes) { self.waits.Push(bytes[at]) }
-        for at in none..len(handles) { self.gives.Push(handles[at]) }
+        for at in none..len(gifts) {
+            const isWay = gifts[at].Token != call.None
+            self.give(gifts[at].Handle, if isWay { pairs.FlowPart } else { gifts[at].From }, if isWay { gifts[at].Name } else { gifts[at].Size })
+            if isWay { self.give(gifts[at].Token, 0, 0) }
+        }
         self.Go()
+    }
+
+    fn give(&self, handle usize, first usize, second usize) void {
+        self.gives.Push(handle)
+        self.words.Push(first)
+        self.words.Push(second)
+    }
+
+    fn dropGives(&self) void {
+        for at in none..len(self.gives) { if self.gives[at] != call.None { discard call.Drop(self.gives[at]) } }
+        self.gives.Clear()
+        self.words.Clear()
     }
 
     /// Sends what waits, as much as there is room for.
@@ -81,14 +108,14 @@ methods Line {
             var key usize = 0
             if len(self.gives) != 0 {
                 if !self.end.CanWrite(1) break
-                // SAFETY: bounds: the list has as many numbers.
-                unsafe { key = makeParcel(self.pair, addressOf(self.gives[0]), len(self.gives)) }
+                // SAFETY: bounds: the lists have as many numbers.
+                unsafe { key = makeParcel(self.pair, addressOf(self.gives[0]), addressOf(self.words[0]), len(self.gives)) }
+                self.dropGives()
                 if key == 0 {
                     // Without its memory a window would show something wrong, so the talk ends.
                     self.isOver = true
                     return
                 }
-                self.gives.Clear()
             }
             // SAFETY: bounds: so many bytes are left in the list.
             const piece = unsafePiece(self.waits, self.from)
@@ -128,19 +155,28 @@ methods Line {
 
     fn open(&self, key usize, &gifts array.Array<Gift>) void {
         var left usize = 1
+        // The last one is a way for bytes without its token.
+        var isHalf = false
         while left != 0 {
             var words [2]usize = [0, 0]
             // SAFETY: the numbers live as long as the call.
             unsafe {
                 const handle = unpackOne(key, addressOf(left), addressOf(words[0]))
-                if handle == call.None || len(gifts) == mostHandles {
+                if handle == call.None || !isHalf && len(gifts) == mostHandles {
                     if handle != call.None { discard call.Drop(handle) }
                     self.isOver = true
                     return
                 }
-                gifts.Push(Gift { Handle = handle From = words[0] Size = words[1] })
+                if isHalf {
+                    gifts[len(gifts) - 1].Token = handle
+                    isHalf = false
+                } else if words[0] == pairs.FlowPart {
+                    gifts.Push(Gift { Handle = handle Name = words[1] })
+                    isHalf = true
+                } else { gifts.Push(Gift { Handle = handle From = words[0] Size = words[1] }) }
             }
         }
+        if isHalf { self.isOver = true }
     }
 
     /// The other side did something that no program does. `Close` follows.
@@ -149,6 +185,7 @@ methods Line {
     /// Ends the line, once. What was sent can still be read, and bytes that wait are lost.
     fn Close(&self) void {
         self.end.Close()
+        self.dropGives()
         self.isOver = true
     }
 }

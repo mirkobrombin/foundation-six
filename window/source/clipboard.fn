@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.window
+
+import std.array
+import std.buffer
+import std.text
+import six.call
+import six.flows
+import six.lines
+import six.store
+import six.wayland
+
+// Text that a window copies and pastes. The desktop only knows what kinds there are. The bytes go from program to program:
+// whoever pastes makes a way for them, and whoever copied writes there, so both can take as long as they like.
+
+/// Longer text is not taken from others.
+const MostText usize = 16 << 20
+const mostKind usize = 3
+// So many programs can read what this one copied at the same time.
+const mostSent usize = 16
+const flowsAt usize = 35 << 40
+
+// The kinds of text, the best one first.
+fn kindName(at usize) String { if at == 0 { "text/plain;charset=utf-8" } else if at == 1 { "UTF8_STRING" } else { "text/plain" } }
+
+// Something that this window copied. The desktop says when it is over.
+struct source {
+    id usize
+    words String
+}
+
+// Something that whoever copied has. `kind` is the best kind of text that it knows, or the most for none.
+struct offer {
+    id usize
+    kind usize
+}
+
+struct sent {
+    writer flows.Writer
+    place usize
+    bytes array.Array<u8>
+    from usize = 0
+}
+
+struct Clipboard {
+    device usize = 0
+    sources array.Array<source> = array.New<source>()
+    offers array.Array<offer> = array.New<offer>()
+    // The one that somebody selected, or 0.
+    selected usize = 0
+    // The number of the last thing that the user did here.
+    serial usize = 0
+    sent array.Array<sent> = array.New<sent>()
+    reader flows.Reader = flows.NoReader()
+    isReading bool = false
+    came buffer.Buffer = buffer.New()
+    taken String = ""
+}
+
+fn bytesOf(words String) array.Array<u8> {
+    var bytes = array.New<u8>()
+    for at in none..usize.From(text.ByteLen(words)) {
+        const letter = text.ByteAt(words, u64.From(at)) else { return bytes }
+        const small = u8.From(letter) else { return bytes }
+        bytes.Push(small)
+    }
+    bytes
+}
+
+methods Window {
+    /// Copies text, so that this program and others can paste it. That needs the keys, and lasts as long as the window, or
+    /// until somebody copies something else.
+    fn Copy(&self, words String) void {
+        if self.isOver || self.board.device == 0 return
+        const id = self.made()
+        self.ask(self.globals[atExchange], wayland.DataDeviceManagerCreateDataSource, [id])
+        for kind in none..mostKind {
+            self.out.Begin(id, wayland.DataSourceOffer)
+            self.out.Text(kindName(kind))
+            self.out.End()
+        }
+        self.ask(self.board.device, wayland.DataDeviceSetSelection, [id, self.board.serial])
+        self.board.sources.Push(source { id = id words = text.Copy(words) })
+        self.send(array.New<lines.Gift>())
+    }
+
+    /// Asks for the text that somebody copied last. `Pasted` tells when it is there. Gives false when there is none.
+    fn Paste(&self) bool {
+        if self.isOver return false
+        const count = len(self.board.sources)
+        // The desktop takes a source away as soon as another one counts.
+        if count != 0 {
+            self.endReading()
+            self.board.taken = text.Copy(self.board.sources[count - 1].words)
+            self.news.Push(.Pasted)
+            return true
+        }
+        var kind = mostKind
+        for at in none..len(self.board.offers) {
+            if self.board.offers[at].id == self.board.selected { kind = self.board.offers[at].kind }
+        }
+        if self.board.selected == 0 || kind == mostKind return false
+        self.endReading()
+        var far = flows.End { Memory = call.None Token = call.None Name = 0 }
+        const reader = flows.NewReader(flowsAt + mostSent * flows.Shown, &far) else { return false }
+        self.board.reader = reader
+        self.board.isReading = true
+        self.out.Begin(self.board.selected, wayland.DataOfferReceive)
+        self.out.Text(kindName(kind))
+        self.out.End()
+        var gifts = array.New<lines.Gift>()
+        gifts.Push(lines.Gift { Handle = far.Memory Token = far.Token Name = far.Name })
+        self.send(gifts)
+        true
+    }
+
+    /// The text that `Pasted` told about.
+    fn Taken(self) String { text.Copy(self.board.taken) }
+
+    fn endReading(&self) void {
+        if self.board.isReading { self.board.reader.Close() }
+        self.board.isReading = false
+        self.board.came.Clear()
+    }
+
+    fn endFlows(&self) void {
+        self.endReading()
+        for at in none..len(self.board.sent) { self.board.sent[at].writer.Close() }
+        self.board.sent.Clear()
+        for at in none..len(self.gifts) { lines.Drop(self.gifts[at]) }
+        self.gifts.Clear()
+    }
+
+    // Lists the numbers that tell of news, and gives the date when to look in any case.
+    fn awaitFlows(&self, &list array.Array<call.Expected>, until usize) usize {
+        var date = until
+        if self.board.isReading { list.Push(self.board.reader.Await()) }
+        for at in none..len(self.board.sent) {
+            list.Push(self.board.sent[at].writer.Await())
+            const next = self.board.sent[at].writer.Date()
+            if next != 0 && (date == 0 || next < date) { date = next }
+        }
+        date
+    }
+
+    fn areFlowsBusy(self) bool {
+        if self.board.isReading && self.board.reader.IsBusy() return true
+        for at in none..len(self.board.sent) { if self.board.sent[at].writer.IsBusy() return true }
+        false
+    }
+
+    fn restFlows(&self) void {
+        if self.board.isReading { self.board.reader.Rest() }
+        for at in none..len(self.board.sent) { self.board.sent[at].writer.Rest() }
+    }
+
+    fn moveFlows(&self) void {
+        if self.board.isReading { self.read() }
+        var at = len(self.board.sent)
+        while at != 0 {
+            at -= 1
+            if self.write(at) continue
+            self.board.sent[at].writer.Close()
+            discard self.board.sent.Remove(at)
+        }
+    }
+
+    // Writes what there is room for. Gives false when all is written, or nobody wants it.
+    fn write(&self, at usize) bool {
+        while self.board.sent[at].from < len(self.board.sent[at].bytes) {
+            const from = self.board.sent[at].from
+            // SAFETY: bounds: so many bytes are left.
+            const piece = unsafePiece(self.board.sent[at].bytes, from)
+            const count = self.board.sent[at].writer.Write(piece) else trouble { return trouble == .Full }
+            self.board.sent[at].from = from + count
+        }
+        false
+    }
+
+    fn read(&self) void {
+        var room [4096]u8 = [0; 4096]
+        // Not all at once, so that the window goes on.
+        for turn in none..64 {
+            discard turn
+            // SAFETY: bounds: the room has its size.
+            unsafe {
+                const count = self.board.reader.Take(pointerAddress(addressOf(room[0])), 4096) else trouble {
+                    if trouble == .Over { self.endPaste() }
+                    return
+                }
+                for at in none..count { self.board.came.Push(u64.From(room[at])) }
+            }
+            if self.board.came.Len() > MostText {
+                self.endReading()
+                return
+            }
+        }
+    }
+
+    // All bytes are there. What is no text counts as nothing.
+    fn endPaste(&self) void {
+        self.board.taken = ""
+        match self.board.came.Text() {
+            Some(words): { self.board.taken = words }
+            None: {}
+        }
+        self.endReading()
+        self.news.Push(.Pasted)
+    }
+
+    // What came along with the event that is heard now.
+    fn takeGift(&self) lines.Gift { if len(self.gifts) == 0 { lines.Whole(call.None) } else { self.gifts.Remove(0) } }
+
+    fn hearDevice(&self, code usize, at usize) void {
+        if code == wayland.OnDataDeviceDataOffer { self.board.offers.Push(offer { id = self.word(at, 0) kind = mostKind }) }
+        if code == wayland.OnDataDeviceSelection {
+            self.board.selected = self.word(at, 0)
+            var place = len(self.board.offers)
+            while place != 0 {
+                place -= 1
+                if self.board.offers[place].id == self.board.selected continue
+                self.ask(self.board.offers[place].id, wayland.DataOfferDestroy, [])
+                discard self.board.offers.Remove(place)
+            }
+        }
+    }
+
+    // Hears of an object that this window copied or could paste, if it is one.
+    fn hearExchange(&self, object usize, code usize, at usize) void {
+        for place in none..len(self.board.offers) {
+            if self.board.offers[place].id != object continue
+            if code != wayland.OnDataOfferOffer return
+            for kind in none..self.board.offers[place].kind {
+                if !self.isText(at + 12, self.word(at, 0), kindName(kind)) continue
+                self.board.offers[place].kind = kind
+                return
+            }
+            return
+        }
+        for place in none..len(self.board.sources) {
+            if self.board.sources[place].id != object continue
+            if code == wayland.OnDataSourceSend {
+                const words = text.Copy(self.board.sources[place].words)
+                self.beginSend(words)
+            }
+            if code == wayland.OnDataSourceCancelled {
+                self.ask(object, wayland.DataSourceDestroy, [])
+                discard self.board.sources.Remove(place)
+            }
+            return
+        }
+    }
+
+    fn beginSend(&self, words String) void {
+        const gift = self.takeGift()
+        var isTaken [16]bool = [false; 16]
+        for at in none..len(self.board.sent) { isTaken[self.board.sent[at].place] = true }
+        var place usize = 0
+        while place < mostSent && isTaken[place] { place += 1 }
+        // Without a token it is nothing that this program can write to.
+        if place == mostSent || gift.Token == call.None {
+            lines.Drop(gift)
+            return
+        }
+        const far = flows.End { Memory = gift.Handle Token = gift.Token Name = gift.Name }
+        const writer = flows.Open(far, flowsAt + place * flows.Shown) else { return }
+        self.board.sent.Push(sent { writer = writer place = place bytes = bytesOf(words) })
+    }
+}
+
+fn unsafePiece(bytes array.Array<u8>, from usize) store.Piece {
+    // SAFETY: bounds: the caller has more bytes than `from`.
+    unsafe { return store.Piece { From = pointerAddress(addressOf(bytes[from])) Size = len(bytes) - from } }
+}

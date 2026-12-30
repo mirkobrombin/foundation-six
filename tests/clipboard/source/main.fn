@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.array
+import std.buffer
+import std.text
+import six.call
+import six.window
+
+// Copies text for programs for Linux and pastes theirs, together with the shell of box.sh. Each side says when it has
+// what the other one copied.
+//   clip SOCKET
+
+const none usize = 0
+const wide usize = 200
+const high usize = 120
+const second usize = 1000
+/// How many lines the long text has. Each has 40 bytes, so it goes through every ring many times.
+const lines usize = 50000
+
+fn later(milliseconds usize) usize { call.Ticks() + milliseconds * call.TicksPerMillisecond() }
+
+struct Test {
+    pane window.Window
+    points array.Array<u32>
+    isActive bool = false
+    // Whether what was asked for is there.
+    isPasted bool = false
+}
+
+methods Test {
+    fn show(&self) void {
+        // SAFETY: bounds: the picture has the size of the window.
+        unsafe { discard self.pane.Show(pointerAddress(addressOf(self.points[0]))) }
+    }
+
+    // Lets the window go on until a date. Gives false when it is over.
+    fn go(&self, until usize) bool {
+        while true {
+            match self.pane.Next(until) {
+                Active(value): { self.isActive = value }
+                Pasted: {
+                    self.isPasted = true
+                    return true
+                }
+                Late: { return true }
+                Over: { return false }
+                _: {}
+            }
+        }
+        false
+    }
+
+    // Copies text when the window has the keys.
+    fn copy(&self, words String) bool {
+        while !self.isActive { if !self.go(later(50)) return false }
+        self.pane.Copy(words)
+        self.go(later(50))
+    }
+
+    // Pastes until something else comes than what this program copied itself.
+    fn wait(&self, mine String) String {
+        while true {
+            self.isPasted = false
+            if self.pane.Paste() {
+                const end = later(10 * second)
+                while !self.isPasted && call.Ticks() < end { if !self.go(end) return "" }
+                if !self.isPasted return "nothing came"
+                const words = self.pane.Taken()
+                if words != mine && words != "" return words
+            }
+            if !self.go(later(100)) return ""
+        }
+        ""
+    }
+}
+
+fn longText() String {
+    var bytes = buffer.New()
+    for line in none..lines {
+        const number = f"${line}"
+        bytes.AddText(number)
+        for at in usize.From(text.ByteLen(number))..37 {
+            const letter usize = 97 + (line + at) % 26
+            bytes.Push(u64.From(letter))
+        }
+        // Two bytes for one letter.
+        bytes.Push(0xc3)
+        bytes.Push(0xa8)
+        bytes.Push(10)
+    }
+    const words = bytes.Text() else { return "" }
+    words
+}
+
+fn main(args [String]) i32 {
+    if len(args) < 1 return 2
+    const found = window.Open(args[0], window.Wish { Title = "clip" Width = wide Height = high }, later(10 * second)) else {
+        print("clip: no window")
+        return 1
+    }
+    var points = array.New<u32>()
+    for at in 0..wide * high {
+        discard at
+        points.Push(0xff336699)
+    }
+    var test = Test { pane = found points = $points }
+    test.show()
+    const first = "words of a window"
+    if !test.copy(first) return 1
+    print(f"clip: ${test.wait(first)}")
+    const long = longText()
+    if !test.copy(long) return 1
+    print("clip: the long text is there")
+    const back = test.wait(long)
+    // The shell adds a line, so that it is another text.
+    print(if back == f"${long}end" { "clip: the long text came back" } else { "clip: the long text is WRONG" })
+    if !test.copy("goodbye") return 1
+    // Until the other side has it.
+    print(f"clip: ${test.wait("goodbye")}")
+    test.pane.Close()
+    print("clip: ok")
+    0
+}

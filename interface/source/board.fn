@@ -32,7 +32,17 @@ struct Board {
     // Where the main button went down.
     isHeld bool = false
     isCloseHeld bool = false
-    kept String = ""
+    /// What was copied last.
+    Kept String = ""
+}
+
+/// What a key wants from whoever has the window.
+enum Exchange {
+    Nothing
+    /// `Kept` goes to where others can paste it.
+    Copy
+    /// `Paste` follows with what somebody copied last.
+    Paste
 }
 
 /// Makes a window with a size, that contains the title too. Gives nothing when a font cannot be read.
@@ -198,28 +208,33 @@ fn KeyUp<S>(&board Board, &session ui.Session<S>, code usize) void {
     if session.KeyUp(board.keys.Name(code)) { board.IsStale = true }
 }
 
-/// A key goes down, or counts again because it is held. What somebody copies stays in the program.
-fn Key<S>(&board Board, &session ui.Session<S>, shown ui.Frame, code usize) void {
+/// A key goes down, or counts again because it is held.
+fn Key<S>(&board Board, &session ui.Session<S>, shown ui.Frame, code usize) Exchange {
     const name = board.keys.Name(code)
-    if name == "" return
+    if name == "" return .Nothing
     board.IsStale = true
     if session.Writes() {
         const isCut = name == "Control+x" || name == "Shift+Delete"
         if isCut || name == "Control+c" || name == "Control+Insert" {
             const chosen = session.Selected()
-            if chosen == "" return
-            board.kept = chosen
+            if chosen == "" return .Nothing
+            board.Kept = chosen
             if isCut { discard session.Erase() }
-            return
+            return .Copy
         }
-        if name == "Control+v" || name == "Shift+Insert" {
-            discard session.Write(text.Copy(board.kept))
-            return
-        }
+        if name == "Control+v" || name == "Shift+Insert" return .Paste
     }
     discard session.KeyDown(shown, name)
     const written = board.keys.Text(code)
     if written != "" { discard session.Write(written) }
+    .Nothing
+}
+
+/// Writes text that somebody copied, if there is a place for it now.
+fn Paste<S>(&board Board, &session ui.Session<S>, words String) void {
+    if words == "" || !session.Writes() return
+    board.IsStale = true
+    discard session.Write(words)
 }
 
 
