@@ -97,14 +97,18 @@ fn findDevice(wanted usize) void {
         if device.Older != 0 { device.Shadow[device.Older / 4] = device.Shadow[device.Older / 4] & 0xfe80ffff }
         forgetSettings()
         const table = device.Shadow[device.Messages / 4 + 1]
-        device.Lines = (device.Shadow[device.Messages / 4] >> 16 & 0x7ff) + 1
-        if device.Lines > cage.MostLines { panic("the device has more interrupts than a container can get") }
+        const head = device.Shadow[device.Messages / 4]
+        const listed = (head >> 16 & 0x7ff) + 1
+        device.Lines = listed
+        // A driver makes do with fewer interrupts. The rest of the list stays silent.
+        if device.Lines > cage.MostLines { device.Lines = cage.MostLines }
+        device.Shadow[device.Messages / 4] = head & 0xf800ffff | device.Lines - 1 << 16
         device.Table = table & 7
         device.TableAt = table & 0xfffffff8
-        if device.Table >= cage.Windows || device.Size[device.Table] < device.TableAt + device.Lines * 16 {
+        if device.Table >= cage.Windows || device.Size[device.Table] < device.TableAt + listed * 16 {
             panic("the device says that its interrupts lie where nothing is")
         }
-        showWindows()
+        showWindows(listed)
         if (device.Shadow[0] & 0xffff) == makerVirtio { checkVirtio() }
     }
 }
@@ -210,7 +214,8 @@ fn measureWindows() void {
 
 const fifteen usize = 15
 
-fn showWindows() void {
+// The container never reaches the pages with the list of interrupts, not even entries that it does not get.
+fn showWindows(listed usize) void {
     // SAFETY: bounds: the index is below 6, and only one thread exists.
     unsafe {
         for index in none..cage.Windows {
@@ -229,7 +234,7 @@ fn showWindows() void {
             }
             if index == device.Table {
                 device.HiddenFrom[index] = device.TableAt / page
-                device.HiddenEnd[index] = (device.TableAt + device.Lines * 16 + page - 1) / page
+                device.HiddenEnd[index] = (device.TableAt + listed * 16 + page - 1) / page
                 showStretch(index, device.HiddenFrom[index] * page, device.HiddenEnd[index] * page)
             }
         }
