@@ -37,6 +37,18 @@ What differs from Linux:
 
 `tests/drivers/same.sh sockets` and `same.sh crowd` run the same program on Linux and on SIX and compare what it says.
 
+## Other requests
+
+- Everybody is the first user. A program can only become who it already is, and it has all rights beyond those of others.
+- What a program says of its importance is kept and told, and changes nothing: all threads get the same turns. Nobody gets a
+  way of sharing processors with a priority.
+- `clone3` does what `clone` does. For a number of the new process, for a group with limits, and for handlers that go back to
+  the usual, it answers as a Linux without it, and libraries then use `clone`. There is no `rseq` either.
+- What lies in a pipe with a name is lost when nobody has it open any more, as on Linux.
+
+`same.sh calls` and `same.sh given` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
+make and tar, with the same words on Linux and on SIX.
+
 ## Windows
 
 A line of `outside` has a path for the programs here, a space, and the path of a socket among the files of the machine:

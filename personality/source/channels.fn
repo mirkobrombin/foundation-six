@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+import six.tty
+
+// Pipes with a name among the files. The service gives everybody who opens one the same memory, and a gate of their own for
+// their end, or for both.
+
+fn openChannel(found Found, flags usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskChannel
+    message.Words[1] = found.Identity
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const memory = call.Attached(&message)
+    const which = message.Words[1]
+    take(filesLock())
+    const from = showShared(memory, pipeRoom + page)
+    drop(filesLock())
+    discard call.Drop(memory)
+    if from == 0 return fail(session.NoMemory)
+    const end = flags & 3
+    const kind = match end {
+        0: isReader
+        1: isWriter
+        _: isChannel
+    }
+    // SAFETY: the memory is shown.
+    unsafe {
+        const pipe = pointerFromAddress<*tty.Ring>(from)
+        const other = if end == 0 { addressOf((*pipe).WritersCame) } else { addressOf((*pipe).ReadersCame) }
+        const gone = if end == 0 { addressOf((*pipe).NoWriters) } else { addressOf((*pipe).NoReaders) }
+        const seen = (*other).Load(.SequentiallyConsistent)
+        const waits = (flags & flagNoWait) == 0
+        var said usize = 0
+        var gate = call.None
+        if end == 1 && !waits && (*gone).Load(.SequentiallyConsistent) != 0 { said = session.OtherEnd } else {
+            gate = endOf(which, end)
+            if gate == call.None { said = session.NoMemory }
+        }
+        if said == 0 && waits && end != 2 { said = awaitOther(pipe, end == 0, other, seen, gone) }
+        var made usize = if said == 0 { 0 } else { fail(said) }
+        take(filesLock())
+        if said == 0 {
+            made = number(0, Open {
+                Kind = kind Users = 1 Size = 0 Mode = found.Mode Identity = found.Identity
+                Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose) Position = 0 Shared = 0 At = from End = gate
+                ChildEnd = 0 Owner = 0 Mark = usize.From(seen) + 1 ChildOwner = 0 Copies = 0 Teller = 0
+            }, (flags & flagClose) != 0)
+        }
+        drop(filesLock())
+        if failed(made) {
+            dropSome(gate)
+            discard call.TakeAway(call.None, from, from + pipeRoom + page)
+        }
+        return made
+    }
+}
+
+// Waits until somebody has the other end, or had it for a moment.
+fn awaitOther(pipe *tty.Ring, reads bool, came *atomic.Atomic<u32>, before u32, gone *atomic.Atomic<u32>) usize {
+    var why usize = 0
+    // SAFETY: the memory stays while the caller has an end.
+    unsafe {
+        const waiting = if reads { addressOf((*pipe).ReadersWait) } else { addressOf((*pipe).WritersWait) }
+        const bell = if reads { addressOf((*pipe).ForReaders) } else { addressOf((*pipe).ForWriters) }
+        discard (*waiting).Add(1, .SequentiallyConsistent)
+        while why == 0 {
+            const seen = (*bell).Load(.SequentiallyConsistent)
+            if (*gone).Load(.SequentiallyConsistent) == 0 || (*came).Load(.SequentiallyConsistent) != before break
+            if pauseOn(bell, seen, 0) == session.Interrupted { why = session.Interrupted }
+        }
+        discard (*waiting).Subtract(1, .Relaxed)
+    }
+    why
+}
+
+// Whether all writers are gone, for somebody who asks what a pipe is ready for. One with a name first has to have one.
+fn isLeftByWriters(open *Open) bool {
+    // SAFETY: the pipe stays while the number is open.
+    unsafe {
+        const pipe = pipeAt(open)
+        if (*pipe).NoWriters.Load(.Acquire) == 0 return false
+        return (*open).Owner != 0 || (*open).Mark != usize.From((*pipe).WritersCame.Load(.Acquire)) + 1
+    }
+}

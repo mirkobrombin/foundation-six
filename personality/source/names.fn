@@ -29,7 +29,7 @@ fn answered(&message call.Message) usize {
 fn make(folder usize, name usize, mode usize, device usize) usize {
     var message = call.Empty()
     const kind = if (mode & session.KindMask) == 0 { session.KindFile } else { mode & session.KindMask }
-    if kind != session.KindFile && kind != session.KindDirectory return fail(session.NotAllowed)
+    if kind != session.KindFile && kind != session.KindDirectory && kind != session.KindPipe return fail(session.NotAllowed)
     take(deskLock())
     const laid = layName(folder, name)
     if failed(laid.Length) {
@@ -156,6 +156,20 @@ fn changeTime(folder usize, name usize, times usize, flags usize) usize {
     if part == 0x3ffffffe return found.Why
     if part != 0x3fffffff && part >= second return fail(session.Invalid)
     change(found, session.ChangeTime, 0, 0, if part == 0x3fffffff { now(0) } else { lengthAt(times + 16) })
+}
+
+// The older forms of the same, with two times in seconds and millionths (or whole seconds) instead.
+fn changeOldTime(folder usize, name usize, times usize, whole bool) usize {
+    if times == 0 return changeTime(folder, name, 0, 0)
+    const to = scratch()
+    const step usize = if whole { 8 } else { 16 }
+    for index in none..2 {
+        const part usize = if whole { 0 } else { word(times + index * step + 8) }
+        if part >= 1000000 return fail(session.Invalid)
+        setWord(to + index * 16, word(times + index * step))
+        setWord(to + index * 16 + 8, part * 1000)
+    }
+    changeTime(folder, name, to, 0)
 }
 
 // Copies from one open file to another without the program in between.

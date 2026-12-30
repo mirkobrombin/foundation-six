@@ -159,11 +159,23 @@ fn putBytes(pipe *tty.Ring, at usize, size usize) usize {
     }
 }
 
+// Whether this process gave up an end since it last asked the service, which says in the memory of a pipe that nobody has
+// an end any more.
+export c const leftEnds atomic.Atomic<u32> as six_linux_left_ends = atomic.New<u32>(0)
+
+// Before this process takes a pipe for one with somebody at the other end. The service hears of a lost end before it
+// answers anything after that.
+fn settleEnds() void {
+    // SAFETY: the number stays.
+    unsafe { if leftEnds.Load(.Acquire) != 0 && leftEnds.Swap(0, .AcquireRelease) != 0 { discard lives(pid()) } }
+}
+
 fn readPipe(open *Open, at usize, size usize) usize {
     if size == 0 return 0
     const pipe = pipeAt(open)
     var part = takeBytes(pipe, at, size)
     if part != 0 return part
+    settleEnds()
     // SAFETY: the pipe stays while the program keeps its number open.
     unsafe {
         discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
@@ -193,6 +205,7 @@ fn writePipe(open *Open, at usize, size usize) usize {
     var done usize = 0
     var waits = false
     var why usize = 0
+    settleEnds()
     // SAFETY: the pipe stays while the program keeps its number open.
     unsafe {
         while done < size && why == 0 {

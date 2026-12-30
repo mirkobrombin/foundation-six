@@ -106,11 +106,18 @@ fn readiness(open *Open) usize {
     unsafe {
         match (*open).Kind {
             isReader: {
+                settleEnds()
                 const pipe = pipeAt(open)
                 const held usize = if heldIn(pipe) != 0 { readyIn | readyRead } else { 0 }
-                return held | if (*pipe).NoWriters.Load(.Acquire) != 0 { readyEnd } else { 0 }
+                return held | if isLeftByWriters(open) { readyEnd } else { 0 }
+            }
+            isChannel: {
+                const held = heldIn(pipeAt(open))
+                const some usize = if held != 0 { readyIn | readyRead } else { 0 }
+                return some | if held <= pipeRoom - page { readyOut | readyWrite } else { 0 }
             }
             isWriter: {
+                settleEnds()
                 const pipe = pipeAt(open)
                 const room usize = if heldIn(pipe) <= pipeRoom - page { readyOut | readyWrite } else { 0 }
                 return room | if (*pipe).NoReaders.Load(.Acquire) != 0 { readyError } else { 0 }
@@ -142,6 +149,7 @@ fn ageOf(open *Open) usize {
             }
             isReader: {}
             isWriter: {}
+            isChannel: {}
             isCounter: {}
             isTerminal: { return ageOfTerminal(open) }
             isMaster: { return ageOfTerminal(open) }
@@ -238,6 +246,7 @@ fn bellOf(open *Open, events usize, writes bool) usize {
         match kind {
             isWriter: { return if writes { (*open).At + slot } else { 0 } }
             isReader: { return if writes { 0 } else { (*open).At + slot } }
+            isChannel: { return if wants { (*open).At + slot } else { 0 } }
             isClock: { return if writes { 0 } else { (*open).At + slot } }
             isSet: { return if writes { 0 } else { (*open).At + slot } }
             isCounter: { return if wants { (*open).At + slot } else { 0 } }

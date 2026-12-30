@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.session
+
+// Who a process is, and how important. Everybody is the first user so far, and the core gives all threads the same turns,
+// so this only remembers and refuses what Linux does.
+
+const nobodyElse usize = 0xffffffff
+const mostCapabilities usize = 41
+
+// 20 less than the wish of the process, as a number that is never below 0.
+export c const niceness atomic.Atomic<usize> as six_linux_niceness = atomic.New<usize>(20)
+
+// A new number for the user or the group. Only the one that everybody has is there. With `keeps` one below 0 changes
+// nothing.
+fn becomes(who usize, keeps bool) usize {
+    const small = who & nobodyElse
+    if small == 0 || keeps && small == nobodyElse { 0 } else { fail(session.Invalid) }
+}
+
+fn becomeAll(first usize, second usize, third usize) usize {
+    for who in [first, second, third] { if becomes(who, true) != 0 return fail(session.Invalid) }
+    0
+}
+
+fn setGroups(count usize, list usize) usize {
+    if (count & nobodyElse) > 65536 return fail(session.Invalid)
+    for index in none..count & nobodyElse { if half(list + index * 4) != 0 return fail(session.Invalid) }
+    0
+}
+
+// Which rights beyond those of others the process has: all. The head says how long the words are, with a process.
+fn tellCapabilities(head usize, at usize) usize {
+    const version = half(head)
+    const wide = version == 0x20080522 || version == 0x20071026
+    if !wide && version != 0x19980330 {
+        setHalf(head, 0x20080522)
+        return if at == 0 { 0 } else { fail(session.Invalid) }
+    }
+    if at == 0 return 0
+    const who = half(head + 4)
+    if who != 0 && !lives(who) return fail(session.NoProcess)
+    const one usize = 1
+    const all = (one << mostCapabilities) - 1
+    for index in none..if wide { 2 } else { 1 } {
+        const part = all >> index * 32 & nobodyElse
+        setHalf(at + index * 12, part)
+        setHalf(at + index * 12 + 4, part)
+        setHalf(at + index * 12 + 8, 0)
+    }
+    0
+}
+
+fn niceOf(kind usize, who usize) usize {
+    if kind > 2 return fail(session.Invalid)
+    if kind == 0 && who != 0 && !lives(who) return fail(session.NoProcess)
+    // SAFETY: the number stays.
+    unsafe { return 40 - niceness.Load(.Relaxed) }
+}
+
+fn setNice(kind usize, who usize, wanted usize) usize {
+    if kind > 2 return fail(session.Invalid)
+    if kind == 0 && who != 0 && !lives(who) return fail(session.NoProcess)
+    if kind == 0 && who != 0 && who != pid() return 0
+    const small = wanted & nobodyElse
+    var level usize = 0
+    if small >> 31 == 0 { level = if small > 19 { 39 } else { small + 20 } } else {
+        const below = nobodyElse + 1 - small
+        level = if below > 20 { 0 } else { 20 - below }
+    }
+    // SAFETY: the number stays.
+    unsafe { niceness.Store(level, .Relaxed) }
+    0
+}
+
+// The ways to share processors without a date: the usual one, for long work, and for what has time.
+fn isShared(policy usize) bool { policy == 0 || policy == 3 || policy == 5 }
+
+// The way that the program chose last.
+export c const way atomic.Atomic<usize> as six_linux_way = atomic.New<usize>(0)
+
+fn setPolicy(who usize, policy usize, at usize) usize {
+    if who != 0 && !lives(who) return fail(session.NoProcess)
+    // A child does not get the way, which nobody can see here.
+    const kind = policy & 0xbfffffff
+    if kind == 1 || kind == 2 {
+        const wish = half(at)
+        return if wish == 0 || wish > 99 { fail(session.Invalid) } else { fail(session.NotAllowed) }
+    }
+    if !isShared(kind) || half(at) != 0 return fail(session.Invalid)
+    // SAFETY: the number stays.
+    unsafe { if who == 0 || who == pid() { way.Store(kind, .Relaxed) } }
+    0
+}
+
+fn policyOf(who usize) usize {
+    if who != 0 && !lives(who) return fail(session.NoProcess)
+    // SAFETY: the number stays.
+    unsafe { return if who == 0 || who == pid() { way.Load(.Relaxed) } else { 0 } }
+}
+
+fn importanceOf(policy usize, highest bool) usize {
+    if policy == 1 || policy == 2 return if highest { 99 } else { 1 }
+    if isShared(policy) || policy == 6 { 0 } else { fail(session.Invalid) }
+}
+
+fn tellShare(who usize, at usize, size usize) usize {
+    if who != 0 && !lives(who) return fail(session.NoProcess)
+    clear(at, size)
+    0
+}

@@ -25,6 +25,8 @@ const pipesFrom usize = 3 << 40
 const mostProcesses usize = 1024
 const mostPipes usize = 4096
 const pipeMark usize = 1 << 20
+// Stands for both ends of a pipe with a name.
+const bothMark usize = pipeMark + mostPipes * 2
 const pipeStep usize = tty.RingRoom * 2
 
 const isFree usize = 0
@@ -68,6 +70,9 @@ struct Pipe {
     // Which ends were given out, and which are gone: 1 for reading, 2 for writing.
     Given usize
     Gone usize
+    // The file of one with a name, and how many have each end.
+    File usize
+    Holds [2]usize
 }
 
 @layout(c)
@@ -597,20 +602,94 @@ fn lost(mark usize) void {
         if mark != 0 && mark <= mostProcesses { ended(mark - 1) }
         return
     }
-    const index = (mark - pipeMark) / 2
+    const index = pipeWith(mark)
     const end = mark % 2
     // SAFETY: bounds: the mark is one that this program gave.
     unsafe {
         const pipe = addressOf(state.Pipes[index])
+        if (*pipe).File != 0 {
+            lostChannel(index, if mark >= bothMark { 2 } else { end })
+            return
+        }
         (*pipe).Gone = (*pipe).Gone | 1 << end
         const at = pipeOf(index)
         setFlag(at + if end == 0 { tty.NoReadersAt } else { tty.NoWritersAt })
         rouse(at + if end == 0 { tty.ForWritersAt } else { tty.ForReadersAt })
-        if (*pipe).Gone == 3 {
-            discard call.TakeAway(call.None, at, at + tty.RingRoom + page)
-            discard call.Drop((*pipe).Memory - 1)
-            (*pipe).Memory = 0
+        if (*pipe).Gone == 3 { endPipe(index) }
+    }
+}
+
+fn pipeWith(mark usize) usize { if mark >= bothMark { mark - bothMark } else { (mark - pipeMark) / 2 } }
+
+fn endPipe(index usize) void {
+    const at = pipeOf(index)
+    // SAFETY: bounds: the pipe is in use.
+    unsafe {
+        discard call.TakeAway(call.None, at, at + tty.RingRoom + page)
+        discard call.Drop(state.Pipes[index].Memory - 1)
+        state.Pipes[index].Memory = 0
+    }
+}
+
+// The pipe of a file. It lasts until nobody has an end of it, and what lies in it then is lost.
+fn channelOf(identity usize, &message call.Message) usize {
+    const known = fileWith(identity)
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        if isNull(known) || ((*known).Mode & session.KindMask) != session.KindPipe return session.NoFile
+        for index in none..mostPipes {
+            if state.Pipes[index].Memory != 0 && state.Pipes[index].File == identity {
+                message.Words[1] = index
+                call.Attach(&message, state.Pipes[index].Memory - 1, call.Read | call.Write)
+                return 0
+            }
         }
+        const why = newPipe(&message)
+        if why != 0 return why
+        const index = message.Words[1]
+        state.Pipes[index].File = identity
+        setFlag(pipeOf(index) + tty.NoReadersAt)
+        setFlag(pipeOf(index) + tty.NoWritersAt)
+    }
+    0
+}
+
+// Gives out an end of a pipe with a name (0 or 1) or both (2).
+fn endOfChannel(index usize, end usize, &message call.Message) usize {
+    const mark = if end == 2 { bothMark + index } else { pipeMark + index * 2 + end }
+    const at = pipeOf(index)
+    var gate = call.None
+    // SAFETY: bounds: the pipe is in use, and its first page is shown.
+    unsafe {
+        gate = valueOr(call.NewGate(state.Door, mark), call.None)
+        if gate == call.None return session.NoMemory
+        for one in none..2 {
+            if end != 2 && end != one continue
+            state.Pipes[index].Holds[one] += 1
+            const came = pointerFromAddress<*atomic.Atomic<u32>>(at + if one == 0 { tty.ReadersCameAt } else { tty.WritersCameAt })
+            discard (*came).Add(1, .SequentiallyConsistent)
+            const gone = pointerFromAddress<*atomic.Atomic<u32>>(at + if one == 0 { tty.NoReadersAt } else { tty.NoWritersAt })
+            (*gone).Store(0, .SequentiallyConsistent)
+            rouse(at + if one == 0 { tty.ForWritersAt } else { tty.ForReadersAt })
+        }
+    }
+    call.Hand(&message, gate, call.All)
+    0
+}
+
+fn lostChannel(index usize, end usize) void {
+    const at = pipeOf(index)
+    // SAFETY: bounds: the pipe is in use.
+    unsafe {
+        const pipe = addressOf(state.Pipes[index])
+        for one in none..2 {
+            if end != 2 && end != one continue
+            (*pipe).Holds[one] -= 1
+            if (*pipe).Holds[one] != 0 continue
+            setFlag(at + if one == 0 { tty.NoReadersAt } else { tty.NoWritersAt })
+            rouse(at + if one == 0 { tty.ForWritersAt } else { tty.ForReadersAt })
+        }
+        if (*pipe).Holds[0] == 0 && (*pipe).Holds[1] == 0 { endPipe(index) }
     }
 }
 
@@ -627,7 +706,7 @@ fn newPipe(&message call.Message) usize {
             discard call.Drop(memory)
             return session.NoMemory
         }
-        state.Pipes[index] = Pipe { Memory = memory + 1 Given = 0 Gone = 0 }
+        state.Pipes[index] = Pipe { Memory = memory + 1 Given = 0 Gone = 0 File = 0 Holds = [0, 0] }
         message.Words[1] = index
         call.Attach(&message, memory, call.Read | call.Write)
     }
@@ -637,8 +716,10 @@ fn newPipe(&message call.Message) usize {
 fn endOf(index usize, end usize, &message call.Message) usize {
     // SAFETY: bounds: the index is below the most.
     unsafe {
-        if index >= mostPipes || end > 1 || state.Pipes[index].Memory == 0 return session.Invalid
+        if index >= mostPipes || end > 2 || state.Pipes[index].Memory == 0 return session.Invalid
         const pipe = addressOf(state.Pipes[index])
+        if (*pipe).File != 0 return endOfChannel(index, end, &message)
+        if end == 2 return session.Invalid
         // Each end is given out once, so nobody takes one of a pipe of others.
         if ((*pipe).Given >> end & 1) != 0 return session.NotAllowed
         const gate = valueOr(call.NewGate(state.Door, pipeMark + index * 2 + end), call.None)
@@ -1041,6 +1122,7 @@ fn answer(slot usize, &message call.Message) usize {
             }
             session.AskSocket: { return makeSocket(slot, &message) }
             session.AskPipe: { return newPipe(&message) }
+            session.AskChannel: { return channelOf(first, &message) }
             session.AskTerminal: { return openTerminal(slot, first, second, third != 0, &message) }
             session.AskTerminalEnd: { return endOfTerminal(slot, &message) }
             session.AskControl: { return controlTerminal(slot, first, second, third) }

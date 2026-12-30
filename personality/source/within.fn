@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.session
+
+// openat2. A program can ask that a name stays within the folder where it begins, or follows no links. Such a name is gone
+// through one part after the other here, each from a folder that is open, so nobody can put a link in between.
+
+const resolveNoLinks usize = 4
+const resolveBeneath usize = 8
+const resolveInRoot usize = 16
+const resolveCached usize = 32
+const howSize usize = 24
+const mostWalked usize = 8192
+const mostLinks usize = 40
+
+fn openWithin(folder usize, name usize, how usize, size usize) usize {
+    if size < howSize return fail(session.Invalid)
+    if size > page return fail(session.TooLong)
+    for at in howSize..size { if byte(how + at) != 0 return fail(session.TooLong) }
+    const flags = word(how)
+    const mode = word(how + 8)
+    const resolve = word(how + 16)
+    const makes = (flags & (flagCreate | flagNoName)) != 0
+    if flags >> 32 != 0 || resolve > 63 || mode > 0xfff || mode != 0 && !makes return fail(session.Invalid)
+    if (resolve & (resolveBeneath | resolveInRoot)) == (resolveBeneath | resolveInRoot) return fail(session.Invalid)
+    if (resolve & resolveCached) != 0 return fail(session.Again)
+    if (resolve & (resolveNoLinks | resolveBeneath | resolveInRoot)) == 0 return openFile(folder, name, flags, mode)
+    const length = textLength(name)
+    if length == 0 return fail(session.NoFile)
+    if length >= 4096 return fail(session.TooLong)
+    const text = scratch()
+    copy(text, name, length + 1)
+    const start = openFile(folder, dot(), flagPath | flagDirectory, 0)
+    if failed(start) return start
+    var walk = Walk { Folder = start Start = start Depth = 0 Links = 0 Text = text Resolve = resolve }
+    const made = walk.open(flags, mode)
+    discard closeNumber(walk.Folder)
+    if walk.Folder != walk.Start { discard closeNumber(walk.Start) }
+    if failed(made) return made
+    // The folders had the lowest numbers meanwhile.
+    const at = copyNumber(made, ~none, 0, (flags & flagClose) != 0)
+    if failed(at) return made
+    if at > made {
+        discard closeNumber(at)
+        return made
+    }
+    discard closeNumber(made)
+    at
+}
+
+struct Walk {
+    // Numbers of open folders: where the name goes on, and where it began.
+    Folder usize
+    Start usize
+    // How far below the beginning that is.
+    Depth usize
+    Links usize
+    // What is left of the name.
+    Text usize
+    Resolve usize
+}
+
+methods Walk {
+    fn open(&self, flags usize, mode usize) usize {
+        const part = scratch() + mostWalked * 2
+        while true {
+            if byte(self.Text) == 47 {
+                if (self.Resolve & resolveBeneath) != 0 return fail(session.OtherDevice)
+                const why = self.goToRoot()
+                if why != 0 return why
+                while byte(self.Text) == 47 { self.Text += 1 }
+            }
+            var length usize = 0
+            while byte(self.Text + length) != 0 && byte(self.Text + length) != 47 { length += 1 }
+            if length > 255 return fail(session.TooLong)
+            copy(part, self.Text, length)
+            setByte(part + length, 0)
+            var next = self.Text + length
+            const isFolder = byte(next) == 47
+            while byte(next) == 47 { next += 1 }
+            const isLast = byte(next) == 0
+            const isUp = length == 2 && (half(part) & 0xffffff) == 0x2e2e
+            if length == 0 || isUp || length == 1 && byte(part) == 46 {
+                if isUp {
+                    const why = self.goUp(part)
+                    if why != 0 return why
+                }
+                if isLast return openFile(self.Folder, dot(), flags, mode)
+                self.Text = next
+                continue
+            }
+            if !isLast || (flags & flagNoFollow) == 0 || isFolder {
+                const found = describe(self.Folder, part, statNoFollow)
+                if found.Why == 0 && (found.Mode & session.KindMask) == session.KindLink {
+                    const why = self.follow(part, next, isLast, isFolder)
+                    if why != 0 return why
+                    continue
+                }
+            }
+            if isLast return openFile(self.Folder, part, flags | flagNoFollow | if isFolder { flagDirectory } else { 0 }, mode)
+            const below = openFile(self.Folder, part, flagPath | flagDirectory | flagNoFollow, 0)
+            if failed(below) return below
+            self.enter(below)
+            self.Depth += 1
+            self.Text = next
+        }
+        0
+    }
+
+    fn enter(&self, folder usize) void {
+        if self.Folder != self.Start { discard closeNumber(self.Folder) }
+        self.Folder = folder
+    }
+
+    fn goToRoot(&self) usize {
+        self.Depth = 0
+        if (self.Resolve & resolveInRoot) != 0 {
+            self.enter(self.Start)
+            return 0
+        }
+        const root = openFile(0xffffff9c, rootName(), flagPath | flagDirectory, 0)
+        if failed(root) return root
+        self.enter(root)
+        0
+    }
+
+    fn goUp(&self, part usize) usize {
+        if self.Depth == 0 {
+            if (self.Resolve & resolveBeneath) != 0 return fail(session.OtherDevice)
+            if (self.Resolve & resolveInRoot) != 0 return 0
+        }
+        const above = openFile(self.Folder, part, flagPath | flagDirectory, 0)
+        if failed(above) return above
+        self.enter(above)
+        if self.Depth != 0 { self.Depth -= 1 }
+        0
+    }
+
+    // Puts what a link says before the rest of the name.
+    fn follow(&self, part usize, next usize, isLast bool, isFolder bool) usize {
+        self.Links += 1
+        if (self.Resolve & resolveNoLinks) != 0 || self.Links > mostLinks return fail(session.TooDeep)
+        const other = if self.Text < scratch() + mostWalked { scratch() + mostWalked } else { scratch() }
+        const size = readLink(self.Folder, part, other, 4095)
+        if failed(size) return size
+        const rest = textLength(next)
+        if size + rest + 2 > mostWalked return fail(session.TooLong)
+        var end = other + size
+        if isFolder || !isLast {
+            setByte(end, 47)
+            end += 1
+        }
+        copy(end, next, rest + 1)
+        self.Text = other
+        0
+    }
+}
+
+export c var rootText [2]u8 as six_linux_root_text = [47, 0]
+
+fn rootName() usize {
+    // SAFETY: the text stays.
+    unsafe { return pointerAddress(addressOf(rootText[0])) }
+}
