@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.guest
+
+import std.atomic
+import six.alone
+import six.call
+import six.virtual
+
+// Runs guests in a few pages of memory. They say something, reach for memory that they do not have, run for too
+// long, and start in states that make no sense.
+
+const none usize = 0
+const purse usize = 0
+const page usize = 4096
+const pages usize = 32
+// The state, and what the guest has as its memory.
+const stateAt usize = 1 << 40
+const shownAt usize = 2 << 40
+const rounds usize = 4000
+
+struct Machine {
+    Guest usize
+    Memory usize
+    Processor usize
+    StateMemory usize
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("guest: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn expect(good bool, what String) void {
+    if !good { panic(what) }
+}
+
+fn state() *virtual.State {
+    // SAFETY: the page is there as long as the program.
+    unsafe { return pointerFromAddress<*virtual.State>(stateAt) }
+}
+
+fn show(memory usize, at usize, count usize) void {
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = at End = at + count * page Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+}
+
+fn give(machine Machine, first usize, count usize, rights usize) void {
+    discard must(call.ShowGuest(machine.Guest, call.Stretch {
+        Memory = machine.Memory Offset = first From = first * page End = (first + count) * page
+        Rights = rights Private = false
+    }), "to show memory to a guest")
+}
+
+// A guest with memory from its second page on, where the first page is missing and the last but one is only
+// for reading.
+fn newMachine() Machine {
+    const guest = must(call.NewGuest(), "a guest")
+    const memory = must(call.NewMemory(pages), "memory")
+    const states = must(call.NewMemory(1), "memory for a state")
+    show(states, stateAt, 1)
+    show(memory, shownAt, pages)
+    const machine = Machine {
+        Guest = guest Memory = memory StateMemory = states
+        Processor = must(call.NewVirtual(guest, states), "a processor of a guest")
+    }
+    give(machine, 1, pages - 3, call.Read | call.Write)
+    give(machine, pages - 2, 1, call.Read)
+    machine
+}
+
+fn endMachine(machine Machine) void {
+    discard must(call.Drop(machine.Processor), "to end a processor")
+    discard must(call.Drop(machine.Guest), "to end a guest")
+    discard must(call.TakeAway(call.None, stateAt, stateAt + page), "to hide the state")
+    discard must(call.TakeAway(call.None, shownAt, shownAt + pages * page), "to hide the memory")
+    discard must(call.Drop(machine.Memory), "to forget memory")
+    discard must(call.Drop(machine.StateMemory), "to forget the state")
+}
+
+fn put(at usize, value u8) void {
+    // SAFETY: bounds: the callers stay in the memory of the guest.
+    unsafe { *pointerFromAddress<*u8>(shownAt + at) = value }
+}
+
+fn putLetter(at usize, letter usize) void {
+    // SAFETY: the callers name memory of this program.
+    unsafe { *pointerFromAddress<*u8>(at) = small(letter) }
+}
+
+fn small(value usize) u8 {
+    match u8.From(value & 255) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn digit(letter usize) usize {
+    if letter >= 97 { letter - 87 } else { letter - 48 }
+}
+
+// Puts instructions into the memory of the guest that are written as pairs of digits.
+fn putCode(at usize, text String) void {
+    for index in none..len(text) / 2 {
+        put(at + index, small(digit(call.Letter(text, index * 2)) * 16 + digit(call.Letter(text, index * 2 + 1))))
+    }
+}
+
+fn start(at usize) void {
+    // SAFETY: the guest does not run.
+    unsafe { virtual.Begin(state(), at) }
+}
+
+// Runs until the guest stops, and gives the reason.
+fn runOn(machine Machine) usize {
+    discard must(call.RunVirtual(machine.Processor, 0), "to run a guest")
+    // SAFETY: the guest does not run.
+    unsafe { return (*state()).Kind }
+}
+
+fn skip() void {
+    // SAFETY: the guest does not run.
+    unsafe { (*state()).Rip = ((*state()).Rip & (1 << 48) - 1) + (*state()).Length }
+}
+
+// Prints what a guest writes to a port, one letter at a time, until it waits.
+fn checkText(machine Machine) void {
+    // mov $0x1100, %si; 1: lods %ds:(%si), %al; test %al, %al; je 2f; out %al, $0xe9; jmp 1b; 2: hlt
+    putCode(0x1000, "be0011ac84c07404e6e9ebf7f4")
+    discard call.PutText(shownAt + 0x1100, "a whole machine says this")
+    start(0x1000)
+    // The line is put together behind the memory of the guest that it uses.
+    const line usize = shownAt + 0x4000
+    const begun = call.PutText(line, "guest: ")
+    var count = begun
+    while true {
+        match runOn(machine) {
+            virtual.Port: {
+                // SAFETY: the guest does not run.
+                unsafe {
+                    expect((*state()).First == 0xe9 && (*state()).Second == 1, "another port was used")
+                    putLetter(line + count, (*state()).Registers[0])
+                }
+                count += 1
+                skip()
+            }
+            virtual.Halt: { break }
+            _: { panic("a guest stopped for another reason") }
+        }
+    }
+    expect(count == begun + 25, "a guest said something else")
+    putLetter(line + count, 10)
+    call.Send(line, count + 1)
+}
+
+fn expectMemory(machine Machine, address usize, how usize) void {
+    expect(runOn(machine) == virtual.Memory, "a guest used memory that it does not have")
+    // SAFETY: the guest does not run.
+    unsafe {
+        expect((*state()).First == address, "the address is another one")
+        expect(((*state()).Second & how) == how, "it was used in another way")
+    }
+}
+
+fn checkMemory(machine Machine) void {
+    // mov 0x123, %al; mov %al, 0x2000; movw $0x1f00, %bx; mov %bx, %ds; movb $5, 0; movb $7, 0x1000
+    putCode(0x1000, "a02301a20020bb001e8edbc606000005bb001f8edbc606000007f4")
+    start(0x1000)
+    expectMemory(machine, 0x123, 1)
+    // The program answers with a page that has the number.
+    put(0x123, 77)
+    give(machine, 0, 1, call.Read)
+    expectMemory(machine, (pages - 2) * page, 2)
+    // SAFETY: bounds: the address lies in the memory of the guest.
+    unsafe {
+        expect(*pointerFromAddress<*u8>(shownAt + 0x2000) == 77, "a guest read something else")
+        expect(*pointerFromAddress<*u8>(shownAt + (pages - 2) * page) == 0, "a guest wrote where it may not")
+        (*state()).Rip += 5
+    }
+    expectMemory(machine, (pages - 1) * page, 2)
+    // SAFETY: bounds: the address lies in the memory of the guest.
+    unsafe { expect(*pointerFromAddress<*u8>(shownAt + (pages - 1) * page) == 0, "a guest wrote past its end") }
+    // What is taken away is gone at once.
+    discard must(call.HideGuest(machine.Guest, 0, page), "to hide a page")
+    start(0x1000)
+    expectMemory(machine, 0x123, 1)
+    call.Say("guest: it reached only the memory that it has\n")
+}
+
+fn checkTime(machine Machine) void {
+    // 1: jmp 1b
+    putCode(0x1000, "ebfe")
+    start(0x1000)
+    const until = call.Ticks() + call.TicksPerMillisecond() * 3
+    match call.RunVirtual(machine.Processor, until) {
+        Ok(value): {
+            discard value
+            panic("a guest left its loop")
+        }
+        Err(error): match error {
+            Late: { expect(call.Ticks() >= until, "the date came too early") }
+            _: panic("a guest was refused")
+        }
+    }
+    call.Say("guest: a loop ended at its date\n")
+}
+
+fn next(&seed usize) usize {
+    var value = seed ^ (seed & (1 << 51) - 1) << 13
+    value = value ^ value >> 7
+    value = value ^ (value & (1 << 47) - 1) << 17
+    seed = value
+    value
+}
+
+const words usize = 84
+
+// States and code that nobody thought about. The guest may do what it wants with itself.
+fn checkRandom(machine Machine) void {
+    var seed usize = 0x1234567
+    var asked usize = 0
+    var late usize = 0
+    for round in none..rounds {
+        for at in none..512 {
+            // SAFETY: bounds: the words lie in the memory of the guest.
+            unsafe { *pointerFromAddress<*usize>(shownAt + page + at * 8) = next(&seed) }
+        }
+        start(0x1000)
+        // A few numbers of the state change, or all of them.
+        const changes usize = if round % 16 == 0 { words * 4 } else { next(&seed) % 6 }
+        for change in none..changes {
+            discard change
+            const value = next(&seed)
+            const kept = match next(&seed) % 4 {
+                0: value
+                1: value & 0xffffffff
+                2: value & 0xffff
+                _: value & 0x80000033
+            }
+            // SAFETY: bounds: there are more words than this in the page.
+            unsafe { *pointerFromAddress<*usize>(stateAt + next(&seed) % words * 8) = kept }
+        }
+        const until = call.Ticks() + call.TicksPerMillisecond() / 20
+        for turn in none..20 {
+            discard turn
+            match call.RunVirtual(machine.Processor, until) {
+                Ok(value): {
+                    discard value
+                    asked += 1
+                    // SAFETY: the guest does not run.
+                    unsafe {
+                        const kind = (*state()).Kind
+                        if kind == virtual.Broken || kind == virtual.Shutdown break
+                    }
+                    skip()
+                }
+                Err(error): {
+                    match error {
+                        Late: { late += 1 }
+                        _: panic("a guest was refused")
+                    }
+                    break
+                }
+            }
+        }
+    }
+    expect(asked != 0 && late != 0, "the states had no effect")
+    call.Say("guest: ran 4000 machines without sense\n")
+}
+
+const threads usize = 4
+const changes usize = 300
+const sharedPage usize = 8
+const statesAt usize = 3 << 40
+const stacksAt usize = 4 << 40
+
+@layout(c)
+struct Shared {
+    // The number of times that the page came and went, and how many threads came back for good.
+    Turn atomic.Atomic<u32>
+    Ended atomic.Atomic<u32>
+    Processors [4]usize
+}
+
+export c var shared Shared as six_guest_shared = Shared {}
+
+// Runs one processor of a guest that writes into a page. When the page is gone, this waits for it.
+extern c fn runWriter(number usize) never as six_guest_writer {
+    // SAFETY: bounds: the number is below the count of threads. The others change only atomic numbers.
+    unsafe {
+        const state = pointerFromAddress<*virtual.State>(statesAt + number * page)
+        while true {
+            const turn = shared.Turn.Load(.Acquire)
+            if usize.From(turn) >= changes * 2 break
+            match call.RunVirtual(shared.Processors[number], call.Ticks() + call.TicksPerMillisecond()) {
+                Ok(value): {
+                    discard value
+                    if (*state).Rip >> 47 != 0 {
+                        // QEMU without the help of a processor sometimes ends a guest twice, and writes down
+                        // where the core was. No processor does that, and this guest never was there.
+                        beginWriter(state, number)
+                        continue
+                    }
+                    expect((*state).Kind == virtual.Memory && (*state).First / page == sharedPage, "a writer stopped")
+                    // Even turns have the page.
+                    if turn % 2 == 1 { discard call.Wait(shared.Turn, turn, 0) }
+                }
+                Err(error): match error {
+                    Late: {}
+                    _: panic("a writer was refused")
+                }
+            }
+        }
+        discard shared.Ended.Add(1, .Release)
+        discard call.Wake(shared.Ended, 1)
+    }
+    call.LeaveThread()
+}
+
+fn beginWriter(state *virtual.State, number usize) void {
+    virtual.Begin(state, 0x1000)
+    // SAFETY: bounds: there are 16 registers. The guest does not run.
+    unsafe { (*state).Registers[3] = sharedPage * page + number * 4 }
+}
+
+fn written() usize {
+    var sum usize = 0
+    // SAFETY: bounds: each writer has a word of its own in the page.
+    unsafe {
+        for number in none..threads {
+            sum += usize.From(volatileRead(pointerFromAddress<*u32>(shownAt + sharedPage * page + number * 4)))
+        }
+    }
+    sum
+}
+
+// Takes a page away from a guest again and again while its processors write there. What they do afterwards must
+// not reach the memory any more.
+fn checkWriters(machine Machine) void {
+    // 1: incl (%bx); jmp 1b
+    putCode(0x1000, "66ff07ebfb")
+    var states [4]usize = [0; 4]
+    show(must(call.NewMemory(threads * 4), "stacks"), stacksAt, threads * 4)
+    // SAFETY: bounds: each writer has a page for its state and four for its stack.
+    unsafe {
+        for number in none..threads {
+            states[number] = must(call.NewMemory(1), "memory for a state")
+            show(states[number], statesAt + number * page, 1)
+            shared.Processors[number] = must(call.NewVirtual(machine.Guest, states[number]), "a processor of a guest")
+            const state = pointerFromAddress<*virtual.State>(statesAt + number * page)
+            beginWriter(state, number)
+            discard must(call.Start(runWriter, stacksAt + (number + 1) * 4 * page, number), "a thread")
+        }
+        var moved usize = 0
+        for change in none..changes {
+            discard change
+            discard must(call.HideGuest(machine.Guest, sharedPage * page, (sharedPage + 1) * page), "to hide a page")
+            const before = written()
+            discard shared.Turn.Add(1, .Release)
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 50)
+            expect(written() == before, "a guest wrote to memory that was taken away")
+            give(machine, sharedPage, 1, call.Read | call.Write)
+            discard shared.Turn.Add(1, .Release)
+            discard call.Wake(shared.Turn, threads)
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 50)
+            if written() != before { moved += 1 }
+        }
+        expect(moved != 0, "the writers did nothing")
+        while true {
+            const ended = shared.Ended.Load(.Acquire)
+            if usize.From(ended) == threads break
+            discard call.Wait(shared.Ended, ended, 0)
+        }
+        for number in none..threads {
+            discard must(call.Drop(shared.Processors[number]), "to end a processor")
+            discard must(call.TakeAway(call.None, statesAt + number * page, statesAt + (number + 1) * page), "to hide a state")
+            discard must(call.Drop(states[number]), "to forget a state")
+        }
+    }
+    call.Say("guest: 300 pages were gone at once for 4 processors\n")
+}
+
+fn checkAll() void {
+    match call.NewGuest() {
+        Ok(guest): { discard must(call.Drop(guest), "to forget a guest") }
+        Err(error): {
+            discard error
+            call.Say("guest: this machine runs no guests\n")
+            return
+        }
+    }
+    const machine = newMachine()
+    checkText(machine)
+    checkMemory(machine)
+    checkTime(machine)
+    checkWriters(machine)
+    checkRandom(machine)
+    endMachine(machine)
+}
+
+extern c fn begin() never as _start {
+    checkAll()
+    call.Leave()
+}
