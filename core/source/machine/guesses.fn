@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+// Processors run ahead of what they have checked, and leave traces of it in their caches. This keeps a program
+// from steering them in the core or in another program, as the makers of the processors describe it.
+
+@layout(c)
+struct Guards {
+    // Whether the buffers of the processor are to be emptied before it goes back to a program. start.S reads
+    // this.
+    Empties u32
+    Open u32
+}
+
+export c var guards Guards as six_guards = Guards {}
+
+const controlModel u32 = 0x48
+const factsModel u32 = 0x10a
+const extendedModel u32 = 0xc0000080
+const intel u32 = 0x756e6547
+
+// Every processor does this for itself.
+fn startGuards() void {
+    const most = feature(0, 0, 0)
+    const about u32 = if most < 7 { 0 } else { feature(7, 0, 3) }
+    const facts usize = if has(about, 29) { model(factsModel) } else { 0 }
+    var control usize = 0
+    // What programs did does not steer jumps in the core.
+    if has(about, 26) && (facts >> 1 & 1) != 0 { control = control | 1 }
+    // Nor does the way that they took to come there.
+    if most >= 7 && feature(7, 0, 0) >= 2 && has(feature(7, 2, 3), 4) { control = control | 1 << 10 }
+    if control != 0 { setModel(controlModel, control) }
+    if feature(0x80000000, 0, 0) >= 0x80000021 && has(feature(0x80000021, 0, 0), 8) {
+        setModel(extendedModel, model(extendedModel) | 1 << 21)
+    }
+    const isIntel = feature(0, 0, 1) == intel
+    // Those of vectors and ports, of registers in memory, and of the registers themselves.
+    const vectors = has(about, 10) && (facts >> 5 & 1) == 0
+    const empties = isIntel && (vectors || (facts >> 17 & 1) != 0 || (facts >> 28 & 1) != 0)
+    // SAFETY: every processor writes the same.
+    unsafe {
+        guards.Empties = if empties { 1 } else { 0 }
+        guards.Open = if isIntel && (facts & 1) == 0 { 1 } else { 0 }
+    }
+}
+
+/// Whether programs can read memory of the core through a fault of this processor, against which the core
+/// does nothing.
+fn IsOpen() bool {
+    // SAFETY: the value changes only at the start.
+    unsafe { return guards.Open != 0 }
+}
+
+/// Fills the places where the processor remembers where functions return to, so that nothing of one program is
+/// left there for the next one.
+fn ForgetReturns() void {
+    // SAFETY: each call is taken back from the stack. Nothing runs behind them.
+    unsafe {
+        asm("mov $16, %%eax; 1: call 2f; int3; 2: call 3f; int3; 3: add $16, %%rsp; dec %%eax; jnz 1b; lfence",
+            "~rax,~memory")
+    }
+}
+
+/// A number, or 0 when it is not below a limit. The processor has no way around this.
+fn Clamp(number usize, limit usize) usize {
+    // SAFETY: the instructions only count.
+    unsafe { return asm<usize>("cmp %2, %1; sbb %0, %0; and %1, %0", "=&r,r,r", number, limit) }
+}

@@ -214,6 +214,9 @@ leave:
     pop %rcx
     pop %rbx
     pop %rax
+    cmpl $0, six_guards(%rip)
+    jne empty
+emptied:
     cmpl $CALL, (%rsp)
     jne 1f
     mov 16(%rsp), %rcx
@@ -224,6 +227,14 @@ leave:
 1:  add $16, %rsp
     swapgs
     iretq
+
+// Empties the buffers of the processor, which may still have something of the core. The way below for the
+// requests of another system has nothing that the program does not know.
+empty:
+    verw data_segment(%rip)
+    jmp emptied
+data_segment:
+    .word 16
 
 // The request is for another system, so the program answers it itself. Its own part finds all registers
 // as they were. The short way back loses the address in %rcx, so a thread that wants it has a place in its
