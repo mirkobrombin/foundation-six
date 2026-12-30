@@ -5,6 +5,7 @@ import six.alone
 import six.bytes
 import std.atomic
 import six.archive
+import six.cage
 import six.call
 import six.load
 import six.session
@@ -85,6 +86,25 @@ struct State {
 export c var state State as six_linux_state = State {}
 
 extern c fn writeBytes(text *const u8, length usize) void as foundation_image_write
+
+// Behind the other three, if there is one: the way to the program that has a device for this system.
+const cageGate usize = 3
+
+// The device that this system may use, or none.
+fn deviceOfCage() usize {
+    var message = call.Empty()
+    message.Words[0] = cage.Tell
+    match call.Call(cageGate, &message) {
+        Ok(value): {
+            discard value
+            if message.Words[0] == 0 { message.Words[1] } else { call.None }
+        }
+        Err(error): {
+            discard error
+            call.None
+        }
+    }
+}
 
 fn fine(outcome Result<usize, call.Refusal>) bool {
     match outcome {
@@ -998,6 +1018,11 @@ fn answer(slot usize, &message call.Message) usize {
             }
             session.AskLock: { return lockFile(slot, state.Processes[slot].Number, &message) }
             session.AskOwner: { return newOwner(slot, &message) }
+            session.AskCage: {
+                if deviceOfCage() == call.None return session.NoDevice
+                call.Attach(&message, cageGate, call.All)
+                return 0
+            }
             session.AskLocks: { return tellLock(first, &message) }
             session.AskSetGroup: { return setGroup(slot, first, second) }
             session.AskNewSession: { return newSession(slot, &message) }

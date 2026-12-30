@@ -30,6 +30,13 @@ extern c fn request(frame *Frame) usize as six_linux_request {
         const asked = (*frame).Rax
         const mine = area()
         (*mine).Answers = 1
+        if (*mine).Filter != 0 {
+            const sifted = sift(frame, asked)
+            if !sifted.Passes {
+                (*mine).Answers = 0
+                return if sifted.Resumes { 1 } else { finish(frame, asked) }
+            }
+        }
         (*frame).Rax = answer(frame, asked)
         (*mine).Answers = 0
         return finish(frame, asked)
@@ -108,8 +115,8 @@ fn answer(frame *Frame, asked usize) usize {
             58: clone(frame, 17 | cloneWait | cloneMemory, 0, 0, 0, 0)
             59: run(first, second, third)
             60: endThread(first)
-            61: waitFor(signed(first), second, third, fourth)
-            247: waitKind(first, second, third, fourth, (*frame).R8)
+            61: waitFor(signed(first), second, third & 0xffffffff, fourth)
+            247: waitKind(first, second, third, fourth & 0xffffffff, (*frame).R8)
             62: send(signed(first), plain(second, 0, pid()))
             72: control(first, second, third)
             73: lockWhole(first, second)
@@ -241,7 +248,9 @@ fn answer(frame *Frame, asked usize) usize {
             326: copyRange(first, second, third, fourth, (*frame).R8)
             334: fail(session.NoRequest)
             332: statWide(first, second, third, (*frame).R8)
+            317: filterRequest(first, second, third)
             435: fail(session.NoRequest)
+            436: closeRange(first, second, third)
             439: access(first, second)
             452: changeMode(describe(first, second, fourth), third)
             _: answerRare(frame, asked)
@@ -378,6 +387,8 @@ fn aboutSelf(what usize, first usize, second usize) usize {
                 copy(first, name, 16)
                 return 0
             }
+            21: { return filterMode() }
+            22: { return if first == 2 { filterRequest(1, 0, second) } else { fail(session.Invalid) } }
             // The numbers that a program found behind its texts.
             0x41555856: {
                 const size = pairs * 16
@@ -412,6 +423,7 @@ fn readFrom(number usize, at usize, size usize, from usize) usize {
     // SAFETY: the program keeps its number open while it reads.
     unsafe {
         if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind == isDevice return moveDevice(open, at, size, from, false)
         if (*open).Kind != isFile return fail(session.BadSeek)
         return readAt(open, at, size, from)
     }
@@ -422,6 +434,7 @@ fn writeTo(number usize, at usize, size usize, from usize) usize {
     // SAFETY: the program keeps its number open while it writes.
     unsafe {
         if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind == isDevice return moveDevice(open, at, size, from, true)
         if (*open).Kind != isFile return fail(session.BadSeek)
         return writeAt(open, at, size, from, false)
     }

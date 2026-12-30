@@ -359,11 +359,43 @@ fn beginDevices() void {
     addDevice(folder, "tty", 5 << 8)
     addDevice(folder, "console", 5 << 8 | 1)
     addDevice(folder, "ptmx", 5 << 8 | 2)
+    addCage(folder)
     discard folderIn(folder, laid("pts"), 3)
     discard folderIn(folder, laid("shm"), 3)
     discard folderIn(1, laid("tmp"), 3)
     // SAFETY: nobody else reads the names yet.
     unsafe { (*tree()).Proc = folderIn(1, laid("proc"), 4) }
+}
+
+// The files for a device that another program lets this system have.
+fn addCage(folder usize) void {
+    const number = deviceOfCage()
+    if number == call.None return
+    addDevice(folder, "six", session.DeskNumber)
+    const files = folderIn(folder, laid("vfio"), 4)
+    addDevice(files, "vfio", session.VfioNumber)
+    addDevice(files, "1", session.VfioGroupNumber)
+    const bus = folderIn(folderIn(1, laid("sys"), 3), laid("bus"), 3)
+    const devices = folderIn(folderIn(bus, laid("pci"), 3), laid("devices"), 7)
+    // Such as 0000:00:03.0.
+    const name = laid("0000:00:00.0")
+    putDigit(name + 5, number >> 12)
+    putDigit(name + 6, number >> 8)
+    putDigit(name + 8, number >> 7 & 1)
+    putDigit(name + 9, number >> 3)
+    putDigit(name + 11, number & 7)
+    const one = folderIn(devices, name, 12)
+    const length = len("iommu_group")
+    const text = keepText(laid("iommu_groups/1"), 14)
+    const file = newFile(session.KindLink | 0x1ff, text, 14, 0)
+    if text == 0 || file == 0 || addName(one, laid("iommu_group"), length, file) == 0 {
+        panic("the archive has too many files")
+    }
+}
+
+fn putDigit(at usize, value usize) void {
+    const digit = value & 15
+    setByte(at, if digit < 10 { 48 + digit } else { 87 + digit })
 }
 
 fn addDevice(folder usize, name String, number usize) void {

@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.cage
+import six.call
+import six.session
+
+// The files with which Linux gives a device to a program (VFIO), for a Linux that runs here as a program and brings
+// its own drivers. `cage` has the device and says what this process may do with it. Everything here follows the
+// description of these files for programs.
+
+const isContainer usize = 15
+const isGroup usize = 16
+const isDevice usize = 17
+const isDesk usize = 18
+
+const vfioFirst usize = 0x3b64
+// Where each window begins in the file of a device. The settings lie behind the windows.
+const windowShift usize = 40
+const settingsWindow usize = 7
+const allWindows usize = 9
+const settingsSize usize = 4096
+const lineKinds usize = 5
+const messageLines usize = 2
+// One request shows at most so many pages.
+const mostShownPages usize = 512
+// The own request of the desk: which counter goes up when there is work.
+const deskSetBell usize = 0x5301
+
+/// Where the registers of the device lie in this process, and which bytes of each window do not.
+@layout(c)
+struct Windows {
+    Known usize
+    Size [6]usize
+    HiddenFrom [6]usize
+    HiddenEnd [6]usize
+    Before [6]usize
+    Behind [6]usize
+}
+
+export c var windows Windows as six_linux_windows = Windows {}
+
+fn isOfContainer(kind usize) bool {
+    kind >= isContainer && kind <= isDesk
+}
+
+// Whether the end of an opening is one more than a handle that a new process does not get.
+fn hasOwnHandle(kind usize) bool {
+    kind == isFile || kind == isCounter || isOfContainer(kind)
+}
+
+// Opens one of these files. The service has the gate to `cage`, if this system has one.
+fn openContainer(kind usize, flags usize, found Found) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskCage
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    var handle = call.Attached(&message)
+    if handle == call.None return fail(session.NoDevice)
+    if kind == isDesk {
+        const gate = handle
+        var wish = call.Empty()
+        wish.Words[0] = cage.GiveDesk
+        const refused = askCage(gate, &wish)
+        discard call.Drop(gate)
+        if refused != 0 return fail(refused)
+        handle = call.Attached(&wish)
+    }
+    numberFor(kind, flags, found.Mode, found.Identity, handle)
+}
+
+// A number for an opening of these files, which owns a handle.
+fn numberFor(kind usize, flags usize, mode usize, identity usize, handle usize) usize {
+    if handle == call.None return fail(session.NoDevice)
+    take(filesLock())
+    const at = number(0, Open {
+        Kind = kind Users = 1 Size = 0 Mode = mode Identity = identity Flags = flagBoth | flags & flagNoWait
+        Position = 0 Shared = 0 At = 0 End = handle + 1 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0
+    }, (flags & flagClose) != 0)
+    drop(filesLock())
+    if failed(at) { discard call.Drop(handle) }
+    at
+}
+
+// Asks `cage`. Gives 0 or an error.
+fn askCage(gate usize, &message call.Message) usize {
+    match call.Call(gate, &message) {
+        Ok(value): {
+            discard value
+            message.Words[0]
+        }
+        Err(error): {
+            discard error
+            session.InputOutput
+        }
+    }
+}
+
+fn gateOf(open *Open) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe { return if (*open).End == 0 { call.None } else { (*open).End - 1 } }
+}
+
+fn controlContainer(open *Open, what usize, value usize) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const kind = (*open).Kind
+        const gate = gateOf(open)
+        if gate == call.None return fail(session.NoDevice)
+        if kind == isDesk {
+            if what != deskSetBell return fail(session.NotTerminal)
+            return giveCounter(openCage(), cage.SetBell, 0, value)
+        }
+        if what < vfioFirst return fail(session.NotTerminal)
+        return match kind {
+            isContainer: controlMemory(gate, what - vfioFirst, value)
+            isGroup: controlGroup(open, what - vfioFirst, value)
+            _: controlDeviceFile(gate, what - vfioFirst, value)
+        }
+    }
+}
+
+// Any opening that has the gate to `cage`, for the desk itself has only its memory.
+fn openCage() usize {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        for index in none..files.End {
+            const open = addressOf(files.All[index])
+            if (*open).Users != 0 && isOfContainer((*open).Kind) && (*open).Kind != isDesk return gateOf(open)
+        }
+    }
+    call.None
+}
+
+fn controlMemory(gate usize, what usize, at usize) usize {
+    match what {
+        0: 0
+        // The first kind of memory for devices, and its second version.
+        1: if at == 1 || at == 3 { 1 } else { 0 }
+        2: if at == 1 || at == 3 { 0 } else { fail(session.Invalid) }
+        12: {
+            if half(at) < 16 return fail(session.Invalid)
+            setHalf(at + 4, 1)
+            setWord(at + 8, page)
+            0
+        }
+        13: {
+            const flags = half(at + 4)
+            if half(at) < 32 || flags == 0 || flags > 3 return fail(session.Invalid)
+            showContainer(gate, word(at + 8), word(at + 16), word(at + 24))
+        }
+        14: {
+            if half(at) < 24 return fail(session.Invalid)
+            var message = call.Empty()
+            message.Words[0] = cage.Hide
+            message.Words[1] = word(at + 8)
+            message.Words[2] = word(at + 16)
+            const why = askCage(gate, &message)
+            if why == 0 { 0 } else { fail(why) }
+        }
+        _: fail(session.NotTerminal)
+    }
+}
+
+// Shows memory of this process to the device. It has to be a file that is open here, whose handle can go to others.
+fn showContainer(gate usize, from usize, address usize, size usize) usize {
+    if size == 0 || (from | address | size) % page != 0 || size > highest || from > highest - size {
+        return fail(session.Invalid)
+    }
+    take(spaceLock())
+    const source = sourceOf(from)
+    const last = sourceOf(from + size - page)
+    drop(spaceLock())
+    if source.Identity == 0 || last.Identity != source.Identity || last.Offset != source.Offset + size - page {
+        return fail(session.BadAddress)
+    }
+    const first = source.Offset / page + 1
+    take(filesLock())
+    const memory = handleOfFile(source.Identity)
+    drop(filesLock())
+    if memory == call.None return fail(session.BadAddress)
+    var done usize = 0
+    var why usize = 0
+    while done < size / page && why == 0 {
+        const left = size / page - done
+        const count = if left < mostShownPages { left } else { mostShownPages }
+        var message = call.Empty()
+        message.Words[0] = cage.Show
+        message.Words[1] = first + done
+        message.Words[2] = count
+        message.Words[3] = address + done * page
+        call.Attach(&message, memory, call.Read | call.Write)
+        why = askCage(gate, &message)
+        done += count
+    }
+    discard call.Drop(memory)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+// A handle of its own for the memory of an open file. The caller holds the lock of the files.
+fn handleOfFile(identity usize) usize {
+    // SAFETY: bounds: an index is below the most.
+    unsafe {
+        for index in none..files.End {
+            const open = addressOf(files.All[index])
+            if (*open).Kind == isFile && (*open).Identity == identity && (*open).End != 0 {
+                return valueOr(call.Copy((*open).End - 1, call.Read | call.Write | call.Give), call.None)
+            }
+        }
+    }
+    call.None
+}
+
+fn controlGroup(open *Open, what usize, at usize) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        match what {
+            3: {
+                if half(at) < 8 return fail(session.Invalid)
+                setHalf(at + 4, 1 | (*open).Size * 2)
+                return 0
+            }
+            4: {
+                const container = openAt(half(at))
+                if isNull(container) return fail(session.BadNumber)
+                if (*container).Kind != isContainer || (*open).Size != 0 return fail(session.Invalid)
+                (*open).Size = 1
+                return 0
+            }
+            5: {
+                if (*open).Size == 0 return fail(session.Invalid)
+                (*open).Size = 0
+                return 0
+            }
+            6: {
+                if (*open).Size == 0 return fail(session.Invalid)
+                var message = call.Empty()
+                message.Words[0] = cage.Tell
+                const why = askCage(gateOf(open), &message)
+                if why != 0 return fail(why)
+                if !isNameOf(at, message.Words[1]) return fail(session.NoDevice)
+                const gate = valueOr(call.Copy((*open).End - 1, call.All), call.None)
+                return numberFor(isDevice, 0, 0x180, (*open).Identity, gate)
+            }
+            _: { return fail(session.NotTerminal) }
+        }
+    }
+}
+
+// Whether a name such as 0000:00:03.0 is that of a device.
+fn isNameOf(at usize, device usize) bool {
+    const parts [4]usize = [device >> 12 & 15, device >> 8 & 15, device >> 7 & 1, device >> 3 & 15]
+    if textLength(at) != 12 return false
+    for index in none..4 { if byte(at + index) != 48 return false }
+    byte(at + 4) == 58 && byte(at + 5) == digitOf(parts[0]) && byte(at + 6) == digitOf(parts[1]) &&
+        byte(at + 7) == 58 && byte(at + 8) == digitOf(parts[2]) && byte(at + 9) == digitOf(parts[3]) && byte(at + 10) == 46 &&
+        byte(at + 11) == digitOf(device & 7)
+}
+
+fn digitOf(value usize) usize {
+    if value < 10 { 48 + value } else { 87 + value }
+}
+
+fn controlDeviceFile(gate usize, what usize, at usize) usize {
+    if what == 11 {
+        var message = call.Empty()
+        message.Words[0] = cage.Reset
+        const why = askCage(gate, &message)
+        return if why == 0 { 0 } else { fail(why) }
+    }
+    const size = half(at)
+    match what {
+        7: {
+            if size < 16 return fail(session.Invalid)
+            // It can be set back, and it is a PCI device.
+            setHalf(at + 4, 3)
+            setHalf(at + 8, allWindows)
+            setHalf(at + 12, lineKinds)
+            0
+        }
+        8: {
+            if size < 32 return fail(session.Invalid)
+            const index = half(at + 8)
+            if index >= allWindows return fail(session.Invalid)
+            const why = learnWindows(gate)
+            if why != 0 return fail(why)
+            const has = windowSize(index)
+            setHalf(at + 4, if has == 0 { 0 } else { 3 })
+            setHalf(at + 12, 0)
+            setWord(at + 16, has)
+            setWord(at + 24, index << windowShift)
+            0
+        }
+        9: {
+            if size < 16 || half(at + 8) >= lineKinds return fail(session.Invalid)
+            var message = call.Empty()
+            message.Words[0] = cage.Tell
+            const why = askCage(gate, &message)
+            if why != 0 return fail(why)
+            const count usize = if half(at + 8) == messageLines { message.Words[2] } else { 0 }
+            setHalf(at + 4, if count == 0 { 0 } else { 9 })
+            setHalf(at + 12, count)
+            0
+        }
+        10: setLines(gate, at)
+        _: fail(session.NotTerminal)
+    }
+}
+
+// Leads interrupts to counters, or away from them.
+fn setLines(gate usize, at usize) usize {
+    const size = half(at)
+    const flags = half(at + 4)
+    const first = half(at + 12)
+    const count = half(at + 16)
+    if size < 20 || half(at + 8) != messageLines || (flags & 0x38) != 0x20 return fail(session.Invalid)
+    if first > cage.MostLines || count > cage.MostLines - first return fail(session.Invalid)
+    // Without data all of them go.
+    if (flags & 7) == 1 && count == 0 {
+        for index in none..cage.MostLines { discard giveCounter(gate, cage.SetLine, index, 0xffffffff) }
+        return 0
+    }
+    if (flags & 7) != 4 || size < 20 + count * 4 return fail(session.Invalid)
+    for index in none..count {
+        const said = giveCounter(gate, cage.SetLine, first + index, half(at + 20 + index * 4))
+        if said != 0 return said
+    }
+    0
+}
+
+// Lets `cage` add to a counter of this process, or to none for the number -1.
+fn giveCounter(gate usize, what usize, index usize, number usize) usize {
+    var message = call.Empty()
+    message.Words[0] = what
+    message.Words[1] = index
+    if number != 0xffffffff {
+        const open = openAt(number)
+        // SAFETY: the program keeps its number open meanwhile.
+        unsafe {
+            if isNull(open) return fail(session.BadNumber)
+            if (*open).Kind != isCounter || (*open).End == 0 return fail(session.Invalid)
+            call.Attach(&message, (*open).End - 1, call.Read | call.Write)
+        }
+    }
+    const why = askCage(gate, &message)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+fn windowSize(index usize) usize {
+    // SAFETY: bounds: the index is below the number of windows.
+    unsafe {
+        return if index < cage.Windows { windows.Size[index] } else {
+            if index == settingsWindow { settingsSize } else { 0 }
+        }
+    }
+}
+
+// Learns once how large the windows are, and shows their registers in this process.
+fn learnWindows(gate usize) usize {
+    // SAFETY: bounds: an index is below the number of windows, and the lock guards all of it.
+    unsafe {
+        take(filesLock())
+        var why usize = 0
+        if windows.Known == 0 {
+            for index in none..cage.Windows {
+                var message = call.Empty()
+                message.Words[0] = cage.TellWindow
+                message.Words[1] = index
+                why = askCage(gate, &message)
+                if why != 0 break
+                windows.Size[index] = message.Words[1]
+                windows.HiddenFrom[index] = message.Words[2] * page
+                windows.HiddenEnd[index] = message.Words[3] * page
+                windows.Before[index] = showWindow(gate, index, 0, windows.HiddenFrom[index])
+                const end = pagesUp(windows.Size[index])
+                windows.Behind[index] = showWindow(gate, index, 1, end - windows.HiddenEnd[index])
+            }
+            if why == 0 { windows.Known = 1 }
+        }
+        drop(filesLock())
+        return why
+    }
+}
+
+// Shows a part of a window, and gives where it lies, or 0. The caller holds the lock of the files.
+fn showWindow(gate usize, index usize, part usize, size usize) usize {
+    if size == 0 return 0
+    var message = call.Empty()
+    message.Words[0] = cage.GiveWindow
+    message.Words[1] = index
+    message.Words[2] = part
+    if askCage(gate, &message) != 0 return 0
+    const memory = call.Attached(&message)
+    if memory == call.None return 0
+    const from = showShared(memory, size)
+    discard call.Drop(memory)
+    from
+}
+
+// Reads or writes the file of the device: registers here, everything else through `cage`. A request goes to the device
+// in parts of the size that the program chose, never in several smaller ones.
+fn moveDevice(open *Open, at usize, size usize, from usize, writes bool) usize {
+    const index = from >> windowShift
+    const place = from & (1 << windowShift) - 1
+    const has = windowSize(index)
+    if place >= has || size == 0 return 0
+    const count = if size > has - place { has - place } else { size }
+    var done usize = 0
+    while done < count {
+        const left = count - done
+        const here = place + done
+        const step usize = if left >= 8 && here % 8 == 0 { 8 } else {
+            if left >= 4 && here % 4 == 0 { 4 } else { if left >= 2 && here % 2 == 0 { 2 } else { 1 } }
+        }
+        const good = if index == settingsWindow { moveSettings(gateOf(open), at + done, here, step, writes) } else {
+            moveRegister(gateOf(open), index, at + done, here, step, writes)
+        }
+        if !good return if done == 0 { fail(session.InputOutput) } else { done }
+        done += step
+    }
+    done
+}
+
+fn moveSettings(gate usize, at usize, place usize, size usize, writes bool) bool {
+    if size == 8 {
+        return moveSettings(gate, at, place, 4, writes) && moveSettings(gate, at + 4, place + 4, 4, writes)
+    }
+    var message = call.Empty()
+    message.Words[0] = if writes { cage.WriteSettings } else { cage.ReadSettings }
+    message.Words[1] = place
+    message.Words[2] = size
+    if writes { message.Words[3] = loadFrom(at, size) }
+    if askCage(gate, &message) != 0 return false
+    if !writes { storeTo(at, size, message.Words[1]) }
+    true
+}
+
+fn moveRegister(gate usize, index usize, at usize, place usize, size usize, writes bool) bool {
+    // SAFETY: bounds: the window exists, and the place lies in it.
+    unsafe {
+        const isBefore = place < windows.HiddenFrom[index]
+        if isBefore || place >= windows.HiddenEnd[index] {
+            const from = if isBefore { windows.Before[index] } else { windows.Behind[index] }
+            if from == 0 return false
+            const register = from + if isBefore { place } else { place - windows.HiddenEnd[index] }
+            const to = if writes { register } else { at }
+            storeTo(to, size, loadFrom(if writes { at } else { register }, size))
+            return true
+        }
+    }
+    var message = call.Empty()
+    message.Words[0] = if writes { cage.Change } else { cage.Touch }
+    message.Words[1] = index
+    message.Words[2] = place
+    message.Words[3] = size
+    if writes { message.Words[4] = loadFrom(at, size) }
+    if askCage(gate, &message) != 0 return false
+    if !writes { storeTo(at, size, message.Words[1]) }
+    true
+}
+
+// Reads a number of 1, 2, 4 or 8 bytes with one instruction, as registers want it.
+fn loadFrom(at usize, size usize) usize {
+    // SAFETY: the caller names memory of this process.
+    unsafe {
+        return match size {
+            8: asm<usize>("movq (%1), %0", "=r,r,~memory", at)
+            4: asm<usize>("movl (%1), %k0", "=r,r,~memory", at)
+            2: asm<usize>("movzwl (%1), %k0", "=r,r,~memory", at)
+            _: asm<usize>("movzbl (%1), %k0", "=r,r,~memory", at)
+        }
+    }
+}
+
+fn storeTo(at usize, size usize, value usize) void {
+    // SAFETY: the caller names memory of this process.
+    unsafe {
+        match size {
+            8: { asm("movq %1, (%0)", "r,r,~memory", at, value) }
+            4: { asm("movl %k1, (%0)", "r,r,~memory", at, value) }
+            2: { asm("movw %w1, (%0)", "r,r,~memory", at, value) }
+            _: { asm("movb %b1, (%0)", "r,q,~memory", at, value) }
+        }
+    }
+}

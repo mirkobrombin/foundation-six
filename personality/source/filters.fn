@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.session
+
+// Filters for requests (seccomp). A program gives small programs that look at each request before it is answered
+// and say what becomes of it. Such a program has one number to calculate with, a second one, and 16 to remember.
+
+const signalFilter usize = 31
+const filterMachine usize = 0xc000003e
+// The most filters of one process, and the most steps of all of them and of one.
+const mostFilters usize = 256
+const mostSteps usize = 8192
+const mostOwnSteps usize = 4096
+const filterDataSize usize = 64
+
+// What a filter says, with a number of 16 bits below it.
+const filterAnswers usize = 0xffff0000
+const filterKillsProcess usize = 0x80000000
+const filterKillsThread usize = 0
+const filterTraps usize = 0x30000
+const filterFails usize = 0x50000
+const filterNotes usize = 0x7ffc0000
+const filterAllows usize = 0x7fff0000
+
+const forAllThreads usize = 1
+const withoutSpeed usize = 4
+const withNotes usize = 2
+
+@layout(c)
+struct Filters {
+    Lock atomic.Atomic<u32>
+    Count usize
+    Steps usize
+    // For each one the place of its first step, how many it has, and the one before it, counted from 1.
+    From [256]usize
+    Sizes [256]usize
+    Before [256]usize
+    Code [8192]usize
+}
+
+export c var filters Filters as six_linux_filters = Filters {}
+
+fn filtersLock() *const atomic.Atomic<u32> {
+    // SAFETY: the data of this part stays.
+    unsafe { return addressOf(filters.Lock) }
+}
+
+// The request that turns filters on. The rest tells what exists.
+fn filterRequest(what usize, flags usize, at usize) usize {
+    match what {
+        1: if (flags & ~(forAllThreads | withNotes | withoutSpeed)) != 0 { fail(session.Invalid) } else {
+            addFilter((flags & forAllThreads) != 0, at)
+        }
+        2: if flags != 0 { fail(session.Invalid) } else {
+            match half(at) {
+                filterKillsProcess: 0
+                filterKillsThread: 0
+                filterTraps: 0
+                filterFails: 0
+                filterNotes: 0
+                filterAllows: 0
+                _: fail(session.NotSupported)
+            }
+        }
+        _: fail(session.Invalid)
+    }
+}
+
+// Whether the thread has filters, as prctl tells it.
+fn filterMode() usize {
+    // SAFETY: the area is that of this thread.
+    unsafe { return if (*area()).Filter == 0 { 0 } else { 2 } }
+}
+
+// Gives the calling thread one more filter, and all others too when they have none that it does not have.
+fn addFilter(all bool, at usize) usize {
+    const size = half(at) & 0xffff
+    const steps = word(at + 8)
+    if size == 0 || size > mostOwnSteps return fail(session.Invalid)
+    take(filtersLock())
+    // SAFETY: bounds: the lock guards the tables, and what is new lies below their ends. The area is that of this
+    // thread, and those of others stay while the lock for threads is taken.
+    unsafe {
+        const from = filters.Steps
+        if filters.Count == mostFilters || from + size > mostSteps {
+            drop(filtersLock())
+            return fail(session.NoMemory)
+        }
+        for index in none..size { filters.Code[from + index] = word(steps + index * 8) }
+        if !isGoodFilter(from, size) {
+            drop(filtersLock())
+            return fail(session.Invalid)
+        }
+        const mine = area()
+        if all {
+            take(threadsLock())
+            for slot in none..threadsEnd() {
+                if threads.Used[slot].Load(.Acquire) == 0 continue
+                const other = pointerFromAddress<*Area>(areaAt(slot))
+                if !hasFilter((*mine).Filter, (*other).Filter) {
+                    const number = (*other).Tid
+                    drop(threadsLock())
+                    drop(filtersLock())
+                    return number
+                }
+            }
+        }
+        filters.From[filters.Count] = from
+        filters.Sizes[filters.Count] = size
+        filters.Before[filters.Count] = (*mine).Filter
+        filters.Steps += size
+        filters.Count += 1
+        const made = filters.Count
+        if all {
+            for slot in none..threadsEnd() {
+                if threads.Used[slot].Load(.Acquire) == 0 continue
+                volatileWrite(addressOf((*pointerFromAddress<*Area>(areaAt(slot))).Filter), made)
+            }
+            drop(threadsLock())
+        }
+        (*mine).Filter = made
+    }
+    drop(filtersLock())
+    0
+}
+
+// Whether a filter is one of those that begin with another one. None is part of all.
+fn hasFilter(from usize, wanted usize) bool {
+    var at = from
+    // SAFETY: bounds: the numbers are those of the table.
+    unsafe {
+        while at != 0 && at != wanted { at = filters.Before[at - 1] }
+    }
+    at == wanted
+}
+
+// Whether each step is known, stays in the filter and in its numbers, and the last one gives an answer.
+fn isGoodFilter(from usize, size usize) bool {
+    // SAFETY: bounds: the steps lie in the table.
+    unsafe {
+        for index in none..size {
+            const step = filters.Code[from + index]
+            const kind = step & 0xffff
+            const number = step >> 32
+            const left = size - index - 1
+            // Without the operation and without where its second number comes from.
+            const plainKind = kind & 7 | kind >> 8 << 8
+            const good = match kind & 7 {
+                0: kind == 0x20 && number < filterDataSize && number % 4 == 0 || kind == 0x80 || kind == 0 ||
+                    kind == 0x60 && number < 16
+                1: kind == 0x81 || kind == 1 || kind == 0x61 && number < 16
+                2: kind == 2 && number < 16
+                3: kind == 3 && number < 16
+                4: kind == 0x84 || plainKind == 4 && (kind >> 4 < 8 || kind >> 4 == 10) &&
+                    !(kind == 0x34 && number == 0) && !((kind == 0x64 || kind == 0x74) && number > 31)
+                5: if kind == 5 { number < left } else {
+                    plainKind == 5 && kind >> 4 > 0 && kind >> 4 < 5 && (step >> 16 & 255) < left &&
+                        (step >> 24 & 255) < left
+                }
+                6: kind == 6 || kind == 0x16
+                _: kind == 7 || kind == 0x87
+            }
+            if !good return false
+        }
+        return (filters.Code[from + size - 1] & 7) == 6
+    }
+}
+
+// A number of 32 bits of what a filter sees: the request, the machine, the address, and six words.
+fn filterData(frame *Frame, asked usize, at usize) usize {
+    // SAFETY: the registers lie on the stack of this thread.
+    unsafe {
+        const whole = match at / 8 {
+            0: asked & 0xffffffff | filterMachine << 32
+            1: (*frame).Rcx
+            2: (*frame).Rdi
+            3: (*frame).Rsi
+            4: (*frame).Rdx
+            5: (*frame).R10
+            6: (*frame).R8
+            _: (*frame).R9
+        }
+        return if at % 8 == 0 { whole & 0xffffffff } else { whole >> 32 }
+    }
+}
+
+// Lets one filter look at a request. Every step goes forward, so this ends.
+fn runFilter(frame *Frame, asked usize, from usize) usize {
+    const small usize = 0xffffffff
+    var number usize = 0
+    var second usize = 0
+    var kept [16]usize = [0; 16]
+    var at = from
+    // SAFETY: bounds: the steps were looked at before.
+    unsafe {
+        while true {
+            const step = filters.Code[at]
+            const kind = step & 0xffff
+            const given = step >> 32
+            at += 1
+            match kind & 7 {
+                0: {
+                    number = match kind {
+                        0x20: filterData(frame, asked, given)
+                        0x80: filterDataSize
+                        0x60: kept[given]
+                        _: given
+                    }
+                }
+                1: {
+                    second = match kind {
+                        0x81: filterDataSize
+                        0x61: kept[given]
+                        _: given
+                    }
+                }
+                2: { kept[given] = number }
+                3: { kept[given] = second }
+                4: {
+                    const other = if (kind & 8) != 0 { second } else { given }
+                    if kind >> 4 == 3 && other == 0 return filterKillsThread
+                    number = small & match kind >> 4 {
+                        0: number + other
+                        1: number + (small + 1) - other
+                        2: number * other
+                        3: number / other
+                        4: number | other
+                        5: number & other
+                        6: number << (other & 31)
+                        7: number >> (other & 31)
+                        8: small + 1 - number
+                        _: number ^ other
+                    }
+                }
+                5: {
+                    if kind == 5 { at += given } else {
+                        const other = if (kind & 8) != 0 { second } else { given }
+                        const holds = match kind >> 4 {
+                            1: number == other
+                            2: number > other
+                            3: number >= other
+                            _: (number & other) != 0
+                        }
+                        at += if holds { step >> 16 & 255 } else { step >> 24 & 255 }
+                    }
+                }
+                6: { return if kind == 6 { given } else { number } }
+                _: { if kind == 7 { second = number } else { number = second } }
+            }
+        }
+    }
+    0
+}
+
+// The order in which answers count: whoever is strictest wins.
+fn strictness(said usize) usize {
+    said & filterAnswers ^ filterKillsProcess
+}
+
+/// What becomes of a request: whether it goes on, and whether the thread takes all its registers along.
+struct Sifted {
+    Passes bool
+    Resumes bool
+}
+
+// Lets all filters of the thread look at a request.
+fn sift(frame *Frame, asked usize) Sifted {
+    var said = filterAllows
+    // SAFETY: bounds: the numbers are those of the table. The area is that of this thread, and the registers lie
+    // on its stack.
+    unsafe {
+        const mine = area()
+        var at = (*mine).Filter
+        while at != 0 {
+            const next = runFilter(frame, asked, filters.From[at - 1])
+            if strictness(next) < strictness(said) { said = next }
+            at = filters.Before[at - 1]
+        }
+        const extra = said & 0xffff
+        match said & filterAnswers {
+            filterAllows: { return Sifted { Passes = true Resumes = false } }
+            filterNotes: { return Sifted { Passes = true Resumes = false } }
+            filterFails: {
+                (*frame).Rax = if extra == 0 { 0 } else { fail(if extra > 4095 { 4095 } else { extra }) }
+                return Sifted { Passes = false Resumes = false }
+            }
+            filterTraps: {
+                trapRequest(frame, asked, extra)
+                return Sifted { Passes = false Resumes = true }
+            }
+            // Nobody listens, so a request that waits for an answer of another program does not exist.
+            0x7ff00000: {
+                (*frame).Rax = fail(session.NoRequest)
+                return Sifted { Passes = false Resumes = false }
+            }
+            0x7fc00000: {
+                (*frame).Rax = fail(session.NoRequest)
+                return Sifted { Passes = false Resumes = false }
+            }
+            filterKillsThread: { if !isAlone() { endThread(signalFilter) } }
+            _: {}
+        }
+    }
+    endProcess(signalFilter)
+}
+
+// Enters the function of the program for a request that a filter caught, as if nobody had made it.
+fn trapRequest(frame *Frame, asked usize, extra usize) void {
+    // SAFETY: bounds: the signal is one of 64. The area is that of this thread, and the registers lie on its stack.
+    unsafe {
+        const mine = area()
+        if signals.Actions[signalFilter * 4] < 2 || ((*mine).Mask & bitOf(signalFilter)) != 0 { endProcess(signalFilter) }
+        (*frame).Rax = asked
+        (*mine).Resume.Rip = (*frame).Rcx
+        (*mine).Resume.Flags = (*frame).R11
+        (*mine).Resume.Rsp = (*frame).Rsp
+        var told = plain(signalFilter, 1, (*frame).Rcx)
+        told.Second = asked & 0xffffffff | filterMachine << 32
+        enterFunction(frame, told)
+        setHalf((*frame).Rsi + 4, extra)
+    }
+}

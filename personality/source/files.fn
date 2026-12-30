@@ -323,6 +323,9 @@ fn deviceKind(number usize) usize {
         0x500: isTerminal
         0x501: isTerminal
         0x502: isMaster
+        session.VfioNumber: isContainer
+        session.VfioGroupNumber: isGroup
+        session.DeskNumber: isDesk
         _: if number >> 8 == 136 { isTerminal } else { isNone }
     }
 }
@@ -373,6 +376,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
         const index usize = if found.Size == 0x501 { 0 } else { found.Size & 255 }
         return openTerminal(how, index, flags, found)
     }
+    if isOfContainer(opened) && (flags & flagPath) == 0 return openContainer(opened, flags, found)
     take(filesLock())
     const at = number(found.Kept, Open {
         Kind = opened Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
@@ -465,24 +469,38 @@ struct Shown {
     Size usize
     Zeros bool
     Identity usize
+    // Whether there is no page of ours before the bytes.
+    Whole bool
 }
 
 fn memoryOf(number usize) Shown {
     const open = openAt(number)
     // SAFETY: the program keeps its number open meanwhile, or gets what it asked for.
     unsafe {
-        if isNull(open) return Shown { Memory = fail(session.BadNumber) Size = 0 Zeros = false Identity = 0 }
-        if (*open).Kind == isZeros return Shown { Memory = call.None Size = 0 Zeros = true Identity = 0 }
+        if isNull(open) return Shown {
+            Memory = fail(session.BadNumber) Size = 0 Zeros = false Identity = 0 Whole = false
+        }
+        if (*open).Kind == isZeros return Shown {
+            Memory = call.None Size = 0 Zeros = true Identity = 0 Whole = false
+        }
+        if (*open).Kind == isDesk return Shown {
+            Memory = valueOr(call.Copy(gateOf(open), call.Read | call.Write), fail(session.NoDevice)) Size = 0
+            Zeros = false Identity = 0 Whole = true
+        }
         if (*open).Kind != isFile || !canRead(open) && ((*open).Flags & flagBoth) == 0 {
-            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false Identity = 0 }
+            return Shown { Memory = fail(session.Denied) Size = 0 Zeros = false Identity = 0 Whole = false }
         }
         const every = call.Read | call.Write | call.Run
         const said = if (*open).End != 0 { call.Copy((*open).End - 1, every) } else {
             call.HandleAt((*open).At, every)
         }
         const memory = valueOr(said, call.None)
-        if memory == call.None return Shown { Memory = fail(session.NoMemory) Size = 0 Zeros = false Identity = 0 }
-        return Shown { Memory = memory Size = sizeOfOpen(open) Zeros = false Identity = (*open).Identity }
+        if memory == call.None return Shown {
+            Memory = fail(session.NoMemory) Size = 0 Zeros = false Identity = 0 Whole = false
+        }
+        return Shown {
+            Memory = memory Size = sizeOfOpen(open) Zeros = false Identity = (*open).Identity Whole = false
+        }
     }
 }
 
@@ -508,6 +526,31 @@ fn closeNumber(at usize) usize {
     0
 }
 
+// Closes all numbers from one to another, or lets the next program begin without them.
+fn closeRange(from usize, to usize, how usize) usize {
+    const first = from & 0xffffffff
+    const last = to & 0xffffffff
+    // Threads share their numbers here, so there is nothing to separate (2).
+    const known usize = 6
+    if first > last || (how & ~known) != 0 return fail(session.Invalid)
+    // SAFETY: bounds: a number is below the most.
+    unsafe {
+        const top = files.Top
+        const end = if last < top { last + 1 } else { top }
+        if first >= end return 0
+        for at in first..end {
+            if (how & 4) == 0 {
+                if files.Numbers[at] != 0 { discard closeNumber(at) }
+                continue
+            }
+            take(filesLock())
+            if files.Numbers[at] != 0 { files.Numbers[at] = files.Numbers[at] | closesAtExec }
+            drop(filesLock())
+        }
+    }
+    0
+}
+
 fn endOpen(open *Open) void {
     // SAFETY: the caller holds the lock, and no number names the opening.
     unsafe {
@@ -518,6 +561,7 @@ fn endOpen(open *Open) void {
             return
         }
         if hasEnd(open) { leaveEnd(open) }
+        if hasOwnHandle((*open).Kind) && (*open).End != 0 { discard call.Drop((*open).End - 1) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
             discard call.TakeAway(call.None, (*open).At, (*open).At + sizeOfShared((*open).Kind))
         }
