@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.resolve
+
+import six.address
+import six.call
+import six.house
+import six.names
+import six.store
+import six.talks
+
+// Asks the server of the network. Each thread has its own way to the internet and its own door for what happens there.
+
+const namesPort usize = 53
+const places usize = 4
+const streamSize usize = 4096
+const late usize = 2
+const bellMark usize = 77
+const stepOf usize = 1 << 28
+const groundAt usize = 1 << 40
+const mineAt usize = 2 << 40
+// A question goes out from the first part, and an answer of at most 64 KB comes to the second one.
+const scratchAt usize = 3 << 40
+const heardAt usize = page
+const heardSize usize = 65536 + 2
+const billion usize = 1000000000
+// How long a question may take in all.
+const patience usize = 6
+const kindCount usize = 2
+
+struct Asker {
+    net talks.Net
+    door usize
+    timer usize
+    deaths usize
+    scratch usize
+}
+
+struct Question {
+    IsOpen bool
+    Kind usize
+    Number usize
+    Answer names.Answer
+}
+
+fn noAnswer(verdict names.Verdict) names.Answer {
+    names.Answer {
+        Verdict = verdict
+        Count = 0
+        Seconds = 0
+        Addresses = [address.Nobody(); 16]
+    }
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("names: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn newAsker(index usize) Asker {
+    const door = must(call.NewDoor(), "a door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    const bell = must(call.NewGate(door, bellMark), "a bell")
+    const ground = groundAt + index * stepOf
+    const mine = mineAt + index * stepOf
+    const scratch = scratchAt + index * stepOf
+    const memory = give(ground, talks.PagesFor(places, streamSize))
+    discard give(mine, (talks.OwnSize(places) + page - 1) / page)
+    discard give(scratch, (heardAt + heardSize + page - 1) / page)
+    const net = talks.Begin(netGate, bell, memory, ground, places, streamSize, mine) else {
+        panic("the internet does not answer")
+    }
+    Asker {
+        net = net
+        door = door
+        timer = must(call.NewTimer(gate, late), "a timer")
+        deaths = 0
+        scratch = scratch
+    }
+}
+
+fn ticksAt(date usize) usize { date / 1000000 * house.Pace() + date % 1000000 * house.Pace() / 1000000 + 1 }
+
+methods Asker {
+    // Sleeps until something happens or a date comes, in nanoseconds since the start of the machine.
+    fn sleep(&self, date usize) void {
+        if self.net.Rest() {
+            discard must(call.SetTimer(self.timer, ticksAt(date), 0), "to set a timer")
+            var message = call.Empty()
+            match self.net.Sleep(self.door, &message) {
+                Ok(value): { discard value }
+                Err(error): { if error == .Lost && message.Words[0] == bellMark + self.deaths { self.beginAnew() } }
+            }
+        }
+        self.net.Rise()
+        while true {
+            const place = self.net.Next() else { break }
+            discard place
+        }
+    }
+
+    // The service of the internet failed, and with it every place. The next one comes at once.
+    fn beginAnew(&self) void {
+        self.deaths += 1
+        const bell = must(call.NewGate(self.door, bellMark + self.deaths), "a bell")
+        if !self.net.Again(bell) { call.Leave() }
+    }
+
+    // The server of the network, or 0. After the start of the machine it takes a moment until it is known.
+    fn server(&self, date usize) usize {
+        while true {
+            const home = self.net.Home()
+            if home.Address != 0 return home.Names
+            const now = house.Elapsed()
+            if now >= date return 0
+            self.sleep(now + billion / 20)
+        }
+        0
+    }
+
+    // A new place, as soon as one is free.
+    fn place(&self, server usize, date usize) Option<usize> {
+        while house.Elapsed() < date {
+            const outcome = if server == 0 { self.net.OpenPort(0) } else { self.net.Connect(server, namesPort) }
+            match outcome {
+                Ok(place): { return .Some(place) }
+                Err(error): {
+                    discard error
+                    self.sleep(house.Elapsed() + billion / 20)
+                }
+            }
+        }
+        .None
+    }
+
+    fn heard(self, size usize) store.Piece {
+        store.Piece {
+            From = self.scratch + heardAt
+            Size = size
+        }
+    }
+
+    // Asks for all kinds that are open, and closes those that got their answer.
+    fn askAll(&self, name store.Piece, &questions [2]Question) void {
+        const start = house.Elapsed()
+        const date = start + patience * billion
+        const server = self.server(date)
+        if server == 0 return
+        const place = self.place(0, date) else { return }
+        const deaths = self.deaths + 0
+        // The question goes out again after one second, and after three.
+        for round in 0..3 {
+            for at in none..kindCount {
+                if !questions[at].IsOpen { continue }
+                const size = names.Ask(self.scratch, questions[at].Number, name, questions[at].Kind)
+                discard self.net.Send(place, talks.Peer {
+                    Address = server
+                    Port = namesPort
+                }, store.Piece {
+                    From = self.scratch
+                    Size = size
+                })
+            }
+            const until = if round == 0 { start + billion } else if round == 1 { start + 3 * billion } else { date }
+            while (questions[0].IsOpen || questions[1].IsOpen) && self.deaths == deaths {
+                var from = talks.Peer {
+                    Address = 0
+                    Port = 0
+                }
+                // SAFETY: bounds: the memory has room for so many bytes.
+                const got = self.net.Hear(place, self.scratch + heardAt, heardSize, &from)
+                match got {
+                    Some(size): {
+                        if from.Address == server && from.Port == namesPort { self.take(server, name, size, &questions) }
+                    }
+                    None: {
+                        if house.Elapsed() >= until { break }
+                        self.sleep(until)
+                    }
+                }
+            }
+            if !questions[0].IsOpen && !questions[1].IsOpen || self.deaths != deaths { break }
+        }
+        if self.deaths == deaths {
+            self.net.LetGo(place)
+            return
+        }
+        // All places went with the service. The rest is asked again as long as there is time.
+        if house.Elapsed() < start + billion { self.askAll(name, &questions) }
+    }
+
+    fn take(&self, server usize, name store.Piece, size usize, &questions [2]Question) void {
+        for at in none..kindCount {
+            if !questions[at].IsOpen { continue }
+            const kind = questions[at].Kind
+            var answer = names.Hear(self.heard(size), questions[at].Number, name, kind)
+            if answer.Verdict == .Foreign { continue }
+            if answer.Verdict == .Cut { answer = self.askAlone(server, name, kind) }
+            questions[at].Answer = answer
+            questions[at].IsOpen = false
+            return
+        }
+    }
+
+    // Asks over a connection, for an answer that is too long for a packet.
+    fn askAlone(&self, server usize, name store.Piece, kind usize) names.Answer {
+        const date = house.Elapsed() + patience * billion
+        const place = self.place(server, date) else { return noAnswer(.Refused) }
+        const deaths = self.deaths + 0
+        const number = house.Random() & 0xffff
+        const size = names.Ask(self.scratch + 2, number, name, kind)
+        store.PutByte(self.scratch, size >> 8)
+        store.PutByte(self.scratch + 1, size)
+        var given usize = 0
+        var taken usize = 0
+        var answer = noAnswer(.Refused)
+        while self.deaths == deaths && house.Elapsed() < date {
+            const state = self.net.State(place)
+            if state != talks.Asking && given < size + 2 {
+                given += self.net.Give(place, store.Piece {
+                    From = self.scratch + given
+                    Size = size + 2 - given
+                })
+            }
+            // SAFETY: bounds: at most so many bytes come behind those that are there.
+            const more = self.net.Take(place, self.scratch + heardAt + taken, heardSize - taken)
+            taken += more
+            if taken >= 2 {
+                const whole = self.heard(2).Byte(0) << 8 | self.heard(2).Byte(1)
+                if taken >= whole + 2 {
+                    answer = names.Hear(self.heard(taken).Part(2, whole), number, name, kind)
+                    break
+                }
+            }
+            if self.net.IsAtEnd(place) { break }
+            if more == 0 { self.sleep(date) }
+        }
+        if self.deaths == deaths { self.net.LetGo(place) }
+        match answer.Verdict {
+            Foreign: noAnswer(.Refused)
+            Cut: noAnswer(.Refused)
+            _: answer
+        }
+    }
+}

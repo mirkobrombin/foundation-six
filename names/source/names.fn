@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.names
+
+import six.address
+import six.call
+import six.store
+
+// How a program asks for the addresses of a name. The name and the answer lie in memory of the program, which goes along
+// with the message, so there is nothing to begin or to end. The service asks the network and remembers answers for all.
+
+/// What a message asks for, in its first number.
+const Find usize = 1
+
+/// What an answer says, in its first number.
+const Done usize = 0
+/// There is no such name.
+const Missing usize = 1
+/// The name has no address of the kinds that were asked for.
+const NoAddress usize = 2
+/// Nobody answered, or the network has no server for names.
+const Failed usize = 3
+/// The message makes no sense, or the name cannot be one.
+const Wrong usize = 4
+
+/// Which kinds of addresses are wanted, as bits.
+const Old usize = 1
+const New usize = 2
+
+/// The memory of a program for its questions, of one page or more, and where it is seen. Several threads need one each.
+struct Way {
+    Gate usize
+    Memory usize
+    Ground usize
+}
+
+// The other side can end before it answers, and then another one listens at the same door. When nobody will do so any
+// more, a note cannot be left there either.
+fn isOpen(gate usize) bool {
+    match call.Note(gate, 0) {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+methods Way {
+    /// The addresses of a name, or of a text that is an address already. They go to a place in this program, at most
+    /// `MostAddresses`, and the answer says how many there are. This waits until the network answered.
+    ///
+    /// SAFETY: the caller has 16 bytes for each address at the place.
+    fn Find(self, name store.Piece, kinds usize, into usize) Result<usize, usize> {
+        match address.Read(name) {
+            Some(value): {
+                if (kinds & (if value.IsOld() { Old } else { New })) == 0 return .Err(NoAddress)
+                // SAFETY: the caller answers for the place.
+                unsafe { *pointerFromAddress<*address.Address>(into) = value }
+                return .Ok(1)
+            }
+            None: {}
+        }
+        if name.Size > MostName + 1 return .Err(Wrong)
+        // SAFETY: bounds: the page has room for a name.
+        name.CopyTo(self.Ground + answerSize)
+        while true {
+            var message = call.Empty()
+            message.Words = [Find, answerSize, name.Size, kinds, 0, 0, 0, 0]
+            call.Attach(&message, self.Memory, call.Read | call.Write)
+            match call.Call(self.Gate, &message) {
+                Ok(value): {
+                    discard value
+                    if message.Words[0] != Done return .Err(message.Words[0])
+                    const found = if message.Words[1] < MostAddresses { message.Words[1] } else { MostAddresses }
+                    for at in none..found {
+                        // SAFETY: bounds: the page begins with room for all addresses, and so does the place.
+                        unsafe {
+                            const from = pointerFromAddress<*address.Address>(self.Ground + at * 16)
+                            *pointerFromAddress<*address.Address>(into + at * 16) = *from
+                        }
+                    }
+                    return .Ok(found)
+                }
+                Err(error): { if error != .Gone || !isOpen(self.Gate) { return .Err(Failed) } }
+            }
+        }
+        .Err(Failed)
+    }
+}
+
+/// The room for the addresses at the beginning of the memory.
+const answerSize usize = MostAddresses * 16

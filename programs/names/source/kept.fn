@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.resolve
+
+import std.atomic
+import six.address
+import six.house
+import six.names
+import six.store
+
+// Answers that were found before, for all programs. Each stays as long as its zone allows.
+
+const keptAt usize = 6 << 40
+const mostKept usize = 1024
+// So many places are looked at for one name.
+const tries usize = 4
+const keptStep usize = 1024
+const keptSize usize = mostKept * keptStep
+const mostSeconds usize = 86400
+
+@layout(c)
+struct Kept {
+    // The seconds since the start of the machine when it is over. 0 is an empty place.
+    End usize
+    Kind usize
+    Verdict usize
+    Count usize
+    Size usize
+    Addresses [16]address.Address
+    Name [256]u8
+}
+
+export c var keptLock atomic.Atomic<u32> as six_names_lock = atomic.New<u32>(0)
+export c var secret usize as six_names_secret = 0
+
+fn seconds() usize { house.Elapsed() / 1000000000 }
+
+fn lock() void {
+    // SAFETY: the lock lives as long as the program.
+    unsafe { house.Lock(keptLock) }
+}
+
+fn unlock() void {
+    // SAFETY: the lock lives as long as the program.
+    unsafe { house.Unlock(keptLock) }
+}
+
+fn placeOf(index usize) *Kept {
+    // SAFETY: bounds: the callers stay below the count of places.
+    unsafe { return pointerFromAddress<*Kept>(keptAt + index * keptStep) }
+}
+
+fn firstPlace(name store.Piece, kind usize) usize {
+    var value usize = 0
+    // SAFETY: the number is written before other threads begin.
+    unsafe { value = secret & 0xffffffff }
+    value = value ^ kind
+    for at in none..name.Size {
+        value = ((value ^ name.Byte(at)) & 0xffffffff) * 0x01000193
+        value = value ^ value >> 15
+    }
+    value & 0xffffffff
+}
+
+fn isOf(place *Kept, name store.Piece, kind usize) bool {
+    // SAFETY: the callers hold the lock.
+    unsafe {
+        if (*place).Kind != kind || (*place).Size != name.Size return false
+        const text = store.Piece {
+            From = pointerAddress(addressOf((*place).Name[0]))
+            Size = name.Size
+        }
+        return text.Same(name)
+    }
+}
+
+// What is known about a name, or nothing.
+fn recall(name store.Piece, kind usize) Option<names.Answer> {
+    const first = firstPlace(name, kind)
+    const now = seconds()
+    var answer = noAnswer(.Nothing)
+    var isFound = false
+    lock()
+    for step in none..tries {
+        const place = placeOf((first + step) % mostKept)
+        // SAFETY: the lock guards the places.
+        unsafe {
+            if (*place).End > now && isOf(place, name, kind) {
+                answer.Verdict = if (*place).Verdict == 0 { .Found } else if (*place).Verdict == 1 { .Nothing } else {
+                    .Missing
+                }
+                answer.Count = (*place).Count
+                answer.Seconds = (*place).End - now
+                answer.Addresses = (*place).Addresses
+                isFound = true
+                break
+            }
+        }
+    }
+    unlock()
+    if isFound { .Some(answer) } else { .None }
+}
+
+// Keeps an answer in the place of an older one for the same name, or of the one that ends first.
+fn keep(name store.Piece, kind usize, answer names.Answer) void {
+    const verdict usize = match answer.Verdict {
+        Found: 0
+        Nothing: 1
+        Missing: 2
+        _: 3
+    }
+    if verdict == 3 || answer.Seconds == 0 || name.Size > 256 return
+    const first = firstPlace(name, kind)
+    lock()
+    var chosen = placeOf(first % mostKept)
+    for step in none..tries {
+        const place = placeOf((first + step) % mostKept)
+        // SAFETY: the lock guards the places.
+        unsafe {
+            if isOf(place, name, kind) {
+                chosen = place
+                break
+            }
+            if (*place).End < (*chosen).End { chosen = place }
+        }
+    }
+    // SAFETY: the lock guards the places.
+    unsafe {
+        (*chosen).End = seconds() + (if answer.Seconds > mostSeconds { mostSeconds } else { answer.Seconds })
+        (*chosen).Kind = kind
+        (*chosen).Verdict = verdict
+        (*chosen).Count = answer.Count
+        (*chosen).Size = name.Size
+        (*chosen).Addresses = answer.Addresses
+        name.CopyTo(pointerAddress(addressOf((*chosen).Name[0])))
+    }
+    unlock()
+}

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.talk
+
+import six.address
+import six.call
+import six.chance
+import six.house
+import six.names
+import six.store
+
+// Asks for names whose answers follow from the name, looks at texts of addresses, and reads damaged answers.
+//
+// The other side knows names of the form LETTER NUMBER ".six.test". The addresses are 10.(NUMBER / 256).(NUMBER % 256).1
+// and those after it, and fd00::NUMBER:1 and those after it. The letter says what is unusual:
+//
+//     a  nothing, with 1 to 5 addresses         c  three other names lead to the address
+//     t  the packet is too small for all 16     s  the first question gets no answer
+//     g  wrong answers come before the right one
+//     m  the name does not exist                e  it exists without an address         f  the server fails
+
+const namesGate usize = 2
+const askAt usize = 5 << 40
+const foundAt usize = 6 << 40
+const workAt usize = 7 << 40
+const kindsOfNames usize = 8
+const headSize usize = 12
+
+fn putText(at usize, value String) usize { call.PutText(at, value) }
+
+fn putNumber(at usize, value usize) usize {
+    var unit usize = 1
+    while value / unit >= 10 { unit *= 10 }
+    var size usize = 0
+    while unit != 0 {
+        store.PutByte(at + size, 48 + value / unit % 10)
+        size += 1
+        unit = unit / 10
+    }
+    size
+}
+
+fn letterOf(which usize) String {
+    match which {
+        0: "a"
+        1: "c"
+        2: "t"
+        3: "s"
+        4: "g"
+        5: "m"
+        6: "e"
+        _: "f"
+    }
+}
+
+fn namePiece(which usize, number usize) store.Piece {
+    var size = putText(workAt, letterOf(which))
+    size += putNumber(workAt + size, number)
+    size += putText(workAt + size, ".six.test")
+    store.Piece {
+        From = workAt
+        Size = size
+    }
+}
+
+fn addressAt(index usize) address.Address {
+    // SAFETY: bounds: the page has room for all addresses.
+    unsafe { return *pointerFromAddress<*address.Address>(foundAt + index * 16) }
+}
+
+fn countOf(which usize, number usize) usize {
+    match which {
+        0: number % 5 + 1
+        2: names.MostAddresses
+        _: 1
+    }
+}
+
+fn expected(number usize, index usize, isOld bool) address.Address {
+    if isOld return address.Old(10 | (number >> 8 & 255) << 8 | (number & 255) << 16 | (index + 1) << 24)
+    address.Address {
+        High = 0xfd00 << 48
+        Low = number << 16 | index + 1
+    }
+}
+
+fn askOne(way names.Way, which usize, number usize, kinds usize) void {
+    const name = namePiece(which, number)
+    // SAFETY: the page has room for the addresses.
+    match way.Find(name, kinds, foundAt) {
+        Ok(count): {
+            var each = countOf(which, number)
+            const isBoth = kinds == (names.Old | names.New)
+            if which > 4 { panic("a name without addresses has some") }
+            const wanted = if isBoth && each * 2 <= names.MostAddresses { each * 2 } else { each }
+            if count != wanted { panic("the count of addresses is wrong") }
+            for index in none..count {
+                const isOld = (kinds & names.Old) != 0 && index < each
+                const at = if isOld || !isBoth { index } else { index - each }
+                if !addressAt(index).Same(expected(number, at, isOld)) { panic("an address is wrong") }
+            }
+        }
+        Err(answer): {
+            const right = match which {
+                5: names.Missing
+                6: names.NoAddress
+                _: names.Failed
+            }
+            if which < 5 || answer != right {
+                call.Send(name.From, name.Size)
+                call.Say(": answer ")
+                call.SayNumber(answer)
+                call.Say("\n")
+                panic("a name was not found")
+            }
+        }
+    }
+}
+
+fn textPiece(value String) store.Piece {
+    store.Piece {
+        From = workAt + 1024
+        Size = putText(workAt + 1024, value)
+    }
+}
+
+fn checkText(value String, form String) void {
+    const read = address.Read(textPiece(value)) else {
+        if len(form) != 0 { panic("an address was not read") }
+        return
+    }
+    if len(form) == 0 { panic("something that is no address was read") }
+    const size = read.Say(workAt + 2048)
+    const said = store.Piece {
+        From = workAt + 2048
+        Size = size
+    }
+    if !said.Same(textPiece(form)) {
+        call.Send(said.From, said.Size)
+        panic(" is the wrong text")
+    }
+}
+
+// The examples of RFC 5952 and texts that are close to an address.
+fn checkTexts(&dice usize) void {
+    for one in ["192.0.2.1", "0.0.0.0", "255.255.255.255", "::", "::1", "1::", "2001:db8::1", "2001:db8:0:1:1:1:1:1",
+        "2001:0:0:1::1", "2001:db8::1:0:0:1", "1:2:3:4:5:6:7:8", "ff02::fb", "0:1:2:3:4:5:6:7"] {
+        checkText(one, one)
+    }
+    checkText("2001:DB8:0:0:0:0:2:1", "2001:db8::2:1")
+    checkText("2001:0db8:0000:0000:0001:0000:0000:0001", "2001:db8::1:0:0:1")
+    checkText("::ffff:192.0.2.1", "192.0.2.1")
+    checkText("::192.0.2.1", "::c000:201")
+    checkText("1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:102:304")
+    for wrong in ["", "1", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "1.2.3.4 ", "1..2.3", "a.b.c.d", ":", ":::",
+        "1:2", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1::2::3", "12345::", "1:2:3:4:5:6:7:8::", "::1:", ":1::",
+        "1:2:3:4:5:6:7:1.2.3.4", "::g", "1:2:3:4::5:6:7:8", "0001.2.3.4", "localhost"] {
+        checkText(wrong, "")
+    }
+    for turn in none..20000 {
+        discard turn
+        var one = address.Nobody()
+        for half in none..8 {
+            const value = if chance.Below(&dice, 3) == 0 { chance.Below(&dice, 65536) } else { chance.Below(&dice, 2) }
+            const place usize = 48 - half % 4 * 16
+            if half < 4 { one.High = one.High | value << place } else { one.Low = one.Low | value << place }
+        }
+        const size = one.Say(workAt + 2048)
+        const back = address.Read(store.Piece {
+            From = workAt + 2048
+            Size = size
+        }) else { panic("the text of an address is none") }
+        if size > address.MostText || !back.Same(one) { panic("an address became another one") }
+    }
+    call.Say("talk: texts of addresses are right\n")
+}
+
+// Answers of which some bytes are others. Whatever comes out, nothing may break.
+fn checkDamage(&dice usize) void {
+    const name = store.Piece {
+        From = workAt
+        Size = putText(workAt, "a.six.test")
+    }
+    const at = workAt + 4096
+    var found usize = 0
+    for turn in none..200000 {
+        discard turn
+        const question = names.Ask(at, 4711, name, names.OldOnes)
+        // The record for the size goes away, and three records come: two other names and an address.
+        var size = question - 11
+        store.PutByte(at + 2, 0x81)
+        store.PutByte(at + 3, 0x80)
+        store.PutByte(at + 7, 3)
+        store.PutByte(at + 11, 0)
+        for record in none..3 {
+            // Each one belongs to the name that the one before it leads to.
+            store.PutByte(at + size, 0xc0)
+            store.PutByte(at + size + 1, if record != 0 { size - 4 } else { headSize })
+            store.Clear(at + size + 2, 10)
+            store.PutByte(at + size + 3, if record == 2 { 1 } else { 5 })
+            store.PutByte(at + size + 5, 1)
+            store.PutByte(at + size + 9, 60)
+            store.PutByte(at + size + 11, 4)
+            if record == 2 { store.PutWord(at + size + 12, 0x0100000a) } else {
+                store.PutByte(at + size + 12, 1)
+                store.PutByte(at + size + 13, 98 + record)
+                store.PutByte(at + size + 14, 0xc0)
+                store.PutByte(at + size + 15, 14)
+            }
+            size += 16
+        }
+        const changes = chance.Below(&dice, 6)
+        for change in none..changes {
+            discard change
+            store.PutByte(at + chance.Below(&dice, size), chance.Below(&dice, 256))
+        }
+        const whole = if chance.Below(&dice, 4) == 0 { chance.Below(&dice, size + 1) } else { size }
+        const answer = names.Hear(store.Piece {
+            From = at
+            Size = whole
+        }, 4711, name, names.OldOnes)
+        if answer.Verdict == .Found { found += 1 }
+        if changes == 0 && whole == size && answer.Verdict != .Found { panic("a right answer was not read") }
+        if answer.Count > names.MostAddresses { panic("too many addresses") }
+    }
+    call.Say("talk: 200000 damaged answers read, with an address in ")
+    call.SayNumber(found)
+    call.Say("\n")
+}
+
+fn testNames(asked usize) void {
+    discard give(workAt, 4)
+    discard give(foundAt, 1)
+    const way = names.Way {
+        Gate = namesGate
+        Memory = give(askAt, 1)
+        Ground = askAt
+    }
+    var dice = asked + 7
+    checkTexts(&dice)
+    checkDamage(&dice)
+    for turn in none..asked {
+        const which = turn % kindsOfNames
+        const kinds = turn / kindsOfNames % 3 + 1
+        askOne(way, which, turn, kinds)
+        if turn % 3 == 0 { askOne(way, which, turn, kinds) }
+    }
+    // SAFETY: the page has room for the addresses.
+    const count = way.Find(textPiece("LocalHost."), names.Old, foundAt) else { panic("this machine has no name") }
+    if count != 1 || addressAt(0).Number() != 0x0100007f { panic("this machine is another one") }
+    for wrong in ["", ".", "a..b", "a b"] {
+        const answer = way.Find(textPiece(wrong), names.Old, foundAt) else error {
+            if error != names.Wrong { panic("a wrong name has another answer") }
+            continue
+        }
+        discard answer
+        panic("a wrong name was found")
+    }
+    askOne(way, 0, 1, names.Old)
+    const from = house.Elapsed()
+    for turn in none..10000 {
+        discard turn
+        askOne(way, 0, 1, names.Old)
+    }
+    call.Say("talk: ")
+    call.SayNumber((house.Elapsed() - from) / 10000)
+    call.Say(" ns for a name that is known\ntalk: names are right\n")
+}

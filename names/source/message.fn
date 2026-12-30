@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.names
+
+import six.address
+import six.store
+
+// Questions and answers of the domain name system, as RFC 1035 has them, with the larger answers of RFC 6891. An answer
+// comes from the network, so nothing in it is taken for granted: it can only be used or thrown away.
+
+const none usize = 0
+const headSize usize = 12
+/// The longest name as text.
+const MostName usize = 253
+/// The largest answer that comes in one packet. Larger ones come over a connection.
+const MostPacket usize = 1232
+/// The room that a question needs.
+const QuestionRoom usize = 300
+/// The most addresses that one name has here.
+const MostAddresses usize = 16
+
+/// The kinds of addresses that a name can have.
+const OldOnes usize = 1
+const NewOnes usize = 28
+
+const aliasKind usize = 5
+const zoneKind usize = 6
+const mostAliases usize = 16
+const dot usize = 46
+
+/// What an answer says.
+enum Verdict {
+    /// It does not belong to the question.
+    Foreign
+    /// There are addresses.
+    Found
+    /// The name exists, but has none of this kind.
+    Nothing
+    /// The name does not exist.
+    Missing
+    /// The answer is too long for a packet.
+    Cut
+    /// The other side cannot answer.
+    Refused
+}
+
+/// Everything that is of use in an answer.
+struct Answer {
+    Verdict Verdict
+    Count usize
+    /// For how many seconds it may be kept.
+    Seconds usize
+    Addresses [16]address.Address
+}
+
+fn emptyAnswer(verdict Verdict) Answer {
+    Answer {
+        Verdict = verdict
+        Count = 0
+        Seconds = 0
+        Addresses = [address.Nobody(); 16]
+    }
+}
+
+fn putNumber(at usize, value usize) void {
+    store.PutByte(at, value >> 8)
+    store.PutByte(at + 1, value)
+}
+
+fn numberOf(bytes store.Piece, at usize) usize { bytes.Byte(at) << 8 | bytes.Byte(at + 1) }
+
+fn smallLetter(letter usize) usize { if letter >= 65 && letter <= 90 { letter + 32 } else { letter } }
+
+/// Writes a name in the form in which it is asked for and compared: small letters, without a dot at the end. Gives its
+/// size, or 0 when it cannot be a name.
+///
+/// SAFETY: the caller has room for `MostName` bytes.
+fn Tidy(name store.Piece, into usize) usize {
+    var size = name.Size
+    if size != 0 && name.Byte(size - 1) == dot { size -= 1 }
+    if size == 0 || size > MostName return 0
+    var label usize = 0
+    for at in none..size {
+        const letter = name.Byte(at)
+        if letter == dot {
+            if label == 0 return 0
+            label = 0
+        } else {
+            label += 1
+            if label > 63 || letter <= 32 || letter == 127 return 0
+        }
+        store.PutByte(into + at, smallLetter(letter))
+    }
+    if label == 0 { 0 } else { size }
+}
+
+/// Writes a question about a tidy name and gives its size.
+///
+/// SAFETY: the caller has `QuestionRoom` bytes at the place.
+fn Ask(into usize, number usize, name store.Piece, kind usize) usize {
+    store.Clear(into, QuestionRoom)
+    putNumber(into, number)
+    // The other side shall look for the answer itself.
+    store.PutByte(into + 2, 1)
+    store.PutByte(into + 5, 1)
+    store.PutByte(into + 11, 1)
+    var at usize = headSize
+    var from usize = 0
+    while from < name.Size {
+        var end = from
+        while end < name.Size && name.Byte(end) != dot { end += 1 }
+        store.PutByte(into + at, end - from)
+        // SAFETY: bounds: a tidy name takes two bytes more than its text.
+        name.Part(from, end - from).CopyTo(into + at + 1)
+        at += end - from + 1
+        from = end + 1
+    }
+    at += 1
+    putNumber(into + at, kind)
+    putNumber(into + at + 2, 1)
+    at += 4
+    // One record more says how large the answer may be. Its name is empty.
+    putNumber(into + at + 1, 41)
+    putNumber(into + at + 3, MostPacket)
+    at + 11
+}
+
+// Where a name in a message ends, or 0 when it is broken.
+fn behindName(bytes store.Piece, start usize) usize {
+    var at = start
+    while at < bytes.Size {
+        const size = bytes.Byte(at)
+        if size >= 192 return if at + 2 <= bytes.Size { at + 2 } else { 0 }
+        if size >= 64 return 0
+        at += 1 + size
+        if size == 0 return at
+    }
+    0
+}
+
+/// A name out of a message, as tidy text.
+struct Name {
+    Size usize
+    Text [256]u8
+}
+
+/// A name without letters.
+fn NoName() Name {
+    Name {
+        Size = 0
+        Text = [0; 256]
+    }
+}
+
+methods Name {
+    fn Piece(&self) store.Piece {
+        // SAFETY: the text lives as long as the name, and nobody moves it while it is used.
+        unsafe {
+            return store.Piece {
+                From = pointerAddress(addressOf(self.Text[0]))
+                Size = self.Size
+            }
+        }
+    }
+}
+
+// Reads a name, which can go on at an earlier place of the message. Every jump leads further to the front, so this ends.
+fn readName(bytes store.Piece, start usize, &name Name) bool {
+    var at = start
+    var jumped = start
+    var size usize = 0
+    var into usize = 0
+    // SAFETY: the text lives as long as the name.
+    unsafe { into = pointerAddress(addressOf(name.Text[0])) }
+    while at < bytes.Size {
+        const count = bytes.Byte(at)
+        if count >= 192 {
+            if at + 2 > bytes.Size return false
+            const next = numberOf(bytes, at) & 0x3fff
+            if next >= jumped return false
+            jumped = next
+            at = next
+            continue
+        }
+        if count >= 64 || at + 1 + count > bytes.Size return false
+        if count == 0 {
+            name.Size = size
+            return true
+        }
+        if size + count + 1 > MostName + 1 return false
+        if size != 0 {
+            store.PutByte(into + size, dot)
+            size += 1
+        }
+        for index in none..count {
+            const letter = bytes.Byte(at + 1 + index)
+            // A dot within a part would make another name of it.
+            if letter == dot || letter == 0 return false
+            store.PutByte(into + size + index, smallLetter(letter))
+        }
+        size += count
+        at += 1 + count
+    }
+    false
+}
+
+struct Record {
+    Name usize
+    Kind usize
+    Class usize
+    Seconds usize
+    Data usize
+    Size usize
+    Next usize
+}
+
+fn recordAt(bytes store.Piece, at usize) Option<Record> {
+    const head = behindName(bytes, at)
+    if head == 0 || head + 10 > bytes.Size return .None
+    const size = numberOf(bytes, head + 8)
+    if head + 10 + size > bytes.Size return .None
+    const seconds = numberOf(bytes, head + 4) << 16 | numberOf(bytes, head + 6)
+    .Some(Record {
+        Name = at
+        Kind = numberOf(bytes, head)
+        Class = numberOf(bytes, head + 2)
+        // The highest bit is never used.
+        Seconds = if seconds >> 31 != 0 { 0 } else { seconds }
+        Data = head + 10
+        Size = size
+        Next = head + 10 + size
+    })
+}
+
+/// Reads the answer to a question about a tidy name.
+fn Hear(bytes store.Piece, number usize, name store.Piece, kind usize) Answer {
+    if bytes.Size < headSize || numberOf(bytes, 0) != number return emptyAnswer(.Foreign)
+    const flags = numberOf(bytes, 2)
+    // An answer to an ordinary question, which is repeated in it.
+    if flags >> 11 != 16 || numberOf(bytes, 4) != 1 return emptyAnswer(.Foreign)
+    var asked = NoName()
+    if !readName(bytes, headSize, &asked) || !asked.Piece().Same(name) return emptyAnswer(.Foreign)
+    const from = behindName(bytes, headSize)
+    if from == 0 || from + 4 > bytes.Size || numberOf(bytes, from) != kind || numberOf(bytes, from + 2) != 1 {
+        return emptyAnswer(.Foreign)
+    }
+    const code = flags & 15
+    if code != 0 && code != 3 return emptyAnswer(.Refused)
+    if (flags >> 9 & 1) != 0 return emptyAnswer(.Cut)
+    const records = numberOf(bytes, 6)
+    const first = from + 4
+    var answer = emptyAnswer(.Nothing)
+    answer.Seconds = 86400
+    var current = asked
+    // The name can lead to another one, and that to the next. The records may stand in any order.
+    for step in none..mostAliases {
+        discard step
+        var next = NoName()
+        var isAlias = false
+        var at = first
+        for index in none..records {
+            discard index
+            const record = recordAt(bytes, at) else { return emptyAnswer(.Refused) }
+            at = record.Next
+            if record.Class != 1 || record.Kind != kind && record.Kind != aliasKind { continue }
+            var owner = NoName()
+            if !readName(bytes, record.Name, &owner) return emptyAnswer(.Refused)
+            if !owner.Piece().Same(current.Piece()) { continue }
+            if record.Seconds < answer.Seconds { answer.Seconds = record.Seconds }
+            if record.Kind == aliasKind {
+                if !readName(bytes, record.Data, &next) return emptyAnswer(.Refused)
+                isAlias = true
+            } else if record.Size == (if kind == OldOnes { 4 } else { 16 }) && answer.Count < MostAddresses {
+                const data = bytes.Part(record.Data, record.Size)
+                answer.Addresses[answer.Count] = if kind == OldOnes { address.Old(data.Word(0)) } else {
+                    address.From(data)
+                }
+                answer.Count += 1
+            }
+        }
+        if answer.Count != 0 {
+            answer.Verdict = .Found
+            return answer
+        }
+        if !isAlias {
+            // The zone says how long nobody has to ask again.
+            answer.Verdict = if code == 3 { .Missing } else { .Nothing }
+            answer.Seconds = quietSeconds(bytes, at)
+            return answer
+        }
+        current = next
+    }
+    emptyAnswer(.Refused)
+}
+
+fn quietSeconds(bytes store.Piece, start usize) usize {
+    var at = start
+    for index in none..numberOf(bytes, 8) {
+        discard index
+        const record = recordAt(bytes, at) else { return 0 }
+        at = record.Next
+        if record.Kind != zoneKind || record.Class != 1 || record.Size < 20 { continue }
+        const end = record.Data + record.Size
+        const least = numberOf(bytes, end - 4) << 16 | numberOf(bytes, end - 2)
+        const seconds = if least < record.Seconds { least } else { record.Seconds }
+        return if seconds > 3600 { 3600 } else { seconds }
+    }
+    0
+}

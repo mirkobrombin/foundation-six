@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.resolve
+
+import six.address
+import six.alone
+import six.call
+import six.house
+import six.names
+import six.store
+
+// Finds the addresses of names for all programs. It begins with a purse, a door and a gate to the program that knows
+// the internet.
+
+const door usize = 1
+const netGate usize = 2
+const none usize = 0
+const page usize = 4096
+const threads usize = 16
+const stacksAt usize = 4 << 40
+const stackSize usize = 1 << 17
+const answerSize usize = names.MostAddresses * 16
+const ownName usize = 256
+
+// Reads a part of the memory of a client, or writes one.
+fn move(memory usize, offset usize, to usize, size usize, isWrite bool) bool {
+    if size == 0 return true
+    var parts = [call.Part {
+        Offset = offset
+        To = to
+        Size = size
+    }; 1]
+    // SAFETY: the parts live as long as the call, and the callers own the bytes.
+    unsafe {
+        const from = addressOf(parts[0])
+        const outcome = if isWrite { call.WriteMemory(memory, from, 1, 0) } else { call.ReadMemory(memory, from, 1) }
+        match outcome {
+            Ok(value): {
+                discard value
+                return true
+            }
+            Err(error): {
+                discard error
+                return false
+            }
+        }
+    }
+}
+
+// Names of this machine itself never go to the network.
+fn isOwn(name store.Piece) bool {
+    const text = "localhost"
+    const size usize = 9
+    if name.Size < size return false
+    const from = name.Size - size
+    for at in none..size { if name.Byte(from + at) != call.Letter(text, at) { return false } }
+    from == 0 || name.Byte(from - 1) == 46
+}
+
+fn ownAddress(kind usize) address.Address {
+    if kind == names.OldOnes { address.Old(0x0100007f) } else {
+        address.Address {
+            High = 0
+            Low = 1
+        }
+    }
+}
+
+fn question(isOpen bool, kind usize) Question {
+    Question {
+        IsOpen = isOpen
+        Kind = kind
+        Number = house.Random() & 0xffff
+        Answer = noAnswer(.Refused)
+    }
+}
+
+methods Asker {
+    fn find(&self, memory usize, &message call.Message) usize {
+        const at = message.Words[1]
+        const size = message.Words[2]
+        const kinds = message.Words[3]
+        if message.Words[0] != names.Find || memory == call.None || size > names.MostName + 1 return names.Wrong
+        if (kinds & (names.Old | names.New)) == 0 || at > 1 << 40 return names.Wrong
+        var raw = names.NoName()
+        var name = names.NoName()
+        const given = raw.Piece().From
+        if !move(memory, at, given, size, false) return names.Wrong
+        name.Size = names.Tidy(store.Piece {
+            From = given
+            Size = size
+        }, name.Piece().From)
+        if name.Size == 0 return names.Wrong
+        const tidy = name.Piece()
+        const isMine = isOwn(tidy)
+        var questions = [question((kinds & names.Old) != 0, names.OldOnes),
+            question((kinds & names.New) != 0, names.NewOnes)]
+        const wanted = [questions[0].IsOpen, questions[1].IsOpen]
+        var isNew = [false, false]
+        for index in none..kindCount {
+            if !questions[index].IsOpen { continue }
+            if isMine {
+                questions[index].Answer = noAnswer(.Found)
+                questions[index].Answer.Count = 1
+                questions[index].Answer.Addresses[0] = ownAddress(questions[index].Kind)
+                questions[index].IsOpen = false
+                continue
+            }
+            match recall(tidy, questions[index].Kind) {
+                Some(answer): {
+                    questions[index].Answer = answer
+                    questions[index].IsOpen = false
+                }
+                None: { isNew[index] = true }
+            }
+        }
+        if questions[0].IsOpen || questions[1].IsOpen { self.askAll(tidy, &questions) }
+        var count usize = 0
+        var failed = false
+        var missing = true
+        for index in none..kindCount {
+            if !wanted[index] { continue }
+            const answer = questions[index].Answer
+            if isNew[index] && !questions[index].IsOpen { keep(tidy, questions[index].Kind, answer) }
+            match answer.Verdict {
+                Found: {
+                    for one in none..answer.Count {
+                        if count == names.MostAddresses { break }
+                        var bytes = answer.Addresses[one]
+                        // SAFETY: the address lives as long as the call.
+                        unsafe {
+                            const from = pointerAddress(addressOf(bytes.High))
+                            if !move(memory, count * 16, from, 16, true) return names.Wrong
+                        }
+                        count += 1
+                    }
+                    missing = false
+                }
+                Nothing: { missing = false }
+                Missing: {}
+                _: { failed = true }
+            }
+        }
+        message.Words[1] = count
+        if count != 0 return names.Done
+        if failed return names.Failed
+        if missing { names.Missing } else { names.NoAddress }
+    }
+}
+
+extern c fn work(index usize) never as six_names_work {
+    var asker = newAsker(index)
+    var message = call.Empty()
+    var isAnswer = false
+    while true {
+        match if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) } {
+            Ok(mark): {
+                discard mark
+                const memory = call.Attached(&message)
+                const answer = asker.find(memory, &message)
+                if memory != call.None { discard call.Drop(memory) }
+                const count = message.Words[1]
+                message = call.Empty()
+                message.Words[0] = answer
+                message.Words[1] = if answer == names.Done { count } else { 0 }
+                isAnswer = true
+            }
+            Err(error): {
+                isAnswer = false
+                if error == .Lost && message.Words[0] == house.End { call.Leave() }
+                if error != .Lost && error != .Noted && error != .Gone { call.Leave() }
+            }
+        }
+    }
+    call.Leave()
+}
+
+extern c fn begin(number usize) never as _start {
+    discard number
+    discard give(keptAt, keptSize / page)
+    discard give(stacksAt, threads * stackSize / page)
+    // SAFETY: no other thread runs yet.
+    unsafe { secret = house.Random() }
+    for index in 1..threads {
+        discard must(call.Start(work, stacksAt + index * stackSize + stackSize, index), "a thread")
+    }
+    call.Say("names: ready\n")
+    work(0)
+}
