@@ -207,6 +207,10 @@ static rx_handler_result_t six_came(struct sk_buff **skbs)
 	return RX_HANDLER_CONSUMED;
 }
 
+/*
+ * Sends what was asked for. The pages of this Linux lie anywhere in the machine, and not every card can fetch a piece that
+ * lies in two of them, such as the model of e1000e in QEMU. Memory of this size from alloc_skb() stays within one page.
+ */
 static bool six_send(void)
 {
 	static unsigned int next;
@@ -218,8 +222,10 @@ static bool six_send(void)
 		struct sk_buff *skb = NULL;
 
 		if (bytes >= ETH_HLEN && bytes <= SIX_NET_ROOM)
-			skb = netdev_alloc_skb(six_card, bytes + six_card->needed_tailroom);
+			skb = alloc_skb(NET_SKB_PAD + bytes + six_card->needed_tailroom, GFP_KERNEL);
 		if (skb) {
+			skb_reserve(skb, NET_SKB_PAD);
+			skb->dev = six_card;
 			skb_put_data(skb, six_net_rooms + next * SIX_NET_ROOM, bytes);
 			skb_reset_mac_header(skb);
 			skb->protocol = eth_hdr(skb)->h_proto;
