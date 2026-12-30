@@ -153,6 +153,7 @@ fn fork(frame *Frame, flags usize, stack usize, parent usize, child usize, tls u
         const before = *frame
         const oldTls = (*mine).Tls
         const oldClear = (*mine).ClearTid
+        keepProcessors()
         // Whoever holds one of the locks finishes first, so the copy finds everything in order.
         take(filesLock())
         const shown = showAll()
@@ -169,7 +170,8 @@ fn fork(frame *Frame, flags usize, stack usize, parent usize, child usize, tls u
         if (flags & cloneTls) != 0 { (*mine).Tls = tls }
         (*mine).ClearTid = if (flags & cloneClearNumber) != 0 { child } else { 0 }
         (*mine).Forked = if (flags & cloneSetNumber) != 0 { child } else { 1 }
-        good = good && takeRequests(program) && fine(call.Clone(program))
+        good = good && takeRequests(program) && fine(call.CloneSoon(program, session.PartFrom,
+            session.PartEnd, before.Rsp))
         *frame = before
         (*mine).Tls = oldTls
         (*mine).ClearTid = oldClear
@@ -210,12 +212,18 @@ extern c fn begun() void as six_linux_begun {
         (*spaceLock()).Store(0, .Relaxed)
         (*threadsLock()).Store(0, .Relaxed)
         (*deskLock()).Store(0, .Relaxed)
-        for slot in none..mostThreads { threads.Used[slot].Store(0, .Relaxed) }
+        for slot in none..mostThreads {
+            if threads.Used[slot].Load(.Relaxed) != 0 { threads.Used[slot].Store(0, .Relaxed) }
+        }
         threads.Used[(*mine).Slot].Store(1, .Relaxed)
         threads.Count.Store(1, .Relaxed)
         threads.Left = 0
+        for index in none..256 {
+            if waits.Counts[index].Load(.Relaxed) != 0 { waits.Counts[index].Store(0, .Relaxed) }
+        }
         takeEnds()
         tellIgnored()
+        if (*mine).Bound != 0 { discard call.SetProcessors(call.None, 0, (*mine).Allowed) }
         if forked != 1 { setHalf(forked, (*mine).Tid) }
     }
 }
@@ -262,43 +270,74 @@ fn waitFor(which usize, status usize, options usize, usage usize) usize {
     0
 }
 
+// How many threads wait for private numbers, those with the same remainder together. Whoever changes a number
+// for which nobody waits, which happens most of the time, needs no help from the core.
+@layout(c)
+struct Waiting {
+    Counts [256]atomic.Atomic<u32>
+}
+
+export c var waits Waiting as six_linux_waits = Waiting {}
+
+fn waitingAt(at usize) *atomic.Atomic<u32> {
+    // SAFETY: bounds: the remainder is below 256.
+    unsafe { return addressOf(waits.Counts[(at / 4 ^ at / page) % 256]) }
+}
+
+// Wakes those who wait for a number of this process, or of all that see it.
+fn wakeNumber(at usize, most usize, private bool) usize {
+    // SAFETY: the table stays. Counting first and looking at the number then lets nobody be missed: this
+    // side changed the number before it looks at the count, with a barrier in between.
+    unsafe {
+        if private && (*waitingAt(at)).Add(0, .SequentiallyConsistent) == 0 return 0
+        return valueOr(call.Wake(*counter(at), most), 0)
+    }
+}
+
 const futexPrivate usize = 128
 const futexRealTime usize = 256
 
 fn futex(at usize, asked usize, value usize, fourth usize, second usize, third usize) usize {
     const what = asked & ~(futexPrivate | futexRealTime)
+    const private = (asked & futexPrivate) != 0
     if at % 4 != 0 || at < lowest || at > highest return fail(session.Invalid)
     // SAFETY: the program names a number of its own.
     unsafe {
         match what {
-            0: { return waitNumber(at, value, fourth, false, false) }
-            9: { return waitNumber(at, value, fourth, true, (asked & futexRealTime) != 0) }
-            1: { return valueOr(call.Wake(*counter(at), value), 0) }
+            0: { return waitNumber(at, value, fourth, false, false, private) }
+            9: { return waitNumber(at, value, fourth, true, (asked & futexRealTime) != 0, private) }
+            1: { return wakeNumber(at, value, private) }
             // Whoever waits with other bits wakes for nothing and waits again.
-            10: { return valueOr(call.Wake(*counter(at), 1 << 30), 0) }
+            10: { return wakeNumber(at, 1 << 30, private) }
             // Threads may always wake too early, so those that should move wake up instead.
-            3: { return valueOr(call.Wake(*counter(at), 1 << 30), 0) }
+            3: { return wakeNumber(at, 1 << 30, private) }
             4: {
                 if half(at) != third return fail(session.Again)
-                return valueOr(call.Wake(*counter(at), 1 << 30), 0)
+                return wakeNumber(at, 1 << 30, private)
             }
-            5: { return changeAndWake(at, value, fourth, second, third) }
+            5: { return changeAndWake(at, value, fourth, second, third, private) }
             _: { return fail(session.NoRequest) }
         }
     }
 }
 
-fn waitNumber(at usize, value usize, time usize, fixed bool, realTime bool) usize {
+fn waitNumber(at usize, value usize, time usize, fixed bool, realTime bool, private bool) usize {
     var until usize = 0
     if time != 0 {
         if word(time + 8) >= 1000000000 return fail(session.Invalid)
         until = if fixed { dateFrom(time, realTime) } else { dateAfter(time) }
     }
-    const why = pauseOn(counter(at), low(value), until)
-    if why == 0 { 0 } else { fail(why) }
+    // SAFETY: the table stays.
+    unsafe {
+        if private { discard (*waitingAt(at)).Add(1, .SequentiallyConsistent) }
+        const why = pauseOn(counter(at), low(value), until)
+        if private { discard (*waitingAt(at)).Subtract(1, .Relaxed) }
+        return if why == 0 { 0 } else { fail(why) }
+    }
 }
 
-fn changeAndWake(at usize, value usize, most usize, second usize, change usize) usize {
+fn changeAndWake(at usize, value usize, most usize, second usize, change usize,
+    private bool) usize {
     if second % 4 != 0 || second < lowest || second > highest return fail(session.Invalid)
     const operand = change >> 12 & 0xfff
     const right usize = if (change >> 31 & 1) != 0 { 1 << (operand & 31) } else { operand }
@@ -319,7 +358,7 @@ fn changeAndWake(at usize, value usize, most usize, second usize, change usize) 
             if seen == old break
             old = seen
         }
-        var count = valueOr(call.Wake(*counter(at), value), 0)
+        var count = wakeNumber(at, value, private)
         const left = usize.From(old)
         const than = change & 0xfff
         const wakes = match change >> 24 & 15 {
@@ -330,7 +369,7 @@ fn changeAndWake(at usize, value usize, most usize, second usize, change usize) 
             4: left > than
             _: left >= than
         }
-        if wakes { count += valueOr(call.Wake(*number, most), 0) }
+        if wakes { count += wakeNumber(second, most, private) }
         return count
     }
 }

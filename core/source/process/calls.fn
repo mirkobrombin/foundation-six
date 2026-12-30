@@ -61,6 +61,8 @@ const askLookStretch usize = 50
 const askForget usize = 51
 const askEmpty usize = 52
 const askLookUse usize = 53
+const askSetHomes usize = 54
+const askLookHomes usize = 55
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -229,6 +231,8 @@ fn manage(thread *Thread, asked usize) usize {
             askForget: takeStretch(thread, at, first, second, true)
             askEmpty: emptyMemory(thread, at)
             askLookUse: lookUse(thread, at, first, second)
+            askSetHomes: setHomes(thread, at)
+            askLookHomes: lookHomes(thread, at, first, second)
             _: refused(Wrong)
         }
     }
@@ -570,8 +574,18 @@ fn clone(thread *Thread, at usize, from usize) usize {
         if isNull(program) || program == asker || (*program).Alive.Load(.Acquire) != 1 {
             return refused(Wrong)
         }
-        const next = cloneFrom(asker, program, from)
-        if next == 0 || next >= refused(255) return next
+        const soon = Soon {
+            From = (*thread).Frame.Rsi End = (*thread).Frame.Rdx
+            Page = (*thread).Frame.R8 / memory.FrameSize * memory.FrameSize
+        }
+        // As many stretches as fit into a twentieth of a millisecond, then others have their turn.
+        const until = machine.Ticks() + machine.TicksPerMillisecond() / 20
+        var next = from
+        while true {
+            next = cloneFrom(asker, program, next, soon)
+            if next == 0 || next >= refused(255) return next
+            if machine.Ticks() > until break
+        }
         (*thread).Frame.Rdi = next
         again(thread)
         return (*thread).Frame.Rax
@@ -697,7 +711,7 @@ fn newThread(thread *Thread, asked usize) *Thread {
         if isNull(program) || start >= memory.UserEnd || stack >= memory.UserEnd {
             return result(thread, refused(Wrong))
         }
-        const added = NewThread(program, start, stack, (*thread).Frame.Rdx)
+        const added = newThreadLike(program, start, stack, (*thread).Frame.Rdx, thread)
         return result(thread, if isNull(added) { refused(Full) } else { 0 })
     }
 }

@@ -659,16 +659,39 @@ fn putStatus(&text Text, node usize) void {
     if ours { putSignals(&text) }
     put(&text, "CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n")
     put(&text, "CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n")
-    const count = call.Processors()
-    const every usize = if count >= 64 { ~none } else { (1 << count) - 1 }
-    put(&text, "Cpus_allowed:\t")
-    putHex(&text, every, 1)
-    put(&text, "\nCpus_allowed_list:\t0")
-    if count > 1 {
-        putLetter(&text, 45)
-        putNumber(&text, count - 1)
-    }
+    putAllowed(&text, thread)
     put(&text, "\nMems_allowed_list:\t0\n")
+}
+
+// The processors that a thread may use: 32 bits of each word at a time, and then as ranges.
+fn putAllowed(&text Text, thread usize) void {
+    var words [4]usize = [0; 4]
+    discard lookProcessors(thread, &words)
+    const count = call.Processors()
+    var part = (count + 31) / 32
+    put(&text, "Cpus_allowed:\t")
+    while part != 0 {
+        part -= 1
+        putHex(&text, words[part / 2] >> part % 2 * 32 & 0xffffffff, if count > 32 { 8 } else { 1 })
+        if part != 0 { putLetter(&text, 44) }
+    }
+    put(&text, "\nCpus_allowed_list:\t")
+    var at usize = 0
+    var some = false
+    while at < count {
+        const from = at
+        while at < count && (words[at / 64] >> at % 64 & 1) != 0 { at += 1 }
+        if at != from {
+            if some { putLetter(&text, 44) }
+            some = true
+            putNumber(&text, from)
+            if at != from + 1 {
+                putLetter(&text, 45)
+                putNumber(&text, at - 1)
+            }
+        }
+        at += 1
+    }
 }
 
 // The address that a name in the list of maps belongs to.

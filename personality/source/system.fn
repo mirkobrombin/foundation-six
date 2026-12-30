@@ -16,18 +16,61 @@ fn processorNow() usize {
     }
 }
 
-// Which processors the program may use, 1 bit for each: all of them.
-fn processors(size usize, at usize) usize {
-    const count = call.Processors()
-    const length = (count + 63) / 64 * 8
-    if size < length || size % 8 != 0 return fail(session.Invalid)
-    clear(at, length)
-    for index in none..count {
-        const one usize = 1
-        const place = at + index / 64 * 8
-        setWord(place, word(place) | one << index % 64)
+// The four words with a bit for each processor that a thread may use, or those of the first thread of
+// another process. Says why not.
+fn lookProcessors(thread usize, &words [4]usize) usize {
+    const slot usize = if thread == 0 { 0 } else { threadWith(thread) }
+    if slot != mostThreads {
+        const number usize = if thread == 0 { 0 } else { areaAt(slot) }
+        for word in none..4 { words[word] = valueOr(call.LookProcessors(call.None, number, word), 0) }
+        return 0
     }
+    var message = call.Empty()
+    message.Words[0] = session.AskProcessors
+    message.Words[1] = thread
+    const why = ask(&message)
+    for word in none..4 { words[word] = message.Words[1 + word] }
+    why
+}
+
+fn processors(thread usize, size usize, at usize) usize {
+    const length = (call.Processors() + 63) / 64 * 8
+    if size < length || size % 8 != 0 return fail(session.Invalid)
+    var words [4]usize = [0; 4]
+    const why = lookProcessors(thread, &words)
+    if why != 0 return fail(why)
+    for word in none..length / 8 { setWord(at + word * 8, words[word]) }
     length
+}
+
+fn setProcessors(thread usize, size usize, at usize) usize {
+    var words [4]usize = [0; 4]
+    for index in none..32 {
+        if index < size { words[index / 8] = words[index / 8] | byte(at + index) << index % 8 * 8 }
+    }
+    const slot usize = if thread == 0 { 0 } else { threadWith(thread) }
+    if slot != mostThreads {
+        const number usize = if thread == 0 { 0 } else { areaAt(slot) }
+        return if fine(call.SetProcessors(call.None, number, words)) { 0 } else { fail(session.Invalid) }
+    }
+    var message = call.Empty()
+    message.Words[0] = session.AskSetProcessors
+    message.Words[1] = thread
+    for word in none..4 { message.Words[2 + word] = words[word] }
+    const why = ask(&message)
+    if why == 0 { 0 } else { fail(why) }
+}
+
+// A new process may use what the thread that made it may.
+fn keepProcessors() void {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        (*area()).Bound = valueOr(call.LookProcessors(call.None, 0, 4), 0)
+        if (*area()).Bound == 0 return
+        var words [4]usize = [0; 4]
+        discard lookProcessors(0, &words)
+        (*area()).Allowed = words
+    }
 }
 
 fn tellSystem(at usize) usize {

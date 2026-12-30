@@ -195,6 +195,9 @@ fn leafFor(program *Program, address usize) usize {
     }
 }
 
+// The aligned stretch whose pages are shown together when a program reads one of them.
+const around usize = 0x10000
+
 // How many pages to fill when a program uses one. Going through memory in order fills twice as
 // many each time, up to the end of the region and of the table.
 fn aheadFor(region *Region, page usize) usize {
@@ -289,7 +292,7 @@ fn fillOwn(program *Program, page usize, wanted usize) bool {
     good
 }
 
-// Shows a page of shared memory, and those after it that are there already.
+// Shows a page of shared memory, and those around it that are there already.
 fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
     const place = leafFor(program, page)
     if place == 0 return false
@@ -312,6 +315,26 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
             if (*shown).Fixed == 0 { memory.ShareFrame(frame) }
             discard memory.SetEntryAt(place + used * 8, entryFrom(frame, rights, marks))
             used += 1
+        }
+        // A program that reads one page mostly reads its neighbours soon, and one entry costs far less than
+        // one fault.
+        if used != 0 && !writing {
+            const block = page / around * around
+            const low = if block > (*region).From { block } else { (*region).From }
+            const high = if block + around < (*region).End { block + around } else { (*region).End }
+            var at = low
+            while at < high {
+                const entry = place + at / memory.FrameSize % 512 * 8 - page / memory.FrameSize % 512 * 8
+                const frame usize = if memory.EntryAt(entry) != 0 { 0 } else {
+                    frameIn(shown, offsetAt(region, at), false)
+                }
+                if frame != 0 {
+                    if (*shown).Fixed == 0 { memory.ShareFrame(frame) }
+                    discard memory.SetEntryAt(entry, entryFrom(frame, rights, marks))
+                }
+                at += memory.FrameSize
+            }
+            if (*region).Expected < high { (*region).Expected = high }
         }
         memory.Drop(addressOf((*shown).Lock))
         if used == 0 return false
@@ -444,9 +467,17 @@ fn limitEntries(root usize, from usize, end usize, rights usize) bool {
     changed
 }
 
+// What a program says about a clone: the pages from an address on that both will write to soon, up to an
+// end, and one more such page. They are copied at once, which costs less than two faults later.
+struct Soon {
+    From usize
+    End usize
+    Page usize
+}
+
 // Shows a stretch of the running program to a new one, page by page, so that both have the same
 // memory until one of them writes. Gives the address where it stopped, or a refusal.
-fn cloneFrom(program *Program, to *Program, from usize) usize {
+fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
     const region = newRegion(to)
     // SAFETY: the target never ran before this request, so none of its threads can be here with the
     // same two locks the other way around.
@@ -481,9 +512,13 @@ fn cloneFrom(program *Program, to *Program, from usize) usize {
         const shown = (*region).Memory
         if !isNull(shown) { keep(addressOf((*shown).Object)) }
         const used = placeRegion(to, region)
-        const good = whole || shareEntries(program, to, start, end)
+        var walk = Walk {
+            Soon = soon Shown = !isNull(shown) Whole = whole Rights = (*region).Rights Changed = false
+            Left = mostFound Tables = mostTables
+        }
+        const good = shareEntries(program, to, start, end, &walk)
         memory.Drop(addressOf((*to).Lock))
-        if !whole { forgetEverywhere(program) }
+        if walk.Changed { forgetEverywhere(program) }
         memory.Drop(addressOf((*program).Lock))
         if !used {
             freeRegion(to, region)
@@ -493,29 +528,46 @@ fn cloneFrom(program *Program, to *Program, from usize) usize {
     }
 }
 
-fn shareEntries(program *Program, to *Program, from usize, end usize) bool {
+// How many pages of shared memory a new program finds at once in a stretch, and how many tables are
+// searched for them. It finds all others by itself.
+const mostFound usize = 512
+const mostTables usize = 64
+
+struct Walk {
+    Soon Soon
+    // Whether the stretch shows shared memory, and whether both write to the same.
+    Shown bool
+    Whole bool
+    Rights usize
+    // Whether the source lost the right to write to a page.
+    Changed bool
+    Left usize
+    Tables usize
+}
+
+fn shareEntries(program *Program, to *Program, from usize, end usize, &walk Walk) bool {
     var at = from
     var nothing usize = 0
     // SAFETY: the caller holds both locks.
     unsafe {
         at = memory.NextShown((*program).Root, at, end)
         while at < end {
+            if walk.Whole {
+                if walk.Tables == 0 || walk.Left == 0 return true
+                walk.Tables -= 1
+            }
             const next = at / memory.Reached * memory.Reached + memory.Reached
             const last = if next < end { next } else { end }
             var place = memory.Leaf((*program).Root, at, false, &nothing)
             var target usize = 0
             while place != 0 && at < last {
                 const entry = memory.EntryAt(place)
-                if entry != 0 {
+                if entry != 0 && isWanted(entry, &walk) {
                     if target == 0 {
                         target = leafFor(to, at)
                         if target == 0 return false
                     }
-                    if (entry & memory.Paid) != 0 && !pay(to, memory.FrameSize) return false
-                    const still = entry & ~memory.Write
-                    if still != entry { discard memory.SetEntryAt(place, still) }
-                    if (entry & memory.Uncounted) == 0 { memory.ShareFrame(memory.FrameOf(entry)) }
-                    discard memory.SetEntryAt(target, still)
+                    if !shareEntry(to, at, place, target, entry, &walk) return false
                 }
                 place += 8
                 if target != 0 { target += 8 }
@@ -524,5 +576,36 @@ fn shareEntries(program *Program, to *Program, from usize, end usize) bool {
             at = memory.NextShown((*program).Root, last, end)
         }
     }
+    true
+}
+
+// Pages of shared memory go along when they were used: a fault for one costs more than many entries.
+fn isWanted(entry usize, &walk Walk) bool {
+    if (entry & memory.Paid) != 0 || !walk.Shown return true
+    if (entry & memory.Used) == 0 || walk.Left == 0 return false
+    walk.Left -= 1
+    true
+}
+
+fn shareEntry(to *Program, at usize, place usize, target usize, entry usize, &walk Walk) bool {
+    const paid = (entry & memory.Paid) != 0
+    if paid && !pay(to, memory.FrameSize) return false
+    const soon = (at >= walk.Soon.From && at < walk.Soon.End) || at == walk.Soon.Page
+    if paid && soon && (walk.Rights & RightWrite) != 0 {
+        const copy = memory.CopyFrame(memory.FrameOf(entry)) else error {
+            discard error
+            refund(to, memory.FrameSize)
+            return false
+        }
+        discard memory.SetEntryAt(target, entryFrom(copy, walk.Rights, memory.Paid))
+        return true
+    }
+    const still = if walk.Whole { entry } else { entry & ~memory.Write }
+    if still != entry {
+        discard memory.SetEntryAt(place, still)
+        walk.Changed = true
+    }
+    if (entry & memory.Uncounted) == 0 { memory.ShareFrame(memory.FrameOf(entry)) }
+    discard memory.SetEntryAt(target, still)
     true
 }

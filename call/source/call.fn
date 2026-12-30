@@ -427,10 +427,17 @@ fn Keep(program usize, gate usize) Result<usize, Refusal> {
 /// Gives a program that never ran the memory of this one, where it has none yet. Both see the same
 /// until one changes it.
 fn Clone(program usize) Result<usize, Refusal> {
+    CloneSoon(program, 0, 0, 0)
+}
+
+/// Like Clone, and copies those pages at once that both programs will soon write to: from an address on up
+/// to an end, and the page with one more address.
+fn CloneSoon(program usize, from usize, end usize, address usize) Result<usize, Refusal> {
     // SAFETY: the copy takes several turns, which move the first number.
     unsafe {
-        return outcome(asm<usize>("xor %%edi, %%edi; syscall",
-            "={rax},{rax},~rdi,~rcx,~r11,~memory", program << 32 | 26))
+        return outcome(asm<usize>("mov %4, %%r8; xor %%edi, %%edi; syscall",
+            "={rax},{rax},{rsi},{rdx},r,~rdi,~r8,~rcx,~r11,~memory", program << 32 | 26, from, end,
+            address))
     }
 }
 
@@ -452,6 +459,23 @@ fn Look(handle usize) Result<usize, Refusal> {
 /// The ticks that programs with a purse ran, if this purse or one above it limits them.
 fn LookTime(purse usize) Result<usize, Refusal> {
     outcome(request(purse << 32 | 29, 1, 0, 0))
+}
+
+/// Lets this thread (0), the one that began with a number, or all of a program (None) run only on the
+/// processors with a bit in four words, the first processor in the lowest bit.
+fn SetProcessors(program usize, number usize, words [4]usize) Result<usize, Refusal> {
+    // SAFETY: the request takes its numbers from registers and changes no memory of this program.
+    unsafe {
+        return outcome(asm<usize>("mov %5, %%r8; mov %6, %%r9; syscall",
+            "={rax},{rax},{rdi},{rsi},{rdx},r,r,~r8,~r9,~rcx,~r11", program << 32 | 54, number, words[0],
+            words[1], words[2], words[3]))
+    }
+}
+
+/// One of those words for this thread or the one with a number, or for the first thread of another program.
+/// The word 4 says whether it was ever set to less than all.
+fn LookProcessors(program usize, number usize, word usize) Result<usize, Refusal> {
+    outcome(request(program << 32 | 55, number, word, 0))
 }
 
 /// The ticks that this thread ran.

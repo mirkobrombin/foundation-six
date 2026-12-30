@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.machine
+import six.memory
+
+// On which processors a thread may run. Most may run on all, and then nobody looks at the list.
+
+fn isAllowed(thread *Thread, index usize) bool {
+    // SAFETY: bounds: an index is below 256. A list that changes meanwhile is looked at again (settle).
+    unsafe {
+        if (*thread).Bound == 0 return true
+        return (volatileRead(addressOf((*thread).Allowed[index / 64])) & bit(index)) != 0
+    }
+}
+
+// Where a thread that becomes ready should run: where it ran last, or on a processor that rests.
+fn homeFor(thread *Thread) usize {
+    // SAFETY: bounds: an index is below 256.
+    unsafe {
+        const home = (*thread).Home
+        if (*thread).Bound == 0 {
+            if rests(home) return home
+            const free = anyResting()
+            return if free < 256 { free } else { home }
+        }
+        const allowed = isAllowed(thread, home)
+        if allowed && rests(home) return home
+        var first usize = 256
+        for word in none..4 {
+            const bits = volatileRead(addressOf((*thread).Allowed[word]))
+            const free = bits & works.Resting[word].Load(.Relaxed)
+            if free != 0 return word * 64 + machine.LowestBit(free)
+            if first == 256 && bits != 0 { first = word * 64 + machine.LowestBit(bits) }
+        }
+        if allowed || first >= Processors() return home
+        return first
+    }
+}
+
+// The first ready thread that may run on a processor. The caller holds the lock.
+fn takeAllowed(target *Work, index usize) *Thread {
+    // SAFETY: bounds: a priority is below 32.
+    unsafe {
+        var left = (*target).Bits
+        while left != 0 {
+            const priority = machine.HighestBit(left)
+            const queue = addressOf((*target).Ready[priority])
+            var thread = (*queue).First
+            while !isNull(thread) && !isAllowed(thread, index) { thread = (*thread).Next }
+            if !isNull(thread) {
+                dequeue(queue, thread)
+                if isNull((*queue).First) { (*target).Bits = (*target).Bits & ~bit(priority) }
+                return thread
+            }
+            left = left & ~bit(priority)
+        }
+        return noThread()
+    }
+}
+
+// Lets the own thread (0), the one that began with a number, or all threads of a program run only on the
+// processors with a bit in four words. At least one of them has to exist.
+fn setHomes(thread *Thread, at usize) usize {
+    // SAFETY: the registers of the running thread are saved in it. The epoch keeps the program, and its lock
+    // the list of threads.
+    unsafe {
+        const program = programFor((*thread).Program, at)
+        if isNull(program) return refused(Wrong)
+        const number = (*thread).Frame.Rdi
+        const count = Processors()
+        var words [4]usize = [(*thread).Frame.Rsi, (*thread).Frame.Rdx, (*thread).Frame.R8,
+            (*thread).Frame.R9]
+        var some usize = 0
+        var all = true
+        for word in none..4 {
+            const from = word * 64
+            const every usize = if count >= from + 64 { ~none } else {
+                if count <= from { 0 } else { bit(count - from) - 1 }
+            }
+            words[word] = words[word] & every
+            some = some | words[word]
+            if words[word] != every { all = false }
+        }
+        if some == 0 return refused(Wrong)
+        var changed usize = 0
+        memory.Take(addressOf((*program).Lock))
+        var next = (*program).Threads
+        while !isNull(next) {
+            const meant = number == everyThread || (*next).Number == number ||
+                (number == 0 && next == thread)
+            if meant {
+                for word in none..4 { volatileWrite(addressOf((*next).Allowed[word]), words[word]) }
+                (*next).Bound = if all { 0 } else { 1 }
+                changed += 1
+            }
+            next = (*next).Sibling
+        }
+        memory.Drop(addressOf((*program).Lock))
+        if changed == 0 return refused(Gone)
+        // Those who run where they may not any more leave on their way out of the core.
+        interruptAll(program)
+        (*work()).Again = 1
+        return changed
+    }
+}
+
+// One of the four words for a thread, or for the first of a program with 0. Behind them (4) stands whether
+// it has a list at all.
+fn lookHomes(asker *Thread, at usize, number usize, word usize) usize {
+    // SAFETY: as above.
+    unsafe {
+        const program = programFor((*asker).Program, at)
+        if isNull(program) || word > 4 return refused(Wrong)
+        var found = refused(Gone)
+        memory.Take(addressOf((*program).Lock))
+        var next = (*program).Threads
+        while !isNull(next) {
+            const meant = (*next).Number == number || (number == 0 && at != self) ||
+                (number == 0 && next == asker)
+            if meant {
+                if word == 4 {
+                    found = (*next).Bound
+                    break
+                }
+                const from = word * 64
+                const count = Processors()
+                const every usize = if count >= from + 64 { ~none } else {
+                    if count <= from { 0 } else { bit(count - from) - 1 }
+                }
+                found = if (*next).Bound == 0 { every } else { (*next).Allowed[word] }
+                break
+            }
+            next = (*next).Sibling
+        }
+        memory.Drop(addressOf((*program).Lock))
+        return found
+    }
+}

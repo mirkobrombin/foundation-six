@@ -167,17 +167,12 @@ fn rests(index usize) bool {
     unsafe { return (works.Resting[index / 64].Load(.Relaxed) & bit(index)) != 0 }
 }
 
-// Makes a thread that waited run again: where it ran last, or on a processor that rests.
+// Makes a thread that waited run again.
 fn wake(thread *Thread) void {
     // SAFETY: the thread waits nowhere any more, so this processor alone reaches it.
     unsafe {
         const here = work()
-        var at = (*thread).Home
-        if !rests(at) {
-            const free = anyResting()
-            if free < 256 { at = free }
-        }
-        const target = addressOf(works.All[at])
+        const target = addressOf(works.All[homeFor(thread)])
         memory.Take(addressOf((*target).Lock))
         queueReady(target, thread)
         const running = (*target).Current
@@ -244,12 +239,16 @@ fn run(thread *Thread) *Thread {
     if begin(thread) { thread } else { Next() }
 }
 
-// Puts a thread on this processor. Gives false when its program ends and the thread is gone, or
-// when the program has used up its time and the thread waits for more.
+// Puts a thread on this processor. Gives false when its program ends and the thread is gone, when the
+// program has used up its time and the thread waits for more, or when it may only run elsewhere.
 fn begin(thread *Thread) bool {
     // SAFETY: the places belong to this processor.
     unsafe {
         const here = work()
+        if (*thread).Bound != 0 && !isAllowed(thread, (*here).Index) {
+            wake(thread)
+            return false
+        }
         (*thread).State = Running
         (*thread).Home = (*here).Index
         load((*thread).Program)
@@ -365,7 +364,7 @@ fn steal(here *Work) *Thread {
         while step < count {
             const other = addressOf(works.All[((*here).Index + step) % count])
             if (*other).Bits != 0 && memory.TryTake(addressOf((*other).Lock)) {
-                const thread = takeReady(other, 0)
+                const thread = takeAllowed(other, (*here).Index)
                 memory.Drop(addressOf((*other).Lock))
                 if !isNull(thread) return thread
             }
@@ -441,6 +440,11 @@ fn settle(thread *Thread) *Thread {
         const here = work()
         if (*here).Again == 0 return thread
         (*here).Again = 0
+        if (*thread).Bound != 0 && !isAllowed(thread, (*here).Index) {
+            park(thread)
+            wake(thread)
+            return Next()
+        }
         if (*here).TimeEnd != 0 && machine.Ticks() >= (*here).TimeEnd {
             stopTime(here)
             if !startTime(here, (*thread).Program) {
