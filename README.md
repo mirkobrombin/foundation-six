@@ -94,4 +94,5 @@ python3 tests/commands/judge.py cases.json output
 
 ## License
 
-[Mozilla Public License 2.0](LICENSE), apart from the folder `container`, which is GPL-2.0 because it is built into Linux.
+[Mozilla Public License 2.0](LICENSE), apart from the folder `container`, which is GPL-2.0 because it is built into Linux, and the letters
+of the messages on the screen, which are drawn after DejaVu and have [its license](core/LETTERS-LICENSE).

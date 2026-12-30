@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.machine
+
+// The messages of the core on the screen, as the firmware left it, until a driver takes the memory of the screen.
+
+const mostCells usize = 16384
+const letterHigh usize = 16
+
+/// The screen as the firmware left it: 32 bits for each dot.
+@layout(c)
+struct Screen {
+    From usize
+    Size usize
+    Wide usize
+    High usize
+    // Bytes from one line of dots to the next.
+    Step usize
+}
+
+@layout(c)
+struct Console {
+    // Where the core reaches the dots, or 0.
+    At usize
+    Screen Screen
+    // Each dot of a letter is a square of this many dots.
+    Scale usize
+    Columns usize
+    Lines usize
+    Column usize
+    Line usize
+    Cells [16384]u8
+}
+
+export c var console Console as six_console = Console {}
+
+// Before the screen is known, the lines are kept as on a screen of this size.
+const earlyColumns usize = 80
+const earlyLines usize = 24
+
+/// Shows what was said so far, and from now on each letter at once.
+fn UseScreen(screen Screen, at usize) void {
+    // SAFETY: bounds: one processor runs, and the cells of the screen fit into the list.
+    unsafe {
+        const scale usize = if screen.Wide >= earlyColumns * 16 && screen.High >= earlyLines * 32 { 2 } else { 1 }
+        const columns = screen.Wide / (8 * scale)
+        const lines = screen.High / (letterHigh * scale)
+        if columns < earlyColumns || lines < earlyLines || columns * lines > mostCells return
+        // The lines so far keep their places when the screen is wider.
+        var line = earlyLines
+        while line != 0 {
+            line -= 1
+            var column = columns
+            while column != 0 {
+                column -= 1
+                const letter = if column < earlyColumns { console.Cells[line * earlyColumns + column] } else { 0 }
+                console.Cells[line * columns + column] = letter
+            }
+        }
+        console.Screen = screen
+        console.Scale = scale
+        console.Columns = columns
+        console.Lines = lines
+        console.At = at
+        for cell in 0..columns * lines { drawCell(cell) }
+    }
+}
+
+/// Ends the messages on the screen when a stretch of memory that somebody takes has a part of it. Nothing of the core gets
+/// there afterwards, whatever the other processors say meanwhile.
+fn LeaveScreen(from usize, end usize) void {
+    // SAFETY: whoever sends is alone, so nobody draws while this processor has the line.
+    unsafe {
+        if from >= console.Screen.From + console.Screen.Size || console.Screen.From >= end return
+        while sending.Swap(1, .Acquire) != 0 { Pause() }
+        console.At = 0
+        sending.Store(0, .Release)
+    }
+}
+
+// Whoever sends is alone, so nobody else changes the console.
+fn showByte(value u8) void {
+    // SAFETY: bounds: the line and the column stay below their limits.
+    unsafe {
+        if console.Columns == 0 {
+            console.Columns = earlyColumns
+            console.Lines = earlyLines
+        }
+        if value == 10 || console.Column == console.Columns {
+            console.Column = 0
+            console.Line += 1
+            if console.Line == console.Lines { moveUp() }
+            if value == 10 return
+        }
+        const cell = console.Line * console.Columns + console.Column
+        console.Cells[cell] = value
+        console.Column += 1
+        if console.At != 0 { drawCell(cell) }
+    }
+}
+
+fn moveUp() void {
+    // SAFETY: bounds: the cells of the screen fit into the list.
+    unsafe {
+        console.Line -= 1
+        const last = console.Line * console.Columns
+        for cell in 0..last + console.Columns {
+            const next = if cell < last { console.Cells[cell + console.Columns] } else { 0 }
+            if console.Cells[cell] == next { continue }
+            console.Cells[cell] = next
+            if console.At != 0 { drawCell(cell) }
+        }
+    }
+}
+
+fn drawCell(cell usize) void {
+    // SAFETY: bounds: the cell lies on the screen, whose dots the core reaches.
+    unsafe {
+        const letter = usize.From(console.Cells[cell])
+        const isLetter = letter > 32 && letter < 127
+        const scale = console.Scale
+        const corner = console.At + cell / console.Columns * letterHigh * scale * console.Screen.Step +
+            cell % console.Columns * 32 * scale
+        for y in 0..letterHigh * scale {
+            const line = y / scale
+            const dots usize = if isLetter { usize.From(letters[(letter - 32) * 4 + line / 4]) >> line % 4 * 8 } else { 0 }
+            for x in none..8 * scale {
+                const color u32 = if (dots >> (7 - x / scale) & 1) != 0 { 0xd8d8d8 } else { 0 }
+                volatileWrite(pointerFromAddress<*u32>(corner + y * console.Screen.Step + x * 4), color)
+            }
+        }
+    }
+}

@@ -46,6 +46,7 @@ struct Found {
     Count usize
     Counts usize
     CountsEnd usize
+    Screen machine.Screen
 }
 
 export c var found Found as six_found = Found {}
@@ -67,6 +68,9 @@ fn Begin(start usize) String {
         found.Bundle = (*module).Address
         found.BundleSize = (*module).Size
         found.Tables = (*info).Tables
+        // The loader says here where the screen is. Others leave a zero.
+        const screen = (*module).Reserved
+        if screen != 0 { found.Screen = *pointerFromAddress<*const machine.Screen>(Reach(screen)) }
         const map = pointerFromAddress<*const Entry>(Reach((*info).Map))
         var at usize = 0
         while at < usize.From((*info).MapCount) && found.Count < mostFound {
@@ -89,12 +93,27 @@ fn Begin(start usize) String {
             // SAFETY: one processor runs.
             unsafe { found.Root = root }
             giveRanges(early, UserEnd)
+            showScreen()
             ""
         }
         Err(error): {
             discard error
             "too little memory for the tables of the core"
         }
+    }
+}
+
+// A machine without a screen, or without room for its tables, only uses the line.
+fn showScreen() void {
+    // SAFETY: one processor runs.
+    unsafe {
+        const screen = found.Screen
+        if screen.Size == 0 return
+        const at = Show(screen.From, screen.Size, Write | Device) else error {
+            discard error
+            return
+        }
+        machine.UseScreen(screen, at)
     }
 }
 

@@ -30,6 +30,15 @@ byte of it changed. The first line on the serial port says whether the firmware 
 The compiler needs `build-image --pic`: the firmware puts the loader anywhere, and the loader is linked twice in
 order to find out which of its numbers depend on the place.
 
+When the firmware has a screen with 32 bits for each dot, the loader tells the core where it is, and all messages go there as
+well as to the serial port. They end when a driver takes a part of that memory (`call.NewDeviceMemory`): the core writes
+nothing there afterwards. `tests/console/watch.py` reads the letters on the screen, and looks for dots that changed after a
+program took it while others spoke:
+
+    system/make.sh cover.cpio KEYS system/cover.services
+    boot/build.sh cover.cpio cover.efi
+    tests/console/watch.py cover.efi PICTURE 6
+
 ## The text `services`
 
 One line for each service, in the order in which they start. A line that begins with `#` is a comment.

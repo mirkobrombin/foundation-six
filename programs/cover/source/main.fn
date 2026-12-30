@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.cover
+
+import std.atomic
+import six.alone
+import six.call
+import six.pci
+
+// Takes the memory of the first screen while threads on the other processors speak all the time, and fills it with one
+// color. From then on none of the messages that the core shows on the screen may change a dot of it. This is for
+// tests/console/watch.py, which looks at the screen from outside as well.
+
+const board usize = 1
+const none usize = 0
+const screenAt usize = 1 << 41
+// So much of the memory is compared, 4 MB: more than a picture of 1280 by 800 dots.
+const pages usize = 1024
+const color u32 = 0x305080
+const talkers usize = 3
+const stackSize usize = 16384
+
+export c var stacks [49152]u8 as six_cover_stacks = [0; 49152]
+export c const spoken atomic.Atomic<usize> as six_cover_spoken = atomic.New<usize>(0)
+export c const isOver atomic.Atomic<usize> as six_cover_over = atomic.New<usize>(0)
+export c const left atomic.Atomic<usize> as six_cover_left = atomic.New<usize>(0)
+
+extern c fn talk(index usize) never as six_cover_talk {
+    // SAFETY: the numbers live as long as the program.
+    unsafe {
+        while isOver.Load(.SequentiallyConsistent) == 0 {
+            call.Say("cover: these letters go to the line and never to the screen of somebody else\n")
+            discard spoken.Add(1, .SequentiallyConsistent)
+        }
+        discard left.Add(1, .SequentiallyConsistent)
+    }
+    discard index
+    call.LeaveThread()
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            panic(what)
+        }
+    }
+}
+
+fn dot(at usize) *u32 {
+    // SAFETY: the callers stay within the memory of the screen, which is shown there.
+    unsafe { return pointerFromAddress<*u32>(screenAt + at * 4) }
+}
+
+fn pause(milliseconds usize) void { call.Sleep(call.Ticks() + milliseconds * call.TicksPerMillisecond()) }
+
+extern c fn start() never as _start {
+    var bus = pci.Open(board)
+    var device = bus.NextAny(call.Any)
+    while device != call.Any && bus.Read(device, 8) >> 24 != 3 { device = bus.NextAny(device) }
+    if device == call.Any { panic("no screen") }
+    const window = bus.Window(device, 0)
+    if window == 0 { panic("the screen has no memory") }
+    // More than the screen has room for, so the first lines leave it.
+    for index in none..40 {
+        call.Say("cover: line ")
+        call.SayNumber(index)
+        call.Say(" {|}~ @ABC xyz\n")
+    }
+    call.Say("cover: waits\n")
+    pause(3000)
+    for index in none..talkers {
+        // SAFETY: bounds: each thread has a stack of its own.
+        unsafe {
+            const top = pointerAddress(addressOf(stacks[0])) + (index + 1) * stackSize
+            discard must(call.Start(talk, top, index), "no thread")
+        }
+    }
+    pause(100)
+    const memory = must(call.NewDeviceMemory(board, window, pages, false), "the memory of the screen")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = screenAt End = screenAt + pages * 4096 Rights = call.Read | call.Write Private = false
+    }), "the screen is not shown")
+    const count = pages * 1024
+    // SAFETY: bounds: the dots lie within the stretch.
+    unsafe {
+        for at in none..count { volatileWrite(dot(at), color) }
+        const before = spoken.Load(.SequentiallyConsistent)
+        var wrong usize = 0
+        for round in none..3 {
+            discard round
+            for at in none..count { if volatileRead(dot(at)) != color { wrong += 1 } }
+        }
+        const after = spoken.Load(.SequentiallyConsistent)
+        discard isOver.Add(1, .SequentiallyConsistent)
+        while left.Load(.SequentiallyConsistent) < talkers { pause(1) }
+        if after == before { panic("nobody spoke meanwhile") }
+        if wrong != 0 { panic("somebody else wrote to the screen") }
+    }
+    call.Say("\ncover: no dot changed\n")
+    pause(3000)
+    call.Leave()
+}

@@ -13,21 +13,24 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0x200000;
+    /* Each part begins on a page of its own, as far behind its beginning as the part before ended in the file, so the file
+       has no gaps. The page of the first one begins with the head of the file, which nobody loads. */
+    . = 0x200000 + SIZEOF_HEADERS;
     six_boot_start = .;
     .note.six : { KEEP(*(.note.six)) } :boot :note
     .boot : { KEEP(*(.boot)) } :boot
+    six_boot_end = . & 4095;
     .tables (NOLOAD) : { *(.boot.tables) } :boot
-    . = ALIGN(4096);
+    . = ALIGN(4096) + six_boot_end;
 
     . += OFFSET;
-    six_text_start = .;
+    six_text_start = . & ~4095;
     .text : AT(ADDR(.text) - OFFSET) { *(.text.entry) *(.text .text.*) } :text
-    . = ALIGN(4096);
-    six_rodata_start = .;
+    . = ALIGN(4096) + (. & 4095);
+    six_rodata_start = . & ~4095;
     .rodata : AT(ADDR(.rodata) - OFFSET) { *(.rodata .rodata.*) } :rodata
-    . = ALIGN(4096);
-    six_data_start = .;
+    . = ALIGN(4096) + (. & 4095);
+    six_data_start = . & ~4095;
     .got : AT(ADDR(.got) - OFFSET) { *(.got .got.plt) } :data
     .data : AT(ADDR(.data) - OFFSET) { *(.data .data.*) } :data
     .bss : AT(ADDR(.bss) - OFFSET) { *(.bss .bss.*) *(COMMON) } :data

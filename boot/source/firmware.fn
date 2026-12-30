@@ -153,6 +153,32 @@ fn findTables() usize {
     if newer != 0 { newer } else { older }
 }
 
+// Writes where the screen is, how many bytes it has, its size in dots, and the bytes of one line. Without a screen that
+// the core can write to, the place stays empty.
+fn findScreen(to usize) void {
+    // 9042a9de-23dc-4a38-96fb-7aded080516a.
+    var name [2]usize = [0x4a3823dc << 32 | 0x9042a9de, 0x6a5180d0 << 32 | 0xde7afb96]
+    var found usize = 0
+    // SAFETY: all places live as long as the request, and the firmware keeps what it gives.
+    unsafe {
+        const status = request(320, [pointerAddress(addressOf(name[0])), 0, pointerAddress(addressOf(found)), 0, 0, 0, 0, 0])
+        const screen = volatileRead(addressOf(found))
+        if isError(status) || screen == 0 return
+        const mode = take(screen + 24, 8)
+        const kind = take(mode + 8, 8)
+        // Both orders of red, green and blue will do.
+        if take(kind + 12, 4) > 1 return
+        // An empty screen for the messages.
+        const console = take(firmware.Table + 64, 8)
+        if console != 0 { discard askWith(take(console + 48, 8), [console, 0, 0, 0, 0, 0, 0, 0]) }
+        putLong(to, take(mode + 24, 8))
+        putLong(to + 8, take(mode + 32, 8))
+        putLong(to + 16, take(kind + 4, 4))
+        putLong(to + 24, take(kind + 8, 4))
+        putLong(to + 32, take(kind + 32, 4) * 4)
+    }
+}
+
 // Whether the firmware checked the signature of this loader before it started it.
 fn isGuarded() bool {
     var name = [83, 101, 99, 117, 114, 101, 66, 111, 111, 116, 0]
