@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+import six.start
+
+// A command that runs beside this program, with a pipe for each of its first three numbers. Five owners share it: of
+// each stream, of the right to end it, and of its end. The last one ends the command when it still runs.
+
+@layout(c)
+struct Beside {
+    Lock atomic.Atomic<u32>
+    Shares usize
+    Number usize
+    IsTaken bool
+    Code i32
+    // The ends of this program, or -1: what it writes, what it reads, and what it reads of the errors.
+    Files [3]i32
+}
+
+const toWrite usize = 0
+const toRead usize = 1
+const toReadErrors usize = 2
+const mayEnd usize = 3
+const mayWait usize = 4
+
+const aheadRoom usize = 8192
+const mostPiece usize = 16777216
+
+// What one owner has. A reader of lines keeps the bytes that came behind a line.
+@layout(c)
+struct Hold {
+    Beside usize
+    Kind usize
+    From usize
+    To usize
+    // Room for the bytes ahead, when lines are read.
+    Ahead usize
+}
+
+fn holdAt(handle usize) *Hold {
+    // SAFETY: a handle is the address of a hold.
+    unsafe { return pointerFromAddress<*Hold>(handle) }
+}
+
+fn besideOf(hold *Hold) *Beside {
+    // SAFETY: the hold has a share of it.
+    unsafe { return pointerFromAddress<*Beside>((*hold).Beside) }
+}
+
+fn newHold(beside usize, kind usize) usize {
+    const at = needed(sizeOf<Hold>())
+    // SAFETY: initialization: the block is new and has room for a hold.
+    unsafe { *holdAt(at) = Hold { Beside = beside Kind = kind From = 0 To = 0 Ahead = 0 } }
+    at
+}
+
+extern c fn startBeside(command usize, &input usize, &output usize, &errors usize, &ender usize,
+    &waiter usize) i32 as foundation_runtime_process_stream_start {
+    input = 0
+    output = 0
+    errors = 0
+    ender = 0
+    waiter = 0
+    if command == 0 return isShut
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const given = commandAt(command)
+        if (*given).Input != 0 || (*given).Output != 0 || (*given).Errors != 0 || (*given).Merges return wrongWord
+    }
+    var first [2]i32 = [itsOwn, itsOwn]
+    var second [2]i32 = [itsOwn, itsOwn]
+    var third [2]i32 = [itsOwn, itsOwn]
+    var why i32 = 0
+    if !pairOfEnds(&first) || !pairOfEnds(&second) || !pairOfEnds(&third) { why = noRoomLeft }
+    var number usize = 0
+    if why == 0 {
+        number = startCommand(command, Streams { Input = first[0] Output = second[1] Errors = third[1] }, &why)
+    }
+    closeOwn(first[0])
+    closeOwn(second[1])
+    closeOwn(third[1])
+    if why != 0 {
+        closeOwn(first[1])
+        closeOwn(second[0])
+        closeOwn(third[0])
+        return why
+    }
+    const at = needed(sizeOf<Beside>())
+    // SAFETY: initialization: the block is new and has room for the command.
+    unsafe {
+        bytes.Clear(at, sizeOf<Beside>())
+        const beside = pointerFromAddress<*Beside>(at)
+        (*beside).Shares = 5
+        (*beside).Number = number
+        (*beside).Files = [first[1], second[0], third[0]]
+    }
+    input = newHold(at, toWrite)
+    output = newHold(at, toRead)
+    errors = newHold(at, toReadErrors)
+    ender = newHold(at, mayEnd)
+    waiter = newHold(at, mayWait)
+    0
+}
+
+// The end of the pipe that a hold has, or -1.
+fn fileOf(hold *Hold) i32 {
+    // SAFETY: the hold has a share. Only its owner uses its stream.
+    unsafe {
+        if (*hold).Kind > toReadErrors return itsOwn
+        return (*besideOf(hold)).Files[(*hold).Kind]
+    }
+}
+
+fn readsFrom(handle usize) i32 {
+    if handle == 0 return itsOwn
+    // SAFETY: the caller keeps the hold for the call.
+    unsafe { return if (*holdAt(handle)).Kind == toWrite { itsOwn } else { fileOf(holdAt(handle)) } }
+}
+
+// Reads once. An order that this program hears is for somebody else here.
+fn readSome(file i32, into usize, size usize) usize {
+    const address = use(file)
+    if address == 0 return isError | badFile
+    var got = readOpen(address, into, size)
+    while got == (isError | interrupted) {
+        // SAFETY: the open file stays until `used`.
+        unsafe {
+            var list [4]call.Expected = [call.Expected { Address = 0 Value = 0 }; 4]
+            const at = pointerAddress(addressOf(list[0]))
+            const number = addressOf((*pipeOf(openAt(address))).ForReaders)
+            discard (*pipeOf(openAt(address))).ReadersWait.Add(1, .SequentiallyConsistent)
+            const seen = lookAgain(number)
+            const pipe = pipeOf(openAt(address))
+            const isEmpty = (*pipe).Read.Load(.SequentiallyConsistent) == (*pipe).Written.Load(.SequentiallyConsistent)
+            if isEmpty && (numberFrom(seen) & start.AllGone) == 0 { pauseDeaf(at, expect(at, 0, number, numberFrom(seen)), 0) }
+            discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
+        }
+        got = readOpen(address, into, size)
+    }
+    used(address)
+    got
+}
+
+fn readStatus(got usize) i32 { if got == 0 { atEnd } else if got == (isError | badFile) { isShut } else { failedToDo } }
+
+extern c fn readBeside(handle usize, limit usize, &result usize) i32 as foundation_runtime_process_stream_read {
+    result = 0
+    const file = readsFrom(handle)
+    if file < 0 return isShut
+    if limit == 0 || limit > mostPiece return wrongWord
+    // SAFETY: bounds: a sequence has room for as many bytes as it was made with.
+    unsafe {
+        const hold = holdAt(handle)
+        const held = (*hold).To - (*hold).From
+        if held != 0 {
+            const size = if held < limit { held } else { limit }
+            const made = newSequence(size)
+            bytes.Copy((*hold).Ahead + (*hold).From, (*made).Data, size)
+            (*hold).From += size
+            result = pointerAddress(made)
+            return 0
+        }
+        // A pipe holds no more than its ring.
+        const room = if limit < pipeRoom { limit } else { pipeRoom }
+        const at = needed(room)
+        const got = readSome(file, at, room)
+        const isGood = got != 0 && (got & isError) == 0
+        if isGood {
+            const made = newSequence(got)
+            bytes.Copy(at, (*made).Data, got)
+            result = pointerAddress(made)
+        }
+        giveBack(at)
+        return if isGood { 0 } else { readStatus(got) }
+    }
+}
+
+// Reads up to the end of a line, which is not part of the answer. A line that is longer than the limit is lost.
+extern c fn readLineBeside(handle usize, limit usize, &result usize) i32 as foundation_runtime_process_stream_read_line {
+    result = 0
+    const file = readsFrom(handle)
+    if file < 0 return isShut
+    if limit == 0 || limit > mostPiece return wrongWord
+    var builder usize = 0
+    discard openBuilder(limit, &builder)
+    var isTooLong = false
+    var status i32 = 0
+    // SAFETY: bounds: the bytes ahead lie in the block of the hold, and the builder grows before bytes go in.
+    unsafe {
+        const hold = holdAt(handle)
+        if (*hold).Ahead == 0 { (*hold).Ahead = needed(aheadRoom) }
+        while true {
+            if (*hold).From == (*hold).To {
+                const got = readSome(file, (*hold).Ahead, aheadRoom)
+                if got == 0 {
+                    if !isTooLong && (*growing(builder)).Length == 0 { status = atEnd }
+                    break
+                }
+                if (got & isError) != 0 {
+                    status = readStatus(got)
+                    break
+                }
+                (*hold).From = 0
+                (*hold).To = got
+            }
+            const from = (*hold).Ahead + (*hold).From
+            const held = (*hold).To - (*hold).From
+            var size usize = 0
+            while size < held && byteAt(from + size) != 10 { size += 1 }
+            if !isTooLong && grow(growing(builder), size) {
+                bytes.Copy(from, (*growing(builder)).Data + (*growing(builder)).Length, size)
+                (*growing(builder)).Length += size
+            } else {
+                isTooLong = true
+            }
+            const isWhole = size < held
+            (*hold).From += if isWhole { size + 1 } else { size }
+            if isWhole break
+        }
+    }
+    if status == 0 && isTooLong { status = tooMuchOutput }
+    if status == 0 { discard finish(&builder, &result) } else { closeBuilder(&builder) }
+    status
+}
+
+extern c fn writeBeside(handle usize, value usize) i32 as foundation_runtime_process_stream_write {
+    // SAFETY: the caller keeps the hold and the bytes for the call.
+    unsafe {
+        if handle == 0 || (*holdAt(handle)).Kind != toWrite || fileOf(holdAt(handle)) < 0 return isShut
+        if value == 0 return wrongWord
+        const from = (*sequence(value)).Data
+        const size = (*sequence(value)).Length
+        const address = use(fileOf(holdAt(handle)))
+        if address == 0 return isShut
+        var done usize = 0
+        var status i32 = 0
+        while done < size && status == 0 {
+            // That nobody reads any more is news here, and no end for this program.
+            const put = writePipeUntil(openAt(address), from + done, size - done, true)
+            if (put & isError) == 0 { done += put } else if put != (isError | interrupted) { status = isShut }
+        }
+        used(address)
+        return status
+    }
+}
+
+fn endBeside(beside *Beside) void {
+    // SAFETY: the caller has a share. The number belongs to the command until its end is taken.
+    unsafe {
+        take(addressOf((*beside).Lock))
+        if !(*beside).IsTaken { discard endProgram((*beside).Number) }
+        drop(addressOf((*beside).Lock))
+    }
+}
+
+fn waitBeside(beside *Beside) i32 {
+    // SAFETY: the caller has a share, and only one owner waits.
+    unsafe {
+        if !(*beside).IsTaken {
+            discard awaitEnd((*beside).Number, 0)
+            take(addressOf((*beside).Lock))
+            (*beside).Code = takeEnd((*beside).Number)
+            (*beside).IsTaken = true
+            drop(addressOf((*beside).Lock))
+        }
+        return (*beside).Code
+    }
+}
+
+extern c fn waitForBeside(handle usize, &code i32) i32 as foundation_runtime_process_stream_wait {
+    code = 0
+    // SAFETY: the caller keeps the hold for the call.
+    unsafe {
+        if handle == 0 || (*holdAt(handle)).Kind != mayWait return isShut
+        code = waitBeside(besideOf(holdAt(handle)))
+    }
+    0
+}
+
+extern c fn abortBeside(handle usize) void as foundation_runtime_process_stream_abort {
+    // SAFETY: the caller keeps the hold for the call.
+    unsafe { if handle != 0 && (*holdAt(handle)).Kind == mayEnd { endBeside(besideOf(holdAt(handle))) } }
+}
+
+extern c fn closeBeside(handle usize) void as foundation_runtime_process_stream_close {
+    if handle == 0 return
+    // SAFETY: ownership: the hold is given up here, and the last one takes the command with it.
+    unsafe {
+        const hold = holdAt(handle)
+        const beside = besideOf(hold)
+        take(addressOf((*beside).Lock))
+        if (*hold).Kind <= toReadErrors {
+            closeOwn((*beside).Files[(*hold).Kind])
+            (*beside).Files[(*hold).Kind] = itsOwn
+        }
+        (*beside).Shares -= 1
+        const isLast = (*beside).Shares == 0
+        drop(addressOf((*beside).Lock))
+        giveBack((*hold).Ahead)
+        giveBack(handle)
+        if isLast {
+            endBeside(beside)
+            discard waitBeside(beside)
+            giveBack(pointerAddress(beside))
+        }
+    }
+}

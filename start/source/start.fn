@@ -66,6 +66,9 @@ struct Block {
     Job usize
     /// The orders that mean nothing to it, one bit each. Whoever starts it lets it hear them (`call.HearFor`).
     Ignores usize
+    /// The path of the program itself, as whoever started it found it, or nothing.
+    Program usize
+    ProgramSize usize
 }
 
 /// A handle with a name, such as `purse`, `files`, `net` or `clock`.
@@ -298,6 +301,30 @@ methods BlockWriter {
             (*block).FolderSize = path.Size
         }
         self.addText(path)
+    }
+
+    /// Says where the program itself lies. A name without a slash in front begins in the folder.
+    fn SetProgram(&self, folder store.Piece, name store.Piece) void {
+        var first usize = 0
+        // SAFETY: bounds: one letter fits into the number.
+        unsafe { if name.Size != 0 { name.Part(0, 1).CopyTo(pointerAddress(addressOf(first))) } }
+        const isWhole = first == 47
+        const from = if isWhole { store.NoPiece() } else { folder }
+        const gap usize = if isWhole { 0 } else { 1 }
+        const size = from.Size + gap + name.Size
+        const place = self.used + 0
+        const to = self.take(size + 1)
+        const block = self.block()
+        // SAFETY: bounds: the place has room for both, a slash, and a zero. The writer owns the block.
+        unsafe {
+            if to != 0 {
+                from.CopyTo(to)
+                if gap != 0 { putText(to + from.Size, "/") }
+                name.CopyTo(to + from.Size + gap)
+            }
+            (*block).Program = place
+            (*block).ProgramSize = size
+        }
     }
 
     /// The same for a path that is known when this is compiled.

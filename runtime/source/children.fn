@@ -114,19 +114,30 @@ methods Making {
     }
 }
 
+// The folder in which a program begins, and whether the block of this program has its path.
+struct Beginning {
+    Folder usize
+    IsSame bool
+}
+
 extern c fn startProgram(plan *const Plan) isize as six_start {
+    // SAFETY: the folder changes only when the program asks for it.
+    unsafe { return signed(startPlan(plan, Beginning { Folder = here.Folder IsSame = !here.HasMoved })) }
+}
+
+fn startPlan(plan *const Plan, from Beginning) usize {
     // SAFETY: the caller's plan and what it names stay as long as the call. The lock guards the addresses where
     // a file and a block are shown for a moment.
     unsafe {
         flush()
         take(addressOf(children.Lock))
-        const outcome = makeProgram(plan)
+        const outcome = makeProgram(plan, from)
         drop(addressOf(children.Lock))
-        return signed(outcome)
+        return outcome
     }
 }
 
-fn makeProgram(plan *const Plan) usize {
+fn makeProgram(plan *const Plan, from Beginning) usize {
     var why usize = 0
     // SAFETY: the lock is taken, and the plan stays.
     unsafe {
@@ -135,7 +146,13 @@ fn makeProgram(plan *const Plan) usize {
             children.IsReady = true
         }
         const name = pointerAddress((*plan).Name)
-        const about = lookNamed((*plan).Folder, name, (*plan).NameSize, false, &why)
+        // A name begins in the same folder as the program, or at the root, or in an open folder.
+        const isHere = (*plan).Folder == atHere && (*plan).NameSize != 0 && byteAt(name) != 47
+        const about = if isHere {
+            lookFrom(from.Folder, name, (*plan).NameSize, false, &why)
+        } else {
+            lookNamed((*plan).Folder, name, (*plan).NameSize, false, &why)
+        }
         if why != 0 return isError | why
         if (about.Mode & kindBits) != fileKind || (about.Mode & 0x49) == 0 return isError | denied
         var size usize = 0
@@ -149,7 +166,7 @@ fn makeProgram(plan *const Plan) usize {
             discard call.Drop(memory)
             return isError | noMemory
         }
-        const outcome = makeFrom(plan, archive.Bytes { From = programAt Size = size }, memory)
+        const outcome = makeFrom(plan, from, archive.Bytes { From = programAt Size = size }, memory)
         discard call.TakeAway(call.None, programAt, programAt + shown)
         discard call.Drop(memory)
         return outcome
@@ -165,7 +182,7 @@ fn lastPart(name usize, size usize) store.Piece {
     store.Piece { From = name + from Size = size - from }
 }
 
-fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
+fn makeFrom(plan *const Plan, from Beginning, file archive.Bytes, memory usize) usize {
     if archive.Parts(file) == 0 return isError | notProgram
     // SAFETY: the lock is taken, and the plan stays.
     unsafe {
@@ -174,9 +191,9 @@ fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
             Size = (*here.Block).FolderSize
         }
         var room [4096]u8 = [0; 4096]
-        if here.HasMoved {
+        if !from.IsSame {
             const at = pointerAddress(addressOf(room[0]))
-            const size = pathOf(here.Folder, at, 4096)
+            const size = pathOf(from.Folder, at, 4096)
             if (size & isError) != 0 return size
             folder = store.Piece { From = at Size = size }
         }
@@ -203,7 +220,7 @@ fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
             return isError | again
         }
         (*childAt(number)).Job = (*plan).Job
-        if !furnish(plan, number, program, purse, folder) || !load.Run(loaded, blockAt) {
+        if !furnish(plan, from.Folder, number, program, purse, folder) || !load.Run(loaded, blockAt) {
             forgetChild(number)
             return isError | noMemory
         }
@@ -260,7 +277,7 @@ fn pieceAt(text usize) store.Piece {
 }
 
 // Writes the block of a new program and gives it all its handles.
-fn furnish(plan *const Plan, number usize, program usize, purse usize, folder store.Piece) bool {
+fn furnish(plan *const Plan, from usize, number usize, program usize, purse usize, folder store.Piece) bool {
     // The size of the block is known only when it is written, so there is a second turn when the first one was
     // too small. The handles go in once.
     var making = Making { Program = program IsGood = true }
@@ -277,7 +294,7 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize, folder st
         const purseThere = making.give(purse, call.Control | call.Give)
         const deskMemory = valueOr(call.NewMemory(deskSize / page), call.None)
         if deskMemory == call.None return false
-        const gate = shareFiles(plan, deskMemory)
+        const gate = shareFiles(plan, from, deskMemory)
         if gate == call.None {
             discard call.Drop(deskMemory)
             return false
@@ -298,7 +315,8 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize, folder st
         var writer = start.Begin(writesAt, room)
         writer.SetReport(reportThere, 0)
         writer.SetUser((*here.Block).User, (*here.Block).Group, here.Hidden)
-        writer.SetFolder(here.Folder, folder)
+        writer.SetFolder(from, folder)
+        putProgram(&writer, plan, folder)
         writer.SetJob(if (*plan).Job != 0 { (*jobAt((*plan).Job)).Number } else { orders.Job }, orders.Ignores)
         var at = pointerAddress((*plan).Words)
         while load(at) != 0 {
@@ -327,15 +345,31 @@ fn furnish(plan *const Plan, number usize, program usize, purse usize, folder st
     }
 }
 
+// Says where the program lies. A name can also begin in an open folder.
+fn putProgram(&writer start.BlockWriter, plan *const Plan, folder store.Piece) void {
+    var room [4096]u8 = [0; 4096]
+    // SAFETY: bounds: a path has at most the size of the room. The plan stays as long as the call.
+    unsafe {
+        const name = store.Piece { From = pointerAddress((*plan).Name) Size = (*plan).NameSize }
+        if (*plan).Folder == atHere || byteAt(name.From) == 47 {
+            writer.SetProgram(folder, name)
+            return
+        }
+        const at = pointerAddress(addressOf(room[0]))
+        const size = pathOf(folderOf((*plan).Folder, name.From, name.Size), at, nameRoom)
+        if (size & isError) == 0 { writer.SetProgram(store.Piece { From = at Size = size }, name) }
+    }
+}
+
 // The gate to the files for a new program. It holds its folder and the open files that it gets from the start.
-fn shareFiles(plan *const Plan, memory usize) usize {
+fn shareFiles(plan *const Plan, from usize, memory usize) usize {
     const slot = takeSlot()
     const at = bytesIn(slot)
     var count usize = 0
     // SAFETY: bounds: there is room for as many entries of 16 bytes as there are numbers, and one more.
     unsafe {
-        if here.Folder != paths.Root {
-            store(deskAt + at, here.Folder)
+        if from != paths.Root {
+            store(deskAt + at, from)
             store(deskAt + at + 8, paths.Right(paths.ToRun))
             count = 1
         }
@@ -381,7 +415,7 @@ fn blockSize(plan *const Plan, folder usize) usize {
     unsafe {
         const variables = if isNull((*plan).Variables) { here.Variables } else { pointerAddress((*plan).Variables) }
         const count = if isNull((*plan).Opens) { opens.End } else { (*plan).OpenCount }
-        return sizeOf<start.Block>() + folder + 1 +
+        return sizeOf<start.Block>() + folder * 2 + (*plan).NameSize + 3 +
             textsSize(pointerAddress((*plan).Words)) + textsSize(variables) +
             9 * sizeOf<start.Thing>() + count * sizeOf<start.Open>() + 64
     }

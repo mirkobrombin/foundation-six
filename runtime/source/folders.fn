@@ -48,20 +48,15 @@ extern c fn folderPath(folder i32, into *u8, room usize) isize as six_folder_pat
     signed(pathOf(number, at, room))
 }
 
-// Makes another folder the one where names begin, or an open folder when the name is empty. The programs that this one
-// starts begin there too.
-extern c fn goTo(folder i32, name *const u8, size usize) isize as six_go_to {
-    const at = pointerAddress(name)
-    if size > nameRoom return fail(tooLong)
-    const from = folderOf(folder, at, size)
-    if from > noFolder return fail(from - noFolder)
+// Keeps a folder, or the one where the name begins when the name is empty, for whoever may go there. Gives its number.
+fn holdFolder(from usize, at usize, size usize, &why usize) usize {
     const slot = takeSlot()
     const place = if size == 0 { paths.NoPlace() } else { putName(slot, 0, at, size) }
     // SAFETY: the tree stays as long as the program.
     unsafe {
         const about = tree().Get(from, place.At, place.Size, paths.Hold | paths.ToRun, 0, 0) else error {
             // A file that is no folder is that first, whether it may be run or not.
-            var why = nameError(error)
+            why = nameError(error)
             if error == paths.Denied {
                 match tree().Get(from, place.At, place.Size, 0, 0, 0) {
                     Ok(found): { if (found.Mode & kindBits) != folderKind { why = notFolder } }
@@ -69,16 +64,31 @@ extern c fn goTo(folder i32, name *const u8, size usize) isize as six_go_to {
                 }
             }
             dropSlot(slot)
-            return fail(why)
+            return 0
         }
         dropSlot(slot)
-        if (about.Mode & kindBits) != folderKind {
-            discard withoutValue(tree().LetGo(about.Number))
-            return fail(notFolder)
-        }
+        if (about.Mode & kindBits) == folderKind return about.Number
+        discard withoutValue(tree().LetGo(about.Number))
+        why = notFolder
+        return 0
+    }
+}
+
+// Makes another folder the one where names begin, or an open folder when the name is empty. The programs that this one
+// starts begin there too.
+extern c fn goTo(folder i32, name *const u8, size usize) isize as six_go_to {
+    const at = pointerAddress(name)
+    if size > nameRoom return fail(tooLong)
+    const from = folderOf(folder, at, size)
+    if from > noFolder return fail(from - noFolder)
+    var why usize = 0
+    const number = holdFolder(from, at, size, &why)
+    if why != 0 return fail(why)
+    // SAFETY: the folder changes only when the program asks for it.
+    unsafe {
         const old = here.Folder
         const isOurs = here.HasMoved
-        here.Folder = about.Number
+        here.Folder = number
         here.HasMoved = true
         if isOurs { discard withoutValue(tree().LetGo(old)) }
     }

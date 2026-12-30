@@ -1,0 +1,937 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.call
+import six.house
+import six.paths
+import six.start
+
+// What std.process asks for: a command with its words, variables, and streams, which runs alone, in a row with others,
+// or beside the program that started it.
+
+const notFoundThere i32 = 1
+const mayNot i32 = 2
+const wrongWord i32 = 3
+const wrongVariable i32 = 4
+const wrongFolder i32 = 5
+const tooMuchOutput i32 = 6
+const noRoomLeft i32 = 7
+const failedToDo i32 = 8
+const isShut i32 = 9
+const cannotKnow i32 = 10
+const atEnd i32 = 11
+
+const mostTexts usize = 65535
+const mostTimeout usize = 86400000
+// What a program that took too long leaves, and what is added to the number of the order that ended one.
+const tookTooLong i32 = 124
+const endedByOrder usize = 128
+// The order that a program gives itself when it fails.
+const orderFailed usize = 6
+
+// Addresses of texts that end in a zero, and a zero behind the last one.
+@layout(c)
+struct Texts {
+    At usize
+    Count usize
+    Room usize
+}
+
+@layout(c)
+struct Command {
+    // The program is the first word.
+    Words Texts
+    Variables Texts
+    // The folder in which it begins, or 0.
+    Home usize
+    // The files for its input, its output, and its errors, or 0.
+    Input usize
+    Output usize
+    Errors usize
+    AppendsOutput bool
+    AppendsErrors bool
+    // Errors go where the output goes.
+    Merges bool
+    Inherits bool
+    Limit usize
+    // Milliseconds, or 0.
+    Timeout usize
+}
+
+// Which open files become the first three numbers of a command, and which of them belong to it alone.
+struct Streams {
+    Input i32
+    Output i32
+    Errors i32
+}
+
+const itsOwn i32 = -1
+
+fn commandAt(handle usize) *Command {
+    // SAFETY: a handle is the address of a command.
+    unsafe { return pointerFromAddress<*Command>(handle) }
+}
+
+// Texts.
+
+fn hasZero(value part) bool {
+    for index in none..value.length { if byteAt(value.from + index) == 0 return true }
+    false
+}
+
+fn isPlain(value part, allowsEmpty bool) bool {
+    (allowsEmpty || value.length != 0) && isWellFormed(value.from, value.length) && !hasZero(value)
+}
+
+fn textWithZero(value part) usize {
+    const at = needed(value.length + 1)
+    // SAFETY: bounds: the block has room for the text and a zero.
+    unsafe { bytes.Copy(value.from, at, value.length) }
+    putByte(at + value.length, 0)
+    at
+}
+
+// Nothing for an empty text.
+fn textOrNone(value part) usize { if value.length == 0 { 0 } else { textWithZero(value) } }
+
+fn addTo(list *Texts, text usize) void {
+    // SAFETY: bounds: the list has room for one text more and the zero behind it.
+    unsafe {
+        if (*list).Count + 1 >= (*list).Room {
+            const room usize = if (*list).Room == 0 { 8 } else { (*list).Room * 2 }
+            const at = needed(room * 8)
+            bytes.Copy((*list).At, at, (*list).Count * 8)
+            giveBack((*list).At)
+            (*list).At = at
+            (*list).Room = room
+        }
+        store((*list).At + (*list).Count * 8, text)
+        (*list).Count += 1
+        store((*list).At + (*list).Count * 8, 0)
+    }
+}
+
+fn dropTexts(list *Texts) void {
+    // SAFETY: ownership: the list goes away with its texts.
+    unsafe {
+        for index in none..(*list).Count { giveBack(load((*list).At + index * 8)) }
+        giveBack((*list).At)
+    }
+}
+
+// The length of the name in an entry NAME=VALUE.
+fn nameLength(entry usize) usize {
+    var length usize = 0
+    while byteAt(entry + length) != 61 {
+        if byteAt(entry + length) == 0 return length
+        length += 1
+    }
+    length
+}
+
+fn hasSameName(left usize, right usize) bool {
+    const length = nameLength(left)
+    length == nameLength(right) && isSameAt(left, right, length)
+}
+
+fn isNamedIn(list *Texts, entry usize) bool {
+    // SAFETY: bounds: only texts of the list are looked at.
+    unsafe {
+        for index in none..(*list).Count { if hasSameName(load((*list).At + index * 8), entry) return true }
+    }
+    false
+}
+
+// A command.
+
+extern c fn openCommand(program *const bare.TextValue, limit usize, inherits bool,
+    &handle usize) i32 as foundation_runtime_process_open {
+    handle = 0
+    const name = partOf(program)
+    if !isPlain(name, false) return wrongWord
+    const at = needed(sizeOf<Command>())
+    const nothing = Texts { At = 0 Count = 0 Room = 0 }
+    // SAFETY: initialization: the block is new and has room for a command.
+    unsafe {
+        *commandAt(at) = Command {
+            Words = nothing Variables = nothing Home = 0 Input = 0 Output = 0 Errors = 0 AppendsOutput = false
+            AppendsErrors = false Merges = false Inherits = inherits Limit = limit Timeout = 0
+        }
+        addTo(addressOf((*commandAt(at)).Words), textWithZero(name))
+    }
+    handle = at
+    0
+}
+
+extern c fn addArgument(handle usize, word *const bare.TextValue) i32 as foundation_runtime_process_add_argument {
+    if handle == 0 return isShut
+    const value = partOf(word)
+    if !isPlain(value, true) return wrongWord
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const words = addressOf((*commandAt(handle)).Words)
+        if (*words).Count > mostTexts return noRoomLeft
+        addTo(words, textWithZero(value))
+    }
+    0
+}
+
+extern c fn addVariable(handle usize, entry *const bare.TextValue) i32 as foundation_runtime_process_add_environment {
+    if handle == 0 return isShut
+    const value = partOf(entry)
+    if !isPlain(value, false) return wrongVariable
+    const text = textWithZero(value)
+    const length = nameLength(text)
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const variables = addressOf((*commandAt(handle)).Variables)
+        var why i32 = 0
+        if length == 0 || length == value.length || isNamedIn(variables, text) { why = wrongVariable }
+        if why == 0 && (*variables).Count == mostTexts { why = noRoomLeft }
+        if why != 0 { giveBack(text) } else { addTo(variables, text) }
+        return why
+    }
+}
+
+extern c fn setHome(handle usize, folder *const bare.TextValue) i32 as foundation_runtime_process_set_working_directory {
+    if handle == 0 return isShut
+    const value = partOf(folder)
+    if !isPlain(value, false) return wrongFolder
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        giveBack((*commandAt(handle)).Home)
+        (*commandAt(handle)).Home = textWithZero(value)
+    }
+    0
+}
+
+fn arePaths(input part, output part, errors part) bool {
+    isPlain(input, true) && isPlain(output, true) && isPlain(errors, true)
+}
+
+extern c fn setRedirections(handle usize, input *const bare.TextValue, output *const bare.TextValue,
+    errors *const bare.TextValue, appendsOutput bool, appendsErrors bool
+) i32 as foundation_runtime_process_set_redirections {
+    if handle == 0 return isShut
+    if !arePaths(partOf(input), partOf(output), partOf(errors)) return wrongWord
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const command = commandAt(handle)
+        giveBack((*command).Input)
+        giveBack((*command).Output)
+        giveBack((*command).Errors)
+        (*command).Input = textOrNone(partOf(input))
+        (*command).Output = textOrNone(partOf(output))
+        (*command).Errors = textOrNone(partOf(errors))
+        (*command).AppendsOutput = appendsOutput
+        (*command).AppendsErrors = appendsErrors
+    }
+    0
+}
+
+extern c fn mergeErrors(handle usize) i32 as foundation_runtime_shell_merge_stderr {
+    if handle == 0 return isShut
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        if (*commandAt(handle)).Errors != 0 return wrongWord
+        (*commandAt(handle)).Merges = true
+    }
+    0
+}
+
+extern c fn setTimeout(handle usize, milliseconds usize) i32 as foundation_runtime_shell_set_timeout {
+    if handle == 0 return isShut
+    if milliseconds > mostTimeout return wrongWord
+    // SAFETY: the caller keeps the command for the call.
+    unsafe { (*commandAt(handle)).Timeout = milliseconds }
+    0
+}
+
+extern c fn closeCommand(&handle usize) void as foundation_runtime_process_close {
+    if handle == 0 return
+    const at = handle + 0
+    handle = 0
+    // SAFETY: ownership: the handle is given up here.
+    unsafe {
+        const command = commandAt(at)
+        dropTexts(addressOf((*command).Words))
+        dropTexts(addressOf((*command).Variables))
+        giveBack((*command).Home)
+        giveBack((*command).Input)
+        giveBack((*command).Output)
+        giveBack((*command).Errors)
+        giveBack(at)
+    }
+}
+
+// Starting.
+
+// What the number of an error means here.
+fn statusOf(why usize) i32 {
+    match why {
+        2: notFoundThere
+        1: mayNot
+        8: mayNot
+        13: mayNot
+        7: noRoomLeft
+        11: noRoomLeft
+        12: noRoomLeft
+        23: noRoomLeft
+        24: noRoomLeft
+        _: failedToDo
+    }
+}
+
+fn closeOwn(file i32) void { if file >= 0 { discard close(file) } }
+
+// Opens the file for a stream. Adds what went wrong to `why`.
+fn openStream(path usize, wishes u32, &why i32) i32 {
+    // SAFETY: the text ends in a zero.
+    unsafe {
+        const got = open(atHere, pointerFromAddress<*const u8>(path), lengthTo0(path), wishes, 438)
+        if got < 0 {
+            why = statusOf(magnitude(got))
+            return itsOwn
+        }
+        const file = i32.From(got) else { return itsOwn }
+        return file
+    }
+}
+
+fn writeWishes(appends bool) u32 { small(wantsWrite | wantsNew | if appends { wantsBehind } else { wantsEmpty }) }
+
+// Starts a command with some streams, or with those of this program. Files that it names come first. Gives the number
+// of the child, or 0 and what went wrong.
+fn startCommand(handle usize, streams Streams, &why i32) usize {
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const command = commandAt(handle)
+        return startWithFiles(handle, streams, *command, &why)
+    }
+}
+
+// The same with other files than those of the command.
+fn startWithFiles(handle usize, streams Streams, files Command, &why i32) usize {
+    var input i32 = itsOwn
+    var output i32 = itsOwn
+    var errors i32 = itsOwn
+    why = 0
+    if files.Input != 0 { input = openStream(files.Input, 0, &why) }
+    if why == 0 && files.Output != 0 { output = openStream(files.Output, writeWishes(files.AppendsOutput), &why) }
+    // Both can go to one file. Then they share the place where the next byte goes.
+    const isShared = files.Output != 0 && files.Errors != 0 && files.AppendsOutput == files.AppendsErrors &&
+        lengthTo0(files.Output) == lengthTo0(files.Errors) &&
+        isSameAt(files.Output, files.Errors, lengthTo0(files.Output))
+    if why == 0 && files.Errors != 0 && !isShared {
+        errors = openStream(files.Errors, writeWishes(files.AppendsErrors), &why)
+    }
+    var number usize = 0
+    if why == 0 {
+        const toInput = if input >= 0 { input } else { streams.Input }
+        const toOutput = if output >= 0 { output } else { streams.Output }
+        var toErrors = if errors >= 0 { errors } else { streams.Errors }
+        if isShared || files.Merges { toErrors = if toOutput >= 0 { toOutput } else { 1 } }
+        number = startIn(handle, Streams { Input = toInput Output = toOutput Errors = toErrors }, &why)
+    }
+    closeOwn(input)
+    closeOwn(output)
+    closeOwn(errors)
+    number
+}
+
+// Finds the folder in which it begins, and then the program.
+fn startIn(handle usize, streams Streams, &why i32) usize {
+    // SAFETY: the caller keeps the command for the call, and the folder of this program does not change while the lock
+    // of the variables is taken by a command that starts.
+    unsafe {
+        const command = commandAt(handle)
+        if (*command).Home == 0 return startFrom(command, Beginning { Folder = here.Folder IsSame = !here.HasMoved }, streams, &why)
+        var reason usize = 0
+        const size = lengthTo0((*command).Home)
+        const from = folderOf(atHere, (*command).Home, size)
+        const folder = holdFolder(from, (*command).Home, size, &reason)
+        if reason != 0 {
+            why = wrongFolder
+            return 0
+        }
+        const number = startFrom(command, Beginning { Folder = folder IsSame = false }, streams, &why)
+        discard withoutValue(tree().LetGo(folder))
+        return number
+    }
+}
+
+// A program without a slash in its name is looked for in the folders of the variable PATH.
+fn startFrom(command *Command, from Beginning, streams Streams, &why i32) usize {
+    var pairs [6]i32 = [
+        0, if streams.Input >= 0 { streams.Input } else { 0 },
+        1, if streams.Output >= 0 { streams.Output } else { 1 },
+        2, if streams.Errors >= 0 { streams.Errors } else { 2 }
+    ]
+    // PATH, and /bin:/usr/bin for a program without that variable, as the numbers of their letters.
+    var pathName usize = 0x48544150
+    var usualPath [2]usize = [0x73752f3a << 32 | 0x6e69622f, 0x6e << 32 | 0x69622f72]
+    // SAFETY: the caller keeps the command for the call. The lock keeps the variables as they are.
+    unsafe {
+        take(addressOf(secrets.Lock))
+        const list = variablesOf(command)
+        const program = load((*command).Words.At)
+        const length = lengthTo0(program)
+        var plan = Plan {
+            Folder = atHere Limit = 0 Name = pointerFromAddress<*const u8>(program) NameSize = length
+            Words = pointerFromAddress<*const usize>((*command).Words.At)
+            Variables = pointerFromAddress<*const usize>(list)
+            Opens = addressOf(pairs[0]) OpenCount = 3 Job = 0 Terminal = -1
+        }
+        var outcome = isError | missing
+        if hasSlash(program, length) {
+            outcome = startPlan(addressOf(plan), from)
+        } else {
+            var isDenied = false
+            var place = load(variablePlace(part { from = pointerAddress(addressOf(pathName)) length = 4 }))
+            place = if place != 0 { place + 5 } else { pointerAddress(addressOf(usualPath[0])) }
+            while place != 0 && (outcome & isError) != 0 {
+                const size = folderLength(place)
+                const name = joined(place, size, program, length)
+                plan.Name = pointerFromAddress<*const u8>(name)
+                plan.NameSize = lengthTo0(name)
+                outcome = startPlan(addressOf(plan), from)
+                giveBack(name)
+                const reason = if (outcome & isError) != 0 { outcome - isError } else { 0 }
+                isDenied = isDenied || reason == denied
+                if reason != 0 && reason != denied && reason != missing && reason != notFolder break
+                place = if byteAt(place + size) == 0 { 0 } else { place + size + 1 }
+                if place == 0 && reason != 0 { outcome = isError | if isDenied { denied } else { missing } }
+            }
+        }
+        if list != 0 { giveBack(list) }
+        drop(addressOf(secrets.Lock))
+        if (outcome & isError) != 0 {
+            why = statusOf(outcome - isError)
+            return 0
+        }
+        return outcome
+    }
+}
+
+fn hasSlash(from usize, length usize) bool {
+    for index in none..length { if byteAt(from + index) == 47 return true }
+    false
+}
+
+fn folderLength(from usize) usize {
+    var length usize = 0
+    while byteAt(from + length) != 0 && byteAt(from + length) != 58 { length += 1 }
+    length
+}
+
+// A name in a folder. An empty folder is the one where the program begins.
+fn joined(folder usize, size usize, name usize, length usize) usize {
+    const gap usize = if size == 0 { 0 } else { 1 }
+    const at = needed(size + gap + length + 1)
+    // SAFETY: bounds: the block has room for both, a slash, and a zero.
+    unsafe {
+        bytes.Copy(folder, at, size)
+        if gap != 0 { putByte(at + size, 47) }
+        bytes.Copy(name, at + size + gap, length)
+        putByte(at + size + gap + length, 0)
+    }
+    at
+}
+
+// The list of the variables for a command, or 0 when they are those of this program.
+fn variablesOf(command *Command) usize {
+    // SAFETY: bounds: the list has room for all, and the lock keeps the variables of this program as they are.
+    unsafe {
+        const given = addressOf((*command).Variables)
+        if (*command).Inherits && (*given).Count == 0 return 0
+        var inherited usize = 0
+        if (*command).Inherits { while load(here.Variables + inherited * 8) != 0 { inherited += 1 } }
+        const list = needed((inherited + (*given).Count + 1) * 8)
+        var count usize = 0
+        for index in none..inherited {
+            const entry = load(here.Variables + index * 8)
+            if isNamedIn(given, entry) continue
+            store(list + count * 8, entry)
+            count += 1
+        }
+        for index in none..(*given).Count {
+            store(list + count * 8, load((*given).At + index * 8))
+            count += 1
+        }
+        store(list + count * 8, 0)
+        return list
+    }
+}
+
+// Waiting.
+
+fn deadlineOf(milliseconds usize) usize { if milliseconds == 0 { 0 } else { house.Elapsed() + milliseconds * 1000000 } }
+
+fn isPast(date usize) bool { date != 0 && house.Elapsed() >= date }
+
+fn pauseUntil(list usize, count usize, date usize) void { pauseDeaf(list, count, if date == 0 { 0 } else { ticksAt(date) }) }
+
+// Waits for the end of a child that nobody else waits for, but does not take it. False when the date came first.
+fn awaitEnd(number usize, date usize) bool {
+    var list [4]call.Expected = [call.Expected { Address = 0 Value = 0 }; 4]
+    // SAFETY: the child stays until it is taken.
+    unsafe {
+        const report = reportOf(number)
+        while true {
+            const seen = (*report).State.Load(.Acquire)
+            match start.HowEnded(report) {
+                Running: {}
+                Left(code): {
+                    discard code
+                    return true
+                }
+                Died: { return true }
+            }
+            if isPast(date) return false
+            const at = pointerAddress(addressOf(list[0]))
+            pauseUntil(at, expect(at, 0, addressOf((*report).State), numberFrom(seen)), date)
+        }
+    }
+    true
+}
+
+// Takes a child that ended, and gives the number that it left.
+fn takeEnd(number usize) i32 {
+    var ended = Ended { Code = 0 How = 0 }
+    // SAFETY: the place belongs to this function.
+    unsafe { discard waitProgram(number, false, addressOf(ended)) }
+    const code = numberFrom(ended.Code)
+    const shown = if ended.How == itLeft { code } else { endedByOrder + if code == 0 { orderFailed } else { code } }
+    const left = i32.From(shown) else { return 255 }
+    left
+}
+
+// Waits for a child until a date, and ends it with all that it started when it took too long.
+fn finishChild(number usize, date usize, &isLate bool) i32 {
+    isLate = !awaitEnd(number, date)
+    if isLate {
+        discard endProgram(number)
+        discard awaitEnd(number, 0)
+    }
+    const code = takeEnd(number)
+    if isLate { tookTooLong } else { code }
+}
+
+// Runs with what the command prints caught.
+
+struct Caught {
+    File i32
+    Builder usize
+    // The number of the pipe as it was before the last look.
+    Seen usize
+    IsTooMuch bool
+    IsOpen bool
+}
+
+const smallPiece usize = 4096
+
+// Takes all that is in a pipe now. False at its end.
+fn catchPiece(&caught Caught) bool {
+    var rest [4096]u8 = [0; 4096]
+    // SAFETY: bounds: each piece has the room that is asked for. The pipe stays open meanwhile.
+    unsafe {
+        const address = use(caught.File)
+        const pipe = pipeOf(openAt(address))
+        caught.Seen = numberFrom(lookAgain(addressOf((*pipe).ForReaders)))
+        var piece = smallPiece
+        while true {
+            const builder = growing(caught.Builder)
+            const left = (*builder).Limit - (*builder).Length
+            const room = if piece < left { piece } else { left }
+            var got usize = 0
+            if room != 0 && !caught.IsTooMuch && grow(builder, room) {
+                got = takeBytes(pipe, (*builder).Data + (*builder).Length, room)
+                (*builder).Length += got
+            } else {
+                got = takeBytes(pipe, pointerAddress(addressOf(rest[0])), smallPiece)
+                if got != 0 { caught.IsTooMuch = true }
+            }
+            if got == 0 break
+            if got == piece { piece = pipeRoom }
+        }
+        used(address)
+        return (caught.Seen & start.AllGone) == 0
+    }
+}
+
+fn expectMore(list usize, count usize, &caught Caught) usize {
+    // SAFETY: the pipe stays open as long as the caller waits.
+    unsafe {
+        const address = use(caught.File)
+        const more = expect(list, count, addressOf((*pipeOf(openAt(address))).ForReaders), caught.Seen)
+        used(address)
+        return more
+    }
+}
+
+// Says that somebody waits for bytes in the pipe, or no longer.
+fn sayWaits(file i32, waits bool) void {
+    // SAFETY: the pipe stays open meanwhile.
+    unsafe {
+        const address = use(file)
+        const pipe = pipeOf(openAt(address))
+        if waits {
+            promise(openAt(address), start.ForWritersAt)
+            discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
+        } else {
+            discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
+        }
+        used(address)
+    }
+}
+
+// Reads both pipes until they end. False when the date came first.
+fn catchAll(&output Caught, &errors Caught, date usize) bool {
+    var list [5]call.Expected = [call.Expected { Address = 0 Value = 0 }; 5]
+    sayWaits(output.File, true)
+    sayWaits(errors.File, true)
+    var isInTime = true
+    // SAFETY: bounds: the list has room for both pipes and the numbers of the orders.
+    unsafe {
+        const at = pointerAddress(addressOf(list[0]))
+        while true {
+            if output.IsOpen { output.IsOpen = catchPiece(&output) }
+            if errors.IsOpen { errors.IsOpen = catchPiece(&errors) }
+            var count usize = 0
+            if output.IsOpen { count = expectMore(at, count, &output) }
+            if errors.IsOpen { count = expectMore(at, count, &errors) }
+            if count == 0 break
+            if isPast(date) {
+                isInTime = false
+                break
+            }
+            pauseUntil(at, count, date)
+        }
+    }
+    sayWaits(output.File, false)
+    sayWaits(errors.File, false)
+    isInTime
+}
+
+fn pairOfEnds(&pair [2]i32) bool {
+    // SAFETY: bounds: there is room for both numbers.
+    unsafe { return makePipe(addressOf(pair[0])) == 0 }
+}
+
+extern c fn runCaught(
+    handle usize,
+    &code i32,
+    &output usize,
+    &errors usize
+) i32 as foundation_runtime_process_run {
+    code = 0
+    output = 0
+    errors = 0
+    if handle == 0 return isShut
+    var date usize = 0
+    var limit usize = 0
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const command = commandAt(handle)
+        if (*command).Input != 0 || (*command).Output != 0 || (*command).Errors != 0 return wrongWord
+        date = deadlineOf((*command).Timeout)
+        limit = (*command).Limit
+    }
+    var first [2]i32 = [itsOwn, itsOwn]
+    var second [2]i32 = [itsOwn, itsOwn]
+    if !pairOfEnds(&first) return noRoomLeft
+    if !pairOfEnds(&second) {
+        closeOwn(first[0])
+        closeOwn(first[1])
+        return noRoomLeft
+    }
+    var why i32 = 0
+    const number = startCommand(handle, Streams { Input = itsOwn Output = first[1] Errors = second[1] }, &why)
+    closeOwn(first[1])
+    closeOwn(second[1])
+    if why == 0 { why = catchChild(number, first[0], second[0], limit, date, &code, &output, &errors) }
+    closeOwn(first[0])
+    closeOwn(second[0])
+    why
+}
+
+fn catchChild(number usize, fromOutput i32, fromErrors i32, limit usize, date usize, &code i32, &output usize,
+    &errors usize) i32 {
+    var first = Caught { File = fromOutput Builder = 0 Seen = 0 IsTooMuch = false IsOpen = true }
+    var second = Caught { File = fromErrors Builder = 0 Seen = 0 IsTooMuch = false IsOpen = true }
+    discard openBuilder(limit, &first.Builder)
+    discard openBuilder(limit, &second.Builder)
+    const isInTime = catchAll(&first, &second, date)
+    if !isInTime { discard endProgram(number) }
+    var isLate = false
+    const left = finishChild(number, if isInTime { date } else { 0 }, &isLate)
+    code = if isInTime { left } else { tookTooLong }
+    if first.IsTooMuch || second.IsTooMuch {
+        closeBuilder(&first.Builder)
+        closeBuilder(&second.Builder)
+        code = 0
+        return tooMuchOutput
+    }
+    discard finish(&first.Builder, &output)
+    discard finish(&second.Builder, &errors)
+    0
+}
+
+// Runs with the streams of this program.
+
+fn runWith(handle usize, files Command, &code i32) i32 {
+    var why i32 = 0
+    const date = deadlineOf(files.Timeout)
+    const number = startWithFiles(handle, Streams { Input = itsOwn Output = itsOwn Errors = itsOwn }, files, &why)
+    if why != 0 return why
+    var isLate = false
+    code = finishChild(number, date, &isLate)
+    0
+}
+
+extern c fn runForeground(handle usize, &code i32) i32 as foundation_runtime_process_run_foreground {
+    code = 0
+    if handle == 0 return isShut
+    // SAFETY: the caller keeps the command for the call.
+    unsafe { return runWith(handle, *commandAt(handle), &code) }
+}
+
+extern c fn runRedirected(handle usize, input *const bare.TextValue, output *const bare.TextValue,
+    errors *const bare.TextValue, appends bool, &code i32) i32 as foundation_runtime_process_run_redirected {
+    code = 0
+    if handle == 0 return isShut
+    if !arePaths(partOf(input), partOf(output), partOf(errors)) return wrongWord
+    // SAFETY: the caller keeps the command for the call. The texts for the files are made and dropped here.
+    unsafe {
+        var files = *commandAt(handle)
+        files.Input = textOrNone(partOf(input))
+        files.Output = textOrNone(partOf(output))
+        files.Errors = textOrNone(partOf(errors))
+        files.AppendsOutput = appends
+        files.AppendsErrors = appends
+        files.Merges = false
+        const status = runWith(handle, files, &code)
+        giveBack(files.Input)
+        giveBack(files.Output)
+        giveBack(files.Errors)
+        return status
+    }
+}
+
+// Gives the place of this program to another one: it starts, and this program only waits for its end from then on.
+extern c fn giveWay(handle usize) i32 as foundation_runtime_process_replace {
+    if handle == 0 return isShut
+    var why i32 = 0
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const command = commandAt(handle)
+        if (*command).Home != 0 || !(*command).Inherits || (*command).Variables.Count != 0 return wrongWord
+    }
+    const number = startCommand(handle, Streams { Input = itsOwn Output = itsOwn Errors = itsOwn }, &why)
+    if why != 0 return why
+    // Whoever reads or writes on the other side counts only the new program.
+    for file in 0..3 { discard close(file) }
+    discard awaitEnd(number, 0)
+    leaveNow(codeFrom(takeEnd(number)))
+}
+
+// Several commands, where each reads what the one before it writes.
+
+@layout(c)
+struct Stage {
+    Command usize
+    Number usize
+    Code i32
+}
+
+fn stageAt(handle usize, index usize) *Stage {
+    // SAFETY: bounds: the callers compare the index with the count, which lies in front of the stages.
+    unsafe { return pointerFromAddress<*Stage>(handle + 16 + index * sizeOf<Stage>()) }
+}
+
+extern c fn openRow(count usize) usize as foundation_runtime_process_pipeline_open {
+    if count == 0 || count > heapRoom / 64 return 0
+    const size usize = 16 + count * sizeOf<Stage>()
+    const at = needed(size)
+    // SAFETY: bounds: the block has that size.
+    unsafe { bytes.Clear(at, size) }
+    store(at, count)
+    at
+}
+
+extern c fn setStage(handle usize, index usize, command usize) void as foundation_runtime_process_pipeline_set {
+    if handle == 0 || index >= load(handle) { panic("process pipeline stage is out of bounds") }
+    // SAFETY: the caller keeps the row for the call.
+    unsafe { (*stageAt(handle, index)).Command = command }
+}
+
+extern c fn stageCode(handle usize, index usize) i32 as foundation_runtime_process_pipeline_exit {
+    if handle == 0 || index >= load(handle) { panic("process pipeline exit code is out of bounds") }
+    // SAFETY: the caller keeps the row for the call.
+    unsafe { return (*stageAt(handle, index)).Code }
+}
+
+extern c fn closeRow(handle usize) void as foundation_runtime_process_pipeline_close { giveBack(handle) }
+
+extern c fn runRow(handle usize) i32 as foundation_runtime_process_pipeline_run {
+    if handle == 0 return isShut
+    runStages(handle, itsOwn, itsOwn)
+}
+
+fn runStages(handle usize, output i32, errors i32) i32 {
+    const count = load(handle)
+    var shortest usize = 0
+    // SAFETY: bounds: only stages of the row are used. The caller keeps the commands for the call.
+    unsafe {
+        for index in none..count {
+            const stage = stageAt(handle, index)
+            if (*stage).Command == 0 return isShut
+            const limit = (*commandAt((*stage).Command)).Timeout
+            if limit != 0 && (shortest == 0 || limit < shortest) { shortest = limit }
+            (*stage).Code = 0
+        }
+        const date = deadlineOf(shortest)
+        var status i32 = 0
+        var started usize = 0
+        var inbound i32 = itsOwn
+        while started < count && status == 0 {
+            var between [2]i32 = [itsOwn, itsOwn]
+            const isLast = started + 1 == count
+            if !isLast && !pairOfEnds(&between) {
+                status = noRoomLeft
+                break
+            }
+            const stage = stageAt(handle, started)
+            const streams = Streams {
+                Input = inbound Output = if isLast { output } else { between[1] } Errors = errors
+            }
+            (*stage).Number = startCommand((*stage).Command, streams, &status)
+            closeOwn(inbound)
+            closeOwn(between[1])
+            inbound = between[0]
+            if status == 0 { started += 1 }
+        }
+        closeOwn(inbound)
+        if status != 0 { endStages(handle, 0, started) }
+        finishStages(handle, started, date)
+        return status
+    }
+}
+
+fn endStages(handle usize, from usize, to usize) void {
+    // SAFETY: bounds: only stages of the row are used.
+    unsafe { for index in from..to { discard endProgram((*stageAt(handle, index)).Number) } }
+}
+
+// Waits for all stages. When one takes too long, it and those behind it are ended.
+fn finishStages(handle usize, count usize, date usize) void {
+    var isOver = false
+    // SAFETY: bounds: only stages of the row are used.
+    unsafe {
+        for index in none..count {
+            const stage = stageAt(handle, index)
+            var isLate = false
+            (*stage).Code = finishChild((*stage).Number, if isOver { 0 } else { date }, &isLate)
+            if isLate {
+                isOver = true
+                endStages(handle, index + 1, count)
+            }
+            if isOver && (*stage).Code == 137 { (*stage).Code = tookTooLong }
+        }
+    }
+}
+
+extern c fn runRowInto(handle usize, output *const bare.TextValue, errors *const bare.TextValue
+) i32 as foundation_runtime_shell_pipeline_capture {
+    if handle == 0 return isShut
+    if !isPlain(partOf(output), false) || !isPlain(partOf(errors), false) return wrongWord
+    const outputPath = textWithZero(partOf(output))
+    const errorPath = textWithZero(partOf(errors))
+    var why i32 = 0
+    const toOutput = openStream(outputPath, writeWishes(false), &why)
+    var toErrors i32 = itsOwn
+    const isShared = lengthTo0(outputPath) == lengthTo0(errorPath) && isSameAt(outputPath, errorPath, lengthTo0(errorPath))
+    if why == 0 && !isShared { toErrors = openStream(errorPath, writeWishes(false), &why) }
+    giveBack(outputPath)
+    giveBack(errorPath)
+    const status = if why == 0 { runStages(handle, toOutput, if isShared { toOutput } else { toErrors }) } else { why }
+    closeOwn(toOutput)
+    closeOwn(toErrors)
+    status
+}
+
+extern c fn runTwo(producer usize, consumer usize, &producerCode i32, &consumerCode i32
+) i32 as foundation_runtime_process_run_pipe {
+    const row = openRow(2)
+    setStage(row, 0, producer)
+    setStage(row, 1, consumer)
+    const status = runRow(row)
+    producerCode = stageCode(row, 0)
+    consumerCode = stageCode(row, 1)
+    closeRow(row)
+    status
+}
+
+// What a program knows about itself.
+
+@layout(c)
+struct Identity {
+    Number atomic.Atomic<usize>
+}
+
+export c const identity Identity as six_runtime_identity = Identity { Number = atomic.New<usize>(0) }
+
+// A number that no other program has at the same time: it is found by chance, and large enough for that.
+extern c fn ownNumber() usize as foundation_runtime_process_current_id {
+    const number = identity.Number.Load(.Acquire)
+    if number != 0 return number
+    const found = (anyNumber() >> 16) + 1
+    const before = identity.Number.CompareExchange(0, found, .AcquireRelease)
+    if before == 0 { found } else { before }
+}
+
+// Puts a path that a call wrote into a text.
+fn putPath(result *bare.TextValue, from usize, size usize) i32 {
+    if (size & isError) != 0 return statusOf(size - isError)
+    if !isWellFormed(from, size) return failedToDo
+    putText(result, from, size)
+    0
+}
+
+extern c fn ownPath(result *bare.TextValue) i32 as foundation_runtime_process_executable {
+    var room [4096]u8 = [0; 4096]
+    putText(result, 0, 0)
+    // SAFETY: bounds: a path has at most the size of the room. The block stays as long as the program.
+    unsafe {
+        const size = (*here.Block).ProgramSize
+        if size == 0 return cannotKnow
+        const at = pointerAddress(addressOf(room[0]))
+        const name = pointerAddress(here.Block) + (*here.Block).Program
+        return putPath(result, at, pathBehind(paths.Root, name, size, at, nameRoom))
+    }
+}
+
+extern c fn ownFolder(result *bare.TextValue) i32 as foundation_runtime_process_working_directory {
+    var room [4096]u8 = [0; 4096]
+    putText(result, 0, 0)
+    // SAFETY: bounds: a path has at most the size of the room.
+    unsafe {
+        const at = pointerAddress(addressOf(room[0]))
+        return putPath(result, at, pathOf(here.Folder, at, nameRoom))
+    }
+}
+
+extern c fn changeFolder(folder *const bare.TextValue) i32 as foundation_runtime_process_change_working_directory {
+    const value = partOf(folder)
+    if !isPlain(value, false) return wrongFolder
+    // SAFETY: the caller keeps the text for the call.
+    unsafe {
+        const outcome = goTo(atHere, pointerFromAddress<*const u8>(value.from), value.length)
+        if outcome == 0 return 0
+        const why = magnitude(outcome)
+        return if why == notFolder { wrongFolder } else { statusOf(why) }
+    }
+}
