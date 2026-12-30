@@ -119,9 +119,18 @@ fn say(thread *Thread) *Thread {
         if !readFrom((*thread).Program, (*thread).Frame.Rdi, addressOf(bytes[0]), length) {
             return result(thread, refused(Wrong))
         }
-        machine.SendBytes(addressOf(bytes[0]), length)
+        machine.AddBytes(addressOf((*thread).Line), addressOf(bytes[0]), length)
     }
     result(thread, 0)
+}
+
+// Ends the line that a thread began and never comes back to.
+fn endLine(thread *Thread) void {
+    // SAFETY: this processor alone has the thread.
+    unsafe {
+        const end u8 = 10
+        if (*thread).Line.Length != 0 { machine.AddBytes(addressOf((*thread).Line), addressOf(end), 1) }
+    }
 }
 
 fn sayName(thread *Thread) void {
@@ -817,6 +826,7 @@ fn leaveThread(thread *Thread) *Thread {
 }
 
 fn leave(thread *Thread) *Thread {
+    endLine(thread)
     sayName(thread)
     machine.Say(" ended\n")
     End(thread)
@@ -850,6 +860,7 @@ fn fault(thread *Thread, vector usize) *Thread {
             const next = callThrough(thread, (*keeper).Door, (*keeper).Mark)
             if !isNull(next) return next
         }
+        endLine(thread)
         sayName(thread)
         machine.Say(" stopped: ")
         if vector == 14 {
