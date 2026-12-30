@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.fs
+import std.io
+import std.text
+import std.time
+
+// An ordinary program: it knows nothing about the system below, and only uses the standard library.
+
+fn why(error fs.HostError) String {
+    match error {
+        NotFound: "not found"
+        AlreadyExists: "exists"
+        NotEmpty: "not empty"
+        NotDirectory: "no folder"
+        IsDirectory: "a folder"
+        _: "another error"
+    }
+}
+
+fn outcome(result Result<void, fs.HostError>) String {
+    match result {
+        Ok: "done"
+        Err(error): why(error)
+    }
+}
+
+fn write() void {
+    const folder = outcome(fs.CreateDirectory("notes/old"))
+    const again = outcome(fs.CreateDirectory("notes/old"))
+    print(f"folders: ${folder}, ${again}")
+    print(f"write: ${outcome(fs.WriteTextAtomic("notes/a", "first\nsecond\n\nfourth without an end", 1000))}")
+    print(f"write: ${outcome(fs.WriteTextAtomic("notes/a/b", "x", 1000))}")
+    print(f"write: ${outcome(fs.WriteTextAtomic("nowhere/b", "x", 1000))}")
+    print(f"copy: ${outcome(fs.CopyFile("notes/a", "notes/b"))}, ${outcome(fs.CopyFile("notes/a", "notes/b"))}")
+    print(f"move: ${outcome(fs.Rename("notes/b", "notes/old/c"))}, ${outcome(fs.Rename("notes/b", "notes/d"))}")
+    print(f"run: ${outcome(fs.SetExecutable("notes/old/c", true))}")
+}
+
+fn read() void {
+    match fs.ReadTextSync("notes/a", 1000) {
+        Ok(value): print(f"text of ${len(value)} bytes, ${text.Contains(value, "second")}")
+        Err(error): print(why(error))
+    }
+    match fs.ReadTextSync("notes/a", 5) {
+        Ok(value): print(f"too much: ${len(value)}")
+        Err(error): print(f"a limit: ${why(error)}")
+    }
+    const newLines = fs.OpenLines("notes/a") else error {
+        discard error
+        print("no lines")
+        return
+    }
+    var lines = newLines
+    while true {
+        const next = lines.Next() else error {
+            discard error
+            print("a broken line")
+            return
+        }
+        match next {
+            Some(line): print(f"- ${line}")
+            None: { break }
+        }
+    }
+    discard lines.Close()
+}
+
+fn walk() void {
+    const newRoot = fs.OpenRoot("notes") else error {
+        discard error
+        print("no root")
+        return
+    }
+    var root = newRoot
+    const isLinked = match root.CreateSymbolicLink("link", "old/c", false) {
+        Ok: true
+        Err(error): {
+            discard error
+            false
+        }
+    }
+    const isDated = match root.SetModified("a", 1000000) {
+        Ok: true
+        Err(error): {
+            discard error
+            false
+        }
+    }
+    discard root.Close()
+    print(f"root: ${isLinked}, ${isDated}")
+    const newTree = fs.OpenTree("notes", 100, 1000) else error {
+        discard error
+        print("no tree")
+        return
+    }
+    var tree = newTree
+    while true {
+        const next = tree.Next() else error {
+            discard error
+            print("a broken tree")
+            return
+        }
+        match next {
+            Some(entry): {
+                const kind = match entry.Kind {
+                    File: "file"
+                    Directory: "folder"
+                    SymbolicLink: "link"
+                    Other: "other"
+                }
+                const isOld = entry.Modified == 1000000
+                print(f"${entry.Path}: ${kind} ${entry.Size} ${entry.Permissions} ${entry.Executable} ${isOld}")
+            }
+            None: { break }
+        }
+    }
+    discard tree.Close()
+}
+
+fn main(words [String]) i32 {
+    print("BEGIN")
+    print(f"${len(words)} words")
+    const began = time.MonotonicNow()
+    discard outcome(fs.RemoveTree("notes", 100, 10))
+    write()
+    read()
+    walk()
+    print(f"remove: ${outcome(fs.RemoveEmptyDirectory("notes"))}, ${outcome(fs.RemoveFile("notes/old"))}")
+    print(f"remove: ${outcome(fs.RemoveTree("notes", 100, 10))}, ${outcome(fs.RemoveTree("notes", 100, 10))}")
+    match fs.Exists("notes") {
+        Ok(value): print(f"there: ${value}")
+        Err(error): print(why(error))
+    }
+    discard began
+    // After 2020, and before the year 2100.
+    const now = time.Now().Unix()
+    print(f"clock: ${now > 1577836800 && now < 4102444800}")
+    match io.WriteStdoutText("said without print\n") {
+        Ok: {}
+        Err(error): { discard error }
+    }
+    print("END")
+    0
+}

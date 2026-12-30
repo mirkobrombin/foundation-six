@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# Builds the program that compares library/ with the runtime for Linux, for both systems, after build.sh.
+# Builds the programs that compare library/ with the runtime for Linux, for both systems, after build.sh.
 # FOUNDATIONC names a compiler that knows the target six.
 #   tests/library/build.sh
 set -eu
@@ -14,7 +14,13 @@ for system in linux six; do
     cp -r tests/library/source "$copy/"
     cp "tests/library/$system/given.fn" "$copy/source/"
     sed "s/^target linux$/target $system/" tests/library/foundation.package > "$copy/foundation.package"
-    "$compiler" package resolve "$copy" --target "$system" > /dev/null
+    usual=build/library/usual-$system
+    rm -rf "$usual"
+    cp -r tests/library/usual "$usual"
+    sed -i "s/^target linux$/target $system/" "$usual/foundation.package"
+    for project in "$copy" "$usual"; do "$compiler" package resolve "$project" --target "$system" > /dev/null; done
 done
 "$compiler" build build/library/linux --target linux -o build/library/test
 "$compiler" build build/library/six --target six --sysroot build/sysroot -o build/bundle/library
+"$compiler" build build/library/usual-linux --target linux -o build/library/usual
+"$compiler" build build/library/usual-six --target six --sysroot build/sysroot -o build/bundle/usual

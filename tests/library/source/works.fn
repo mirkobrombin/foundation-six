@@ -14,33 +14,41 @@ fn one(turn u64, &chance dice) void {
     } else if kind < 34 { answer = onRoot(path, other, &chance) } else if kind < 42 {
         answer = onOpened(path, &chance)
     } else { answer = onReaders(kind, path, &chance) }
-    print(f"${turn} ${kind} [${short(path)}] [${short(other)}] ${answer}${chain(path)}${chain(other)}")
+    print(f"${turn} ${kind} [${short(path)}] [${short(other)}] ${answer}${chain("")}${chain(path + "/")}${chain(other + "/")}")
 }
 
-// One path makes some 2000 folders in each other. No function for trees goes that deep: they answer TooLarge below 128
-// folders. So the chain is measured and removed at once, and every later look at the whole tree sees everything.
-fn chain(path String) String {
-    if !text.StartsWith(path, "d/d/d/") return ""
-    var here = text.Copy("d/d")
+// Two paths make hundreds of folders in each other, also below another folder. No function for trees goes that deep:
+// they answer TooLarge below 128 folders. So the chain gets a short name, is measured, and removed at once, and every
+// later look at the whole tree sees everything.
+fn chain(base String) String {
+    if !isRealFolder(base + "d/d") || !isRealFolder(base + "d/d/d") return ""
+    var handle u64 = 0
+    const known = treeKnown(base + "d", 100000, 100000, &handle)
+    if known == 0 { discard treeClose(&handle) }
+    const moved = renameNew(base + "d/d", "z")
+    if moved != 0 return f" chain ${known} ${moved}"
+    var here = text.Copy("z")
     var deep u64 = 0
-    while true {
-        var kind u32 = 9
-        if kindNamed(here, &kind) != 0 || kind != 2 { break }
+    while isRealFolder(here) {
         deep += 1
         here = here + "/d"
     }
-    if deep == 0 return ""
-    var handle u64 = 0
-    const known = treeKnown("d", 100000, 100000, &handle)
-    if known == 0 { discard treeClose(&handle) }
     var gone u64 = 0
     while gone < deep {
         const last = text.Slice(here, 0, text.ByteLen(here) - 2 * (gone + 1)) else { break }
-        const status = removeFolder(last)
+        // Anything can lie in the last one, and in the first one, which was not made for the chain.
+        const status = if gone == 0 || gone + 1 == deep { removeTree(last, 10000, 128) } else { removeFolder(last) }
         if status != 0 return f" chain ${deep} ${known} ${gone} ${status}"
         gone += 1
     }
     f" chain ${deep} ${known} ${gone}"
+}
+
+// Whether a name is a folder, and not a link to one.
+fn isRealFolder(path String) bool {
+    var kind u32 = 9
+    var target = ""
+    kindNamed(path, &kind) == 0 && kind == 2 && linkText(path, 10000, &target) != 0
 }
 
 fn onNames(kind u64, path String, other String, &chance dice) String {
@@ -346,9 +354,9 @@ fn showFolder(folder String) void {
         const known = kindNamed(path, &kind)
         var size u64 = 0
         const measured = sizeOfName(path, &size)
-        // The first folder comes from the program that made the disk.
+        // The first folder comes from the program that made the disk. A link can lead there.
         var whole = ""
-        if wholePath(path, &whole) == 0 && whole == "/" { size = 0 }
+        if wholePath(path + "/.", &whole) == 0 && whole == "/" { size = 0 }
         var target = ""
         const isLink = linkText(path, 10000, &target)
         var held u64 = 0

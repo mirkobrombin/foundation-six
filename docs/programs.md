@@ -100,4 +100,5 @@ lead in a circle. Watching files for changes and `std.net` are not there yet.
 
 `tests/library/build.sh` builds a program that does the same random operations on both systems, and
 `tests/library/run.sh KEYS SEED COUNT` runs it on Linux and in a virtual machine, and compares every answer and the
-files that are there at the end.
+files that are there at the end. It does the same with `usual`, an ordinary program with files, folders, text and time
+that names nothing of SIX.
