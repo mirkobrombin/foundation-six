@@ -52,6 +52,7 @@ const mostTries usize = 12
 const mostAsks usize = 6
 const mostRanges usize = 32
 const tcpHead usize = 20
+const mostOptions usize = 40
 // How many bytes of a stream fit into a large packet with all heads.
 const mostJoined usize = 65535 - 20 - 60 - 32
 
@@ -474,7 +475,8 @@ methods Connection {
         // Nobody knows which one of several arrived (RFC 6298). The time that the other side sends back tells it.
         const echoed = now / 1000 + aroundWire - echo & low
         if isUnsure || !hasSample {
-            if self.hasStamps && echo != 0 && echoed < 60000 { self.noteTrip(echoed * 1000) }
+            // Whoever hears a beginning again may say the time of the first one, which can be long ago.
+            if self.hasStamps && echo != 0 && echoed < 60000 && self.known != 0 { self.noteTrip(echoed * 1000) }
         } else {
             self.noteTrip(sample)
         }
@@ -610,7 +612,8 @@ methods Connection {
     }
 
     // Writes the head of a segment and gives its size.
-    fn head(&self, at usize, place usize, flags usize, now usize) usize {
+    // The options get at most a space, and stretches that arrived out of order are left out first.
+    fn head(&self, at usize, place usize, flags usize, space usize, now usize) usize {
         const isBeginning = (flags & synchronize) != 0
         putHalf(at, self.Port)
         putHalf(at + 2, self.PeerPort)
@@ -637,8 +640,10 @@ methods Connection {
             putWord(at + size + 8, self.stamp)
             size += 12
         }
-        if answers && !isBeginning && self.rangeCount != 0 && self.hasRanges {
-            const count = smaller(self.rangeCount, 3)
+        const hasNews = answers && !isBeginning && self.rangeCount != 0 && self.hasRanges
+        const left = if space + tcpHead > size + 4 { (space + tcpHead - size - 4) / 8 } else { 0 }
+        const count = if hasNews { smaller(smaller(self.rangeCount, 3), left) } else { 0 }
+        if count != 0 {
             putWord(at + size, 0x01010500 | 2 + count * 8)
             size += 4
             for index in none..count {
@@ -658,7 +663,8 @@ methods Connection {
         if answers {
             self.unanswered = 0
             self.answerDate = 0
-            self.wantsAnswer = false
+            // What did not fit goes in a packet of its own.
+            self.wantsAnswer = hasNews && count == 0
         }
         size
     }
@@ -672,7 +678,8 @@ methods Connection {
         if (part.Flags & isFirst) != 0 { flags = flags | synchronize }
         if (part.Flags & isLast) != 0 { flags = flags | finish }
         const size = part.Size - (if (part.Flags & (isFirst | isLast)) != 0 { 1 } else { 0 })
-        const head = self.head(at, part.From, flags, now)
+        const space = if size > self.most || size + mostOptions <= self.most { mostOptions } else { self.most - size }
+        const head = self.head(at, part.From, flags, space, now)
         if size != 0 {
             self.out.Read(part.From - 1, at + head, size)
             if part.From + size == self.given() { putHalf(at + 12, head / 4 << 12 | flags | push) }
@@ -688,7 +695,7 @@ methods Connection {
         if self.State == Free || self.State == Posted || self.State == Over return 0
         if self.State == Resting {
             if !self.wantsAnswer return 0
-            return self.head(at, self.next, acknowledge, now)
+            return self.head(at, self.next, acknowledge, mostOptions, now)
         }
         // What was lost goes first.
         if self.lostCount != 0 && (self.flight == 0 || self.flight + self.most <= self.flightMost) {
@@ -724,10 +731,10 @@ methods Connection {
         if self.wantsTouch {
             // A place that the other side has already: it has to say what it knows.
             self.wantsTouch = false
-            return self.head(at, self.known - 1, acknowledge, now)
+            return self.head(at, self.known - 1, acknowledge, mostOptions, now)
         }
         if self.State == Open && (self.wantsAnswer || self.hasNewRoom()) {
-            return self.head(at, self.next, acknowledge, now)
+            return self.head(at, self.next, acknowledge, mostOptions, now)
         }
         0
     }
@@ -869,6 +876,8 @@ methods Connection {
             return false
         }
         if isBeginning || isLate {
+            // The answer has the time of the packet that made it necessary.
+            if !isLate && self.hasStamps && segment.HasStamp && place == 0 { self.stamp = segment.Stamp }
             self.wantsAnswer = true
             return false
         }
@@ -882,6 +891,7 @@ methods Connection {
             // Something old or too far: say again what this side has. The other side still tries, so stay a while.
             if self.State == Resting { self.restDate = now + restTime }
             self.wantsAnswer = true
+            if self.hasStamps && segment.HasStamp && place <= self.received { self.stamp = segment.Stamp }
             // An old segment can still say what the other side has.
             if place > self.received || (segment.Flags & acknowledge) == 0 return false
         }
