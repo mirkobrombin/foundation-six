@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+import six.files
+import six.paths
+import six.start
+
+// Files behind numbers. Names come with their size and need no zero at the end. A name that does not begin with a
+// slash starts at an open folder, or at the folder of the program for `atHere`.
+
+const atHere i32 = -100
+
+const wantsWrite usize = 1
+const wantsBoth usize = 2
+const wantsNew usize = 64
+const wantsOnlyNew usize = 128
+const wantsEmpty usize = 512
+const wantsBehind usize = 1024
+const wantsFolder usize = 0x10000
+const wantsNoLink usize = 0x20000
+
+const kindBits usize = 0xf000
+const pipeKind usize = 0x1000
+const deviceKind usize = 0x2000
+const folderKind usize = 0x4000
+const fileKind usize = 0x8000
+const linkKind usize = 0xa000
+
+const largestSize usize = 1 << 62
+const nanoseconds usize = 1000000000
+
+fn numberFrom(value u32) usize {
+    usize.From(value)
+}
+
+// What the program with the files says, as the number of an error.
+fn errorOf(why usize) usize {
+    match why {
+        1: missing
+        3: invalid
+        5: noSpace
+        7: exists
+        8: filled
+        9: fixed
+        _: broken
+    }
+}
+
+// The same for a call with a name. A name that goes through something that is no folder is wrong.
+fn nameError(why usize) usize { if why == paths.Wrong { notFolder } else { errorOf(why) } }
+
+// The number of the folder where a name begins, or an error above `mostNumbers`.
+const noFolder usize = 1 << 32
+
+fn folderOf(folder i32, name usize, size usize) usize {
+    if size != 0 && byteAt(name) == 47 return paths.Root
+    if folder == atHere {
+        // SAFETY: the folder changes only when the program asks for it.
+        unsafe { return here.Folder }
+    }
+    const address = use(folder)
+    if address == 0 return noFolder + badFile
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        const number = if (*open).Kind == start.Disk { (*open).File } else { noFolder + notFolder }
+        used(address)
+        return number
+    }
+}
+
+fn byteAt(at usize) usize {
+    // SAFETY: the callers own the memory.
+    unsafe { return usize.From(*pointerFromAddress<*const u8>(at)) }
+}
+
+fn isText(at usize, size usize, value String) bool {
+    const wanted usize = len(value)
+    if size != wanted return false
+    for index in none..size { if byteAt(at + index) != call.Letter(value, index) return false }
+    true
+}
+
+// Files that need no disk, with the names that every program expects.
+fn deviceNamed(at usize, size usize) usize {
+    if size < 8 || !isText(at, 5, "/dev/") return start.Nothing
+    if isText(at, size, "/dev/null") return start.Null
+    if isText(at, size, "/dev/zero") return start.Zeros
+    if isText(at, size, "/dev/random") || isText(at, size, "/dev/urandom") return start.Chance
+    start.Nothing
+}
+
+// The same for a device that a disk names by its number.
+fn deviceFor(number usize) usize {
+    match number {
+        0x103: start.Null
+        0x105: start.Zeros
+        0x108: start.Chance
+        0x109: start.Chance
+        _: start.Nothing
+    }
+}
+
+fn flagsFor(wishes usize) usize {
+    const reads usize = if (wishes & wantsWrite) == 0 { start.MayRead } else { 0 }
+    const writes usize = if (wishes & (wantsWrite | wantsBoth)) != 0 { start.MayWrite } else { 0 }
+    const behind usize = if (wishes & wantsBehind) != 0 { start.Appends } else { 0 }
+    reads | writes | behind
+}
+
+extern c fn open(folder i32, name *const u8, size usize, flags u32, rights u32) isize as six_open {
+    const at = pointerAddress(name)
+    const wishes = numberFrom(flags)
+    if size == 0 return fail(missing)
+    if size > nameRoom return fail(tooLong)
+    const device = deviceNamed(at, size)
+    if device != start.Nothing return openDevice(device, wishes)
+    const from = folderOf(folder, at, size)
+    if from > noFolder return fail(from - noFolder)
+    const slot = takeSlot()
+    const place = putName(slot, 0, at, size)
+    var answer isize = fail(missing)
+    // Somebody else could make or remove the file between two looks, but not again and again.
+    for turn in none..16 {
+        discard turn
+        var why usize = 0
+        answer = openNamed(from, place, wishes, numberFrom(rights), &why)
+        if why != again break
+    }
+    dropSlot(slot)
+    answer
+}
+
+fn openDevice(kind usize, wishes usize) isize {
+    if (wishes & wantsFolder) != 0 return fail(notFolder)
+    if (wishes & (wantsNew | wantsOnlyNew)) == (wantsNew | wantsOnlyNew) return fail(exists)
+    const address = newOpen(kind, flagsFor(wishes))
+    if address == 0 { fail(tooMany) } else { nameOpened(address) }
+}
+
+// SAFETY: the caller made the open file and gives it away.
+fn nameOpened(address usize) isize { name(address, 0) }
+
+fn openNamed(from usize, place paths.Place, wishes usize, rights usize, &why usize) isize {
+    const writes = (wishes & (wantsWrite | wantsBoth)) != 0
+    // SAFETY: the tree stays as long as the program.
+    unsafe {
+        const all = tree()
+        const stay usize = if (wishes & wantsNoLink) != 0 { paths.Stay } else { 0 }
+        const about = all.Get(from, place.At, place.Size, paths.Hold | stay, 0, 0) else error {
+            if error != paths.Missing || (wishes & wantsNew) == 0 return fail(nameError(error))
+            const made = all.Create(from, place, files.About {
+                Mode = fileKind | rights & 0xfff & ~hidden()
+                User = (*here.Block).User
+                Group = (*here.Block).Group
+                Device = 0
+            }, paths.NoPlace(), paths.Hold) else problem {
+                if problem == paths.Exists && (wishes & wantsOnlyNew) == 0 {
+                    why = again
+                    return fail(missing)
+                }
+                return fail(nameError(problem))
+            }
+            return openNumber(made, start.Disk, wishes)
+        }
+        const kind = about.Mode & kindBits
+        var refused usize = 0
+        if (wishes & wantsNew) != 0 && (wishes & wantsOnlyNew) != 0 { refused = exists }
+        if refused == 0 && kind == linkKind { refused = 40 }
+        if refused == 0 && kind == folderKind && (writes || (wishes & wantsNew) != 0) { refused = isFolder }
+        if refused == 0 && kind != folderKind && (wishes & wantsFolder) != 0 { refused = notFolder }
+        if refused == 0 && kind != fileKind && kind != folderKind {
+            const device = if kind == deviceKind { deviceFor(about.Read) } else { start.Nothing }
+            if device != start.Nothing {
+                discard withoutValue(all.LetGo(about.Number))
+                return openDevice(device, wishes)
+            }
+            refused = noDevice
+        }
+        if refused == 0 && kind == fileKind && writes && (wishes & wantsEmpty) != 0 && about.Size != 0 {
+            const outcome = withoutValue(all.Cut(about.Number, 0))
+            if outcome != 0 { refused = errorOf(outcome) }
+        }
+        if refused != 0 {
+            discard withoutValue(all.LetGo(about.Number))
+            return fail(refused)
+        }
+        return openNumber(about.Number, start.Disk, wishes)
+    }
+}
+
+fn openNumber(number usize, kind usize, wishes usize) isize {
+    const address = newOpen(kind, flagsFor(wishes))
+    // SAFETY: a new open file belongs to the caller.
+    unsafe {
+        if address == 0 {
+            discard withoutValue(tree().LetGo(number))
+            return fail(tooMany)
+        }
+        (*openAt(address)).File = number
+    }
+    nameOpened(address)
+}
+
+fn hidden() usize {
+    // SAFETY: a number that one thread changes at most.
+    unsafe { return here.Hidden }
+}
+
+// Which rights new files do not get. Gives the ones from before.
+extern c fn hide(rights u32) u32 as six_hide_rights {
+    const before = small(hidden())
+    // SAFETY: one thread changes it at most.
+    unsafe { here.Hidden = numberFrom(rights) & 0x1ff }
+    before
+}
+
+// Reads a part of a file. Gives how many bytes there were, or an error above `largestSize`.
+const isError usize = 1 << 63
+
+fn readDisk(number usize, from usize, into usize, size usize) usize {
+    const slot = takeSlot()
+    const room = bytesIn(slot)
+    var done usize = 0
+    var why usize = 0
+    while done < size {
+        const left = size - done
+        const part = if left < slotBytes { left } else { slotBytes }
+        // SAFETY: bounds: the part lies in the shared memory and in the memory of the caller.
+        unsafe {
+            const got = tree().Read(number, from + done, room, part) else error {
+                why = if error == paths.Wrong { isFolder } else { errorOf(error) }
+                break
+            }
+            const good = if got < part { got } else { part }
+            bytes.Copy(deskAt + room, into + done, good)
+            done += good
+            if good < part break
+        }
+    }
+    dropSlot(slot)
+    if done == 0 && why != 0 { isError | why } else { done }
+}
+
+fn writeDisk(number usize, at usize, from usize, size usize) usize {
+    const slot = takeSlot()
+    const room = bytesIn(slot)
+    var done usize = 0
+    var why usize = 0
+    while done < size {
+        const left = size - done
+        const part = if left < slotBytes { left } else { slotBytes }
+        // SAFETY: bounds: the part lies in the shared memory and in the memory of the caller.
+        unsafe {
+            bytes.Copy(from + done, deskAt + room, part)
+            const place = if at == paths.Behind { at } else { at + done }
+            const put = tree().Write(number, place, paths.Place { At = room Size = part }) else error {
+                why = errorOf(error)
+                break
+            }
+            if put == 0 {
+                why = noSpace
+                break
+            }
+            done += if put < part { put } else { part }
+        }
+    }
+    dropSlot(slot)
+    if done == 0 && why != 0 { isError | why } else { done }
+}
+
+fn signed(outcome usize) isize { if (outcome & isError) != 0 { fail(outcome - isError) } else { toSigned(outcome) } }
+
+fn fileSize(number usize) usize {
+    // SAFETY: the tree stays as long as the program.
+    unsafe {
+        const about = tree().Get(number, 0, 0, 0, 0, 0) else error { return isError | errorOf(error) }
+        return about.Size
+    }
+}
+
+// The position moved to memory that others share.
+const hasMoved usize = paths.Behind - 1
+
+// The place where the next read or write begins, or `paths.Behind` after a write behind the end.
+fn placeIn(address usize) usize {
+    while true {
+        // SAFETY: the caller has a share of the open file.
+        unsafe {
+            const at = (*positionOf(address)).Load(.Acquire)
+            if at != hasMoved return at
+            call.Pause()
+        }
+    }
+    0
+}
+
+// Sets that place, and gives the one from before.
+fn movePlace(address usize, to usize) usize {
+    while true {
+        const seen = placeIn(address)
+        // SAFETY: the caller has a share of the open file.
+        unsafe { if (*positionOf(address)).CompareExchange(seen, to, .AcquireRelease) == seen return seen }
+    }
+    0
+}
+
+// The same place as a number of bytes, or an error.
+fn standsAt(address usize) usize {
+    const at = placeIn(address)
+    if at != paths.Behind return at
+    // SAFETY: the caller has a share of the open file.
+    unsafe { return fileSize((*openAt(address)).File) }
+}
+
+fn readOpen(address usize, into usize, size usize) usize {
+    // SAFETY: the caller has a share of the open file.
+    unsafe {
+        const open = openAt(address)
+        if ((*open).Flags & start.MayRead) == 0 return isError | badFile
+        const kind = (*open).Kind
+        if kind == start.Reader return readPipe(open, into, size)
+        if kind == start.Zeros {
+            bytes.Clear(into, size)
+            return size
+        }
+        if kind == start.Chance {
+            fillRandom(into, size)
+            return size
+        }
+        if kind != start.Disk return 0
+        while true {
+            const position = positionOf(address)
+            const seen = placeIn(address)
+            const from = if seen == paths.Behind { standsAt(address) } else { seen }
+            if (from & isError) != 0 return from
+            const got = readDisk((*open).File, from, into, size)
+            if (got & isError) != 0 || got == 0 return got
+            // Another program or thread could have read the same bytes. Then these are for that one.
+            if (*position).CompareExchange(seen, from + got, .AcquireRelease) == seen return got
+        }
+    }
+    0
+}
+
+fn writeOpen(address usize, from usize, size usize) usize {
+    // SAFETY: the caller has a share of the open file.
+    unsafe {
+        const open = openAt(address)
+        if ((*open).Flags & start.MayWrite) == 0 return isError | badFile
+        const kind = (*open).Kind
+        if kind == start.Writer return writePipe(open, from, size)
+        if kind == start.Serial {
+            sendSerial(from, size)
+            return size
+        }
+        if kind != start.Disk return size
+        if ((*open).Flags & start.Appends) != 0 {
+            const put = writeDisk((*open).File, paths.Behind, from, size)
+            if (put & isError) == 0 { discard movePlace(address, paths.Behind) }
+            return put
+        }
+        // Whoever writes at the same time goes behind these bytes.
+        var at usize = 0
+        while true {
+            const seen = placeIn(address)
+            at = if seen == paths.Behind { standsAt(address) } else { seen }
+            if (at & isError) != 0 return at
+            if (*positionOf(address)).CompareExchange(seen, at + size, .AcquireRelease) == seen break
+        }
+        const put = writeDisk((*open).File, at, from, size)
+        const good usize = if (put & isError) != 0 { 0 } else { put }
+        if good != size { discard (*positionOf(address)).CompareExchange(at + size, at + good, .AcquireRelease) }
+        return put
+    }
+}
+
+@layout(c)
+struct Serial {
+    Lock atomic.Atomic<u32>
+}
+
+export c var serial Serial as six_runtime_serial = Serial {}
+
+fn sendSerial(from usize, size usize) void {
+    var done usize = 0
+    // SAFETY: the bytes belong to the caller.
+    unsafe {
+        take(addressOf(serial.Lock))
+        while done < size {
+            const left = size - done
+            const part usize = if left < 128 { left } else { 128 }
+            call.Send(from + done, part)
+            done += part
+        }
+        drop(addressOf(serial.Lock))
+    }
+}
+
+extern c fn read(file i32, into *u8, size usize) isize as six_read {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    const outcome usize = if size == 0 { 0 } else { readOpen(address, pointerAddress(into), size) }
+    used(address)
+    signed(outcome)
+}
+
+extern c fn write(file i32, from *const u8, size usize) isize as six_write {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    const outcome usize = if size == 0 { 0 } else { writeOpen(address, pointerAddress(from), size) }
+    used(address)
+    signed(outcome)
+}
+
+// Reads or writes at a place and leaves the position alone.
+extern c fn readAt(file i32, into *u8, size usize, place usize) isize as six_read_at {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        var outcome = isError | notSeekable
+        if (*open).Kind == start.Disk {
+            outcome = if ((*open).Flags & start.MayRead) == 0 { isError | badFile } else {
+                readDisk((*open).File, place, pointerAddress(into), size)
+            }
+        }
+        used(address)
+        return signed(outcome)
+    }
+}
+
+extern c fn writeAt(file i32, from *const u8, size usize, place usize) isize as six_write_at {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        var outcome = isError | notSeekable
+        if (*open).Kind == start.Disk {
+            outcome = if ((*open).Flags & start.MayWrite) == 0 { isError | badFile } else {
+                writeDisk((*open).File, place, pointerAddress(from), size)
+            }
+        }
+        used(address)
+        return signed(outcome)
+    }
+}
+
+// Writes everything to a number, for what the runtime itself says.
+fn writeWhole(file i32, from usize, size usize) bool {
+    const address = use(file)
+    if address == 0 return false
+    var done usize = 0
+    while done < size {
+        const put = writeOpen(address, from + done, size - done)
+        if (put & isError) != 0 || put == 0 break
+        done += put
+    }
+    used(address)
+    done == size
+}
+
+// Whether somebody watches what goes to a number, so that each line has to come at once.
+fn isWatched(file i32) bool {
+    const address = use(file)
+    if address == 0 return false
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const found = (*openAt(address)).Kind == start.Serial
+        used(address)
+        return found
+    }
+}
+
+// Ways to seek: from the beginning, from the place now, from the end, to the next bytes, and to the next hole.
+extern c fn seek(file i32, distance isize, way i32) isize as six_seek {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    const outcome = seekOpen(address, distance, way)
+    used(address)
+    outcome
+}
+
+fn seekOpen(address usize, distance isize, way i32) isize {
+    // SAFETY: the caller has a share of the open file.
+    unsafe {
+        const open = openAt(address)
+        const kind = (*open).Kind
+        if kind == start.Reader || kind == start.Writer || kind == start.Serial return fail(notSeekable)
+        if kind != start.Disk return 0
+        var base usize = 0
+        if way == 1 { base = standsAt(address) }
+        if way > 1 { base = fileSize((*open).File) }
+        if (base & isError) != 0 return signed(base)
+        if way < 0 || way > 4 return fail(invalid)
+        var to isize = 0
+        if way < 3 {
+            to = toSigned(base) + distance
+        } else {
+            // The files do not tell where they have holes, so a file is one stretch of bytes.
+            if distance < 0 || distance >= toSigned(base) return fail(noDevice)
+            to = if way == 3 { distance } else { toSigned(base) }
+        }
+        if to < 0 return fail(invalid)
+        const place = usize.From(to) else { return fail(invalid) }
+        discard movePlace(address, place)
+        return to
+    }
+}
+
+@layout(c)
+struct Moment {
+    Seconds usize
+    Nanoseconds usize
+}
+
+// What is known about a file, in the layout that Linux has for it.
+@layout(c)
+struct Facts {
+    Mask u32
+    BlockSize u32
+    Attributes usize
+    Links u32
+    User u32
+    Group u32
+    // Sixteen bits, and as many zeros behind them.
+    Mode u32
+    Number usize
+    Size usize
+    Blocks usize
+    AttributesMask usize
+    Read Moment
+    Born Moment
+    Changed Moment
+    Written Moment
+    DeviceMajor u32
+    DeviceMinor u32
+    HomeMajor u32
+    HomeMinor u32
+    Rest [14]usize
+}
+
+fn putFacts(into *Facts, about paths.About) void {
+    const time = Moment { Seconds = about.Seconds Nanoseconds = about.Nanoseconds }
+    const kind = about.Mode & kindBits
+    const isDevice = kind == deviceKind || kind == 0x6000
+    const device usize = if isDevice { about.Read } else { 0 }
+    // SAFETY: the caller has room for the facts.
+    unsafe {
+        *into = Facts {
+            Mask = small(0x7ff)
+            BlockSize = small(page)
+            Attributes = 0
+            Links = small(about.Links)
+            User = small(about.User)
+            Group = small(about.Group)
+            Mode = small(about.Mode)
+            Number = about.Number
+            Size = about.Size
+            Blocks = pagesUp(about.Size) / 512
+            AttributesMask = 0
+            Read = time
+            Born = time
+            Changed = time
+            Written = time
+            DeviceMajor = small(device >> 8 & 0xfff)
+            DeviceMinor = small(device & 0xff | device >> 12 & 0xfff00)
+            HomeMajor = 0
+            HomeMinor = small(1)
+            Rest = [0; 14]
+        }
+    }
+}
+
+fn aboutOther(kind usize) paths.About {
+    var mode usize = deviceKind | 0x1b6
+    var device usize = 0
+    if kind == start.Null { device = 0x103 }
+    if kind == start.Zeros { device = 0x105 }
+    if kind == start.Chance { device = 0x109 }
+    if kind == start.Serial {
+        mode = deviceKind | 0x190
+        device = 0x501
+    }
+    if kind == start.Reader || kind == start.Writer { mode = pipeKind | 0x180 }
+    paths.About {
+        Number = kind Mode = mode Size = 0 Read = device User = 0 Group = 0 Links = 1 Seconds = 0 Nanoseconds = 0
+    }
+}
+
+// Which time of day it is, in whole seconds and what is left.
+fn momentNow() Moment {
+    const now = timeNow()
+    Moment { Seconds = now / nanoseconds Nanoseconds = now % nanoseconds }
+}
+
+extern c fn factsOf(file i32, into *Facts) isize as six_facts {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    // SAFETY: the open file stays until `used`, and the caller has room for the facts.
+    unsafe {
+        const open = openAt(address)
+        const kind = (*open).Kind
+        const number = (*open).File
+        used(address)
+        if kind != start.Disk {
+            putFacts(into, aboutOther(kind))
+            return 0
+        }
+        const about = tree().Get(number, 0, 0, 0, 0, 0) else error { return fail(errorOf(error)) }
+        putFacts(into, about)
+    }
+    0
+}
+
+// The facts of a file by its name. With `stays` a link is looked at itself.
+extern c fn factsNamed(folder i32, name *const u8, size usize, stays bool, into *Facts) isize as six_facts_of {
+    var why usize = 0
+    const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
+    if why != 0 return fail(why)
+    putFacts(into, about)
+    0
+}
+
+fn lookNamed(folder i32, name usize, size usize, stays bool, &why usize) paths.About {
+    const nothing = aboutOther(start.Nothing)
+    if size == 0 { why = missing }
+    if size > nameRoom { why = tooLong }
+    if why != 0 return nothing
+    const device = deviceNamed(name, size)
+    if device != start.Nothing return aboutOther(device)
+    const from = folderOf(folder, name, size)
+    if from > noFolder {
+        why = from - noFolder
+        return nothing
+    }
+    const slot = takeSlot()
+    const place = putName(slot, 0, name, size)
+    const how usize = if stays { paths.Stay } else { 0 }
+    // SAFETY: the tree stays as long as the program.
+    unsafe {
+        match tree().Get(from, place.At, place.Size, how, 0, 0) {
+            Ok(about): {
+                dropSlot(slot)
+                return about
+            }
+            Err(error): {
+                dropSlot(slot)
+                why = nameError(error)
+                return nothing
+            }
+        }
+    }
+}
+
+// The next names of an open folder, each as Linux writes it: the number of the file in 8 bytes, 8 bytes that mean
+// nothing here, the size of all in 2, a byte for the kind that stays 0, and the name with a zero. Gives how
+// many bytes there are, and 0 after the last name.
+const entryHead usize = 19
+
+extern c fn list(file i32, into *u8, room usize) isize as six_list {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    const outcome = listOpen(address, pointerAddress(into), room)
+    used(address)
+    signed(outcome)
+}
+
+fn listOpen(address usize, into usize, room usize) usize {
+    // A name of one letter takes 11 bytes there and 24 here.
+    var asked = room / 24 * 11
+    if asked > slotBytes { asked = slotBytes }
+    // SAFETY: the caller has a share of the open file.
+    unsafe {
+        const open = openAt(address)
+        if (*open).Kind != start.Disk return isError | notFolder
+        const slot = takeSlot()
+        const at = bytesIn(slot)
+        var place = placeIn(address)
+        const got = tree().List((*open).File, &place, at, asked) else error {
+            dropSlot(slot)
+            // Too little room for a name, or no folder.
+            return isError | if error == paths.Wrong { notFolder } else { errorOf(error) }
+        }
+        const end = deskAt + at + if got < asked { got } else { asked }
+        var from = deskAt + at
+        var done usize = 0
+        while from + 10 <= end {
+            const size = byteAt(from + 8) | byteAt(from + 9) << 8
+            const whole = (entryHead + size + 8) / 8 * 8
+            if from + 10 + size > end || done + whole > room break
+            bytes.Clear(into + done, whole)
+            bytes.Copy(from, into + done, 8)
+            putByte(into + done + 16, whole & 255)
+            putByte(into + done + 17, whole >> 8)
+            bytes.Copy(from + 10, into + done + entryHead, size)
+            done += whole
+            from += 10 + size
+        }
+        dropSlot(slot)
+        discard movePlace(address, place)
+        return done
+    }
+}
+
+fn putByte(at usize, value usize) void {
+    match u8.From(value & 255) {
+        Ok(byte): {
+            // SAFETY: the callers own the memory.
+            unsafe { *pointerFromAddress<*u8>(at) = byte }
+        }
+        Err(error): { discard error }
+    }
+}

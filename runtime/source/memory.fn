@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+
+// The memory that a program asks for while it runs. It comes in chunks of 64 KB. A chunk has blocks of one size, or
+// is a part of a run of chunks for one large block. A thread keeps free blocks of its own, so most requests touch
+// nothing that others use. Pages come from the core at first use, so what nobody wrote to costs nothing.
+
+const chunkBits usize = 16
+const chunkSize usize = 1 << chunkBits
+const heapAt usize = 1 << 40
+const heapRoom usize = 1 << 40
+// What is known about each chunk.
+const chunksAt usize = 3 << 40
+const chunkRoom usize = 32
+
+const classes usize = 40
+const largestBlock usize = 32768
+// What a chunk is. A number up to `classes` says that it has blocks, one more than their class.
+const isTaken usize = 100
+const isFree usize = 101
+
+// Runs that are free are listed by the power of two below their size.
+const lists usize = 25
+// So much free memory of large blocks stays, for the next ones. What goes beyond goes back to the core.
+const mostIdle usize = 32 << 20
+
+@layout(c)
+struct Chunk {
+    Kind u32
+    // How many chunks the run has. The first and the last one of a free run know it.
+    Count u32
+    // The free runs before and after this one, one more than their numbers.
+    Next u32
+    Before u32
+    // How many bytes of a free run may have pages.
+    Dirty usize
+    spare usize
+}
+
+// The free blocks of one size that a thread has: some in a list, each with the address of the next one, and
+// a stretch that was never used.
+@layout(c)
+struct Kept {
+    First usize
+    Count usize
+    From usize
+    End usize
+}
+
+// The same for all threads.
+@layout(c)
+struct Shelf {
+    Lock atomic.Atomic<u32>
+    First usize
+    From usize
+    End usize
+}
+
+@layout(c)
+struct Heap {
+    Lock atomic.Atomic<u32>
+    IsReady bool
+    // How many chunks were ever used, and how many the core gave addresses for.
+    Used usize
+    Shown usize
+    // How many bytes of free runs may have pages.
+    Idle usize
+    Runs [25]u32
+    Shelves [40]Shelf
+}
+
+export c var heap Heap as six_runtime_heap = Heap {}
+
+// The place of the highest bit that is set. The number is not 0.
+fn highest(value usize) usize {
+    var left = value
+    var place usize = 0
+    var step usize = 32
+    while step != 0 {
+        if left >> step != 0 {
+            left = left >> step
+            place += step
+        }
+        step = step >> 1
+    }
+    place
+}
+
+// The class of a size up to `largestBlock`. Up to 128 bytes they go up by 16, and then in four steps to
+// each next power of two.
+fn classOf(size usize) usize {
+    const last = size - 1
+    if size <= 128 return last >> 4
+    const top = highest(last)
+    8 + (top - 7) * 4 + (last >> top - 2 & 3)
+}
+
+fn sizeOfClass(class usize) usize {
+    if class < 8 return (class + 1) << 4
+    const step = class - 8
+    (5 + step % 4) << step / 4 + 5
+}
+
+fn chunkAt(index usize) *Chunk {
+    // SAFETY: bounds: the callers name chunks that were used, and all of them have a place.
+    unsafe { return pointerFromAddress<*Chunk>(chunksAt + index * chunkRoom) }
+}
+
+fn small(value usize) u32 {
+    match u32.From(value & 0xffffffff) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn load(at usize) usize {
+    // SAFETY: the callers own the memory.
+    unsafe { return *pointerFromAddress<*const usize>(at) }
+}
+
+fn store(at usize, value usize) void {
+    // SAFETY: the callers own the memory.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn isDone(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn valueOr(outcome Result<usize, call.Refusal>, other usize) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            other
+        }
+    }
+}
+
+fn pagesUp(size usize) usize { (size + page - 1) & ~(page - 1) }
+
+// Memory of this program that is zeros until somebody writes there.
+fn showEmpty(from usize, size usize) bool {
+    isDone(call.Map(call.None, call.Stretch {
+        Memory = call.None Offset = 0 From = from End = from + size Rights = call.Read | call.Write Private = false
+    }))
+}
+
+// Puts a free run into its list. The caller has the lock.
+fn addRun(index usize, count usize, dirty usize) void {
+    // SAFETY: bounds: the run lies within the chunks that were used.
+    unsafe {
+        const chunk = chunkAt(index)
+        (*chunk).Kind = small(isFree)
+        (*chunk).Count = small(count)
+        (*chunk).Dirty = dirty
+        heap.Idle += dirty
+        const last = chunkAt(index + count - 1)
+        (*last).Kind = small(isFree)
+        (*last).Count = small(count)
+        const list = highest(count)
+        const next = heap.Runs[list]
+        (*chunk).Next = next
+        (*chunk).Before = 0
+        if next != 0 { (*chunkAt(usize.From(next) - 1)).Before = small(index + 1) }
+        heap.Runs[list] = small(index + 1)
+    }
+}
+
+fn takeRun(index usize) void {
+    // SAFETY: bounds: the run is in a list.
+    unsafe {
+        const chunk = chunkAt(index)
+        const next = (*chunk).Next
+        const before = (*chunk).Before
+        heap.Idle -= (*chunk).Dirty
+        if before == 0 {
+            heap.Runs[highest(numberFrom((*chunk).Count))] = next
+        } else {
+            (*chunkAt(usize.From(before) - 1)).Next = next
+        }
+        if next != 0 { (*chunkAt(usize.From(next) - 1)).Before = before }
+    }
+}
+
+// A free run with at least so many chunks, one more than its number, or 0.
+fn findRun(count usize) usize {
+    const first = highest(count)
+    // SAFETY: bounds: the lists end where they say.
+    unsafe {
+        // In the list of its own size some are too small. A few looks are enough, because the next lists have only
+        // larger ones.
+        var at = usize.From(heap.Runs[first])
+        for turn in none..32 {
+            discard turn
+            if at == 0 break
+            if usize.From((*chunkAt(at - 1)).Count) >= count return at
+            at = usize.From((*chunkAt(at - 1)).Next)
+        }
+        for list in first + 1..lists { if heap.Runs[list] != 0 return usize.From(heap.Runs[list]) }
+    }
+    0
+}
+
+// Addresses for so many chunks more. The core gives more each time, so that it is asked rarely.
+fn growHeap(count usize) bool {
+    // SAFETY: the caller has the lock.
+    unsafe {
+        if !heap.IsReady {
+            if !showEmpty(chunksAt, heapRoom / chunkSize * chunkRoom) return false
+            heap.IsReady = true
+        }
+        if heap.Used + count <= heap.Shown return true
+        const least = heap.Used + count - heap.Shown
+        var more usize = if heap.Shown < 1024 { 1024 } else { heap.Shown }
+        if more > 65536 { more = 65536 }
+        if more < least { more = least }
+        if heap.Shown + more > heapRoom / chunkSize return false
+        if !showEmpty(heapAt + heap.Shown * chunkSize, more * chunkSize) return false
+        heap.Shown += more
+    }
+    true
+}
+
+// The address of so many chunks in a row, or 0.
+fn takeChunks(count usize, kind usize) usize {
+    if count >= heapRoom / chunkSize return 0
+    // SAFETY: the lock guards the heap.
+    unsafe {
+        take(addressOf(heap.Lock))
+        var index usize = 0
+        const found = findRun(count)
+        if found != 0 {
+            index = found - 1
+            const whole = usize.From((*chunkAt(index)).Count)
+            const dirty = (*chunkAt(index)).Dirty
+            takeRun(index)
+            const rest = (whole - count) * chunkSize
+            if rest != 0 { addRun(index + count, whole - count, if dirty < rest { dirty } else { rest }) }
+        } else {
+            if !growHeap(count) {
+                drop(addressOf(heap.Lock))
+                return 0
+            }
+            index = heap.Used
+            heap.Used += count
+        }
+        const chunk = chunkAt(index)
+        (*chunk).Kind = small(kind)
+        (*chunk).Count = small(count)
+        // Whoever looks at the neighbour of a run asks its last chunk.
+        (*chunkAt(index + count - 1)).Kind = small(kind)
+        drop(addressOf(heap.Lock))
+        return heapAt + index * chunkSize
+    }
+}
+
+fn giveChunks(index usize) void {
+    // SAFETY: the lock guards the heap, and the run belongs to the caller.
+    unsafe {
+        take(addressOf(heap.Lock))
+        var from = index
+        var count = usize.From((*chunkAt(index)).Count)
+        const size = count * chunkSize
+        var dirty = size
+        if heap.Idle + size > mostIdle &&
+            isDone(call.Forget(call.None, heapAt + index * chunkSize, heapAt + index * chunkSize + size)) {
+            dirty = 0
+        }
+        if index != 0 && usize.From((*chunkAt(index - 1)).Kind) == isFree {
+            const before = usize.From((*chunkAt(index - 1)).Count)
+            from -= before
+            count += before
+            dirty += (*chunkAt(from)).Dirty
+            takeRun(from)
+        }
+        const after = from + count
+        if after < heap.Used && usize.From((*chunkAt(after)).Kind) == isFree {
+            count += usize.From((*chunkAt(after)).Count)
+            dirty += (*chunkAt(after)).Dirty
+            takeRun(after)
+        }
+        // A chunk in the middle of a free run says nothing.
+        (*chunkAt(index)).Kind = 0
+        addRun(from, count, dirty)
+        drop(addressOf(heap.Lock))
+    }
+}
+
+// How many bytes of a class go from all to one thread at once.
+fn portion(size usize) usize {
+    const wanted = size * 32
+    if wanted < page { page } else { if wanted > chunkSize { chunkSize } else { wanted } }
+}
+
+// Gives a thread that has no block of a class some, and gives the first of them, or 0.
+fn refill(kept *Kept, class usize) usize {
+    const size = sizeOfClass(class)
+    // SAFETY: the lock guards the shelf, and the thread owns what it keeps.
+    unsafe {
+        const shelf = addressOf(heap.Shelves[class])
+        take(addressOf((*shelf).Lock))
+        const first = (*shelf).First
+        if first != 0 {
+            var last = first
+            var count usize = 1
+            const most = portion(size) / size
+            while count < most && load(last) != 0 {
+                last = load(last)
+                count += 1
+            }
+            (*shelf).First = load(last)
+            drop(addressOf((*shelf).Lock))
+            store(last, 0)
+            (*kept).First = load(first)
+            (*kept).Count = count - 1
+            return first
+        }
+        if (*shelf).From == (*shelf).End {
+            const from = takeChunks(1, class + 1)
+            if from == 0 {
+                drop(addressOf((*shelf).Lock))
+                return 0
+            }
+            (*shelf).From = from
+            (*shelf).End = from + chunkSize / size * size
+        }
+        const from = (*shelf).From
+        const left = (*shelf).End - from
+        const wanted = portion(size) / size * size
+        const part = if wanted < left { wanted } else { left }
+        (*shelf).From = from + part
+        drop(addressOf((*shelf).Lock))
+        (*kept).From = from + size
+        (*kept).End = from + part
+        return from
+    }
+}
+
+// Gives half of the free blocks of a thread to all, or with `whole` everything that it has.
+fn shareKept(kept *Kept, class usize, whole bool) void {
+    // SAFETY: the thread owns what it keeps, and the lock guards the shelf.
+    unsafe {
+        if whole {
+            while (*kept).From != (*kept).End {
+                store((*kept).From, (*kept).First)
+                (*kept).First = (*kept).From
+                (*kept).Count += 1
+                (*kept).From += sizeOfClass(class)
+            }
+        }
+        const first = (*kept).First
+        if first == 0 return
+        const count = if whole { (*kept).Count } else { (*kept).Count / 2 }
+        var last = first
+        for turn in 1..count {
+            discard turn
+            last = load(last)
+        }
+        (*kept).First = load(last)
+        (*kept).Count -= count
+        const shelf = addressOf(heap.Shelves[class])
+        take(addressOf((*shelf).Lock))
+        store(last, (*shelf).First)
+        (*shelf).First = first
+        drop(addressOf((*shelf).Lock))
+    }
+}
+
+// What a thread keeps at most of one class.
+fn mostKept(size usize) usize {
+    const count = chunkSize / size * 2
+    if count > 512 { 512 } else { count }
+}
+
+extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate {
+    var size = length
+    if alignment > 16 {
+        // A power of two begins at a multiple of itself, and a run at a multiple of a chunk.
+        if alignment > chunkSize { panic("a block with this alignment is not possible") }
+        size = if size > alignment { size } else { alignment }
+        if size <= largestBlock { size = 2 << highest(size - 1) }
+    }
+    // SAFETY: the thread owns what it keeps. A null pointer says that nothing is left.
+    unsafe {
+        if size > largestBlock {
+            const count = (size + chunkSize - 1) / chunkSize
+            return pointerFromAddress<*void>(if size > heapRoom { 0 } else { takeChunks(count, isTaken) })
+        }
+        const class = classOf(size)
+        const kept = addressOf((*mine()).Kept[class])
+        const first = (*kept).First
+        if first != 0 {
+            (*kept).First = load(first)
+            (*kept).Count -= 1
+            return pointerFromAddress<*void>(first)
+        }
+        const from = (*kept).From
+        if from != (*kept).End {
+            (*kept).From = from + sizeOfClass(class)
+            return pointerFromAddress<*void>(from)
+        }
+        return pointerFromAddress<*void>(refill(kept, class))
+    }
+}
+
+extern c fn release(block *void) void as foundation_image_release {
+    const at = pointerAddress(block)
+    if at < heapAt || at >= heapAt + heapRoom { panic("a block was given back that nobody took") }
+    const index = (at - heapAt) >> chunkBits
+    // SAFETY: the block belongs to the caller, so its chunk does not change now.
+    unsafe {
+        const kind = usize.From((*chunkAt(index)).Kind)
+        if kind == isTaken && at % chunkSize == 0 {
+            giveChunks(index)
+            return
+        }
+        if kind == 0 || kind > classes { panic("a block was given back that nobody took") }
+        const class = kind - 1
+        const kept = addressOf((*mine()).Kept[class])
+        store(at, (*kept).First)
+        (*kept).First = at
+        (*kept).Count += 1
+        if (*kept).Count > mostKept(sizeOfClass(class)) { shareKept(kept, class, false) }
+    }
+}

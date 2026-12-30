@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+import six.paths
+import six.start
+
+// The memory that this program shares with the one that has the files. It has several parts, so that threads do
+// not wait for each other. A part has room for two names and for bytes.
+
+const deskAt usize = 9 << 40
+const slots usize = 16
+const nameRoom usize = 4096
+const slotBytes usize = 256 << 10
+const slotRoom usize = 2 * nameRoom + slotBytes
+const deskSize usize = slots * slotRoom
+const isReady u32 = 2
+
+@layout(c)
+struct Desk {
+    Lock atomic.Atomic<u32>
+    State atomic.Atomic<u32>
+    // The gate to the files, and this memory.
+    Gate usize
+    Memory usize
+    // Which parts somebody uses, a bit for each.
+    Taken atomic.Atomic<u32>
+    // How many threads wait for one.
+    Waiting atomic.Atomic<u32>
+}
+
+export c var desk Desk as six_runtime_desk = Desk {}
+
+// The way to the files, which the first call that needs it opens.
+fn tree() paths.Tree {
+    // SAFETY: the tree does not change any more once it is ready.
+    unsafe {
+        if desk.State.Load(.Acquire) != isReady { openDesk() }
+        return paths.Joined(desk.Gate, desk.Memory, deskSize, deskAt)
+    }
+}
+
+fn openDesk() void {
+    // SAFETY: the lock guards the desk.
+    unsafe {
+        take(addressOf(desk.Lock))
+        if desk.State.Load(.Relaxed) != isReady {
+            const gate = start.Find(here.Block, "files")
+            if gate == start.None { panic("this program may not use files") }
+            var memory = start.Find(here.Block, "desk")
+            const isNew = memory == start.None
+            if isNew { memory = valueOr(call.NewMemory(deskSize / page), call.None) }
+            if memory == call.None || !showShared(memory, deskAt, deskSize) { panic("no memory to talk about files") }
+            if isNew {
+                const found = paths.Begin(gate, memory, deskSize, deskAt) else { panic("nobody has files") }
+                discard found
+            }
+            desk.Gate = gate
+            desk.Memory = memory
+            desk.State.Store(isReady, .Release)
+        }
+        drop(addressOf(desk.Lock))
+    }
+}
+
+// Takes a part of the shared memory, most likely the one that this thread had last.
+fn takeSlot() usize {
+    // SAFETY: the numbers live as long as the program.
+    unsafe {
+        // Whoever has a part writes to it at once.
+        if desk.State.Load(.Acquire) != isReady { openDesk() }
+        const thread = mine()
+        while true {
+            const seen = desk.Taken.Load(.Relaxed)
+            const bits = usize.From(seen)
+            var slot = (*thread).Slot
+            for turn in none..slots {
+                discard turn
+                if (bits >> slot & 1) == 0 break
+                slot = (slot + 1) % slots
+            }
+            if (bits >> slot & 1) != 0 {
+                discard desk.Waiting.Add(1, .SequentiallyConsistent)
+                discard call.Wait(desk.Taken, seen, 0)
+                discard desk.Waiting.Subtract(1, .Relaxed)
+                continue
+            }
+            const bit = small(1 << slot)
+            if (desk.Taken.Or(bit, .SequentiallyConsistent) & bit) != 0 continue
+            (*thread).Slot = slot
+            return slot
+        }
+    }
+    0
+}
+
+fn dropSlot(slot usize) void {
+    // SAFETY: the numbers live as long as the program.
+    unsafe {
+        discard desk.Taken.And(small(0xffffffff - (1 << slot)), .SequentiallyConsistent)
+        if desk.Waiting.Load(.SequentiallyConsistent) != 0 { discard call.Wake(desk.Taken, 1) }
+    }
+}
+
+// Where a part has its two names and its bytes, counted from the beginning of the shared memory.
+fn nameIn(slot usize, which usize) usize { slot * slotRoom + which * nameRoom }
+
+fn bytesIn(slot usize) usize { slot * slotRoom + 2 * nameRoom }
+
+// Puts a name into a part.
+fn putName(slot usize, which usize, name usize, size usize) paths.Place {
+    const at = nameIn(slot, which)
+    // SAFETY: bounds: the callers checked that the name fits.
+    unsafe { bytes.Copy(name, deskAt + at, size) }
+    paths.Place { At = at Size = size }
+}

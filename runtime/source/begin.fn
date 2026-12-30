@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.call
+import six.start
+
+// How a program begins and ends, its words and variables, and what it prints.
+
+const none usize = 0
+const page usize = call.PageSize
+const reportAt usize = 6 << 40
+const clockAt usize = reportAt + 16 * page
+
+@layout(c)
+struct Program {
+    Block *start.Block
+    Report *start.Report
+    // The addresses of the words and of the variables, each list with a zero at its end.
+    Words usize
+    Variables usize
+    // The page that tells when the machine started, once somebody asked for the time.
+    Clock usize
+    // The folder where names begin, and the rights that new files do not get.
+    Folder usize
+    Hidden usize
+    // Whether a write to a pipe without readers is an error.
+    HearsBroken bool
+}
+
+export c var here Program as six_runtime_program = Program {}
+
+extern c fn mainOfProgram(count i32, words *void) i32 as foundation_main
+
+extern c fn begin(address usize) never as _start {
+    // SAFETY: whoever starts a program gives it a block, and only one thread runs.
+    unsafe {
+        const block = start.At(address)
+        here.Block = block
+        here.Folder = (*block).Folder
+        here.Hidden = (*block).Hidden
+        if (*block).Report != start.None {
+            const good = isDone(call.Map(call.None, call.Stretch {
+                Memory = (*block).Report Offset = 0 From = reportAt End = reportAt + page
+                Rights = call.Read | call.Write Private = false
+            }))
+            if good { here.Report = pointerFromAddress<*start.Report>(reportAt + (*block).ReportAt) }
+        }
+        here.Words = listOf(address + (*block).Words, (*block).WordCount)
+        here.Variables = listOf(address + (*block).Variables, (*block).VariableCount)
+        takeOpens(block)
+        const count = i32.From((*block).WordCount) else error {
+            discard error
+            panic("a program has too many words")
+        }
+        const code = mainOfProgram(count, pointerFromAddress<*void>(here.Words))
+        leave(codeFrom(code))
+    }
+}
+
+// The addresses of texts that lie one after the other, each with a zero behind it.
+fn listOf(from usize, count usize) usize {
+    // SAFETY: bounds: the block has as many texts as it says, and the list has room for one address more.
+    unsafe {
+        const list = pointerAddress(allocate((count + 1) * 8, 16))
+        if list == 0 { panic("no memory for the words of a program") }
+        var at = from
+        for index in none..count {
+            store(list + index * 8, at)
+            at += bare.NameLength(pointerFromAddress<*const u8>(at)) + 1
+        }
+        store(list + count * 8, 0)
+        return list
+    }
+}
+
+// Only the lowest 8 bits of a number reach whoever waits for the program, also of one below zero.
+fn codeFrom(code i32) usize {
+    match usize.From(code & 255) {
+        Ok(low): low
+        Err(error): {
+            discard error
+            255
+        }
+    }
+}
+
+// Ends the program with a number, after everything that it printed is out.
+fn leave(code usize) never {
+    flush()
+    leaveNow(code)
+}
+
+fn leaveNow(code usize) never {
+    // SAFETY: the report stays as long as the program.
+    unsafe {
+        if !isNull(here.Report) {
+            (*here.Report).Code.Store(small(code & 255), .Relaxed)
+            discard (*here.Report).State.Or(small(start.Finished), .Release)
+            // Whoever started this program hears of its end, so the core need not say it.
+            discard call.End(call.None)
+        }
+    }
+    call.Leave()
+}
+
+extern c fn exit(code i32) never as six_exit { leave(codeFrom(code)) }
+
+// What the program was called with, as a list of addresses that ends in a zero.
+extern c fn words() *void as six_words {
+    // SAFETY: lifetime: the list stays as long as the program.
+    unsafe { return pointerFromAddress<*void>(here.Words) }
+}
+
+extern c fn variables() *void as six_variables {
+    // SAFETY: lifetime: the list stays as long as the program.
+    unsafe { return pointerFromAddress<*void>(here.Variables) }
+}
+
+// The value of a variable, or null. The name ends in a zero.
+extern c fn variable(name *const u8) *const u8 as six_variable {
+    const size = bare.NameLength(name)
+    // SAFETY: bounds: every text ends in a zero, which differs from each letter of the name and from =.
+    unsafe {
+        var at = here.Variables
+        while load(at) != 0 {
+            const text = pointerFromAddress<*const u8>(load(at))
+            var same usize = 0
+            while same < size && *(text + same) == *(name + same) { same += 1 }
+            if same == size && *(text + size) == 61 return text + size + 1
+            at += 8
+        }
+        return null<*const u8>()
+    }
+}
+
+// What is printed goes out in larger pieces, and at the end of each line when somebody watches.
+const printRoom usize = 8192
+
+@layout(c)
+struct Printed {
+    Lock atomic.Atomic<u32>
+    Size usize
+    Bytes [8192]u8
+}
+
+export c var printed Printed as six_runtime_printed = Printed {}
+
+extern c fn printPart(from *const u8, length usize) void as foundation_image_write {
+    // SAFETY: bounds: a piece goes in only when there is room for it, under the lock.
+    unsafe {
+        take(addressOf(printed.Lock))
+        if printed.Size + length > printRoom { flushPrinted() }
+        if length > printRoom {
+            discard writeWhole(1, pointerAddress(from), length)
+        } else {
+            bytes.Copy(pointerAddress(from), pointerAddress(addressOf(printed.Bytes[0])) + printed.Size, length)
+            printed.Size += length
+            const isEnd = length != 0 && *(from + (length - 1)) == 10
+            if isEnd && isWatched(1) { flushPrinted() }
+        }
+        drop(addressOf(printed.Lock))
+    }
+}
+
+fn flushPrinted() void {
+    // SAFETY: the caller has the lock.
+    unsafe {
+        const size = printed.Size
+        printed.Size = 0
+        if size != 0 { discard writeWhole(1, pointerAddress(addressOf(printed.Bytes[0])), size) }
+    }
+}
+
+fn flush() void {
+    // SAFETY: the lock guards what was printed.
+    unsafe {
+        take(addressOf(printed.Lock))
+        flushPrinted()
+        drop(addressOf(printed.Lock))
+    }
+}
+
+fn sayError(from *const u8, length usize) void { discard writeWhole(2, pointerAddress(from), length) }
+
+fn sayErrorText(value String) void {
+    var room [64]u8 = [0; 64]
+    // SAFETY: bounds: the runtime says only short texts here.
+    unsafe {
+        const at = pointerAddress(addressOf(room[0]))
+        if len(value) > 64 return
+        discard writeWhole(2, at, call.PutText(at, value))
+    }
+}
+
+fn sayErrorNumber(value usize) void {
+    if value > 9 { sayErrorNumber(value / 10) }
+    const digit = small(48 + value % 10)
+    // SAFETY: the lowest byte of a number is its first one on every target.
+    unsafe { discard writeWhole(2, pointerAddress(addressOf(digit)), 1) }
+}
+
+extern c fn failed(failure *const bare.Failure) never as foundation_image_failed {
+    // SAFETY: lifetime: the failure and its place live until the program ends.
+    unsafe {
+        sayErrorText("foundation panic: ")
+        sayError((*failure).Message, (*failure).Length)
+        sayErrorText("\n")
+        const place = (*failure).Place
+        if !isNull(place) {
+            sayErrorText("  at ")
+            sayError((*place).Package, bare.NameLength((*place).Package))
+            sayErrorText(".")
+            sayError((*place).Function, bare.NameLength((*place).Function))
+            sayErrorText(" (")
+            sayError((*place).Source, bare.NameLength((*place).Source))
+            sayErrorText(":")
+            sayErrorNumber(usize.From((*place).Line))
+            sayErrorText(":")
+            sayErrorNumber(usize.From((*place).Column))
+            sayErrorText(")\n")
+        }
+        // The lock of the printed text can belong to this thread, so that text stays where it is.
+    }
+    leaveNow(1)
+}
+
+/// Nothing. A program that imports the runtime instead of being linked with it names it with this.
+fn Present() void {}

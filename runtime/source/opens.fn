@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+import six.paths
+import six.start
+
+// The open files of the program. A number from 0 on names one, and several numbers can name the same one. An
+// answer below zero is the number of an error, as Linux counts them.
+
+const numbersAt usize = 7 << 40
+const mostNumbers usize = 65536
+const opensAt usize = numbersAt + mostNumbers * 8
+const openRoom usize = 128
+const opensEnd usize = opensAt + mostNumbers * openRoom
+// Where memory of open files is shown: one stretch for each of them.
+const showsAt usize = 8 << 40
+const showRoom usize = 1 << 20
+
+const notAllowed usize = 1
+const missing usize = 2
+const broken usize = 5
+const noDevice usize = 6
+const badFile usize = 9
+const again usize = 11
+const noMemory usize = 12
+const denied usize = 13
+const exists usize = 17
+const notFolder usize = 20
+const isFolder usize = 21
+const invalid usize = 22
+const tooMany usize = 24
+const noTerminal usize = 25
+const noSpace usize = 28
+const notSeekable usize = 29
+const fixed usize = 30
+const noReader usize = 32
+const range usize = 34
+const tooLong usize = 36
+const notThere usize = 38
+const filled usize = 39
+const unsupported usize = 95
+
+@layout(c)
+struct Open {
+    Kind usize
+    Flags usize
+    // The number of the file, or the token of an end of a pipe.
+    // Of a pipe to write to: its name in the lock for writers, or 0.
+    File usize
+    Token usize
+    // The memory of a pipe, and where it is shown.
+    Memory usize
+    At usize
+    // Where the next read or write begins. Programs that share it have it in memory of its own.
+    Position atomic.Atomic<usize>
+    Shared usize
+    SharedMemory usize
+    // The token of this program for its place among the writers of a pipe.
+    PlaceToken usize
+    // The token that tells the other side of a pipe when this program is gone, from its first read or write on.
+    GoneToken usize
+    // The token that wakes the others who want to write when this program is gone.
+    LeftToken usize
+    // How many numbers name this, and how many calls use it at the moment.
+    Users atomic.Atomic<u32>
+    // The next free place.
+    Next usize
+}
+
+@layout(c)
+struct Opens {
+    Lock atomic.Atomic<u32>
+    // No number below this one is free, and all from `End` on are.
+    Lowest usize
+    End usize
+    Used usize
+    Free usize
+}
+
+export c var opens Opens as six_runtime_opens = Opens {}
+
+fn fail(code usize) isize { 0 - toSigned(code) }
+
+fn toSigned(value usize) isize {
+    match isize.From(value) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            panic("a number is too large for an answer")
+        }
+    }
+}
+
+// The number of a file as a place in the table. One below zero becomes too large.
+fn placeOf(file i32) usize {
+    match usize.From(file) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            ~none
+        }
+    }
+}
+
+fn numberAt(place usize) *atomic.Atomic<usize> {
+    // SAFETY: bounds: the callers stay below `mostNumbers`.
+    unsafe { return pointerFromAddress<*atomic.Atomic<usize>>(numbersAt + place * 8) }
+}
+
+fn openAt(address usize) *Open {
+    // SAFETY: the callers have the address of an open file.
+    unsafe { return pointerFromAddress<*Open>(address) }
+}
+
+fn isMany() bool {
+    // SAFETY: it only ever becomes true, and before that only one thread runs.
+    unsafe { return crew.IsMany }
+}
+
+// Finds the open file behind a number for the time of a call, or gives 0. Another thread could close it.
+fn use(file i32) usize {
+    const place = placeOf(file)
+    if place >= mostNumbers return 0
+    // SAFETY: the places of open files stay as long as the program.
+    unsafe {
+        if !isMany() return (*numberAt(place)).Load(.Relaxed)
+        while true {
+            const address = (*numberAt(place)).Load(.Acquire)
+            if address == 0 return 0
+            const users = addressOf((*openAt(address)).Users)
+            var seen = (*users).Load(.Relaxed)
+            while seen != 0 {
+                const before = (*users).CompareExchange(seen, seen + 1, .Acquire)
+                if before == seen break
+                seen = before
+            }
+            if seen == 0 continue
+            // The place could have gone to another file meanwhile.
+            if (*numberAt(place)).Load(.Acquire) == address return address
+            letGoOpen(address)
+        }
+    }
+    0
+}
+
+fn used(address usize) void { if isMany() { letGoOpen(address) } }
+
+fn letGoOpen(address usize) void {
+    // SAFETY: the caller has a share of the open file.
+    unsafe {
+        const open = openAt(address)
+        if (*open).Users.Subtract(1, .AcquireRelease) != 1 return
+        const kind = (*open).Kind
+        if kind == start.Disk { discard withoutValue(tree().LetGo((*open).File)) }
+        if kind == start.Reader || kind == start.Writer {
+            discard call.TakeAway(call.None, (*open).At, (*open).At + pipeSize)
+            if (*open).PlaceToken != call.None { discard call.Drop((*open).PlaceToken) }
+            // After the place, so that those who look again find it left.
+            if (*open).LeftToken != call.None { discard call.Drop((*open).LeftToken) }
+            if (*open).GoneToken != call.None { discard call.Drop((*open).GoneToken) }
+            discard call.Drop((*open).Token)
+            discard call.Drop((*open).Memory)
+        }
+        if (*open).Shared != 0 {
+            discard call.TakeAway(call.None, (*open).Shared, (*open).Shared + page)
+            discard call.Drop((*open).SharedMemory)
+        }
+        take(addressOf(opens.Lock))
+        (*open).Kind = start.Nothing
+        (*open).Next = opens.Free
+        opens.Free = address
+        drop(addressOf(opens.Lock))
+    }
+}
+
+fn withoutValue(outcome Result<void, usize>) usize {
+    match outcome {
+        Ok: 0
+        Err(why): why
+    }
+}
+
+// A place for a new open file that one user has, or 0.
+fn newOpen(kind usize, flags usize) usize {
+    // SAFETY: the lock guards the places, and a new one belongs to the caller.
+    unsafe {
+        take(addressOf(opens.Lock))
+        var address = opens.Free
+        if address != 0 {
+            opens.Free = (*openAt(address)).Next
+        } else {
+            if opens.Used < mostNumbers {
+                address = opensAt + opens.Used * openRoom
+                opens.Used += 1
+            }
+        }
+        drop(addressOf(opens.Lock))
+        if address == 0 return 0
+        const open = openAt(address)
+        (*open).Kind = kind
+        (*open).Flags = flags
+        (*open).File = 0
+        (*open).Token = 0
+        (*open).Memory = 0
+        (*open).At = 0
+        (*open).Position.Store(0, .Relaxed)
+        (*open).Shared = 0
+        (*open).SharedMemory = 0
+        (*open).PlaceToken = call.None
+        (*open).GoneToken = call.None
+        (*open).LeftToken = call.None
+        (*open).Users.Store(1, .Release)
+        return address
+    }
+}
+
+// Where the memory of an open file is shown.
+fn showOf(address usize) usize { showsAt + (address - opensAt) / openRoom * showRoom }
+
+// Gives an open file the lowest free number from some number on. The number takes over the share of the caller.
+fn name(address usize, least usize) isize {
+    // SAFETY: bounds: the lock guards the numbers.
+    unsafe {
+        take(addressOf(opens.Lock))
+        var place = if least > opens.Lowest { least } else { opens.Lowest }
+        while place < mostNumbers && (*numberAt(place)).Load(.Relaxed) != 0 { place += 1 }
+        if place >= mostNumbers {
+            drop(addressOf(opens.Lock))
+            letGoOpen(address)
+            return fail(tooMany)
+        }
+        (*numberAt(place)).Store(address, .Release)
+        if least <= opens.Lowest { opens.Lowest = place + 1 }
+        if place >= opens.End { opens.End = place + 1 }
+        drop(addressOf(opens.Lock))
+        return toSigned(place)
+    }
+}
+
+// Takes what a number names away from it, or gives 0.
+fn takeNumber(place usize) usize {
+    if place >= mostNumbers return 0
+    // SAFETY: bounds: the lock guards the numbers.
+    unsafe {
+        take(addressOf(opens.Lock))
+        const address = (*numberAt(place)).Load(.Relaxed)
+        if address != 0 {
+            (*numberAt(place)).Store(0, .Release)
+            if place < opens.Lowest { opens.Lowest = place }
+        }
+        drop(addressOf(opens.Lock))
+        return address
+    }
+}
+
+extern c fn close(file i32) isize as six_close {
+    const address = takeNumber(placeOf(file))
+    if address == 0 return fail(badFile)
+    letGoOpen(address)
+    0
+}
+
+// A share of what a number names that stays until `letGoOpen`, also when only one thread runs.
+fn keep(file i32) usize {
+    const address = use(file)
+    if address == 0 || isMany() return address
+    // SAFETY: only this thread runs.
+    unsafe { discard (*openAt(address)).Users.Add(1, .Relaxed) }
+    address
+}
+
+// Gives what a number names the next free number from `least` on as well.
+extern c fn copyNumber(file i32, least i32) isize as six_copy {
+    const from = placeOf(least)
+    if from >= mostNumbers return fail(invalid)
+    const address = keep(file)
+    if address == 0 return fail(badFile)
+    name(address, from)
+}
+
+// Lets the number `to` name what `file` names. What it named before is closed.
+extern c fn putNumber(file i32, to i32) isize as six_copy_to {
+    const place = placeOf(to)
+    if place >= mostNumbers return fail(badFile)
+    const address = keep(file)
+    if address == 0 return fail(badFile)
+    if file == to {
+        letGoOpen(address)
+        return toSigned(place)
+    }
+    // SAFETY: bounds: the lock guards the numbers.
+    unsafe {
+        take(addressOf(opens.Lock))
+        const old = (*numberAt(place)).Load(.Relaxed)
+        (*numberAt(place)).Store(address, .Release)
+        if place == opens.Lowest { opens.Lowest = place + 1 }
+        if place >= opens.End { opens.End = place + 1 }
+        drop(addressOf(opens.Lock))
+        if old != 0 { letGoOpen(old) }
+    }
+    toSigned(place)
+}
+
+// The open files that the program begins with.
+fn takeOpens(block *start.Block) void {
+    if !showEmpty(numbersAt, opensEnd - numbersAt) { panic("no memory for open files") }
+    // SAFETY: bounds: the block says how many there are.
+    unsafe {
+        const all = start.OpensOf(block)
+        for index in none..(*block).OpenCount {
+            const given = *(all + index)
+            if given.Number >= mostNumbers { panic("an open file has a wrong number") }
+            const address = newOpen(given.Kind, given.Flags)
+            const open = openAt(address)
+            (*open).File = given.File
+            (*open).Token = given.Token
+            if given.Kind == start.Reader || given.Kind == start.Writer {
+                (*open).File = 0
+                (*open).Memory = given.Memory
+                (*open).At = showOf(address)
+                if !showShared(given.Memory, (*open).At, pipeSize) { panic("a pipe has no memory") }
+            }
+            if given.Position != start.None {
+                (*open).SharedMemory = given.Position
+                (*open).Shared = showOf(address)
+                if !showShared(given.Position, (*open).Shared, page) { panic("an open file has no position") }
+            }
+            (*numberAt(given.Number)).Store(address, .Release)
+            if given.Number >= opens.End { opens.End = given.Number + 1 }
+        }
+    }
+}
+
+fn showShared(memory usize, at usize, size usize) bool {
+    isDone(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = at End = at + size Rights = call.Read | call.Write Private = false
+    }))
+}
+
+// The place where the next read or write begins.
+fn positionOf(address usize) *atomic.Atomic<usize> {
+    // SAFETY: the caller has a share of the open file.
+    unsafe {
+        const open = openAt(address)
+        if (*open).Shared != 0 return pointerFromAddress<*atomic.Atomic<usize>>((*open).Shared)
+        return addressOf((*open).Position)
+    }
+}

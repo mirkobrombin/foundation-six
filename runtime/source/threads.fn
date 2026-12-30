@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+import six.start
+
+// The threads of the program. Each has a stack that begins at a multiple of its size, so what belongs to a thread
+// is found from the address of anything on its stack. A thread that has done its work waits for the next one, so
+// that most new threads are only woken.
+
+const stacksAt usize = 5 << 40
+const stackRoom usize = start.StackSize
+const guardRoom usize = start.GuardRoom
+const mostThreads usize = 65536
+// When more threads than this rest, a further one gives the pages of its stack back.
+const mostRested usize = 64
+const restRoom usize = 65536
+
+const isResting u32 = 0
+const isWorking u32 = 1
+
+@layout(c)
+struct Own {
+    Kept [40]Kept
+    // The place of its stack, one more than its number, or 0 for the first thread.
+    Number usize
+    // Which part of the memory that is shared with the files it used last.
+    Slot usize
+    // What it does, and what came out.
+    Work extern c fn(*void) *void
+    Data usize
+    Result usize
+    State atomic.Atomic<u32>
+    // The next one that rests.
+    Next usize
+}
+
+@layout(c)
+struct Crew {
+    Lock atomic.Atomic<u32>
+    Rested usize
+    RestedCount usize
+    // How many stacks were ever used.
+    Used usize
+    // Whether there was ever more than one thread.
+    IsMany bool
+}
+
+export c var crew Crew as six_runtime_crew = Crew {}
+
+// What belongs to the thread that asks.
+fn mine() *Own {
+    var here usize = 0
+    // SAFETY: lifetime: the stack stays as long as the thread, and its end is not used for anything else.
+    unsafe {
+        const at = pointerAddress(addressOf(here))
+        return pointerFromAddress<*Own>((at & ~(stackRoom - 1)) + stackRoom - start.OwnRoom)
+    }
+}
+
+fn ownAt(number usize) *Own {
+    // SAFETY: bounds: the callers name a stack that is there.
+    unsafe {
+        return pointerFromAddress<*Own>(stacksAt + number * stackRoom - start.OwnRoom)
+    }
+}
+
+extern c fn beginThread(place usize) never as six_runtime_begin_thread {
+    // SAFETY: whoever starts work fills the place in and does not touch it before the work is done.
+    unsafe {
+        const mine = pointerFromAddress<*Own>(place)
+        while true {
+            const work = (*mine).Work
+            (*mine).Result = pointerAddress(work(pointerFromAddress<*void>((*mine).Data)))
+            (*mine).State.Store(isResting, .Release)
+            discard call.Wake((*mine).State, everybody)
+            while (*mine).State.Load(.Acquire) == isResting { discard call.Wait((*mine).State, isResting, 0) }
+        }
+    }
+    call.LeaveThread()
+}
+
+// A stack for a new thread, as the number of its place, or 0. The caller has the lock.
+fn newStack() usize {
+    // SAFETY: the lock guards the crew.
+    unsafe {
+        if crew.Used == mostThreads return 0
+        const from = stacksAt + crew.Used * stackRoom
+        if !showEmpty(from + guardRoom, stackRoom - guardRoom) return 0
+        crew.Used += 1
+        return crew.Used
+    }
+}
+
+// Starts a function in a thread of its own. Gives the number of the thread, or 0.
+fn startThread(work extern c fn(*void) *void, data usize) usize {
+    // SAFETY: the lock guards the crew, and a thread that rests belongs to whoever takes it.
+    unsafe {
+        take(addressOf(crew.Lock))
+        crew.IsMany = true
+        const rested = crew.Rested
+        if rested != 0 {
+            const other = ownAt(rested)
+            crew.Rested = (*other).Next
+            crew.RestedCount -= 1
+            drop(addressOf(crew.Lock))
+            (*other).Work = work
+            (*other).Data = data
+            (*other).State.Store(isWorking, .Release)
+            discard call.Wake((*other).State, 1)
+            return rested
+        }
+        const number = newStack()
+        drop(addressOf(crew.Lock))
+        if number == 0 return 0
+        const other = ownAt(number)
+        (*other).Number = number
+        (*other).Work = work
+        (*other).Data = data
+        (*other).State.Store(isWorking, .Release)
+        if isDone(call.Start(beginThread, pointerAddress(other), pointerAddress(other))) return number
+        // The stack stays for the next one.
+        discard call.TakeAway(call.None, stacksAt + (number - 1) * stackRoom + guardRoom, stacksAt + number * stackRoom)
+        return 0
+    }
+}
+
+// Waits until a thread has done its work, and gives what came out.
+fn joinThread(number usize) usize {
+    // SAFETY: the number came from `startThread`, and nobody waited for this thread yet.
+    unsafe {
+        const other = ownAt(number)
+        while (*other).State.Load(.Acquire) == isWorking { discard call.Wait((*other).State, isWorking, 0) }
+        const result = (*other).Result
+        take(addressOf(crew.Lock))
+        // The thread waits near the end of its stack, so what lies far below is not used any more.
+        if crew.RestedCount >= mostRested {
+            const end = stacksAt + number * stackRoom
+            discard call.Forget(call.None, end - stackRoom + guardRoom, end - restRoom)
+        }
+        (*other).Next = crew.Rested
+        crew.Rested = number
+        crew.RestedCount += 1
+        drop(addressOf(crew.Lock))
+        return result
+    }
+}

@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.native
+
+import std.text
+
+// What the runtime offers, as a program that is linked with it sees it.
+
+@layout(c)
+struct Plan {
+    Folder i32
+    Limit usize
+    Name *const u8
+    NameSize usize
+    Words *const usize
+    Variables *const usize
+    Opens *const i32
+    OpenCount usize
+}
+
+@layout(c)
+struct Ended {
+    Code u32
+    Died u32
+}
+
+@layout(c)
+struct Facts {
+    Head [28]u8
+    Mode u32
+    Number usize
+    Size usize
+    Rest [26]usize
+}
+
+fn noFacts() Facts { Facts { Head = [0; 28] Mode = 0 Number = 0 Size = 0 Rest = [0; 26] } }
+
+extern c fn openFile(folder i32, name *const u8, size usize, flags u32, rights u32) isize as six_open
+extern c fn closeFile(file i32) isize as six_close
+extern c fn readFile(file i32, into *u8, size usize) isize as six_read
+extern c fn writeFile(file i32, from *const u8, size usize) isize as six_write
+extern c fn readFileAt(file i32, into *u8, size usize, place usize) isize as six_read_at
+extern c fn seekFile(file i32, distance isize, way i32) isize as six_seek
+extern c fn factsOf(file i32, into *Facts) isize as six_facts
+extern c fn factsNamed(folder i32, name *const u8, size usize, stays bool, into *Facts) isize as six_facts_of
+extern c fn listFolder(file i32, into *u8, room usize) isize as six_list
+extern c fn makeFile(folder i32, name *const u8, size usize, mode u32, device usize) isize as six_make
+extern c fn makeLink(folder i32, name *const u8, size usize, to *const u8, toSize usize) isize as six_make_link
+extern c fn linkTarget(folder i32, name *const u8, size usize, into *u8, room usize) isize as six_link_target
+extern c fn removeFile(folder i32, name *const u8, size usize, ofFolder bool) isize as six_remove
+extern c fn renameFile(folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize,
+    way i32) isize as six_rename
+extern c fn copyFile(file i32, least i32) isize as six_copy
+extern c fn putFile(file i32, to i32) isize as six_copy_to
+extern c fn makePipe(both *i32) isize as six_pipe
+extern c fn hearBroken(hears bool) void as six_hear_broken_pipes
+extern c fn startProgram(plan *const Plan) isize as six_start
+extern c fn waitProgram(number usize, waits bool, into *Ended) isize as six_wait
+extern c fn endProgram(number usize) isize as six_end
+extern c fn runThread(work extern c fn(*void) *void, data *void) usize as six_run
+extern c fn waitThread(number usize) *void as six_wait_run
+extern c fn timeOf(clock i32) usize as six_time
+extern c fn sleepUntil(date usize) void as six_sleep_until
+extern c fn exitWith(code i32) never as six_exit
+extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate
+extern c fn release(block *void) void as foundation_image_release
+
+const here i32 = -100
+const none usize = 0
+const page usize = 4096
+
+// Texts for the calls, which take an address and a size. Each place of the room keeps one until the next use.
+const roomAt usize = 16
+
+@layout(c)
+struct Room {
+    Texts [16][512]u8
+}
+
+export c var room Room as six_native_room = Room {}
+
+fn put(place usize, value String) *const u8 {
+    const size usize = len(value)
+    expect(size < 512 && place < 16, "a text is too long for the test")
+    // SAFETY: bounds: each place has room for 512 bytes.
+    unsafe {
+        const at = addressOf(room.Texts[place][0])
+        for index in none..size {
+            const letter = text.ByteAt(value, u64.From(index)) else { panic("no letter") }
+            const small = u8.From(letter) else { panic("no letter") }
+            *(at + index) = small
+        }
+        *(at + size) = 0
+        return at
+    }
+}
+
+fn sizeOfText(value String) usize { len(value) }
+
+fn expect(good bool, what String) void { if !good { panic(what) } }
+
+// An answer that has to be good.
+fn good(answer isize, what String) usize {
+    const value = usize.From(answer) else {
+        const zero isize = 0
+        const error = usize.From(zero - answer) else { 0 }
+        printNumber("native: the error was ", error)
+        panic(what)
+    }
+    value
+}
+
+fn signed(value usize) isize {
+    const answer = isize.From(value) else { panic("a number is too large") }
+    answer
+}
+
+fn small(value usize) i32 {
+    const answer = i32.From(value) else { panic("a number is too large") }
+    answer
+}
+
+fn digits(value usize) String {
+    const last = match value % 10 {
+        0: "0"
+        1: "1"
+        2: "2"
+        3: "3"
+        4: "4"
+        5: "5"
+        6: "6"
+        7: "7"
+        8: "8"
+        _: "9"
+    }
+    if value < 10 { last } else { digits(value / 10) + last }
+}
+
+fn printNumber(before String, value usize) void { print(before + digits(value)) }
+
+fn open(name String, flags u32) isize {
+    // SAFETY: the text stays until the next use of its place.
+    unsafe { return openFile(here, put(0, name), sizeOfText(name), flags, 0x1a4) }
+}
+
+fn close(file i32) void { expect(closeFile(file) == 0, "a file did not close") }
+
+fn read(at usize) usize {
+    // SAFETY: the tests own the memory.
+    unsafe { return *pointerFromAddress<*const usize>(at) }
+}
+
+fn write(at usize, value usize) void {
+    // SAFETY: the tests own the memory.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn byteAt(at usize) usize {
+    // SAFETY: the tests own the memory.
+    unsafe { return usize.From(*pointerFromAddress<*const u8>(at)) }
+}
+
+fn take(size usize) usize {
+    // SAFETY: the test gives the block back.
+    unsafe {
+        const at = pointerAddress(allocate(size, 16))
+        expect(at != 0, "no memory")
+        return at
+    }
+}
+
+fn give(at usize) void {
+    // SAFETY: the block belongs to the test.
+    unsafe { release(pointerFromAddress<*void>(at)) }
+}

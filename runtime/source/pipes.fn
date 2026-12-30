@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+import six.start
+
+// Pipes. Readers take no lock: each copies the bytes first and then moves the count of the read bytes, and when
+// somebody else was faster, it begins again. So a reader that ends in between harms nobody. Writers have a lock, since
+// their bytes must not mix, and it names the program that has it. When that program ends, its token tells the others,
+// and what it had begun to write was never counted.
+
+const pipeSize usize = start.PipeSize
+const pipeRoom usize = start.PipeRoom
+
+fn pipeOf(open *Open) *start.Pipe {
+    // SAFETY: the open file is an end of a pipe, whose memory is shown.
+    unsafe { return pointerFromAddress<*start.Pipe>((*open).At) }
+}
+
+// Copies between the ring and the program, in one or two pieces.
+fn turn(pipe *start.Pipe, position usize, other usize, size usize, writes bool) void {
+    const from = position % pipeRoom
+    const first = if size < pipeRoom - from { size } else { pipeRoom - from }
+    const data = pointerAddress(pipe) + page
+    // SAFETY: bounds: both pieces lie within the ring.
+    unsafe {
+        if writes {
+            bytes.Copy(other, data + from, first)
+            if first != size { bytes.Copy(other + first, data, size - first) }
+        } else {
+            bytes.Copy(data + from, other, first)
+            if first != size { bytes.Copy(data, other + first, size - first) }
+        }
+    }
+}
+
+fn rouse(waiting *const atomic.Atomic<u32>, number *const atomic.Atomic<u32>) void {
+    // SAFETY: the numbers stay while this program has an end of the pipe.
+    unsafe {
+        if (*waiting).Load(.SequentiallyConsistent) == 0 return
+        discard (*number).Add(start.Step, .SequentiallyConsistent)
+        discard call.Wake(*number, everybody)
+    }
+}
+
+// How many bytes are between two counts. Another program could have written any number there.
+fn heldBetween(from usize, to usize) usize {
+    if to < from return 0
+    if to - from > pipeRoom { pipeRoom } else { to - from }
+}
+
+fn takeBytes(pipe *start.Pipe, into usize, size usize) usize {
+    // SAFETY: the pipe stays while this program has an end of it.
+    unsafe {
+        while true {
+            const from = (*pipe).Read.Load(.SequentiallyConsistent)
+            const held = heldBetween(from, (*pipe).Written.Load(.SequentiallyConsistent))
+            const part = if size < held { size } else { held }
+            if part == 0 return 0
+            turn(pipe, from, into, part, false)
+            if (*pipe).Read.CompareExchange(from, from + part, .SequentiallyConsistent) != from continue
+            // A writer goes on when a page is free.
+            if held - part <= pipeRoom - page { rouse(addressOf((*pipe).WritersWait), addressOf((*pipe).ForWriters)) }
+            return part
+        }
+    }
+    0
+}
+
+// Makes sure that the other side hears when this program is gone, however it ends.
+fn promise(open *Open, number usize) void {
+    // SAFETY: the lock guards the open file.
+    unsafe {
+        if (*open).GoneToken != call.None return
+        take(addressOf(opens.Lock))
+        if (*open).GoneToken == call.None {
+            (*open).GoneToken = valueOr(call.NewToken((*open).Memory, number, start.OneGone), call.None)
+        }
+        drop(addressOf(opens.Lock))
+    }
+}
+
+// What a side waits with: the number as it is now, without the bit that tells about one program that is gone. The
+// number changes when the bit goes, so that nobody else who waits for it takes it for the old one.
+fn lookAgain(number *const atomic.Atomic<u32>) u32 {
+    // SAFETY: the numbers stay while this program has an end of the pipe.
+    unsafe {
+        var seen = (*number).Load(.SequentiallyConsistent)
+        while (numberFrom(seen) & start.OneGone) != 0 {
+            const next = small(numberFrom(seen) - start.OneGone + numberFrom(start.Step))
+            const old = (*number).CompareExchange(seen, next, .SequentiallyConsistent)
+            seen = if old == seen { next } else { old }
+        }
+        return seen
+    }
+}
+
+fn readPipe(open *Open, into usize, size usize) usize {
+    const pipe = pipeOf(open)
+    promise(open, start.ForWritersAt)
+    var part = takeBytes(pipe, into, size)
+    if part != 0 return part
+    // SAFETY: the pipe stays while this program has an end of it.
+    unsafe {
+        discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const seen = lookAgain(addressOf((*pipe).ForReaders))
+            part = takeBytes(pipe, into, size)
+            if part != 0 || (numberFrom(seen) & start.AllGone) != 0 break
+            discard call.Wait((*pipe).ForReaders, seen, 0)
+        }
+        discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
+    }
+    part
+}
+
+// The name of this program among the writers of a pipe, as it stands in the lock. Only the first write takes a place.
+fn nameAmongWriters(open *Open, pipe *start.Pipe) usize {
+    // SAFETY: the lock guards the open file.
+    unsafe {
+        if (*open).File != 0 return (*open).File
+        take(addressOf(opens.Lock))
+        while (*open).File == 0 {
+            for index in none..start.PipeWriters {
+                if takePlace(open, pipe, index) break
+            }
+            if (*open).File == 0 { call.Sleep(call.Ticks() + call.TicksPerMillisecond()) }
+        }
+        drop(addressOf(opens.Lock))
+        return (*open).File
+    }
+}
+
+// Takes one place for good, if nobody has it.
+fn takePlace(open *Open, pipe *start.Pipe, index usize) bool {
+    // SAFETY: bounds: the places are part of the pipe, and the caller guards the open file.
+    unsafe {
+        const place = addressOf((*pipe).Places[index])
+        const seen = (*place).Load(.Relaxed)
+        const word = numberFrom(seen)
+        if (word & (start.PlaceTaken | start.PlaceLeft)) == start.PlaceTaken return false
+        const count = (word / start.PlaceTurn + 1) % start.Turns
+        const taken = count * start.PlaceTurn | start.PlaceTaken
+        if (*place).CompareExchange(seen, small(taken), .AcquireRelease) != seen return false
+        const memory = (*open).Memory
+        const token = valueOr(call.NewToken(memory, start.PlacesAt + index * 4, start.PlaceLeft), call.None)
+        if token == call.None {
+            (*place).Store(small(taken - start.PlaceTaken), .Release)
+            return false
+        }
+        (*open).PlaceToken = token
+        (*open).LeftToken = valueOr(call.NewToken(memory, start.WriteLockAt, start.WriterGone), call.None)
+        (*open).File = count << start.TurnAt | index + 1
+    }
+    true
+}
+
+fn takePipe(pipe *start.Pipe, name usize) void {
+    // SAFETY: bounds: a wrong number of a place is not used, and the pipe stays while this program has an end.
+    unsafe {
+        const lock = addressOf((*pipe).WriteLock)
+        // Whoever waited once cannot know whether others still do.
+        var mark usize = 0
+        while true {
+            // Only an exchange that worked gives the lock. After any other one it all begins again.
+            const seen = (*lock).CompareExchange(0, small(name | mark), .Acquire)
+            if seen == 0 return
+            const word = numberFrom(seen)
+            const owner = word & start.WriterGone - 1
+            const number = owner & (1 << start.TurnAt) - 1
+            const isKnown = number != 0 && number <= start.PipeWriters
+            const watched = if isKnown { addressOf((*pipe).Places[number - 1]) } else { lock }
+            const isLeft = isKnown && numberFrom((*watched).Load(.Acquire)) != start.PlaceOf(owner)
+            if owner == 0 || isLeft {
+                // Nobody has the lock, or whoever had it is gone.
+                const wanted = small(name | mark | word & start.OthersWait)
+                if (*lock).CompareExchange(seen, wanted, .Acquire) == seen return
+                continue
+            }
+            const marked = small(owner | start.OthersWait)
+            if seen != marked && (*lock).CompareExchange(seen, marked, .Relaxed) != seen continue
+            mark = start.OthersWait
+            const both [2]call.Expected = [
+                call.Expected { Address = pointerAddress(lock) Value = numberFrom(marked) },
+                call.Expected {
+                    Address = pointerAddress(watched)
+                    Value = if isKnown { start.PlaceOf(owner) } else { numberFrom(marked) }
+                }
+            ]
+            discard call.WaitAny(pointerAddress(addressOf(both[0])), 2, 0)
+        }
+    }
+}
+
+fn dropPipe(pipe *start.Pipe) void {
+    // SAFETY: this program has the lock.
+    unsafe {
+        const lock = addressOf((*pipe).WriteLock)
+        if (numberFrom((*lock).Swap(0, .Release)) & start.OthersWait) != 0 { discard call.Wake(*lock, 1) }
+    }
+}
+
+// Puts bytes in, as many as fit. Up to a page goes in one piece, which others cannot mix with theirs.
+fn putBytes(pipe *start.Pipe, name usize, from usize, size usize) usize {
+    // SAFETY: the pipe stays while this program has an end of it.
+    unsafe {
+        takePipe(pipe, name)
+        const at = (*pipe).Written.Load(.Relaxed)
+        const room = pipeRoom - heldBetween((*pipe).Read.Load(.SequentiallyConsistent), at)
+        const part usize = if size <= room { size } else { if size <= page { 0 } else { room } }
+        if part != 0 {
+            turn(pipe, at, from, part, true)
+            (*pipe).Written.Store(at + part, .SequentiallyConsistent)
+        }
+        dropPipe(pipe)
+        if part != 0 { rouse(addressOf((*pipe).ReadersWait), addressOf((*pipe).ForReaders)) }
+        return part
+    }
+}
+
+fn writePipe(open *Open, from usize, size usize) usize {
+    const pipe = pipeOf(open)
+    promise(open, start.ForReadersAt)
+    const name = nameAmongWriters(open, pipe)
+    var done usize = 0
+    var waits = false
+    var isBroken = false
+    // SAFETY: the pipe stays while this program has an end of it.
+    unsafe {
+        while done < size {
+            const seen = lookAgain(addressOf((*pipe).ForWriters))
+            if (numberFrom(seen) & start.AllGone) != 0 {
+                isBroken = true
+                break
+            }
+            const part = putBytes(pipe, name, from + done, size - done)
+            done += part
+            if part != 0 continue
+            if !waits {
+                // Look once more after saying so.
+                waits = true
+                discard (*pipe).WritersWait.Add(1, .SequentiallyConsistent)
+                continue
+            }
+            discard call.Wait((*pipe).ForWriters, seen, 0)
+        }
+        if waits { discard (*pipe).WritersWait.Subtract(1, .Relaxed) }
+        if isBroken {
+            // Nobody reads any more. A program that did not ask to hear of that has nothing left to do.
+            if !here.HearsBroken { leaveNow(141) }
+            return if done != 0 { done } else { isError | noReader }
+        }
+    }
+    done
+}
+
+// Whether a write to a pipe that nobody reads gives an error. Otherwise it ends the program with 141.
+extern c fn hearBroken(hears bool) void as six_hear_broken_pipes {
+    // SAFETY: a number that one thread changes at most.
+    unsafe { here.HearsBroken = hears }
+}
+
+// Makes a pipe, and writes the numbers of both ends: the one to read from, and the one to write to.
+extern c fn makePipe(both *i32) isize as six_pipe {
+    const memory = valueOr(call.NewMemory(pipeSize / page), call.None)
+    if memory == call.None return fail(noMemory)
+    const reader = endOf(memory, start.Reader)
+    const writer = if reader < 0 { reader } else { endOf(memory, start.Writer) }
+    discard call.Drop(memory)
+    const from = i32.From(reader) else { return fail(noMemory) }
+    if writer < 0 {
+        if reader >= 0 { discard close(from) }
+        return writer
+    }
+    const to = i32.From(writer) else { return fail(noMemory) }
+    // SAFETY: bounds: the caller has room for two numbers.
+    unsafe {
+        *both = from
+        *(both + 1) = to
+    }
+    0
+}
+
+fn endOf(memory usize, kind usize) isize {
+    const isReader = kind == start.Reader
+    const address = newOpen(kind, if isReader { start.MayRead } else { start.MayWrite })
+    if address == 0 return fail(tooMany)
+    // SAFETY: a new open file belongs to the caller.
+    unsafe {
+        const open = openAt(address)
+        (*open).At = showOf(address)
+        (*open).Memory = valueOr(call.Copy(memory, call.All), call.None)
+        const number = if isReader { start.ForWritersAt } else { start.ForReadersAt }
+        (*open).Token = valueOr(call.NewToken(memory, number, start.AllGone), call.None)
+        const good = (*open).Memory != call.None && (*open).Token != call.None &&
+            showShared(memory, (*open).At, pipeSize)
+        if !good {
+            letGoOpen(address)
+            return fail(noMemory)
+        }
+    }
+    nameOpened(address)
+}

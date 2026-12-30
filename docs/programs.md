@@ -1,0 +1,45 @@
+# Programs with the runtime
+
+A usual program, such as `ls`, uses the package `runtime`. It turns files, memory, threads, pipes and other programs into
+requests to the core and to the services. No C library and no layer for Linux is involved.
+
+## The start
+
+Whoever starts a program writes a block for it (package `start`): the words and variables, the folder, the user, the
+open files, and a list of handles with names. The block has a version and a size at its beginning, so it can grow. The
+program can only read it.
+
+| Name | Handle |
+| --- | --- |
+| `purse` | pays for the memory of the program and of all that it starts |
+| `files` | a gate to the service for files |
+| `desk` | the memory that it shares with that service |
+| `clock` | a page with the time of day |
+
+A program that is missing one of them starts anyway, and what needs it gives an error.
+
+`_start` in `runtime` reads the block and calls the function `foundation_main` with the words.
+
+## The end
+
+The parent gives each program a page for its report. The program writes its number there and leaves. A token on the same
+page tells the parent that the program is gone, however that happened. So `six_wait` tells apart a program that gave a
+number and one that something else ended.
+
+## Memory and threads
+
+Blocks up to 32 KB come from chunks of 64 KB with blocks of one size, larger ones are runs of chunks. Each thread keeps free
+blocks of its own. Every stack is 8 MB large and begins at a multiple of that, so a thread finds what belongs to it from
+the address of its stack. A thread that is done waits for the next work.
+
+## Pipes
+
+A pipe is memory that all programs with one of its ends share: counts of the written and the read bytes, and a ring of
+64 KB. The core is asked only to wait and to wake.
+
+- Readers take no lock. They copy first and then move the count, and begin again when another one was faster.
+- Writers have a lock, because up to 4096 bytes of one write may not mix with others. The lock names its owner.
+- Each program with an end has tokens in the pipe. When it ends in the middle of a write, the next one takes over the
+  lock, and what was half written was never counted.
+
+Writing to a pipe that nobody reads ends the program with 141, unless it asked for an error instead.

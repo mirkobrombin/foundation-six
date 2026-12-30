@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import six.bytes
+import six.call
+import six.files
+import six.paths
+import six.start
+
+// Changing names and what is known about files.
+
+// A name in a part of the shared memory, with the folder where it begins. An error is above `mostNumbers`.
+struct Named {
+    Folder usize
+    Place paths.Place
+    Why usize
+}
+
+fn nameInto(slot usize, which usize, folder i32, name usize, size usize) Named {
+    var why usize = 0
+    if size == 0 { why = missing }
+    if size > nameRoom { why = tooLong }
+    if why != 0 return Named { Folder = 0 Place = paths.NoPlace() Why = why }
+    const from = folderOf(folder, name, size)
+    if from > noFolder return Named { Folder = 0 Place = paths.NoPlace() Why = from - noFolder }
+    Named { Folder = from Place = putName(slot, which, name, size) Why = 0 }
+}
+
+fn answerTo(outcome Result<void, usize>) isize {
+    match outcome {
+        Ok: 0
+        Err(why): fail(nameError(why))
+    }
+}
+
+fn answerWithout(outcome Result<usize, usize>) isize {
+    match outcome {
+        Ok(value): {
+            discard value
+            0
+        }
+        Err(why): fail(nameError(why))
+    }
+}
+
+// Makes a folder, a device, a pipe with a name, or an empty file, after the kind in the mode.
+extern c fn make(folder i32, name *const u8, size usize, mode u32, device usize) isize as six_make {
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, folder, pointerAddress(name), size)
+    var outcome = fail(named.Why)
+    if named.Why == 0 {
+        const wanted = numberFrom(mode)
+        const kind usize = if (wanted & kindBits) == 0 { fileKind } else { wanted & kindBits }
+        // SAFETY: the tree stays as long as the program.
+        unsafe {
+            outcome = answerWithout(tree().Create(named.Folder, named.Place, files.About {
+                Mode = kind | wanted & 0xfff & ~hidden()
+                User = (*here.Block).User
+                Group = (*here.Block).Group
+                Device = device
+            }, paths.NoPlace(), 0))
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// Makes a link that leads to a text.
+extern c fn makeLink(folder i32, name *const u8, size usize, to *const u8, toSize usize) isize as six_make_link {
+    if toSize == 0 return fail(missing)
+    if toSize >= nameRoom return fail(tooLong)
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, folder, pointerAddress(name), size)
+    var outcome = fail(named.Why)
+    if named.Why == 0 {
+        const target = putName(slot, 1, pointerAddress(to), toSize)
+        // SAFETY: the tree stays as long as the program.
+        unsafe {
+            outcome = answerWithout(tree().Create(named.Folder, named.Place, files.About {
+                Mode = linkKind | 0x1ff
+                User = (*here.Block).User
+                Group = (*here.Block).Group
+                Device = 0
+            }, target, 0))
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// Gives a file one more name.
+extern c fn addName(folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize,
+    stays bool) isize as six_add_name {
+    var why usize = 0
+    const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
+    if why != 0 return fail(why)
+    if (about.Mode & kindBits) == folderKind return fail(notAllowed)
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, other, pointerAddress(newName), newSize)
+    var outcome = fail(named.Why)
+    if named.Why == 0 {
+        // SAFETY: the tree stays as long as the program.
+        unsafe { outcome = answerTo(tree().Link(about.Number, named.Folder, named.Place)) }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// Takes a name away, with `ofFolder` that of an empty folder.
+extern c fn removeName(folder i32, name *const u8, size usize, ofFolder bool) isize as six_remove {
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, folder, pointerAddress(name), size)
+    var outcome = fail(named.Why)
+    if named.Why == 0 {
+        const how usize = if ofFolder { paths.Folder } else { 0 }
+        // SAFETY: the tree stays as long as the program.
+        unsafe {
+            match tree().Remove(named.Folder, named.Place, how) {
+                Ok(gone): {
+                    discard gone
+                    outcome = 0
+                }
+                Err(why): {
+                    // The other kind of name was there.
+                    outcome = fail(if why == paths.Wrong && !ofFolder { isFolder } else { nameError(why) })
+                }
+            }
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// Moves a name. With 1 it does not replace another file, and with 2 both change places.
+extern c fn rename(folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize,
+    way i32) isize as six_rename {
+    const meeting files.Meeting = match way {
+        0: .Replace
+        1: .Stop
+        2: .Exchange
+        _: { return fail(invalid) }
+    }
+    const slot = takeSlot()
+    const from = nameInto(slot, 0, folder, pointerAddress(name), size)
+    const to = nameInto(slot, 1, other, pointerAddress(newName), newSize)
+    var outcome = fail(if from.Why != 0 { from.Why } else { to.Why })
+    if from.Why == 0 && to.Why == 0 {
+        // SAFETY: the tree stays as long as the program.
+        unsafe {
+            outcome = answerWithout(tree().Rename(from.Folder, from.Place, to.Folder, to.Place, meeting))
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// Where a link leads. Gives how many bytes the text has, of which at most `room` are written.
+extern c fn linkTarget(folder i32, name *const u8, size usize, into *u8, room usize) isize as six_link_target {
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, folder, pointerAddress(name), size)
+    if named.Why != 0 {
+        dropSlot(slot)
+        return fail(named.Why)
+    }
+    const at = bytesIn(slot)
+    // SAFETY: bounds: the text goes to the part of the shared memory first, and then as much of it as fits.
+    unsafe {
+        const about = tree().Get(named.Folder, named.Place.At, named.Place.Size, paths.Stay, at, nameRoom) else error {
+            dropSlot(slot)
+            return fail(nameError(error))
+        }
+        if (about.Mode & kindBits) != linkKind {
+            dropSlot(slot)
+            return fail(invalid)
+        }
+        const found = if about.Read < nameRoom { about.Read } else { nameRoom }
+        const part = if found < room { found } else { room }
+        bytes.Copy(deskAt + at, pointerAddress(into), part)
+        dropSlot(slot)
+        return toSigned(part)
+    }
+}
+
+// Changes what the bits of `which` name: 1 the rights, 2 the user, 4 the group, 8 the time of the last change of
+// the bytes. The file is an open one when the name is empty.
+extern c fn changeFacts(folder i32, name *const u8, size usize, stays bool, which u32, mode u32, user u32,
+    group u32, seconds usize, nanos usize) isize as six_change {
+    var number usize = 0
+    if size == 0 {
+        const address = use(folder)
+        if address == 0 return fail(badFile)
+        // SAFETY: the open file stays until `used`.
+        unsafe {
+            const open = openAt(address)
+            number = if (*open).Kind == start.Disk { (*open).File } else { noFolder }
+        }
+        used(address)
+        if number == noFolder return fail(invalid)
+    } else {
+        var why usize = 0
+        const about = lookNamed(folder, pointerAddress(name), size, stays, &why)
+        if why != 0 return fail(why)
+        number = about.Number
+    }
+    // SAFETY: the tree stays as long as the program.
+    unsafe {
+        return answerTo(tree().Change(number, numberFrom(which) & 15, files.About {
+            Mode = numberFrom(mode) & 0xfff
+            User = numberFrom(user)
+            Group = numberFrom(group)
+            Device = 0
+        }, seconds, nanos))
+    }
+}
+
+// Gives a file another size.
+extern c fn setSize(file i32, size usize) isize as six_set_size {
+    const address = use(file)
+    if address == 0 return fail(badFile)
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        const open = openAt(address)
+        const good = (*open).Kind == start.Disk && ((*open).Flags & start.MayWrite) != 0
+        const number = (*open).File
+        used(address)
+        if !good return fail(invalid)
+        return answerTo(tree().Cut(number, size))
+    }
+}
+
+// Waits until a file stays there without power, or below 0 everything.
+extern c fn keepFile(file i32) isize as six_keep {
+    // SAFETY: the open file stays until `used`.
+    unsafe {
+        if file < 0 return answerTo(tree().KeepAll())
+        const address = use(file)
+        if address == 0 return fail(badFile)
+        const open = openAt(address)
+        const good = (*open).Kind == start.Disk
+        const number = (*open).File
+        used(address)
+        if !good return fail(invalid)
+        return answerTo(tree().Keep(number))
+    }
+}
+
+// Whether this user may read (4), write (2) or run (1) a file.
+extern c fn may(folder i32, name *const u8, size usize, what u32) isize as six_may {
+    var why usize = 0
+    const about = lookNamed(folder, pointerAddress(name), size, false, &why)
+    if why != 0 return fail(why)
+    const asked = numberFrom(what) & 7
+    // SAFETY: the block stays as long as the program.
+    unsafe {
+        const user = (*here.Block).User
+        const group = (*here.Block).Group
+        if user == 0 {
+            // Somebody must be able to run it, and a folder can always be entered.
+            const runs = (about.Mode & 0x49) != 0 || (about.Mode & kindBits) == folderKind
+            return if (asked & 1) == 0 || runs { 0 } else { fail(denied) }
+        }
+        const shift usize = if user == about.User { 6 } else { if group == about.Group { 3 } else { 0 } }
+        return if (about.Mode >> shift & asked) == asked { 0 } else { fail(denied) }
+    }
+}
+
+// The folder where names without a slash in front begin, as a path. Gives its size.
+extern c fn folderPath(into *u8, room usize) isize as six_folder {
+    // SAFETY: bounds: the path is part of the block.
+    unsafe {
+        const size = (*here.Block).FolderSize
+        if size > room return fail(range)
+        bytes.Copy(pointerAddress(here.Block) + (*here.Block).FolderPath, pointerAddress(into), size)
+        return toSigned(size)
+    }
+}

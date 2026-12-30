@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.native
+
+// Programs that the test starts: how they end, what they get, and what happens when they go in the middle of something.
+
+// Starts this program again with some words. The input and the output can be others.
+fn child(what String, first String, second String, input i32, output i32) isize {
+    // SAFETY: the texts and lists stay as long as the call.
+    unsafe {
+        const words [5]usize = [
+            pointerAddress(put(1, "native")), pointerAddress(put(2, what)), pointerAddress(put(3, first)),
+            pointerAddress(put(4, second)), 0
+        ]
+        const opens [6]i32 = [0, input, 1, output, 2, 2]
+        const plan = Plan {
+            Folder = here Limit = 0 Name = put(5, "/bin/native") NameSize = 11 Words = addressOf(words[0])
+            Variables = null<*const usize>() Opens = addressOf(opens[0]) OpenCount = 3
+        }
+        return startProgram(addressOf(plan))
+    }
+}
+
+fn ending(number usize) Ended {
+    var ended = Ended { Code = 0 Died = 0 }
+    // SAFETY: the call writes to the end only.
+    unsafe { expect(waitProgram(number, true, addressOf(ended)) == signed(number), "a child was not waited for") }
+    ended
+}
+
+fn checkChildren() void {
+    // SAFETY: bounds: each call has room for what it writes.
+    unsafe {
+        var ended = Ended { Code = 0 Died = 0 }
+        expect(waitProgram(0, true, addressOf(ended)) == -10, "a child came from nowhere")
+        for code in none..200 {
+            const number = good(child("code", digits(code), "", 0, 1), "to start a child")
+            ended = ending(number)
+            expect(ended.Died == 0 && usize.From(ended.Code) == code, "a child ended with another code")
+        }
+        print("native: 200 children ended with their numbers")
+        ended = ending(good(child("fault", "", "", 0, 1), "to start a child"))
+        expect(ended.Died == 1, "a fault looks like a number")
+        ended = ending(good(child("panic", "", "", 0, 1), "to start a child"))
+        expect(ended.Died == 0 && ended.Code == 1, "a panic has another number")
+        const staying = good(child("stay", "", "", 0, 1), "to start a child")
+        expect(waitProgram(staying, false, addressOf(ended)) == 0, "a child that stays ended")
+        expect(endProgram(staying) == 0 && ending(staying).Died == 1, "a child was not ended")
+        print("native: a fault, a panic, and an end from outside are told apart")
+        // The text of a file through two children.
+        var one [2]i32 = [0, 0]
+        var two [2]i32 = [0, 0]
+        const file = small(good(open("/numbers", 0), "to open a file"))
+        expect(makePipe(addressOf(one[0])) == 0 && makePipe(addressOf(two[0])) == 0, "no pipe")
+        const first = good(child("forward", "", "", file, one[1]), "to start a child")
+        const second = good(child("forward", "", "", one[0], two[1]), "to start a child")
+        close(file)
+        close(one[0])
+        close(one[1])
+        close(two[1])
+        const room = take(65536)
+        var whole usize = 0
+        var sum usize = 0
+        while true {
+            const got = good(readFile(two[0], pointerFromAddress<*u8>(room), 65536), "to read a pipe")
+            if got == 0 break
+            whole += got
+            for index in none..got { sum += byteAt(room + index) }
+        }
+        close(two[0])
+        expect(whole == 1288895 && sum == seqSum(200000), "bytes were lost on the way through two children")
+        expect(ending(first).Code == 0 && ending(second).Code == 0, "a child failed")
+        print("native: a file went through two children")
+        checkMixed(room)
+        checkKilled(room)
+        // A position that both use: the child goes on where this program was.
+        const shared = small(good(open("/text", 0), "to open a file"))
+        expect(readFile(shared, pointerFromAddress<*u8>(room), 11) == 11, "a file is too short")
+        const nothing = small(good(open("/dev/null", 1), "to open nothing"))
+        expect(ending(good(child("forward", "", "", shared, nothing), "to start a child")).Code == 0, "a child failed")
+        expect(seekFile(shared, 0, 1) == 23, "the position did not move together")
+        close(nothing)
+        close(shared)
+        give(room)
+    }
+}
+
+// Eight children write lines into one pipe at the same time.
+fn checkMixed(room usize) void {
+    var both [2]i32 = [0, 0]
+    var numbers [8]usize = [0; 8]
+    // SAFETY: bounds: the room has 65536 bytes.
+    unsafe {
+        expect(makePipe(addressOf(both[0])) == 0, "no pipe")
+        for index in none..8 {
+            numbers[index] = good(child("fill", digits(65 + index), "3000", 0, both[1]), "to start a child")
+        }
+        close(both[1])
+        var counts [8]usize = [0; 8]
+        while true {
+            var held usize = 0
+            while held < 100 {
+                const got = good(readFile(both[0], pointerFromAddress<*u8>(room + held), 100 - held), "to read a pipe")
+                if got == 0 break
+                held += got
+            }
+            if held == 0 break
+            expect(held == 100 && byteAt(room + 99) == 10, "a line was cut")
+            const letter = byteAt(room)
+            for index in none..99 { if byteAt(room + index) != letter { panic("two lines were mixed") } }
+            counts[letter - 65] += 1
+        }
+        for index in none..8 {
+            expect(counts[index] == 3000 && ending(numbers[index]).Code == 0, "a line is missing")
+        }
+        close(both[0])
+    }
+    print("native: 8 children wrote 24000 whole lines into one pipe")
+}
+
+// Children that are ended while they write. The others and the reader go on.
+fn checkKilled(room usize) void {
+    // SAFETY: bounds: the room has 65536 bytes.
+    unsafe {
+        for turn in none..300 {
+            var both [2]i32 = [0, 0]
+            expect(makePipe(addressOf(both[0])) == 0, "no pipe")
+            const lost = good(child("fill", "65", "100000000", 0, both[1]), "to start a child")
+            const stays = good(child("fill", "66", "2000", 0, both[1]), "to start a child")
+            const third = good(child("fill", "67", "2000", 0, both[1]), "to start a child")
+            close(both[1])
+            var whole usize = 0
+            var wasEnded = false
+            while true {
+                const got = good(readFile(both[0], pointerFromAddress<*u8>(room), 1 + turn * 193), "to read a pipe")
+                if got == 0 break
+                whole += got
+                if !wasEnded && whole > turn * 500 {
+                    expect(endProgram(lost) == 0, "a child was not ended")
+                    wasEnded = true
+                }
+            }
+            expect(ending(lost).Died == 1 && ending(stays).Code == 0, "a child ended in another way")
+            expect(ending(third).Code == 0, "a child failed")
+            expect(whole >= 400000 && whole % 100 == 0, "the pipe lost bytes")
+            close(both[0])
+        }
+    }
+    print("native: 300 writers ended in the middle, and nobody waited for them")
+}
+
+fn measure() void {
+    // SAFETY: bounds: each call has room for what it writes.
+    unsafe {
+        var from = timeOf(1)
+        for turn in none..200 {
+            discard turn
+            discard ending(good(child("code", "0", "", 0, 1), "to start a child"))
+        }
+        printNumber("speed: start a program and wait for it, ns ", (timeOf(1) - from) / 200)
+        from = timeOf(1)
+        for turn in none..2000 {
+            discard turn
+            close(small(good(open("/text", 0), "to open a file")))
+        }
+        printNumber("speed: open and close, ns ", (timeOf(1) - from) / 2000)
+        const room = take(65536)
+        const file = small(good(open("/numbers", 0), "to open a file"))
+        from = timeOf(1)
+        for turn in none..2000 { discard readFileAt(file, pointerFromAddress<*u8>(room), 4096, turn % 256 * 4096) }
+        printNumber("speed: read 4096 bytes, ns ", (timeOf(1) - from) / 2000)
+        from = timeOf(1)
+        for turn in none..1000 { discard readFileAt(file, pointerFromAddress<*u8>(room), 65536, turn % 16 * 65536) }
+        printNumber("speed: read 65536 bytes, ns ", (timeOf(1) - from) / 1000)
+        close(file)
+        from = timeOf(1)
+        for turn in none..1000000 {
+            discard turn
+            give(take(64))
+        }
+        printNumber("speed: take and give 64 bytes, ns in 100 times ", (timeOf(1) - from) / 10000)
+        give(room)
+    }
+}

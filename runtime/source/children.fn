@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import std.bare
+import six.archive
+import six.bytes
+import six.call
+import six.load
+import six.paths
+import six.start
+import six.store
+
+// Other programs that this one starts. Each gets a purse of its own, so that all it started can be ended with it,
+// a block that says what it begins with, and a page for its report.
+
+const childrenAt usize = 10 << 40
+const mostChildren usize = 4096
+const reportsAt usize = childrenAt + (1 << 30)
+const programAt usize = 11 << 40
+const blockAt usize = 12 << 40
+const mostBlock usize = 16 << 20
+
+// What a new program begins with. A null list means the same as this program has.
+@layout(c)
+struct Plan {
+    Folder i32
+    Limit usize
+    Name *const u8
+    NameSize usize
+    // Addresses of texts that end in a zero, and a zero behind the last one.
+    Words *const usize
+    Variables *const usize
+    // Pairs: a number of the new program, and the number of this one whose open file it gets.
+    Opens *const i32
+    OpenCount usize
+}
+
+@layout(c)
+struct Child {
+    Program usize
+    Purse usize
+    Report usize
+    // Free places are listed.
+    Next usize
+    IsUsed bool
+}
+
+// How a program ended. It gave a number, or something else ended it.
+@layout(c)
+struct Ended {
+    Code u32
+    Died u32
+}
+
+@layout(c)
+struct Children {
+    Lock atomic.Atomic<u32>
+    IsReady bool
+    Free usize
+    Used usize
+}
+
+export c var children Children as six_runtime_children = Children {}
+
+fn childAt(number usize) *Child {
+    // SAFETY: bounds: the callers name a place below `mostChildren`, from 1 on.
+    unsafe { return pointerFromAddress<*Child>(childrenAt + number * sizeOf<Child>()) }
+}
+
+fn reportOf(number usize) *start.Report {
+    // SAFETY: the page is shown as long as the place is used.
+    unsafe { return pointerFromAddress<*start.Report>(reportsAt + number * page) }
+}
+
+// Handles on their way to a new program. They are given back when it cannot begin.
+struct Making {
+    Program usize
+    IsGood bool
+}
+
+methods Making {
+    fn give(&self, handle usize, rights usize) usize {
+        if handle == call.None || !self.IsGood {
+            self.IsGood = false
+            return call.None
+        }
+        const given = valueOr(call.GiveTo(self.Program, handle, rights), call.None)
+        if given == call.None { self.IsGood = false }
+        given
+    }
+
+    // The same for a handle that this program does not need itself.
+    fn pass(&self, handle usize, rights usize) usize {
+        const given = self.give(handle, rights)
+        if handle != call.None { discard call.Drop(handle) }
+        given
+    }
+}
+
+extern c fn startProgram(plan *const Plan) isize as six_start {
+    // SAFETY: the caller's plan and what it names stay as long as the call. The lock guards the addresses where
+    // a file and a block are shown for a moment.
+    unsafe {
+        flush()
+        take(addressOf(children.Lock))
+        const outcome = makeProgram(plan)
+        drop(addressOf(children.Lock))
+        return signed(outcome)
+    }
+}
+
+fn makeProgram(plan *const Plan) usize {
+    var why usize = 0
+    // SAFETY: the lock is taken, and the plan stays.
+    unsafe {
+        if !children.IsReady {
+            if !showEmpty(childrenAt, pagesUp(mostChildren * sizeOf<Child>())) return isError | noMemory
+            children.IsReady = true
+        }
+        const name = pointerAddress((*plan).Name)
+        const about = lookNamed((*plan).Folder, name, (*plan).NameSize, false, &why)
+        if why != 0 return isError | why
+        if (about.Mode & kindBits) != fileKind || (about.Mode & 0x49) == 0 return isError | denied
+        var size usize = 0
+        const memory = tree().Whole(about.Number, &size) else error { return isError | errorOf(error) }
+        if size == 0 || memory == call.None return isError | notProgram
+        const shown = pagesUp(size)
+        const seen = isDone(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = programAt End = programAt + shown Rights = call.Read Private = false
+        }))
+        if !seen {
+            discard call.Drop(memory)
+            return isError | noMemory
+        }
+        const outcome = makeFrom(plan, archive.Bytes { From = programAt Size = size }, memory)
+        discard call.TakeAway(call.None, programAt, programAt + shown)
+        discard call.Drop(memory)
+        return outcome
+    }
+}
+
+const notProgram usize = 8
+
+// The last part of a name, which the core shows for the program.
+fn lastPart(name usize, size usize) store.Piece {
+    var from = size
+    while from != 0 && byteAt(name + from - 1) != 47 { from -= 1 }
+    store.Piece { From = name + from Size = size - from }
+}
+
+fn makeFrom(plan *const Plan, file archive.Bytes, memory usize) usize {
+    if archive.Parts(file) == 0 return isError | notProgram
+    // SAFETY: the lock is taken, and the plan stays.
+    unsafe {
+        const above = start.Find(here.Block, "purse")
+        const limit = if (*plan).Limit != 0 { (*plan).Limit } else { valueOr(call.LookLimit(above), 0) }
+        const purse = valueOr(call.NewPurse(above, limit, 0), call.None)
+        if purse == call.None return isError | again
+        const name = lastPart(pointerAddress((*plan).Name), (*plan).NameSize)
+        const program = valueOr(call.NewProgramNamed(purse, name.From, name.Size), call.None)
+        if program == call.None {
+            discard call.Drop(purse)
+            return isError | again
+        }
+        const loaded = load.FillNative(program, file, memory) else error {
+            discard error
+            discard call.Drop(purse)
+            return isError | noMemory
+        }
+        const number = newChild(program, purse)
+        if number == 0 {
+            discard call.Drop(program)
+            discard call.Drop(purse)
+            return isError | again
+        }
+        if !furnish(plan, number, program, purse) || !load.Run(loaded, blockAt) {
+            forgetChild(number)
+            return isError | noMemory
+        }
+        return number
+    }
+}
+
+// A place for a child with a page for its report, or 0. The caller has the lock.
+fn newChild(program usize, purse usize) usize {
+    // SAFETY: the lock is taken.
+    unsafe {
+        var number = children.Free
+        if number != 0 {
+            children.Free = (*childAt(number)).Next
+        } else {
+            if children.Used + 1 == mostChildren return 0
+            children.Used += 1
+            number = children.Used
+        }
+        const child = childAt(number)
+        const report = valueOr(call.NewMemory(1), call.None)
+        if report == call.None || !showShared(report, reportsAt + number * page, page) {
+            if report != call.None { discard call.Drop(report) }
+            (*child).Next = children.Free
+            children.Free = number
+            return 0
+        }
+        *child = Child { Program = program Purse = purse Report = report Next = 0 IsUsed = true }
+        return number
+    }
+}
+
+// Gives back what belongs to a child. The program ends when it still runs, but not those that it started.
+fn forgetChild(number usize) void {
+    // SAFETY: the lock is taken, and the place is used.
+    unsafe {
+        const child = childAt(number)
+        discard call.Drop((*child).Program)
+        discard call.Drop((*child).Purse)
+        discard call.Drop((*child).Report)
+        discard call.TakeAway(call.None, reportsAt + number * page, reportsAt + number * page + page)
+        (*child).IsUsed = false
+        (*child).Next = children.Free
+        children.Free = number
+    }
+}
+
+fn pieceAt(text usize) store.Piece {
+    // SAFETY: bounds: the caller's text ends in a zero.
+    unsafe { return store.Piece { From = text Size = bare.NameLength(pointerFromAddress<*const u8>(text)) } }
+}
+
+// Writes the block of a new program and gives it all its handles.
+fn furnish(plan *const Plan, number usize, program usize, purse usize) bool {
+    // The size of the block is known only when it is written, so there is a second turn when the first one was
+    // too small. The handles go in once.
+    var making = Making { Program = program IsGood = true }
+    // SAFETY: the lock is taken, and the plan stays.
+    unsafe {
+        const report = (*childAt(number)).Report
+        const token = valueOr(call.NewToken(report, 0, start.Ended), call.None)
+        discard making.pass(token, 0)
+        const reportThere = making.give(report, call.Read | call.Write)
+        const purseThere = making.give(purse, call.Control | call.Give)
+        const deskMemory = valueOr(call.NewMemory(deskSize / page), call.None)
+        if deskMemory == call.None return false
+        const gate = tree().Share(deskMemory, deskSize) else error {
+            discard error
+            discard call.Drop(deskMemory)
+            return false
+        }
+        const deskThere = making.pass(deskMemory, call.Read | call.Write)
+        const gateThere = making.pass(gate, call.Give)
+        const clock = start.Find(here.Block, "clock")
+        // This program may be the only one that is meant to know the time.
+        const clockThere = valueOr(call.GiveTo(program, clock, call.Read | call.Give), start.None)
+        var room = blockSize(plan)
+        if room > mostBlock return false
+        const memory = valueOr(call.NewMemory(pagesUp(room) / page), call.None)
+        if memory == call.None return false
+        if !showShared(memory, blockAt, pagesUp(room)) {
+            discard call.Drop(memory)
+            return false
+        }
+        var writer = start.Begin(blockAt, room)
+        writer.SetReport(reportThere, 0)
+        writer.SetUser((*here.Block).User, (*here.Block).Group, here.Hidden)
+        writer.SetFolder(here.Folder, store.Piece {
+            From = pointerAddress(here.Block) + (*here.Block).FolderPath
+            Size = (*here.Block).FolderSize
+        })
+        var at = pointerAddress((*plan).Words)
+        while load(at) != 0 {
+            writer.AddWord(pieceAt(load(at)))
+            at += 8
+        }
+        at = if isNull((*plan).Variables) { here.Variables } else { pointerAddress((*plan).Variables) }
+        while load(at) != 0 {
+            writer.AddVariable(pieceAt(load(at)))
+            at += 8
+        }
+        writer.AddThing("purse", purseThere)
+        writer.AddThing("files", gateThere)
+        writer.AddThing("desk", deskThere)
+        if clockThere != start.None { writer.AddThing("clock", clockThere) }
+        giveOpens(&writer, &making, plan)
+        const isWhole = writer.Finish() <= room
+        discard call.TakeAway(call.None, blockAt, blockAt + pagesUp(room))
+        const isShown = isDone(call.Map(program, call.Stretch {
+            Memory = memory Offset = 0 From = blockAt End = blockAt + pagesUp(room) Rights = call.Read
+            Private = false
+        }))
+        discard call.Drop(memory)
+        return making.IsGood && isWhole && isShown
+    }
+}
+
+fn textsSize(list usize) usize {
+    var size usize = 0
+    var at = list
+    while load(at) != 0 {
+        size += pieceAt(load(at)).Size + 1
+        at += 8
+    }
+    size
+}
+
+// How large the block of a new program becomes at most.
+fn blockSize(plan *const Plan) usize {
+    // SAFETY: the plan stays as long as the call.
+    unsafe {
+        const variables = if isNull((*plan).Variables) { here.Variables } else { pointerAddress((*plan).Variables) }
+        const count = if isNull((*plan).Opens) { opens.End } else { (*plan).OpenCount }
+        return sizeOf<start.Block>() + (*here.Block).FolderSize + 1 +
+            textsSize(pointerAddress((*plan).Words)) + textsSize(variables) +
+            8 * sizeOf<start.Thing>() + count * sizeOf<start.Open>() + 64
+    }
+}
+
+fn giveOpens(&writer start.BlockWriter, &making Making, plan *const Plan) void {
+    // SAFETY: bounds: the plan has as many pairs as it says.
+    unsafe {
+        if isNull((*plan).Opens) {
+            for number in none..3 {
+                const file = i32.From(number) else { 0 }
+                giveOpen(&writer, &making, number, file)
+            }
+            return
+        }
+        for index in none..(*plan).OpenCount {
+            const number = placeOf(*((*plan).Opens + index * 2))
+            const file = *((*plan).Opens + (index * 2 + 1))
+            if number >= mostNumbers {
+                making.IsGood = false
+                return
+            }
+            giveOpen(&writer, &making, number, file)
+        }
+    }
+}
+
+fn giveOpen(&writer start.BlockWriter, &making Making, number usize, file i32) void {
+    const address = keep(file)
+    if address == 0 return
+    // SAFETY: the open file stays until the share is given back.
+    unsafe {
+        const open = openAt(address)
+        const kind = (*open).Kind
+        var given = start.Open {
+            Number = number Kind = kind Flags = (*open).Flags File = (*open).File Memory = start.None
+            Token = start.None Position = start.None PositionAt = 0
+        }
+        if kind == start.Reader || kind == start.Writer {
+            given.File = 0
+            given.Memory = making.give((*open).Memory, call.All)
+            given.Token = making.give((*open).Token, call.Give)
+        }
+        if kind == start.Disk {
+            if sharePosition(address) {
+                given.Position = making.give((*open).SharedMemory, call.Read | call.Write | call.Give)
+            } else {
+                making.IsGood = false
+            }
+        }
+        writer.AddOpen(given)
+    }
+    letGoOpen(address)
+}
+
+// Puts the position of an open file where another program can use it as well.
+fn sharePosition(address usize) bool {
+    // SAFETY: the caller has a share of the open file, and the lock keeps others from doing the same.
+    unsafe {
+        const open = openAt(address)
+        if (*open).Shared != 0 return true
+        const memory = valueOr(call.NewMemory(1), call.None)
+        if memory == call.None return false
+        if !showShared(memory, showOf(address), page) {
+            discard call.Drop(memory)
+            return false
+        }
+        const position = pointerFromAddress<*atomic.Atomic<usize>>(showOf(address))
+        // Whoever reads or writes now looks again when it finds this.
+        (*position).Store((*open).Position.Swap(hasMoved, .AcquireRelease), .Release)
+        (*open).SharedMemory = memory
+        (*open).Shared = showOf(address)
+        return true
+    }
+}
+
+// Waits for a program that this one started, or with 0 for any of them. Gives its number, 0 when `waits` is false and
+// all still run, or an error when there is none. The number can name another program afterwards.
+extern c fn waitProgram(number usize, waits bool, into *Ended) isize as six_wait {
+    // SAFETY: the lock guards the children, and the caller has room for the end.
+    unsafe {
+        while true {
+            var list [256]call.Expected = [call.Expected { Address = 0 Value = 0 }; 256]
+            var count usize = 0
+            take(addressOf(children.Lock))
+            const first usize = if number == 0 { 1 } else { number }
+            const last = if number == 0 { children.Used } else { number }
+            if last > children.Used {
+                drop(addressOf(children.Lock))
+                return fail(noChild)
+            }
+            for each in first..(last + 1) {
+                if !(*childAt(each)).IsUsed || count == 256 continue
+                const report = reportOf(each)
+                const seen = (*report).State.Load(.Acquire)
+                match start.HowEnded(report) {
+                    Running: {
+                        list[count] = call.Expected { Address = pointerAddress(report) Value = numberFrom(seen) }
+                        count += 1
+                    }
+                    Left(code): {
+                        *into = Ended { Code = code Died = 0 }
+                        forgetChild(each)
+                        drop(addressOf(children.Lock))
+                        return toSigned(each)
+                    }
+                    Died: {
+                        *into = Ended { Code = 0 Died = 1 }
+                        forgetChild(each)
+                        drop(addressOf(children.Lock))
+                        return toSigned(each)
+                    }
+                }
+            }
+            drop(addressOf(children.Lock))
+            if count == 0 return fail(noChild)
+            if !waits return 0
+            discard call.WaitAny(pointerAddress(addressOf(list[0])), count, 0)
+        }
+    }
+    0
+}
+
+const noChild usize = 10
+
+// Ends a program that this one started, together with everything that it started itself. Waiting for it still tells
+// how it went.
+extern c fn endProgram(number usize) isize as six_end {
+    // SAFETY: the lock guards the children.
+    unsafe {
+        take(addressOf(children.Lock))
+        const isThere = number != 0 && number <= children.Used && (*childAt(number)).IsUsed
+        const good = isThere && isDone(call.TakeBack((*childAt(number)).Purse))
+        drop(addressOf(children.Lock))
+        return if good { 0 } else { fail(noChild) }
+    }
+}

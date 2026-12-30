@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.native
+
+import std.atomic
+import six.runtime
+
+// Tests for programs with the runtime, inside SIX. The program starts itself again in several parts, which its
+// first word names.
+
+fn isWord(at usize, value String) bool {
+    const size usize = len(value)
+    // SAFETY: bounds: the text ends in a zero, which differs from every letter of the value.
+    unsafe {
+        const wanted = put(15, value)
+        for index in none..(size + 1) {
+            if *pointerFromAddress<*const u8>(at + index) != *(wanted + index) return false
+        }
+    }
+    true
+}
+
+fn numberIn(at usize) usize {
+    var value usize = 0
+    var place = at
+    while byteAt(place) != 0 {
+        value = value * 10 + byteAt(place) - 48
+        place += 1
+    }
+    value
+}
+
+extern c fn begin(count i32, words *void) i32 as foundation_main {
+    runtime.Present()
+    const list = pointerAddress(words)
+    if count < 2 { panic("no word says what to do") }
+    const what = read(list + 8)
+    if isWord(what, "all") return all()
+    if isWord(what, "speed") {
+        measure()
+        return 0
+    }
+    if isWord(what, "code") return small(numberIn(read(list + 16)))
+    if isWord(what, "fault") { write(16, 1) }
+    if isWord(what, "panic") { panic("as asked") }
+    if isWord(what, "forward") return forward()
+    if isWord(what, "fill") return fill(numberIn(read(list + 16)), numberIn(read(list + 24)))
+    if isWord(what, "stay") {
+        while true { sleepUntil(timeOf(1) + 1000000000) }
+    }
+    if isWord(what, "say") {
+        print("said by a child")
+        return 0
+    }
+    panic("an unknown word")
+}
+
+// Copies the input to the output.
+fn forward() i32 {
+    const block = take(65536)
+    // SAFETY: bounds: the block has room for what is read.
+    unsafe {
+        while true {
+            const got = good(readFile(0, pointerFromAddress<*u8>(block), 65536), "to read the input")
+            if got == 0 return 0
+            var done usize = 0
+            while done < got {
+                done += good(writeFile(1, pointerFromAddress<*const u8>(block + done), got - done), "to write")
+            }
+        }
+    }
+    1
+}
+
+// Writes lines of 100 equal letters to the output, so that whoever reads them sees when two were mixed.
+fn fill(letter usize, count usize) i32 {
+    const block = take(100)
+    // SAFETY: bounds: the block has 100 bytes.
+    unsafe {
+        const byte = u8.From(letter) else { return 9 }
+        for index in none..99 { *pointerFromAddress<*u8>(block + index) = byte }
+        *pointerFromAddress<*u8>(block + 99) = 10
+        for turn in none..count {
+            discard turn
+            expect(writeFile(1, pointerFromAddress<*const u8>(block), 100) == 100, "a line was cut")
+        }
+    }
+    0
+}
+
+fn all() i32 {
+    checkMemory()
+    checkThreads()
+    checkFiles()
+    checkPipes()
+    checkChildren()
+    print("native: all right")
+    0
+}
+
+// Blocks of many sizes that come and go, each with bytes that nobody else may change.
+fn checkMemory() void {
+    mix(1, 60000)
+    const large = take(100 << 20)
+    write(large, 1)
+    write(large + (100 << 20) - 8, 2)
+    expect(read(large) == 1, "a large block lost a number")
+    give(large)
+    // SAFETY: the block belongs to the test.
+    unsafe {
+        var alignment usize = 32
+        while alignment <= 65536 {
+            const block = pointerAddress(allocate(40, alignment))
+            expect(block != 0 && block % alignment == 0, "a block begins at a wrong place")
+            give(block)
+            alignment = alignment * 2
+        }
+    }
+    print("native: memory comes and goes")
+}
+
+const kept usize = 512
+
+fn mix(seed usize, turns usize) void {
+    const list = take(kept * 16)
+    for index in none..(kept * 2) { write(list + index * 8, 0) }
+    var chance = seed * 7919 + 12345
+    for turn in none..turns {
+        discard turn
+        chance = (chance * 1103515245 + 12345) & 0x7fffffff
+        const place = list + (chance >> 8) % kept * 16
+        const old = read(place)
+        if old != 0 {
+            const size = read(place + 8)
+            expect(read(old) == (old ^ seed) && read(old + size - 8) == (size ^ seed), "a block was changed")
+            give(old)
+            write(place, 0)
+            continue
+        }
+        const power = (chance >> 4) % 100
+        var size usize = 16 + (chance >> 12) % 240
+        if power > 60 { size = 16 + (chance >> 12) % 8000 }
+        if power > 90 { size = 16 + (chance >> 10) % 200000 }
+        const block = take(size)
+        write(block, block ^ seed)
+        write(block + size - 8, size ^ seed)
+        write(place, block)
+        write(place + 8, size)
+    }
+    for index in none..kept { if read(list + index * 16) != 0 { give(read(list + index * 16)) } }
+    give(list)
+}
+
+extern c fn mixing(data *void) *void as six_native_mixing {
+    mix(pointerAddress(data), 40000)
+    // SAFETY: only the number matters.
+    unsafe { return pointerFromAddress<*void>(pointerAddress(data) * 3) }
+}
+
+// Several threads take blocks and give them back, twice, so that the second turn uses threads that rested.
+fn checkThreads() void {
+    var numbers [8]usize = [0; 8]
+    for turn in none..20 {
+        for index in none..8 {
+            // SAFETY: only the number matters.
+            unsafe { numbers[index] = runThread(mixing, pointerFromAddress<*void>(index + 2 + turn * 8)) }
+            expect(numbers[index] != 0, "a thread did not start")
+        }
+        for index in none..8 {
+            var result usize = 0
+            // SAFETY: only the number matters.
+            unsafe { result = pointerAddress(waitThread(numbers[index])) }
+            expect(result == (index + 2 + turn * 8) * 3, "a thread gave a wrong result")
+        }
+    }
+    print("native: 8 threads took and gave memory, 20 times")
+}
+
+const wantsBoth u32 = 2
+const wantsNew u32 = 64
+const wantsOnlyNew u32 = 128
+const wantsEmpty u32 = 512
+const wantsBehind u32 = 1024
+
+fn checkFiles() void {
+    // SAFETY: bounds: each read has room for what it asks.
+    unsafe {
+        const room = take(1 << 20)
+        const bytes = pointerFromAddress<*u8>(room)
+        expect(open("/missing", 0) == -2, "a missing file was opened")
+        expect(open("/text/below", 0) == -20, "a file was a folder")
+        expect(open("/folder", 1) == -21, "a folder was opened for writing")
+        const file = small(good(open("/text", 0), "to open a file"))
+        expect(file == 3, "a file did not get the lowest number")
+        expect(readFile(file, bytes, 1 << 20) == 23 && byteAt(room) == 102, "a file has other bytes")
+        expect(readFile(file, bytes, 10) == 0, "a file does not end")
+        expect(seekFile(file, -5, 2) == 18 && readFile(file, bytes, 100) == 5, "a place in a file is wrong")
+        expect(readFileAt(file, bytes, 4, 6) == 4 && byteAt(room) == 108, "bytes at a place are wrong")
+        expect(writeFile(file, bytes, 1) == -9, "a file for reading was written")
+        var facts = noFacts()
+        expect(factsOf(file, addressOf(facts)) == 0 && facts.Size == 23, "a file has another size")
+        close(file)
+        expect(closeFile(file) == -9, "a file was closed twice")
+        // A large file in uneven parts.
+        const numbers = small(good(open("/numbers", 0), "to open a file"))
+        var sum usize = 0
+        var whole usize = 0
+        while true {
+            const got = good(readFile(numbers, bytes, 300001), "to read")
+            if got == 0 break
+            for index in none..got { sum += byteAt(room + index) }
+            whole += got
+        }
+        expect(whole == 1288895, "a large file has another size")
+        expect(sum == 0 + seqSum(200000), "a large file has other bytes")
+        close(numbers)
+        // Links and names.
+        expect(linkTarget(here, put(0, "/link"), 5, bytes, 100) == 4, "a link leads elsewhere")
+        const linked = small(good(open("/link", 0), "to open a link"))
+        close(linked)
+        // Changes.
+        expect(makeFile(here, put(0, "/new"), 4, 0x41ed, 0) == 0, "a folder was not made")
+        expect(makeFile(here, put(0, "/new"), 4, 0x41ed, 0) == -17, "a folder was made twice")
+        const made = small(good(open("/new/file", wantsBoth | wantsNew | wantsOnlyNew), "to make a file"))
+        expect(open("/new/file", wantsBoth | wantsNew | wantsOnlyNew) == -17, "a file was made twice")
+        for index in none..(1 << 17) { write(room + index * 8, index * 31) }
+        expect(writeFile(made, bytes, 1 << 20) == 1 << 20, "a file was not written")
+        expect(seekFile(made, 100000, 0) == 100000, "a place in a file is wrong")
+        const other = take(1 << 20)
+        expect(readFile(made, pointerFromAddress<*u8>(other), 1 << 20) == (1 << 20) - 100000, "a file is too short")
+        for index in none..((1 << 17) - 12500) {
+            if read(other + index * 8) != (index + 12500) * 31 { panic("written bytes are wrong") }
+        }
+        close(made)
+        const behind = small(good(open("/new/file", 1 | wantsBehind), "to open a file"))
+        expect(writeFile(behind, bytes, 7) == 7 && writeFile(behind, bytes, 9) == 9, "nothing went behind a file")
+        expect(seekFile(behind, 0, 1) == (1 << 20) + 16, "a file did not grow")
+        close(behind)
+        expect(factsNamed(here, put(0, "/new/file"), 9, false, addressOf(facts)) == 0, "a file has no facts")
+        expect(facts.Size == (1 << 20) + 16, "a file has another size")
+        close(small(good(open("/new/file", 1 | wantsEmpty), "to empty a file")))
+        expect(factsNamed(here, put(0, "/new/file"), 9, false, addressOf(facts)) == 0, "a file has no facts")
+        expect(facts.Size == 0, "a file is not empty")
+        expect(removeFile(here, put(0, "/new"), 4, true) == -39, "a folder with files went away")
+        expect(renameFile(here, put(0, "/new/file"), 9, here, put(1, "/new/other"), 10, 0) == 0, "a file kept its name")
+        const folder = small(good(open("/new", 0), "to open a folder"))
+        expect(openFile(folder, put(0, "other"), 5, 0, 0) == 4, "a folder does not lead to its file")
+        close(4)
+        const got = good(listFolder(folder, bytes, 4096), "to list a folder")
+        var at usize = 0
+        var found = false
+        while at < got {
+            if isWord(room + at + 19, "other") { found = true }
+            at += byteAt(room + at + 16) | byteAt(room + at + 17) << 8
+        }
+        expect(found && listFolder(folder, bytes, 4096) == 0, "a folder does not list its file")
+        close(folder)
+        expect(removeFile(here, put(0, "/new/other"), 10, false) == 0, "a file stayed")
+        expect(removeFile(here, put(0, "/new"), 4, true) == 0, "a folder stayed")
+        const empty = small(good(open("/dev/null", wantsBoth), "to open nothing"))
+        expect(readFile(empty, bytes, 5) == 0 && writeFile(empty, bytes, 5) == 5, "nothing is something")
+        close(empty)
+        give(other)
+        give(room)
+    }
+    print("native: files are read, made, changed, and removed")
+}
+
+// The sum of the letters of all numbers from 1 to a last one, each with the end of its line.
+fn seqSum(last usize) usize {
+    var sum usize = 0
+    for number in 1..(last + 1) {
+        var left = number
+        while left != 0 {
+            sum += 48 + left % 10
+            left = left / 10
+        }
+        sum += 10
+    }
+    sum
+}
+
+fn checkPipes() void {
+    var both [2]i32 = [0, 0]
+    // SAFETY: bounds: each call has room for what it writes.
+    unsafe {
+        expect(makePipe(addressOf(both[0])) == 0 && both[0] == 3 && both[1] == 4, "a pipe has wrong ends")
+        const room = take(131072)
+        const bytes = pointerFromAddress<*u8>(room)
+        for turn in none..1000 {
+            write(room, turn)
+            expect(writeFile(both[1], bytes, 777) == 777, "a pipe took less")
+            write(room, 0)
+            expect(readFile(both[0], bytes, 1000) == 777 && read(room) == turn, "a pipe gave something else")
+        }
+        // Another thread writes more than there is room for.
+        const writer = runThread(writing, pointerFromAddress<*void>(4))
+        var sum usize = 0
+        while sum < 10 << 20 { sum += good(readFile(both[0], bytes, 131072), "to read a pipe") }
+        discard waitThread(writer)
+        close(both[1])
+        expect(readFile(both[0], bytes, 10) == 0, "a pipe without writers does not end")
+        close(both[0])
+        // A pipe that nobody reads.
+        expect(makePipe(addressOf(both[0])) == 0, "a pipe was not made")
+        close(both[0])
+        hearBroken(true)
+        expect(writeFile(both[1], bytes, 10) == -32, "a pipe without readers took bytes")
+        hearBroken(false)
+        close(both[1])
+        give(room)
+    }
+    print("native: pipes pass bytes and end")
+}
+
+extern c fn writing(data *void) *void as six_native_writing {
+    const room = take(100000)
+    var left usize = 10 << 20
+    // SAFETY: bounds: the block has 100000 bytes.
+    unsafe {
+        while left > 0 {
+            const part usize = if left < 100000 { left } else { 100000 }
+            left -= good(writeFile(small(pointerAddress(data)), pointerFromAddress<*const u8>(room), part), "to write")
+        }
+    }
+    give(room)
+    data
+}

@@ -48,6 +48,13 @@ export FOUNDATIONC=/path/to/foundationc
 or `ACCEL=tcg` without it. `check.sh` builds, starts the machine fifty times, compares the output with
 `expected.txt`, and fails when the build takes longer or gets larger than `limits` allows.
 
+`tests/native/build.sh KEYS` builds a system with one program that tests the runtime of [programs](docs/programs.md),
+and `tests/native/disk.sh` makes a disk for it with f2fs-tools:
+
+```sh
+READONLY=off FENCE=none MEMORY=1024 system/run.sh build/native/bundle.cpio build/native/disk
+```
+
 ## License
 
 [Mozilla Public License 2.0](LICENSE)

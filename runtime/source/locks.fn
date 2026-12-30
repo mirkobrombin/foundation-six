@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+
+// A lock for the threads of this program. It is 0 when nobody has it, 1 when somebody has, and 2 when others wait.
+
+const everybody usize = 1 << 20
+
+fn take(lock *const atomic.Atomic<u32>) void {
+    // SAFETY: lifetime: the locks of the runtime stay as long as the program.
+    unsafe {
+        if (*lock).CompareExchange(0, 1, .Acquire) == 0 return
+        // Whoever has it needs it for a moment only.
+        for turn in none..100 {
+            discard turn
+            call.Nothing()
+            if (*lock).Load(.Relaxed) == 0 && (*lock).CompareExchange(0, 1, .Acquire) == 0 return
+        }
+        while (*lock).Swap(2, .Acquire) != 0 { discard call.Wait(*lock, 2, 0) }
+    }
+}
+
+fn drop(lock *const atomic.Atomic<u32>) void {
+    // SAFETY: lifetime: the locks of the runtime stay as long as the program.
+    unsafe { if (*lock).Swap(0, .Release) == 2 { discard call.Wake(*lock, 1) } }
+}

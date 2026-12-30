@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import six.call
+import six.house
+import six.start
+
+// Time, chance, and what is known about the machine.
+
+// Nanoseconds since 1970. Without the right to a clock they count from the start of the machine.
+fn timeNow() usize {
+    // SAFETY: two threads that ask at the same time show the same page, and the second one is refused.
+    unsafe {
+        if here.Clock == 0 {
+            const memory = start.Find(here.Block, "clock")
+            if memory == start.None return house.Elapsed()
+            discard call.Map(call.None, call.Stretch {
+                Memory = memory Offset = 0 From = clockAt End = clockAt + page Rights = call.Read Private = false
+            })
+            here.Clock = clockAt
+        }
+        return house.Now(here.Clock)
+    }
+}
+
+// The clock 0 is the time of day, and every other one counts from the start of the machine.
+extern c fn time(clock i32) usize as six_time { if clock == 0 { timeNow() } else { house.Elapsed() } }
+
+// Waits until the clock that never goes back shows a time.
+extern c fn sleepUntil(date usize) void as six_sleep_until {
+    while true {
+        const now = house.Elapsed()
+        if now >= date return
+        const left = date - now
+        const each = call.TicksPerMillisecond()
+        call.Sleep(call.Ticks() + left / 1000000 * each + left % 1000000 * each / 1000000 + 1)
+    }
+}
+
+fn anyNumber() usize {
+    // SAFETY: the instruction only gives a number, and says whether it has one.
+    unsafe { return asm<usize>("1: rdrand %0; jnc 1b", "=r") }
+}
+
+fn fillRandom(at usize, size usize) void {
+    var done usize = 0
+    while done < size {
+        var piece = anyNumber()
+        for turn in none..8 {
+            discard turn
+            if done == size return
+            putByte(at + done, piece & 255)
+            piece = piece >> 8
+            done += 1
+        }
+    }
+}
+
+extern c fn random(into *u8, size usize) void as six_random { fillRandom(pointerAddress(into), size) }
+
+extern c fn processors() usize as six_processors { call.Processors() }
+
+extern c fn runThread(work extern c fn(*void) *void, data *void) usize as six_run {
+    startThread(work, pointerAddress(data))
+}
+
+extern c fn waitThread(number usize) *void as six_wait_run {
+    // SAFETY: the function of the thread gave this address.
+    unsafe { return pointerFromAddress<*void>(joinThread(number)) }
+}
+
+extern c fn isTerminal(file i32) bool as six_is_terminal { isWatched(file) }
+
+extern c fn user() u32 as six_user {
+    // SAFETY: the block stays as long as the program.
+    unsafe { return small((*here.Block).User) }
+}
+
+extern c fn group() u32 as six_group {
+    // SAFETY: the block stays as long as the program.
+    unsafe { return small((*here.Block).Group) }
+}
