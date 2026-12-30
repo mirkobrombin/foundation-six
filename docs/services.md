@@ -91,7 +91,12 @@ UDP, draw pictures, say every key that is pressed, and let another service die a
 
 A disk, the files and a network card may fail at any time. Their clients ask again, share their memory again
 with the new one, and go on. Packets on the way get lost, and `inet` sends them again, so that connections last when the
-card fails. When `inet` fails, its connections are gone, and its clients hear that they broke.
+card fails. When `inet` fails, its connections are gone, and its clients hear at once that they broke, not only when the
+next `inet` is there. One more thread of the client, which begins with the first failure, waits for that next one. It
+lets listeners go on with the ports that they had before anybody calls.
+
+A listener names the places where new connections go. A call can come before the first place, and `inet` keeps up to
+32 of these for 10 seconds and answers them as soon as there is a place, so that nobody has to call a second time.
 
 Up to 1024 programs can use `inet`, with 1024 ports for messages and 8192 connections in all. A program can also call
 itself or another one at 127.0.0.1, `::1` and the own address. A port that is open at 127.0.0.1 cannot be reached from the

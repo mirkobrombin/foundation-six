@@ -28,6 +28,10 @@ const wheelWords usize = 64
 /// The most ports that others can call.
 const MostListeners usize = 1024
 const listenerSize usize = 48
+// Calls that found no place are kept, the last ones of all listeners, for as many milliseconds.
+const mostMissed usize = 32
+const missedSize usize = 512
+const missedTime usize = 10000
 /// The most ports for messages.
 const MostPorts usize = 1024
 // How often a port gets a number by chance, and how often any number, until every one had its turn.
@@ -45,7 +49,7 @@ const localSize usize = 2 * localPlace + 65536 + 4096
 const mostLocal usize = 64
 
 const listsSize usize = chains * 4 + neighbors * neighborSize + wheelSlots * 4 + wheelWords * 8 +
-    MostListeners * listenerSize
+    MostListeners * listenerSize + mostMissed * missedSize
 
 /// How much memory a number of connections needs. It has to be zeros. Only the part that is used is touched.
 fn SizeFor(connections usize) usize {
@@ -61,6 +65,19 @@ struct listener {
     // Only calls to this address, or to every one when it is nobody.
     Mine address.Address
     spare usize
+}
+
+// A call that came while its listener had no free place.
+struct missed {
+    // When it came last, in milliseconds, or 0 when there is none.
+    Date usize
+    // The card that it came from, or 0 for one from here.
+    Card usize
+    Peer address.Address
+    Mine address.Address
+    PeerPort usize
+    Port usize
+    Segment Segment
 }
 
 @layout(c)
@@ -206,6 +223,7 @@ fn setLong(at usize, value usize) void {
 fn NewStack(memory usize, connections usize, card usize, carries usize, secret0 usize, secret1 usize,
     now usize) Stack {
     if (connections & connections - 1) != 0 { panic("the number of connections is no power of two") }
+    if sizeOf<missed>() > missedSize { panic("a call does not fit into its place") }
     if sizeOf<Connection>() > connectionSize { panic("a connection does not fit into its place") }
     Stack {
         Card = card
@@ -260,6 +278,11 @@ methods Stack {
     fn marksAt(self, slot usize) usize { self.wheelAt(wheelSlots) + slot / 64 * 8 }
 
     fn listenerAt(self, index usize) usize { self.wheelAt(wheelSlots) + wheelWords * 8 + index * listenerSize }
+
+    fn missedAt(self, index usize) *missed {
+        // SAFETY: bounds: the callers stay below the number of calls that are kept.
+        unsafe { return pointerFromAddress<*missed>(self.listenerAt(MostListeners) + index * missedSize) }
+    }
 
     fn connectionAt(self, index usize) usize { self.memory + listsSize + index * connectionSize }
 
@@ -977,8 +1000,11 @@ methods Stack {
         if chosen != MostListeners {
             const at = chosen
             var one = self.listenerOf(at)
-            // Without a free place this call is left out, and the other side asks again.
-            if one.First == 0 return true
+            // Without a free place this call waits for the next one, or for the other side to ask again.
+            if one.First == 0 {
+                self.keepCall(card, from, mine, peerPort, port, segment)
+                return true
+            }
             const index = one.First - 1
             const start = self.startFor(from, peerPort, port, now)
             // SAFETY: bounds: the lists hold only indexes of the table.
@@ -1001,6 +1027,62 @@ methods Stack {
             return true
         }
         false
+    }
+
+    // Remembers a call that found no place, once for each caller, in place of the oldest one.
+    fn keepCall(self, card usize, from address.Address, mine address.Address, peerPort usize, port usize,
+        segment Segment) void {
+        // SAFETY: bounds: the indexes stay below the number of calls that are kept.
+        unsafe {
+            var chosen usize = 0
+            for index in none..mostMissed {
+                const one = self.missedAt(index)
+                const isSame = (*one).Date != 0 && (*one).PeerPort == peerPort && (*one).Port == port &&
+                    (*one).Peer.Same(from) && (*one).Mine.Same(mine)
+                if isSame {
+                    chosen = index
+                    break
+                }
+                if (*one).Date < (*self.missedAt(chosen)).Date { chosen = index }
+            }
+            var kept = segment
+            // Bytes that came along lie in a packet that is gone soon. The other side sends them again.
+            kept.Data = store.NoPiece()
+            *self.missedAt(chosen) = missed {
+                Date = self.wheelDate + 1
+                Card = card
+                Peer = from
+                Mine = mine
+                PeerPort = peerPort
+                Port = port
+                Segment = kept
+            }
+        }
+    }
+
+    // Answers the oldest call that waits for a listener, which has a free place now.
+    fn answerKept(&self, at usize) void {
+        // SAFETY: bounds: the indexes stay below the number of calls that are kept.
+        unsafe {
+            while self.listenerOf(at).First != 0 {
+                const one = self.listenerOf(at)
+                var chosen = mostMissed
+                for index in none..mostMissed {
+                    const call = self.missedAt(index)
+                    if (*call).Date == 0 || (*call).Port != one.Port || !takes(one.Mine, (*call).Mine) { continue }
+                    if chosen == mostMissed || (*call).Date < (*self.missedAt(chosen)).Date { chosen = index }
+                }
+                if chosen == mostMissed return
+                const call = *self.missedAt(chosen)
+                (*self.missedAt(chosen)).Date = 0
+                if call.Date + missedTime < self.wheelDate { continue }
+                // It asked again meanwhile, and somebody answered.
+                if self.find(call.Mine, call.Peer, call.PeerPort, call.Port) != 0 { continue }
+                discard self.answerCall(call.Card, call.Peer, call.Mine, call.PeerPort, call.Port, call.Segment,
+                    self.wheelDate * 1000)
+                return
+            }
+        }
     }
 
     // The first place on the wire: it grows with time and differs for each pair of ends (RFC 6528).
@@ -1161,6 +1243,7 @@ methods Stack {
         }
         all.Last = index + 1
         self.putListener(at, all)
+        self.answerKept(at)
     }
 
     /// Nobody can call any more. The connections that still waited are over.
@@ -1169,6 +1252,9 @@ methods Stack {
         const one = self.listenerOf(at)
         // SAFETY: bounds: the lists hold only indexes of the table.
         unsafe {
+            for index in none..mostMissed {
+                if (*self.missedAt(index)).Port == one.Port { (*self.missedAt(index)).Date = 0 }
+            }
             var next = one.First
             while next != 0 {
                 const waiting = self.here(next - 1)

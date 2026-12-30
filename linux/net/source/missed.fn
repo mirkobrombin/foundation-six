@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.nettool
+
+import six.address
+import six.flow
+import six.inet
+import six.store
+import six.system
+
+// A call that comes while its listener has no free place is answered as soon as there is one, and not only when the
+// caller asks again after a second.
+
+const calledPort usize = 80
+const lineStep usize = 100
+const soonEnough usize = 20000
+
+struct Line {
+    now usize
+    place usize
+}
+
+methods Line {
+    // Hands everything that one stack sends to the other one, and the answers back.
+    fn carry(self, &from inet.Stack, &to inet.Stack) bool {
+        const out = from.Fill(self.place, 0, self.now)
+        if out.Size == 0 return out.HasLocal
+        const size = to.Take(store.Piece {
+            From = self.place
+            Size = out.Size
+        }, self.place + 4096, self.now)
+        if size != 0 {
+            discard from.Take(store.Piece {
+                From = self.place + 4096
+                Size = size
+            }, self.place + 8192, self.now)
+        }
+        true
+    }
+
+    fn rest(&self, &one inet.Stack, &other inet.Stack, time usize) void {
+        const end = self.now + time
+        while self.now < end {
+            while self.carry(&one, &other) || self.carry(&other, &one) {}
+            self.now += lineStep
+            one.Tick(self.now)
+            other.Tick(self.now)
+        }
+    }
+}
+
+fn streams(isOut bool) flow.Flow {
+    const memory = system.Memory(flow.CounterRoom + 4096)
+    if isOut { flow.Giver(memory + flow.CounterRoom, 4096, memory) } else {
+        flow.Taker(memory + flow.CounterRoom, 4096, memory)
+    }
+}
+
+fn postOne(&stack inet.Stack, listener usize) usize {
+    const found = stack.Post(listener, streams(true), streams(false)) else {
+        fail("no place for a listener", 0, 0, 0)
+        return 0
+    }
+    found
+}
+
+fn callFrom(&stack inet.Stack, to usize, now usize) usize {
+    const found = stack.Connect(address.Old(to), calledPort, streams(true), streams(false), now) else {
+        fail("no place for a call", 0, 0, 0)
+        return 0
+    }
+    found
+}
+
+fn missed() void {
+    var here = newStack(ourCard, 0x0a000001, 11)
+    var there = newStack(theirCard, 0x0a000002, 12)
+    var line = Line {
+        now = 1000
+        place = system.Memory(16384)
+    }
+    // The calls come from another machine, and from the one that listens.
+    for isOwn in [false, true] {
+        const listener = there.Listen(address.Nobody(), calledPort) else {
+            fail("nobody can listen", 0, 0, 0)
+            return
+        }
+        var calls = [none; 3]
+        for index in none..3 {
+            calls[index] = if isOwn { callFrom(&there, 0x0a000002, line.now) } else {
+                callFrom(&here, 0x0a000002, line.now)
+            }
+            line.rest(&here, &there, 2000)
+        }
+        // The first two are answered in their order, as soon as somebody waits for them.
+        for index in none..2 {
+            const one = postOne(&there, listener)
+            line.rest(&here, &there, soonEnough)
+            const said = if isOwn { there.Look(calls[index]) } else { here.Look(calls[index]) }
+            if said.State != inet.Open { fail("a call was lost", index, 0, said.State) }
+            if there.Look(one).State != inet.Open { fail("nobody heard a call", index, 1, there.Look(one).State) }
+            if there.Look(one).PeerPort != said.Port { fail("another call came first", index, 1, said.Port) }
+        }
+        // The caller of the third one gives up. Its place then waits for another one.
+        discard if isOwn { there.Release(calls[2], line.place, line.now) } else {
+            here.Release(calls[2], line.place, line.now)
+        }
+        const last = postOne(&there, listener)
+        line.rest(&here, &there, soonEnough)
+        if there.Look(last).State != inet.Posted { fail("a call without a caller stays", 2, 1, there.Look(last).State) }
+        const again = if isOwn { callFrom(&there, 0x0a000002, line.now) } else { callFrom(&here, 0x0a000002, line.now) }
+        line.rest(&here, &there, soonEnough)
+        if there.Look(last).State != inet.Open { fail("the next call is lost", 3, 1, there.Look(last).State) }
+        discard again
+        there.Unlisten(listener)
+    }
+    system.Say("missed calls: all answered at once\n")
+}
