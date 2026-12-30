@@ -1,135 +1,41 @@
 // SPDX-License-Identifier: MPL-2.0
 package main
 
-import browser.encoding
-import browser.fonts
 import browser.raster
-import browser.shapes
-import std.array
-import std.fs
+import six.frame
 import std.text
 
 // The window that says which system this is. The same card is drawn on every system, point by point.
 
 const wide usize = 420
 const high usize = 300
-const margin usize = 24
-const titleHigh usize = 40
-// The button that closes the window, from its corner on.
-const closeSize usize = 28
-const closeLeft usize = wide - closeSize - 6
-const closeTop usize = 6
 
 struct Card {
-    store fonts.Store
     release String
-    // Whether the pointer is on the button.
-    isOnClose bool = false
-    // Whether the window has the keys.
-    isActive bool = true
+    around frame.Frame
 }
 
-fn readCard(path String, release String) Option<Card> {
-    const data = fs.ReadArraySync(path, 32000000) else error {
-        discard error
-        return .None
+fn newCard(release String) Card {
+    Card {
+        release = text.Copy(release)
+        around = frame.Frame { Title = "About this system" Width = wide Height = high }
     }
-    var store = fonts.NewStore(false)
-    store.AddFile(path, $data)
-    const choice = fonts.Choose(&store, fonts.Query {})
-    const parts = fonts.LabelParts(&store, choice, encoding.BytesOf("A"), false)
-    if len(parts) == 0 || !store.Has(parts[0].Face, 65) return .None
-    .Some(Card { store = store release = text.Copy(release) })
 }
-
-fn tone(red u8, green u8, blue u8) shapes.Color { shapes.Color { Red = red Green = green Blue = blue } }
-
-fn areaOf(x f32, y f32, width f32, height f32) shapes.Area {
-    shapes.Area { X = x Y = y Width = width Height = height }
-}
-
-fn isWithin(x isize, y isize, left usize, top usize, width usize, height usize) bool {
-    const across = usize.From(x) else { return false }
-    const down = usize.From(y) else { return false }
-    across >= left && across < left + width && down >= top && down < top + height
-}
-
-fn isClose(x isize, y isize) bool { isWithin(x, y, closeLeft, closeTop, closeSize, closeSize) }
-
-fn isTitle(x isize, y isize) bool { isWithin(x, y, 0, 0, wide, titleHigh) && !isClose(x, y) }
 
 methods Card {
-    // Draws a line of text and gives where it ends. Without a canvas it only measures.
-    fn write(&self, &canvas raster.Canvas, words String, x f32, y f32, size f32, color shapes.Color, isShown bool) f32 {
-        const data = encoding.BytesOf(words)
-        const choice = fonts.Choose(&self.store, fonts.Query {})
-        const parts = fonts.LabelParts(&self.store, choice, data, false)
-        var pen = x
-        for i in 0..len(parts) {
-            const part = parts[i]
-            var run = fonts.Run {}
-            self.store.Shape(data, part.From, part.To, part.Face, fonts.ShapeOptions {
-                Size = size
-                IsBackward = part.IsBackward
-            }, &run)
-            for k in 0..len(run.Glyphs) {
-                const glyph = run.Glyphs[k]
-                if isShown {
-                    var path = shapes.Path {}
-                    self.store.AddOutline(run.Face, glyph.Id, &path)
-                    canvas.Save()
-                    canvas.Concat(shapes.Affine { A = size D = 0.0 - size E = pen + glyph.X F = y - glyph.Y })
-                    canvas.Fill(path, .NonZero, raster.Flat(color), .Over)
-                    canvas.Restore()
-                }
-                pen += glyph.Advance
-            }
-        }
-        pen
-    }
-
-    fn center(&self, &canvas raster.Canvas, words String, middle f32, y f32, size f32, color shapes.Color) void {
-        const width = self.write(&canvas, words, 0.0, 0.0, size, color, false)
-        discard self.write(&canvas, words, middle - width / 2.0, y, size, color, true)
-    }
-
     // The whole picture, with room for the shadow around the window.
-    fn draw(&self) raster.Bitmap {
-        var canvas = raster.NewCanvas(wide + 2 * margin, high + 2 * margin)
-        const left f32 = 24.0
+    fn draw(self, &letters frame.Letters) raster.Bitmap {
+        var canvas = self.around.Draw(&letters)
+        const middle f32 = 24.0 + 210.0
         const top f32 = 24.0
-        const middle = left + 210.0
-        const corner = shapes.Size { Width = 12.0 Height = 12.0 }
-        const round = shapes.Radii { TopLeft = corner TopRight = corner BottomRight = corner BottomLeft = corner }
-        var frame = shapes.Path {}
-        frame.AddRound(areaOf(left, top, 420.0, 300.0), round)
-        canvas.Shadow(frame, 9.0, shapes.Color { Alpha = 110 })
-        canvas.Fill(frame, .NonZero, raster.Flat(tone(250, 250, 252)), .Over)
-        const ink = if self.isActive { tone(22, 22, 28) } else { tone(120, 122, 132) }
-        const gray = tone(90, 94, 110)
-        self.center(&canvas, "About this system", middle, top + 26.0, 14.0, ink)
-        const closeX = left + 386.0 + 14.0
-        const closeY = top + 6.0 + 14.0
-        var button = shapes.Path {}
-        const half = shapes.Size { Width = 14.0 Height = 14.0 }
-        button.AddRound(areaOf(closeX - 14.0, closeY - 14.0, 28.0, 28.0), shapes.Radii {
-            TopLeft = half TopRight = half BottomRight = half BottomLeft = half
-        })
-        canvas.Fill(button, .NonZero, raster.Flat(if self.isOnClose { tone(214, 216, 224) } else { tone(236, 237, 242) }), .Over)
-        var cross = shapes.Path {}
-        cross.Move(closeX - 4.0, closeY - 4.0)
-        cross.Line(closeX + 4.0, closeY + 4.0)
-        cross.Move(closeX + 4.0, closeY - 4.0)
-        cross.Line(closeX - 4.0, closeY + 4.0)
-        canvas.Stroke(cross, raster.Stroke { Width = 1.75 }, raster.Flat(ink), .Over)
-        self.center(&canvas, "SIX", middle, top + 118.0, 56.0, tone(22, 22, 28))
+        const gray = frame.Tone(90, 94, 110)
+        letters.Center(&canvas, "SIX", middle, top + 118.0, 56.0, frame.Ink())
         const rows = ["Version", "Written in", "License"]
         const values = [text.Copy(self.release), "Foundation", "MPL-2.0"]
         var y = top + 176.0
         for at in 0..len(rows) {
-            const width = self.write(&canvas, rows[at], 0.0, 0.0, 15.0, gray, false)
-            discard self.write(&canvas, rows[at], middle - 12.0 - width, y, 15.0, gray, true)
-            discard self.write(&canvas, values[at], middle + 12.0, y, 15.0, tone(22, 22, 28), true)
+            letters.WriteBefore(&canvas, rows[at], middle - 12.0, y, 15.0, gray)
+            letters.Write(&canvas, values[at], middle + 12.0, y, 15.0, frame.Ink())
             y += 30.0
         }
         canvas.Finish()

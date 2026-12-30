@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.interface
+
+import std.text
+
+// The keys by their numbers of the input layer of Linux, with the names that foundation.ui gives them. The letters are
+// those of a keyboard of the United States, as in desktop/keys/us.xkb.  A tab stands for a key that writes nothing.
+
+const plain String = "1234567890-=\t\tqwertyuiop[]\t\tasdfghjkl;'`\t\\zxcvbnm,./"
+const shifted String = "!@#$%^&*()_+\t\tQWERTYUIOP{}\t\tASDFGHJKL:\"~\t|ZXCVBNM<>?"
+const firstLetter usize = 2
+
+struct Keys {
+    isShift bool = false
+    isControl bool = false
+    isAlt bool = false
+    isMeta bool = false
+    isCapital bool = false
+}
+
+fn nameOf(code usize) String {
+    if code == 1 return "Escape"
+    if code == 14 return "Backspace"
+    if code == 15 return "Tab"
+    if code == 28 || code == 96 return "Enter"
+    if code == 29 || code == 97 return "Control"
+    if code == 42 || code == 54 return "Shift"
+    if code == 56 || code == 100 return "Alt"
+    if code == 125 || code == 126 return "Meta"
+    if code == 102 return "Home"
+    if code == 103 return "ArrowUp"
+    if code == 104 return "PageUp"
+    if code == 105 return "ArrowLeft"
+    if code == 106 return "ArrowRight"
+    if code == 107 return "End"
+    if code == 108 return "ArrowDown"
+    if code == 109 return "PageDown"
+    if code == 110 return "Insert"
+    if code == 111 return "Delete"
+    ""
+}
+
+fn at(letters String, place usize) String {
+    if place >= usize.From(text.ByteLen(letters)) return ""
+    const letter = text.ByteAt(letters, u64.From(place)) else { return "" }
+    if letter < 32 return ""
+    const one = text.Slice(letters, u64.From(place), u64.From(place) + 1) else { return "" }
+    one
+}
+
+fn isAlphabet(letter String) bool {
+    const code = text.ByteAt(letter, 0) else { return false }
+    code >= 97 && code <= 122
+}
+
+methods Keys {
+    /// Follows the keys that change others. Tells whether this is one of them.
+    fn Follow(&self, code usize, isDown bool) bool {
+        if code == 42 || code == 54 { self.isShift = isDown } else if code == 29 || code == 97 {
+            self.isControl = isDown
+        } else if code == 56 { self.isAlt = isDown } else if code == 125 || code == 126 { self.isMeta = isDown } else if code == 58 {
+            if isDown { self.isCapital = !self.isCapital }
+        } else { return false }
+        true
+    }
+
+    fn isHeld(self) bool { self.isControl || self.isAlt || self.isMeta }
+
+    // What a key writes, or nothing.
+    fn letter(self, code usize) String {
+        if code == 57 return " "
+        if code < firstLetter return ""
+        const low = at(plain, code - firstLetter)
+        const isHigh = if isAlphabet(low) { self.isShift != self.isCapital } else { self.isShift }
+        if isHigh { at(shifted, code - firstLetter) } else { low }
+    }
+
+    /// What a key writes into a field. Nothing while a key is held that makes commands of others.
+    fn Text(self, code usize) String { if self.isHeld() { "" } else { self.letter(code) } }
+
+    /// The name of a key with those that are held, such as "a", "Control+z", or "Shift+ArrowLeft".
+    fn Name(self, code usize) String {
+        var name = nameOf(code)
+        const isLetter = name == ""
+        if isLetter { name = self.letter(code) }
+        if isLetter && self.isHeld() && code >= firstLetter && code != 57 { name = at(plain, code - firstLetter) }
+        if name == "" return ""
+        var before = ""
+        if self.isControl && name != "Control" { before = before + "Control+" }
+        if self.isAlt && name != "Alt" { before = before + "Alt+" }
+        if self.isShift && name != "Shift" && (!isLetter || self.isHeld()) { before = before + "Shift+" }
+        if self.isMeta && name != "Meta" { before = before + "Meta+" }
+        before + name
+    }
+}

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import foundation.ui
+import six.frame
+import six.interface
+import std.parse
+import std.text
+
+// Draws the form after some input, with the margin around it. Each line is a stretch of one color, with its length and
+// the color.
+//   draw PLAIN BOLD DEED...     two fonts, and a DEED is one of these:
+//     on, off        the window gets the keys, or loses them
+//     X,Y            the pointer goes there, counted from the corner of the window
+//     leave          the pointer leaves
+//     down, up       the main button
+//     +CODE, -CODE   a key goes down or up
+//     wheel:N        the wheel turns by 256 parts of a point
+//     high:N         the window has another height
+//     time:N         milliseconds pass
+
+fn number(words String) isize {
+    const value = parse.I64(words) else { return 0 }
+    isize.From(value)
+}
+
+fn count(words String) usize {
+    const value = usize.From(number(words)) else { return 0 }
+    value
+}
+
+// What stands behind the first letter.
+fn behind(words String) String {
+    const rest = text.Slice(words, 1, text.ByteLen(words)) else { return "" }
+    rest
+}
+
+// Does one thing. Gives false when it is unknown.
+fn act(&board interface.Board, &session ui.Session<Order>, &shown ui.Frame, deed String) bool {
+    if deed == "on" || deed == "off" {
+        interface.SetActive<Order>(&board, &session, deed == "on")
+    } else if deed == "leave" { interface.Leave<Order>(&board, &session) } else if deed == "down" || deed == "up" {
+        discard interface.Press<Order>(&board, &session, shown, deed == "down")
+    } else if text.StartsWith(deed, "+") {
+        const code = count(behind(deed))
+        discard board.Follow(code, true)
+        interface.Key<Order>(&board, &session, shown, code)
+    } else if text.StartsWith(deed, "-") {
+        const code = count(behind(deed))
+        discard board.Follow(code, false)
+        interface.KeyUp<Order>(&board, &session, code)
+    } else {
+        const place = text.Cut(deed, ",")
+        if place.IsSome() {
+            const both = place else { return false }
+            interface.Point<Order>(&board, &session, shown, number(both.Before), number(both.After))
+            return true
+        }
+        const parts = text.Cut(deed, ":") else { return false }
+        if parts.Before == "wheel" {
+            interface.Roll<Order>(&board, &session, shown, number(parts.After))
+        } else if parts.Before == "high" {
+            board.Resize(wide, count(parts.After))
+        } else if parts.Before == "time" {
+            for step in 0..count(parts.After) / 10 {
+                discard step
+                interface.Advance<Order>(&board, &session, 10)
+                if board.IsStale { shown = interface.Draw<Order>(&board, &session, shown) }
+            }
+        } else { return false }
+    }
+    true
+}
+
+fn main(args [String]) i32 {
+    if len(args) < 2 return 2
+    const files = frame.Fonts { Plain = text.Copy(args[0]) Bold = text.Copy(args[1]) }
+    const made = interface.NewBoard(files, "Order", wide, high + 40) else {
+        print("draw: no font")
+        return 1
+    }
+    var board = $made
+    var session = ui.NewSession<Order>($order(), false, draw)
+    var shown = interface.Arrange<Order>(board, session)
+    shown = interface.Draw<Order>(&board, &session, shown)
+    for at in 2..len(args) {
+        if !act(&board, &session, &shown, args[at]) return 2
+        if board.IsStale { shown = interface.Draw<Order>(&board, &session, shown) }
+    }
+    var from usize = 0
+    for i in 1..len(board.Picture) + 1 {
+        if i < len(board.Picture) && board.Picture[i] == board.Picture[from] { continue }
+        print(f"${i - from} ${board.Picture[from]}")
+        from = i
+    }
+    0
+}

@@ -14,12 +14,15 @@ cp -r programs/about/source build/about/six/
 cp programs/about/source/card.fn tests/about/source/main.fn build/about/linux/source/
 sed 's|path ../../|path ../../../|' programs/about/foundation.package > build/about/six/foundation.package
 cp tests/about/foundation.package build/about/linux/
-for system in linux six; do
-    copy=build/about/$system
+cp -r frame build/about/
+for copy in build/about/frame build/about/linux build/about/six; do
     for name in encoding fonts raster shapes; do
         echo "dependency browser.$name 0.1.0 path $(realpath --relative-to="$copy" "$drawing/$name")" >> "$copy/foundation.package"
     done
-    "$compiler" package resolve "$copy" --target "$system" > /dev/null
+done
+for system in linux six; do
+    echo "dependency six.frame 0.1.0 path ../frame" >> "build/about/$system/foundation.package"
+    "$compiler" package resolve "build/about/$system" --target "$system" > /dev/null
 done
 "$compiler" build build/about/linux --target linux -o build/about/draw
 "$compiler" build build/about/six --target six --sysroot build/sysroot -o build/bundle/about

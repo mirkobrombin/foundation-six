@@ -2,7 +2,9 @@
 package main
 
 import six.call
+import six.frame
 import six.window
+import std.text
 
 // Shows which system this is, in a window on the desktop.
 //
@@ -14,52 +16,54 @@ const patience usize = 10000
 
 fn main(args [String]) i32 {
     if len(args) < 3 return 2
-    const cardRead = readCard(args[1], args[2]) else {
+    const read = frame.ReadLetters(frame.Fonts { Plain = text.Copy(args[1]) }) else {
         print("about: no font")
         return 1
     }
-    var card = cardRead
+    var letters = read
+    var card = newCard(args[2])
     const opened = window.Open(args[0], window.Wish {
-        Title = "About this system" Width = wide Height = high Margin = margin IsFixed = true IsRedFirst = true
+        Title = "About this system" Width = wide Height = high Margin = frame.Margin IsFixed = true IsRedFirst = true
     }, call.Ticks() + patience * call.TicksPerMillisecond()) else {
         print("about: no desktop")
         return 1
     }
     var pane = $opened
     // The desktop says when the window has the keys.
-    card.isActive = false
+    card.around.IsActive = false
     var x isize = 0
     var y isize = 0
     var isPressed = false
     var isNew = true
-    var picture = card.draw()
+    var picture = card.draw(&letters)
     print(f"about: shows ${args[2]}")
     while true {
         if isNew {
             // SAFETY: bounds: the picture has the size of the window with its margin.
             unsafe { isNew = !pane.Show(pointerAddress(addressOf(picture.Pixels[0]))) }
         }
-        const wasOn = card.isOnClose
-        const wasActive = card.isActive
+        const wasOn = card.around.IsOnClose
+        const wasActive = card.around.IsActive
         match pane.Next(0) {
             Point(place): {
                 x = place.X
                 y = place.Y
-                card.isOnClose = isClose(x, y)
+                card.around.IsOnClose = card.around.IsClose(x, y)
             }
-            Left: { card.isOnClose = false }
+            Left: { card.around.IsOnClose = false }
             Button(press): {
                 if press.Code == leftButton {
-                    if press.IsDown && isTitle(x, y) { pane.Move() }
+                    if press.IsDown && card.around.IsTitle(x, y) { pane.Move() }
                     // It counts when the button goes up where it went down.
-                    if !press.IsDown && isPressed && card.isOnClose { break }
-                    isPressed = press.IsDown && card.isOnClose
+                    if !press.IsDown && isPressed && card.around.IsOnClose { break }
+                    isPressed = press.IsDown && card.around.IsOnClose
                 }
             }
             Key(press): { if press.Code == escape && press.IsDown { break } }
-            Active(value): { card.isActive = value }
+            Active(value): { card.around.IsActive = value }
             Resized: { isNew = true }
             Room: { isNew = true }
+            Wheel(parts): { discard parts }
             Late: {}
             Close: { break }
             Over: {
@@ -67,8 +71,8 @@ fn main(args [String]) i32 {
                 return 1
             }
         }
-        if card.isOnClose != wasOn || card.isActive != wasActive {
-            picture = card.draw()
+        if card.around.IsOnClose != wasOn || card.around.IsActive != wasActive {
+            picture = card.draw(&letters)
             isNew = true
         }
     }

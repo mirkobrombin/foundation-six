@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.interface
+
+import browser.encoding
+import browser.fonts
+import browser.raster
+import browser.shapes
+import foundation.ui
+import six.frame
+import std.array
+import std.map
+import std.math
+import std.memory
+
+// Draws a frame of foundation.ui into memory. Boxes follow the same formulas as the shaders of foundation.ui.window, so
+// a program looks alike in both.
+
+// The glyphs that are kept. With more of them all begin anew.
+const mostMasks usize = 4096
+
+struct Painter {
+    Width usize
+    Height usize
+    /// The points, line after line, with red in the lowest byte. All of them cover everything.
+    Pixels array.Array<u32>
+    letters frame.Letters
+    // Where shapes may draw.
+    left usize = 0
+    top usize = 0
+    right usize
+    bottom usize
+    marks map.Map<u64, usize>
+    masks array.Array<raster.Mask>
+}
+
+/// A picture of one color.
+fn NewPainter(width usize, height usize, $letters frame.Letters) Painter {
+    Painter {
+        Width = width Height = height Pixels = array.Filled<u32>(width * height, 0)
+        letters = $letters right = width bottom = height
+        marks = map.New<u64, usize>(map.Words()) masks = array.New<raster.Mask>()
+    }
+}
+
+fn real(value usize) f32 {
+    const small = i32.From(value) else { return 0.0 }
+    const exact = f32.From(small) else { return 0.0 }
+    exact
+}
+
+fn floor(value f32) isize {
+    placeOf(math.ToI64(math.Floor(f64.From(value))))
+}
+
+// A place in a picture of a size, or its nearest end.
+fn within(value isize, most usize) usize {
+    const place = usize.From(value) else { return 0 }
+    if place < most { place } else { most }
+}
+
+fn share(value f32) f32 { if value <= 0.0 { 0.0 } else if value >= 1.0 { 1.0 } else { value } }
+
+fn larger(one f32, two f32) f32 { if one > two { one } else { two } }
+
+fn smaller(one f32, two f32) f32 { if one < two { one } else { two } }
+
+fn size(value f32) f32 { if value < 0.0 { 0.0 - value } else { value } }
+
+fn root(value f32) f32 { shapes.Root(value) }
+
+struct tint {
+    red f32
+    green f32
+    blue f32
+}
+
+fn tintOf(color ui.Color) tint { tint { red = whole(color.Red) green = whole(color.Green) blue = whole(color.Blue) } }
+
+fn whole(value u8) f32 { f32.From(value) }
+
+fn mixed(one tint, two tint, part f32) tint {
+    tint {
+        red = one.red + (two.red - one.red) * part
+        green = one.green + (two.green - one.green) * part
+        blue = one.blue + (two.blue - one.blue) * part
+    }
+}
+
+fn byteOf(value f32) u32 {
+    const near = u32.From(floor(value + 0.5)) else { return 0 }
+    if near > 255 { 255 } else { near }
+}
+
+fn pack(color tint) u32 { byteOf(color.red) | byteOf(color.green) << 8 | byteOf(color.blue) << 16 | 0xff000000 }
+
+// How far a point is from the line between two others.
+fn side(x f32, y f32, fromX f32, fromY f32, toX f32, toY f32) f32 {
+    const alongX = toX - fromX
+    const alongY = toY - fromY
+    (alongY * (x - fromX) - alongX * (y - fromY)) / larger(root(alongX * alongX + alongY * alongY), 0.0001)
+}
+
+methods Painter {
+    /// Gives the picture another size. Its points count with the next `Draw`.
+    fn Resize(&self, width usize, height usize) void {
+        self.Width = width
+        self.Height = height
+        self.Pixels = array.Filled<u32>(width * height, 0)
+    }
+
+    /// Draws everything of a frame on paper of one color.
+    fn Draw(&self, shown ui.Frame, paper ui.Color) void {
+        const color = pack(tintOf(paper))
+        for at in 0..len(self.Pixels) { self.Pixels[at] = color }
+        self.unclip()
+        for shape in shown.Shapes {
+            match shape {
+                Box(box): { self.box(box) }
+                Quad(quad): { self.quad(quad) }
+                Words(words): { self.words(words) }
+                Clip(area): {
+                    self.left = within(floor(area.X + 0.5), self.Width)
+                    self.top = within(floor(area.Y + 0.5), self.Height)
+                    self.right = within(floor(area.X + area.Width + 0.5), self.Width)
+                    self.bottom = within(floor(area.Y + area.Height + 0.5), self.Height)
+                }
+                Unclip: { self.unclip() }
+            }
+        }
+    }
+
+    fn unclip(&self) void {
+        self.left = 0
+        self.top = 0
+        self.right = self.Width
+        self.bottom = self.Height
+    }
+
+    // Lays a color over a point, which it covers with a part from 0 to 1.
+    fn lay(&self, at usize, color tint, part f32) void {
+        if part <= 0.0 return
+        if part >= 1.0 {
+            self.Pixels[at] = pack(color)
+            return
+        }
+        const below = self.Pixels[at]
+        const old = tint {
+            red = real(usize.From(below & 255))
+            green = real(usize.From(below >> 8 & 255))
+            blue = real(usize.From(below >> 16 & 255))
+        }
+        self.Pixels[at] = pack(mixed(old, color, part))
+    }
+
+    fn box(&self, box ui.Box) void {
+        if box.Width <= 0.0 || box.Height <= 0.0 return
+        const lean = box.Lean
+        const halfWidth = box.Width * 0.5
+        const halfHeight = box.Height * 0.5
+        const middleX = box.X + halfWidth
+        const middleY = box.Y + halfHeight
+        // No corner is larger than its box.
+        const most = smaller(halfWidth, halfHeight)
+        const lower = smaller(box.Radius, most)
+        const upper = smaller(box.Round, most)
+        const cut = smaller(box.Cut, 2.0 * most)
+        const slack = size(lean) * halfHeight + 1.0
+        const firstX = self.start(floor(box.X - slack), self.left)
+        const lastX = within(floor(box.X + box.Width + slack) + 1, self.right)
+        const firstY = self.start(floor(box.Y - 1.0), self.top)
+        const lastY = within(floor(box.Y + box.Height + 1.0) + 1, self.bottom)
+        const color = tintOf(box.Color)
+        const strength = whole(box.Color.Alpha) / 255.0
+        const sheen = tintOf(box.Sheen)
+        const sheenPart = whole(box.Sheen.Alpha) / 255.0
+        const fold = tintOf(box.Fold)
+        const foldPart = whole(box.Fold.Alpha) / 255.0
+        const hasWave = box.Wave > 0.0
+        const isPlain = lean == 0.0 && cut <= 0.0 && box.Ring <= 0.0 && sheenPart == 0.0 && box.Light <= 0.0 && !hasWave
+        const leanSize f32 = 1.0 / root(1.0 + lean * lean)
+        const corner = larger(larger(lower, upper), 0.5)
+        const cutX = box.X + box.Width - cut
+        for row in firstY..lastY {
+            const y = real(row) + 0.5
+            const outY = size(y - middleY) - halfHeight
+            const line = row * self.Width
+            // The middle of a line of a plain box has one color.
+            var solidFrom = lastX
+            var solidTo = lastX
+            if isPlain && outY <= -0.5 {
+                const room f32 = if outY + corner <= 0.0 { 0.5 } else { corner }
+                solidFrom = self.start(floor(box.X + room) + 1, firstX)
+                solidTo = within(floor(box.X + box.Width - room) - 1, lastX)
+                if solidFrom >= solidTo {
+                    solidFrom = lastX
+                    solidTo = lastX
+                }
+            }
+            for column in firstX..lastX {
+                if column >= solidFrom && column < solidTo {
+                    self.lay(line + column, color, strength)
+                    continue
+                }
+                const x = real(column) + 0.5
+                const q = x + lean * (y - middleY)
+                const outX = size(q - middleX) - halfWidth
+                var far = larger(outX * leanSize, outY)
+                const radius = if q > middleX && y < middleY { upper } else { lower }
+                if radius > 0.0 {
+                    const vX = outX + radius
+                    const vY = outY + radius
+                    const besideX = larger(vX, 0.0)
+                    const besideY = larger(vY, 0.0)
+                    far = larger(far, smaller(larger(vX, vY), 0.0) + root(besideX * besideX + besideY * besideY) - radius)
+                }
+                if cut > 0.0 { far = larger(far, (q - cutX - (y - box.Y)) * 0.70710678) }
+                if box.Ring > 0.0 && !hasWave { far = larger(far, 0.0 - far - box.Ring) }
+                const cover = share(0.5 - far)
+                if cover <= 0.0 continue
+                var shade = color
+                if sheenPart > 0.0 && !hasWave {
+                    const along = (q - middleX) * box.SheenX + (y - middleY) * box.SheenY
+                    shade = mixed(shade, sheen, sheenPart * share(along - box.SheenAt + 0.5))
+                }
+                if hasWave || box.Light > 0.0 {
+                    const besideX = x - box.LightX
+                    const besideY = y - box.LightY
+                    const distance = root(besideX * besideX + besideY * besideY)
+                    if hasWave { shade = mixed(shade, sheen, box.Strength * share(0.5 + box.Wave - distance)) } else {
+                        const white = tint { red = 255.0 green = 255.0 blue = 255.0 }
+                        shade = mixed(shade, white, 0.34 * share(1.0 - distance / box.Light))
+                    }
+                }
+                if cut > 0.0 && foldPart > 0.0 {
+                    shade = mixed(shade, fold, foldPart * share(q - cutX + 0.5) * share(box.Y + cut - y + 0.5))
+                }
+                self.lay(line + column, shade, strength * cover)
+            }
+        }
+    }
+
+    // The first place of a shape in the area that may change.
+    fn start(self, value isize, least usize) usize {
+        const place = usize.From(value) else { return least }
+        if place > least { place } else { least }
+    }
+
+    fn quad(&self, quad ui.Quad) void {
+        const color = tintOf(quad.Color)
+        const strength = whole(quad.Color.Alpha) / 255.0
+        const firstX = self.start(floor(smaller(smaller(quad.X1, quad.X2), smaller(quad.X3, quad.X4)) - 1.0), self.left)
+        const lastX = within(floor(larger(larger(quad.X1, quad.X2), larger(quad.X3, quad.X4)) + 1.0) + 1, self.right)
+        const firstY = self.start(floor(smaller(smaller(quad.Y1, quad.Y2), smaller(quad.Y3, quad.Y4)) - 1.0), self.top)
+        const lastY = within(floor(larger(larger(quad.Y1, quad.Y2), larger(quad.Y3, quad.Y4)) + 1.0) + 1, self.bottom)
+        // The corners can go around either way.
+        const across = (quad.X3 - quad.X1) * (quad.Y4 - quad.Y2) - (quad.Y3 - quad.Y1) * (quad.X4 - quad.X2)
+        const turn f32 = if across < 0.0 { 0.0 - 1.0 } else { 1.0 }
+        for row in firstY..lastY {
+            const y = real(row) + 0.5
+            for column in firstX..lastX {
+                const x = real(column) + 0.5
+                const one = side(x, y, quad.X1, quad.Y1, quad.X2, quad.Y2) * turn
+                const two = side(x, y, quad.X2, quad.Y2, quad.X3, quad.Y3) * turn
+                const three = side(x, y, quad.X3, quad.Y3, quad.X4, quad.Y4) * turn
+                const four = side(x, y, quad.X4, quad.Y4, quad.X1, quad.Y1) * turn
+                const far = larger(larger(one, two), larger(three, four))
+                self.lay(row * self.Width + column, color, strength * share(0.5 - far))
+            }
+        }
+    }
+
+    fn words(&self, words ui.Words) void {
+        const data = encoding.BytesOf(words.Text)
+        const choice = self.letters.Choose(words.Style.Weight, words.Style.Mono)
+        const parts = fonts.LabelParts(&self.letters.Store, choice, data, words.RightToLeft)
+        if len(parts) == 0 return
+        const color = tintOf(words.Color)
+        const strength = whole(words.Color.Alpha) / 255.0
+        const big = words.Style.Size
+        const metrics = self.letters.Store.Metrics(fonts.Primary(&self.letters.Store, choice), big)
+        const middle = words.Y + words.Height / 2.0
+        const base = floor(middle + (metrics.Ascent - metrics.Descent) / 2.0 + 0.5)
+        const slant = words.Lean * (whole32(base) - middle)
+        const keepLeft = self.left
+        const keepRight = self.right
+        if words.Clip {
+            self.left = self.start(floor(words.X + 0.5), self.left)
+            self.right = within(floor(words.X + words.Width + 0.5), self.right)
+        }
+        var pen = words.X - words.Shift
+        for i in 0..len(parts) {
+            var run = fonts.Run {}
+            const options = optionsOf(words.Style, parts[i].IsBackward)
+            self.letters.Store.Shape(data, parts[i].From, parts[i].To, parts[i].Face, options, &run)
+            for k in 0..len(run.Glyphs) {
+                const glyph = run.Glyphs[k]
+                // Letters stand on a quarter of a pixel.
+                const place = pen + glyph.X + 0.125
+                const left = floor(place)
+                const quarter = floor((place - whole32(left)) * 4.0)
+                const up = floor(glyph.Y + 0.5)
+                if words.Lean == 0.0 {
+                    const at = self.maskOf(run.Face, glyph.Id, big, within(quarter, 3))
+                    self.stamp(at, left, base - up, color, strength)
+                } else {
+                    var path = shapes.Path {}
+                    self.letters.Store.AddOutline(run.Face, glyph.Id, &path)
+                    const mask = raster.Covering(path, shapes.Affine {
+                        A = big C = words.Lean * big D = 0.0 - big E = place - 0.125 - whole32(left) - slant
+                    })
+                    self.masks.Push($mask)
+                    self.stamp(len(self.masks) - 1, left, base - up, color, strength)
+                    discard self.masks.Pop()
+                }
+                pen += glyph.Advance
+            }
+        }
+        self.left = keepLeft
+        self.right = keepRight
+    }
+
+    // The place of a glyph among those that are kept.
+    fn maskOf(&self, face u32, glyph u32, big f32, quarter usize) usize {
+        const steps = u64.From(within(floor(big * 16.0 + 0.5), 65535))
+        const key = u64.From(face) << 42 | u64.From(glyph) << 18 | steps << 2 | u64.From(quarter)
+        const found = self.marks.Find(key)
+        if found.IsSome() {
+            const spot = found else { 0 }
+            return self.marks[spot]
+        }
+        if len(self.masks) >= mostMasks {
+            self.masks.Clear()
+            self.marks.Clear()
+        }
+        var path = shapes.Path {}
+        self.letters.Store.AddOutline(face, glyph, &path)
+        self.masks.Push(raster.Covering(path, shapes.Affine { A = big D = 0.0 - big E = real(quarter) / 4.0 }))
+        discard self.marks.Set(key, len(self.masks) - 1)
+        len(self.masks) - 1
+    }
+
+    fn stamp(&self, which usize, x isize, y isize, color tint, strength f32) void {
+        const width = self.masks[which].Width
+        const fromX = x + placeOf(self.masks[which].X)
+        const fromY = y + placeOf(self.masks[which].Y)
+        for row in 0..self.masks[which].Height {
+            const down = fromY + signed(row)
+            const line = usize.From(down) else { continue }
+            if line < self.top || line >= self.bottom continue
+            for column in 0..width {
+                const cover = self.masks[which].Cover[row * width + column]
+                if cover == 0 continue
+                const across = usize.From(fromX + signed(column)) else { continue }
+                if across < self.left || across >= self.right continue
+                self.lay(line * self.Width + across, color, strength * whole(cover) / 255.0)
+            }
+        }
+    }
+}
+
+fn signed(value usize) isize {
+    const same = isize.From(value) else { return 0 }
+    same
+}
+
+fn placeOf(value i64) isize { isize.From(value) }
+
+fn whole32(value isize) f32 {
+    const small = i32.From(value) else { return 0.0 }
+    const exact = f32.From(small) else { return 0.0 }
+    exact
+}
+
+fn optionsOf(style ui.TextStyle, isBackward bool) fonts.ShapeOptions {
+    fonts.ShapeOptions { Size = style.Size IsBackward = isBackward LetterSpacing = style.Spacing HasLigatures = false }
+}
+
+/// The width of a text in points.
+fn Measure(&letters frame.Letters, text String, style ui.TextStyle) f32 {
+    const data = encoding.BytesOf(text)
+    const choice = letters.Choose(style.Weight, style.Mono)
+    const parts = fonts.LabelParts(&letters.Store, choice, data, false)
+    var width f32 = 0.0
+    for i in 0..len(parts) {
+        var run = fonts.Run {}
+        letters.Store.Shape(data, parts[i].From, parts[i].To, parts[i].Face, optionsOf(style, parts[i].IsBackward), &run)
+        for k in 0..len(run.Glyphs) { width += run.Glyphs[k].Advance }
+    }
+    width
+}
+
+/// Letters that only measure, at a place of their own. A frame keeps the way to them, so they stay until the program ends.
+struct Ruler {
+    place *frame.Letters
+
+    fn drop(&self) void {
+        // SAFETY: allocation: the letters were put there with the ruler.
+        unsafe {
+            const last = moveFrom(self.place)
+            discard last
+            memory.Release(pointerCast<*void>(self.place), sizeOf<frame.Letters>())
+        }
+    }
+}
+
+fn newRuler($letters frame.Letters) Ruler {
+    // SAFETY: allocation: the block has room for one, and nothing else knows it.
+    unsafe {
+        const block = memory.Allocate(sizeOf<frame.Letters>())
+        if isNull(block) { panic("no memory for letters") }
+        const place = pointerCast<*frame.Letters>(block)
+        moveInto(place, $letters)
+        return Ruler { place = place }
+    }
+}

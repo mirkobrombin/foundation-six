@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.frame
+
+import browser.raster
+import browser.shapes
+import std.text
+
+/// How many points a picture has around the window for its shadow.
+const Margin usize = 24
+/// The height of the title.
+const TitleHigh usize = 40
+/// How round the corners are.
+const Corner f32 = 12.0
+/// The size of the button that closes the window, and how far it is from the corner.
+const closeSize usize = 28
+const closeGap usize = 6
+
+/// What stands around the content of a window: a shadow, round corners, and a title with a button that closes. Places
+/// count from the corner of the window.
+struct Frame {
+    Title String
+    Width usize
+    Height usize
+    /// Whether the pointer is on the button.
+    IsOnClose bool = false
+    /// Whether the window has the keys.
+    IsActive bool = true
+}
+
+/// The color of the window, and the one of most letters.
+fn Paper() shapes.Color { Tone(250, 250, 252) }
+
+fn Ink() shapes.Color { Tone(22, 22, 28) }
+
+fn areaOf(x f32, y f32, width f32, height f32) shapes.Area {
+    shapes.Area { X = x Y = y Width = width Height = height }
+}
+
+fn roundOf(radius f32) shapes.Radii {
+    const corner = shapes.Size { Width = radius Height = radius }
+    shapes.Radii { TopLeft = corner TopRight = corner BottomRight = corner BottomLeft = corner }
+}
+
+fn isWithin(x isize, y isize, left usize, top usize, width usize, height usize) bool {
+    const across = usize.From(x) else { return false }
+    const down = usize.From(y) else { return false }
+    across >= left && across < left + width && down >= top && down < top + height
+}
+
+fn real(value usize) f32 {
+    const small = i32.From(value) else { return 0.0 }
+    const exact = f32.From(small) else { return 0.0 }
+    exact
+}
+
+methods Frame {
+    fn Copy(self) Frame {
+        Frame {
+            Title = text.Copy(self.Title) Width = self.Width Height = self.Height IsOnClose = self.IsOnClose
+            IsActive = self.IsActive
+        }
+    }
+
+    /// Whether a place is on the button that closes the window.
+    fn IsClose(self, x isize, y isize) bool {
+        self.Width >= closeSize + closeGap &&
+            isWithin(x, y, self.Width - closeSize - closeGap, closeGap, closeSize, closeSize)
+    }
+
+    /// Whether a place is on the title, where one takes the window.
+    fn IsTitle(self, x isize, y isize) bool {
+        isWithin(x, y, 0, 0, self.Width, TitleHigh) && !self.IsClose(x, y)
+    }
+
+    /// Begins a picture of the window with the margin around it, and paper where the content goes.
+    fn Draw(self, &letters Letters) raster.Canvas {
+        var canvas = raster.NewCanvas(self.Width + 2 * Margin, self.Height + 2 * Margin)
+        const left = real(Margin)
+        const top = left
+        const width = real(self.Width)
+        var shape = shapes.Path {}
+        shape.AddRound(areaOf(left, top, width, real(self.Height)), roundOf(Corner))
+        canvas.Shadow(shape, 9.0, shapes.Color { Alpha = 110 })
+        canvas.Fill(shape, .NonZero, raster.Flat(Paper()), .Over)
+        const ink = if self.IsActive { Ink() } else { Tone(120, 122, 132) }
+        letters.Center(&canvas, self.Title, left + width / 2.0, top + 26.0, 14.0, ink)
+        const half = real(closeSize) / 2.0
+        const x = left + width - real(closeGap) - half
+        const y = top + real(closeGap) + half
+        var button = shapes.Path {}
+        button.AddRound(areaOf(x - half, y - half, 2.0 * half, 2.0 * half), roundOf(half))
+        const color = if self.IsOnClose { Tone(214, 216, 224) } else { Tone(236, 237, 242) }
+        canvas.Fill(button, .NonZero, raster.Flat(color), .Over)
+        var cross = shapes.Path {}
+        cross.Move(x - 4.0, y - 4.0)
+        cross.Line(x + 4.0, y + 4.0)
+        cross.Move(x + 4.0, y - 4.0)
+        cross.Line(x - 4.0, y + 4.0)
+        canvas.Stroke(cross, raster.Stroke { Width = 1.75 }, raster.Flat(ink), .Over)
+        canvas
+    }
+}

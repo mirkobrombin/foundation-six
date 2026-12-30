@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.interface
+
+import foundation.ui
+import six.frame
+import std.array
+import std.text
+
+// A window for a program of foundation.ui: it takes what happens to the window to the program, and gives pictures of it
+// with the frame around. It knows nothing of where the window is. The program itself, a `ui.Session`, stays with the caller,
+// and so does what it showed last.
+
+const wheelStep f32 = 3.2
+
+struct Board {
+    /// The window with the margin around it, line after line, with red in the lowest byte. `Draw` makes it.
+    Picture array.Array<u32>
+    /// Whether something changed since the last picture.
+    IsStale bool = true
+    around frame.Frame
+    letters frame.Letters
+    ruler Ruler
+    painter Painter
+    // The frame with nothing in it.
+    base array.Array<u32>
+    isFrameStale bool = true
+    keys Keys = Keys {}
+    // Where the pointer is, counted from the corner of the content.
+    x f32 = 0.0
+    y f32 = 0.0
+    isOnFrame bool = false
+    // Where the main button went down.
+    isHeld bool = false
+    isCloseHeld bool = false
+    kept String = ""
+}
+
+/// Makes a window with a size, that contains the title too. Gives nothing when a font cannot be read.
+fn NewBoard(files frame.Fonts, title String, width usize, height usize) Option<Board> {
+    const letters = frame.ReadLetters(files) else { return .None }
+    const measuring = frame.ReadLetters(files) else { return .None }
+    const painting = frame.ReadLetters(files) else { return .None }
+    .Some(Board {
+        Picture = array.New<u32>() letters = letters ruler = newRuler($measuring)
+        around = frame.Frame { Title = text.Copy(title) Width = width Height = height IsActive = false }
+        painter = NewPainter(width, contentOf(height), $painting) base = array.New<u32>()
+    })
+}
+
+fn contentOf(height usize) usize { if height > frame.TitleHigh { height - frame.TitleHigh } else { 0 } }
+
+methods Board {
+    // Puts the content into the picture of the frame. Its lower corners are round.
+    fn place(&self) void {
+        self.Picture.Clear()
+        for at in 0..len(self.base) { self.Picture.Push(self.base[at]) }
+        const across = self.around.Width + 2 * frame.Margin
+        const width = self.painter.Width
+        const height = self.painter.Height
+        const corner = within(floor(frame.Corner), width)
+        for row in 0..height {
+            const to = (row + frame.Margin + frame.TitleHigh) * across + frame.Margin
+            const from = row * width
+            const left = height - row
+            for column in 0..width {
+                const beside = if column < width - 1 - column { column } else { width - 1 - column }
+                const point = self.painter.Pixels[from + column]
+                if left > corner || beside >= corner { self.Picture[to + column] = point } else {
+                    const x = frame.Corner - real(beside) - 0.5
+                    const y = frame.Corner - real(left) + 0.5
+                    const below = self.Picture[to + column]
+                    self.Picture[to + column] = over(below, point, share(0.5 + frame.Corner - root(x * x + y * y)))
+                }
+            }
+        }
+    }
+
+    fn changeFrame(&self) void {
+        self.isFrameStale = true
+        self.IsStale = true
+    }
+
+    /// The window has another size.
+    fn Resize(&self, width usize, height usize) void {
+        self.around.Width = width
+        self.around.Height = height
+        self.painter.Resize(width, contentOf(height))
+        self.changeFrame()
+    }
+
+    /// Whether a press takes the whole window.
+    fn IsOnTitle(self) bool { self.isOnFrame && !self.around.IsOnClose }
+
+    /// Follows the keys that change others. Tells whether this is one of them.
+    fn Follow(&self, code usize, isDown bool) bool { self.keys.Follow(code, isDown) }
+}
+
+/// Puts the components of a program at their places.
+fn Arrange<S>(board Board, session ui.Session<S>) ui.Frame {
+    const place = board.ruler.place
+    session.Arrange(real(board.around.Width), real(contentOf(board.around.Height)), fn(words, style) f32 capture(place) {
+        // SAFETY: lifetime: the ruler lives as long as the board, and one thread measures at a time.
+        unsafe {
+            var letters = moveFrom(place)
+            const width = Measure(&letters, words, style)
+            moveInto(place, $letters)
+            return width
+        }
+    })
+}
+
+/// Makes a new picture, and gives what the program shows now.
+fn Draw<S>(&board Board, &session ui.Session<S>, shown ui.Frame) ui.Frame {
+    var fresh = Arrange<S>(board, session)
+    // The content can be shorter now, so it may have to come down.
+    const isHigher = session.Scroll(fresh, 0.0)
+    if session.Follow(fresh) || isHigher { fresh = Arrange<S>(board, session) }
+    if session.Glide(shown, fresh) { fresh = Arrange<S>(board, session) }
+    if board.isFrameStale {
+        const around = board.around.Copy()
+        var canvas = around.Draw(&board.letters)
+        const drawn = canvas.Finish()
+        board.base.Clear()
+        for at in 0..len(drawn.Pixels) { board.base.Push(drawn.Pixels[at]) }
+        board.isFrameStale = false
+    }
+    board.painter.Draw(fresh, session.Paper())
+    board.place()
+    board.IsStale = false
+    fresh
+}
+
+/// Time passes, in milliseconds.
+fn Advance<S>(&board Board, &session ui.Session<S>, milliseconds i32) void {
+    if session.Advance(milliseconds) { board.IsStale = true }
+}
+
+/// The window got the keys, or lost them.
+fn SetActive<S>(&board Board, &session ui.Session<S>, isActive bool) void {
+    session.SetActive(isActive)
+    board.around.IsActive = isActive
+    board.keys = Keys {}
+    board.changeFrame()
+}
+
+/// The pointer is at a place, counted from the corner of the window.
+fn Point<S>(&board Board, &session ui.Session<S>, shown ui.Frame, x isize, y isize) void {
+    board.x = whole32(x)
+    board.y = whole32(y) - real(frame.TitleHigh)
+    const isOn = board.around.IsClose(x, y)
+    if isOn != board.around.IsOnClose {
+        board.around.IsOnClose = isOn
+        board.changeFrame()
+    }
+    board.isOnFrame = board.y < 0.0
+    if board.isOnFrame && !board.isHeld {
+        if session.PointerLeave() { board.IsStale = true }
+    } else if session.PointerMove(shown, board.x, board.y) { board.IsStale = true }
+}
+
+/// The pointer left the window.
+fn Leave<S>(&board Board, &session ui.Session<S>) void {
+    if board.around.IsOnClose {
+        board.around.IsOnClose = false
+        board.changeFrame()
+    }
+    if session.PointerLeave() { board.IsStale = true }
+}
+
+/// The main button goes down or up. Tells whether this closes the window: the button of the frame goes up where it went
+/// down.
+fn Press<S>(&board Board, &session ui.Session<S>, shown ui.Frame, isDown bool) bool {
+    if isDown {
+        board.isHeld = !board.isOnFrame
+        board.isCloseHeld = board.around.IsOnClose
+        if board.isHeld {
+            if board.keys.isShift { session.PointerExtend(shown, board.x, board.y) } else {
+                session.PointerDown(shown, board.x, board.y)
+            }
+            board.IsStale = true
+        }
+        return false
+    }
+    if board.isHeld && session.PointerUp(shown, board.x, board.y) { board.IsStale = true }
+    board.isHeld = false
+    const closes = board.isCloseHeld && board.around.IsOnClose
+    board.isCloseHeld = false
+    closes
+}
+
+/// The wheel turns, counted in 256 parts of a point.
+fn Roll<S>(&board Board, &session ui.Session<S>, shown ui.Frame, parts isize) void {
+    if session.Scroll(shown, whole32(parts) / 256.0 * wheelStep) { board.IsStale = true }
+}
+
+/// A key goes up.
+fn KeyUp<S>(&board Board, &session ui.Session<S>, code usize) void {
+    if session.KeyUp(board.keys.Name(code)) { board.IsStale = true }
+}
+
+/// A key goes down, or counts again because it is held. What somebody copies stays in the program.
+fn Key<S>(&board Board, &session ui.Session<S>, shown ui.Frame, code usize) void {
+    const name = board.keys.Name(code)
+    if name == "" return
+    board.IsStale = true
+    if session.Writes() {
+        const isCut = name == "Control+x" || name == "Shift+Delete"
+        if isCut || name == "Control+c" || name == "Control+Insert" {
+            const chosen = session.Selected()
+            if chosen == "" return
+            board.kept = chosen
+            if isCut { discard session.Erase() }
+            return
+        }
+        if name == "Control+v" || name == "Shift+Insert" {
+            discard session.Write(text.Copy(board.kept))
+            return
+        }
+    }
+    discard session.KeyDown(shown, name)
+    const written = board.keys.Text(code)
+    if written != "" { discard session.Write(written) }
+}
+
+
+// Lays a point that covers everything over another one, which can let light through.
+fn over(below u32, point u32, part f32) u32 {
+    var out u32 = 0
+    var by u32 = 0
+    while by < 32 {
+        const old = real(usize.From(below >> by & 255))
+        const fresh = real(usize.From(point >> by & 255))
+        out = out | byteOf(old + (fresh - old) * part) << by
+        by += 8
+    }
+    out
+}

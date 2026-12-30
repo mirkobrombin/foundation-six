@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.frame
+
+import browser.encoding
+import browser.fonts
+import browser.raster
+import browser.shapes
+import std.array
+import std.fs
+import std.text
+
+const mostOfFile u64 = 32000000
+
+/// The fonts of a program, and what it writes with them.
+struct Letters {
+    Store fonts.Store
+}
+
+/// The files with the fonts of a program. Only the first one has to be there.
+struct Fonts {
+    Plain String
+    Bold String = ""
+    /// The one whose letters all have the same width.
+    Even String = ""
+    /// Those for letters that the others do not have.
+    Others array.Array<String> = array.New<String>()
+}
+
+methods Fonts {
+    fn Copy(self) Fonts {
+        var others = array.New<String>()
+        for at in 0..len(self.Others) { others.Push(text.Copy(self.Others[at])) }
+        Fonts { Plain = text.Copy(self.Plain) Bold = text.Copy(self.Bold) Even = text.Copy(self.Even) Others = $others }
+    }
+}
+
+const ownFamily String = "six plain"
+const evenFamily String = "six even"
+
+fn read(path String) Option<array.Array<u8>> {
+    const data = fs.ReadArraySync(path, mostOfFile) else error {
+        discard error
+        return .None
+    }
+    .Some($data)
+}
+
+// Gives a file a name and a weight, whatever stands in it.
+fn addAs(&store fonts.Store, path String, family String, low f32, high f32) bool {
+    if path == "" return true
+    const data = read(path) else { return false }
+    const rule = fonts.AddRule(&store, fonts.WebFace { Family = text.Copy(family) LowWeight = low HighWeight = high })
+    fonts.LoadRule(&store, rule, $data)
+}
+
+/// Reads fonts. Gives nothing when a file is not there, or the first one has no letters.
+fn ReadLetters(files Fonts) Option<Letters> {
+    var store = fonts.NewStore(false)
+    const plain = read(files.Plain) else { return .None }
+    store.AddFile(files.Plain, $plain)
+    for at in 0..len(files.Others) {
+        const other = read(files.Others[at]) else { return .None }
+        store.AddFile(files.Others[at], $other)
+    }
+    if !addAs(&store, files.Plain, ownFamily, 1.0, 599.0) || !addAs(&store, files.Bold, ownFamily, 600.0, 1000.0) return .None
+    if !addAs(&store, files.Even, evenFamily, 1.0, 1000.0) return .None
+    var letters = Letters { Store = store }
+    const choice = letters.Choose(400, false)
+    const parts = fonts.LabelParts(&letters.Store, choice, encoding.BytesOf("A"), false)
+    if len(parts) == 0 || !letters.Store.Has(parts[0].Face, 65) return .None
+    .Some($letters)
+}
+
+/// A color that covers everything.
+fn Tone(red u8, green u8, blue u8) shapes.Color { shapes.Color { Red = red Green = green Blue = blue } }
+
+methods Letters {
+    /// The font for a weight, from 1 to 1000, and with letters that all have the same width or not. Gives its number.
+    fn Choose(&self, weight i32, isEven bool) u32 {
+        var families = array.New<String>()
+        families.Push(text.Copy(if isEven { evenFamily } else { ownFamily }))
+        const exact = f32.From(weight) else { 400.0 }
+        fonts.Choose(&self.Store, fonts.Query { Families = $families Weight = exact })
+    }
+
+    // Goes along a line of text and gives where it ends. It can do without drawing.
+    fn write(&self, &canvas raster.Canvas, words String, x f32, y f32, size f32, color shapes.Color, isShown bool) f32 {
+        const data = encoding.BytesOf(words)
+        const choice = self.Choose(400, false)
+        const parts = fonts.LabelParts(&self.Store, choice, data, false)
+        var pen = x
+        for i in 0..len(parts) {
+            const part = parts[i]
+            var run = fonts.Run {}
+            self.Store.Shape(data, part.From, part.To, part.Face, fonts.ShapeOptions {
+                Size = size
+                IsBackward = part.IsBackward
+            }, &run)
+            for k in 0..len(run.Glyphs) {
+                const glyph = run.Glyphs[k]
+                if isShown {
+                    var path = shapes.Path {}
+                    self.Store.AddOutline(run.Face, glyph.Id, &path)
+                    canvas.Save()
+                    canvas.Concat(shapes.Affine { A = size D = 0.0 - size E = pen + glyph.X F = y - glyph.Y })
+                    canvas.Fill(path, .NonZero, raster.Flat(color), .Over)
+                    canvas.Restore()
+                }
+                pen += glyph.Advance
+            }
+        }
+        pen
+    }
+
+    /// Writes from X on, with the letters standing on Y.
+    fn Write(&self, &canvas raster.Canvas, words String, x f32, y f32, size f32, color shapes.Color) void {
+        discard self.write(&canvas, words, x, y, size, color, true)
+    }
+
+    /// Writes so that the text ends at X.
+    fn WriteBefore(&self, &canvas raster.Canvas, words String, x f32, y f32, size f32, color shapes.Color) void {
+        const width = self.write(&canvas, words, 0.0, 0.0, size, color, false)
+        discard self.write(&canvas, words, x - width, y, size, color, true)
+    }
+
+    /// Writes with X in the middle of the text.
+    fn Center(&self, &canvas raster.Canvas, words String, x f32, y f32, size f32, color shapes.Color) void {
+        const width = self.write(&canvas, words, 0.0, 0.0, size, color, false)
+        discard self.write(&canvas, words, x - width / 2.0, y, size, color, true)
+    }
+}

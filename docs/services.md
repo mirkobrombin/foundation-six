@@ -235,6 +235,22 @@ and gives the keys to another place:
     tests/compositor/disk.sh DISK font.ttf
     tests/about/watch.py about.cpio DISK font.ttf NAME
 
+The packages `frame` and `interface` draw. They use `browser.fonts`, `browser.raster`, and `browser.shapes`, which are not
+part of this repository: DRAWING is a folder with them. `frame` has the shadow, the title, and the button that closes, and
+writes letters. `interface` shows a program of `foundation.ui` in a window:
+
+    interface.Run<State>(interface.Place { Socket = "/desktop" Fonts = files }, "Title", 720, 560, $state, draw)
+
+The program is the same as for `foundation.ui.window`, and its boxes follow the same formulas. It needs the package
+`foundation.ui` of 1.8. These things are missing: the clipboard goes only as far as the program, letters are those of a
+keyboard of the USA, and the pointer is always an arrow. `tests/interface` uses a form with buttons, a switch, a bar, a
+field, and the wheel, and compares each picture with the one of Linux:
+
+    tests/interface/build.sh DRAWING
+    system/make.sh form.cpio KEYS system/form.services
+    tests/compositor/disk.sh DISK plain.ttf bold.ttf
+    tests/interface/watch.py form.cpio DISK plain.ttf bold.ttf
+
 Programs for Linux can have windows too, see
 [linux.md](linux.md).
 

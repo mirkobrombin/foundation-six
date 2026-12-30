@@ -162,6 +162,12 @@ class Screen:
         self.button(True)
         self.button(False)
 
+    def turn(self, steps):
+        """Turns the wheel down by so many steps."""
+        for _ in range(steps):
+            for down in True, False:
+                self.send({"type": "btn", "data": {"down": down, "button": "wheel-down"}})
+
     def shoot(self):
         """The points of the screen as red, green, and blue, or nothing while there is none."""
         path = os.path.join(self.folder, "now.ppm")
@@ -176,3 +182,68 @@ class Screen:
         text = self.machine.stdout.read().decode(errors="replace").replace("\r", "")
         self.machine.wait()
         return "\n".join(self.said) + text
+
+
+class Pane:
+    """A window of SIX on a screen, that is compared with pictures of it. They have a margin around the window, and each
+    line of them is a stretch of one color, with its length and the color as a number."""
+
+    background = 0x26, 0x2C, 0x3C
+    # The arrow of the desktop covers so many points, which are not compared.
+    arrow = 12, 19
+
+    def __init__(self, screen, wide, high, margin):
+        self.screen, self.margin, self.wrong = screen, margin, 0
+        self.across, self.down = wide + 2 * margin, high + 2 * margin
+        # The desktop puts the first window a little above the middle.
+        self.corner = max(0, (screen.width - wide) // 2 - 64), max(0, (screen.height - high) // 2 - 64)
+        self.pointer = 0, 0
+
+    def move(self, x, y):
+        """Puts the pointer on a point of the screen."""
+        self.pointer = x, y
+        self.screen.move(x, y)
+
+    def point(self, x, y):
+        """Puts the pointer on a point of the window."""
+        self.move(self.corner[0] + x, self.corner[1] + y)
+
+    def look(self, what, picture):
+        """Waits until the screen shows the window. Where it lets the background through, a point may differ by one."""
+        points = []
+        for line in picture.splitlines():
+            count, color = map(int, line.split())
+            points += [tuple(color.to_bytes(4, "little"))] * count
+        if len(points) != self.across * self.down:
+            sys.exit("watch: the drawing has another size")
+        screen, left, top = self.screen, self.corner[0] - self.margin, self.corner[1] - self.margin
+        wanted = bytearray(bytes(self.background) * (screen.width * screen.height))
+        for at, (*color, cover) in enumerate(points):
+            x, y = left + at % self.across, top + at // self.across
+            if 0 <= x < screen.width and 0 <= y < screen.height:
+                place = (y * screen.width + x) * 3
+                wanted[place:place + 3] = bytes(min(255, own + round(below * (255 - cover) / 255))
+                                                for own, below in zip(color, self.background))
+        last = time.monotonic() + float(os.environ.get("PATIENCE", "20"))
+        while True:
+            got = screen.shoot()
+            bad = []
+            for at in range(0, len(got or b""), 3):
+                if got[at:at + 3] == wanted[at:at + 3]:
+                    continue
+                y, x = divmod(at // 3, screen.width)
+                if 0 <= x - self.pointer[0] < self.arrow[0] and 0 <= y - self.pointer[1] < self.arrow[1]:
+                    continue
+                isIn = 0 <= x - left < self.across and 0 <= y - top < self.down
+                isHalf = isIn and points[(y - top) * self.across + x - left][3] not in (0, 255)
+                if not isHalf or max(abs(one - two) for one, two in zip(got[at:at + 3], wanted[at:at + 3])) > 1:
+                    bad.append((x, y))
+            if got and not bad:
+                print(f"watch: {what}: every point is right", flush=True)
+                return
+            if time.monotonic() > last:
+                self.wrong += 1
+                print(f"watch: {what}: {len(bad)} points are wrong, the first at {bad[:1]}", flush=True)
+                os.replace(os.path.join(screen.folder, "now.ppm"), os.path.join(screen.folder, f"wrong{self.wrong}.ppm"))
+                return
+            time.sleep(0.1)

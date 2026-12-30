@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.interface
+
+import foundation.ui
+import six.call
+import six.frame
+import six.window
+import std.array
+import std.text
+
+// A program of foundation.ui in a window on the desktop of SIX.
+
+const leftButton usize = 272
+// How long the desktop may take until it is there, and when a key that is held counts again, in milliseconds.
+const patience usize = 10000
+const repeatAfter usize = 400
+const repeatEvery usize = 40
+// While something moves, there is a picture so often.
+const between usize = 16
+
+/// What a program needs from the system: the socket of the desktop, and files with fonts.
+struct Place {
+    Socket String
+    Fonts frame.Fonts
+}
+
+/// Why there is no window.
+enum Failure { NoFont NoDesktop DesktopGone }
+
+/// Shows a program in a window until somebody closes it, and gives the program with its last values in `State`.
+fn Run<S>(
+    place Place,
+    title String,
+    width usize,
+    height usize,
+    $state S,
+    $draw fn(&S, &ui.Screen) void
+) Result<ui.Session<S>, Failure> {
+    const high = height + frame.TitleHigh
+    const made = NewBoard(place.Fonts, title, width, high) else { return .Err(.NoFont) }
+    var board = $made
+    const opened = window.Open(place.Socket, window.Wish {
+        Title = text.Copy(title) Width = width Height = high Margin = frame.Margin IsRedFirst = true
+    }, call.Ticks() + patience * call.TicksPerMillisecond()) else { return .Err(.NoDesktop) }
+    var pane = $opened
+    if pane.Width != width || pane.Height != high { board.Resize(pane.Width, pane.Height) }
+    var session = ui.NewSession<S>($state, false, $draw)
+    var shown = Arrange<S>(board, session)
+    var before = call.Ticks()
+    var again usize = 0
+    var againAt usize = 0
+    var isWaiting = false
+    while true {
+        if board.IsStale {
+            shown = Draw<S>(&board, &session, shown)
+            isWaiting = true
+        }
+        if isWaiting {
+            // SAFETY: bounds: the picture has the size of the window with its margin.
+            unsafe { isWaiting = !pane.Show(pointerAddress(addressOf(board.Picture[0]))) }
+        }
+        const unit = call.TicksPerMillisecond()
+        var until usize = 0
+        const pause = session.Pause()
+        if pause >= 0 {
+            const wait = usize.From(pause) else { 0 }
+            until = before + (if wait > between { wait } else { between }) * unit
+        }
+        if again != 0 && (until == 0 || againAt < until) { until = againAt }
+        const news = pane.Next(until)
+        const now = call.Ticks()
+        const since = (now - before) / unit
+        const passed = i32.From(since) else { 0 }
+        before += since * unit
+        Advance<S>(&board, &session, passed)
+        match news {
+            Point(spot): { Point<S>(&board, &session, shown, spot.X, spot.Y) }
+            Left: { Leave<S>(&board, &session) }
+            Button(press): {
+                if press.Code == leftButton {
+                    if press.IsDown && board.IsOnTitle() { pane.Move() } else {
+                        if Press<S>(&board, &session, shown, press.IsDown) { break }
+                    }
+                }
+            }
+            Wheel(parts): { Roll<S>(&board, &session, shown, parts) }
+            Key(press): {
+                const isOther = board.Follow(press.Code, press.IsDown)
+                if press.IsDown {
+                    Key<S>(&board, &session, shown, press.Code)
+                    if !isOther {
+                        again = press.Code
+                        againAt = now + repeatAfter * unit
+                    }
+                } else {
+                    if press.Code == again { again = 0 }
+                    KeyUp<S>(&board, &session, press.Code)
+                }
+            }
+            Active(value): {
+                SetActive<S>(&board, &session, value)
+                again = 0
+            }
+            Resized: { board.Resize(pane.Width, pane.Height) }
+            Room: { isWaiting = true }
+            Late: {
+                if again != 0 && now >= againAt {
+                    Key<S>(&board, &session, shown, again)
+                    againAt = now + repeatEvery * unit
+                }
+            }
+            Close: { break }
+            Over: { return .Err(.DesktopGone) }
+        }
+    }
+    pane.Close()
+    .Ok($session)
+}
