@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.lines
+
+import std.array
+import six.call
+import six.pairs
+import six.store
+
+// The line between a program with windows and the desktop: a stream of bytes, and handles of memory that go with them. For
+// programs with the runtime. Nobody waits here, `Await` gives the number to wait for.
+
+extern c fn makeParcel(pair usize, handles *const usize, count usize) usize as six_parcel
+extern c fn unpackOne(key usize, left *usize) usize as six_unpack
+
+const none usize = 0
+const page usize = store.PageSize
+/// How many bytes can be on their way in each direction.
+const Room usize = 65536
+/// Whoever lets so many bytes wait does not listen any more.
+const mostWaiting usize = 4 << 20
+/// More handles than this never come at once.
+const mostHandles usize = 256
+
+/// What this line became.
+enum State {
+    Open
+    /// The other side is gone, or did something that no program does.
+    Over
+}
+
+struct Line {
+    end pairs.End
+    pair usize
+    waits array.Array<u8>
+    from usize
+    gives array.Array<usize>
+    isOver bool
+}
+
+/// The second end of a pair that came with `six_accept`, or the first one with a token of its own. The handles belong to
+/// the line afterwards. It needs `pairs.ShownSize(Room)` free bytes at an address.
+fn New(pair usize, token usize, side usize, at usize) Option<Line> {
+    if pairs.RoomOf(pair) != Room return .None
+    const end = pairs.Open(pair, call.None, token, side, .Stream, at) else { return .None }
+    .Some(Line { end = end pair = pair waits = array.New<u8>() from = 0 gives = array.New<usize>() isOver = false })
+}
+
+methods Line {
+    /// Whether the other side is there and follows the rules.
+    fn State(self) State { if self.isOver { .Over } else { .Open } }
+
+    /// Says that this thread will wait, and gives the number to wait for. Look once more at `IsBusy` before that. `Rest`
+    /// ends it.
+    fn Await(self) call.Expected { self.end.Await() }
+
+    fn Rest(self) void { self.end.Rest() }
+
+    /// Whether something came, or some of what waits can go.
+    fn IsBusy(self) bool { self.end.CanRead() || self.HasWaiting() && self.end.CanWrite(1) }
+
+    fn HasWaiting(self) bool { self.from < len(self.waits) }
+
+    /// Sends bytes, and handles that the other side gets not later than them. This program keeps its handles.
+    fn Send(&self, bytes array.Array<u8>, handles array.Array<usize>) void {
+        for at in none..len(bytes) { self.waits.Push(bytes[at]) }
+        for at in none..len(handles) { self.gives.Push(handles[at]) }
+        self.Go()
+    }
+
+    /// Sends what waits, as much as there is room for.
+    fn Go(&self) void {
+        while !self.isOver && self.HasWaiting() {
+            var key usize = 0
+            if len(self.gives) != 0 {
+                if !self.end.CanWrite(1) break
+                // SAFETY: bounds: the list has as many numbers.
+                unsafe { key = makeParcel(self.pair, addressOf(self.gives[0]), len(self.gives)) }
+                if key == 0 {
+                    // Without its memory a window would show something wrong, so the talk ends.
+                    self.isOver = true
+                    return
+                }
+                self.gives.Clear()
+            }
+            // SAFETY: bounds: so many bytes are left in the list.
+            const piece = unsafePiece(self.waits, self.from)
+            const count = self.end.Put(piece, key) else trouble {
+                if trouble != .Nothing { self.isOver = true }
+                break
+            }
+            self.from += count
+        }
+        if !self.HasWaiting() {
+            self.waits.Clear()
+            self.from = 0
+        }
+        if len(self.waits) - self.from > mostWaiting { self.isOver = true }
+    }
+
+    /// Takes what came. The handles belong to the caller, and those of the memory for some bytes are never later than
+    /// they are.
+    fn Take(&self, &handles array.Array<usize>) array.Array<u8> {
+        var bytes = array.New<u8>()
+        var room [4096]u8 = [0; 4096]
+        // Not all at once, so that the others get their turn.
+        for turn in none..32 {
+            discard turn
+            // SAFETY: bounds: the room has its size.
+            unsafe {
+                const got = self.end.Take(pointerAddress(addressOf(room[0])), 4096, false) else trouble {
+                    if trouble != .Nothing { self.isOver = true }
+                    return bytes
+                }
+                if got.Key != 0 { self.open(got.Key, &handles) }
+                for at in none..got.Size { bytes.Push(room[at]) }
+            }
+        }
+        bytes
+    }
+
+    fn open(&self, key usize, &handles array.Array<usize>) void {
+        var left usize = 1
+        while left != 0 {
+            // SAFETY: the number lives as long as the call.
+            unsafe {
+                const handle = unpackOne(key, addressOf(left))
+                if handle == call.None || len(handles) == mostHandles {
+                    if handle != call.None { discard call.Drop(handle) }
+                    self.isOver = true
+                    return
+                }
+                handles.Push(handle)
+            }
+        }
+    }
+
+    /// The other side did something that no program does. `Close` follows.
+    fn Refuse(&self) void { self.isOver = true }
+
+    /// Ends the line, once. What was sent can still be read, and bytes that wait are lost.
+    fn Close(&self) void {
+        self.end.Close()
+        self.isOver = true
+    }
+}
+
+fn unsafePiece(bytes array.Array<u8>, from usize) store.Piece {
+    // SAFETY: bounds: the caller has more bytes than `from`.
+    unsafe { return store.Piece { From = pointerAddress(addressOf(bytes[from])) Size = len(bytes) - from } }
+}

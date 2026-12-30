@@ -36,6 +36,8 @@ enum News {
     Resized
     /// The date came.
     Late
+    /// One of the other numbers that `NextAmong` waits for is worth a look.
+    Called
 }
 
 // A part of the screen from one corner to the other. Nothing when both are the same.
@@ -65,6 +67,7 @@ struct Glass {
     // The first of the pictures of this size.
     first usize
     waits part
+    format screens.Format
 }
 
 fn nothing() part {
@@ -134,10 +137,19 @@ fn handleOf(name [6]u8) usize {
     unsafe { return thing(addressOf(name[0]), if name[5] == 0 { 5 } else { 6 }) }
 }
 
+fn putExpected(at usize, value call.Expected) void {
+    // SAFETY: bounds: the list has room for two more numbers.
+    unsafe { *pointerFromAddress<*call.Expected>(at) = value }
+}
+
 fn pagesFor(line usize, height usize) usize { (line * height + page - 1) / page }
 
-/// Begins with the screen and the devices, or gives nothing when one of them is missing.
-fn Open() Option<Glass> {
+/// Begins with the screen and the devices, or gives nothing when one of them is missing. Red is in the lowest byte of
+/// each pixel.
+fn Open() Option<Glass> { OpenAs(.Rgbx) }
+
+/// The same for a frame with another order of the bytes in a pixel.
+fn OpenAs(format screens.Format) Option<Glass> {
     // screen, input
     const screen = handleOf([115, 99, 114, 101, 101, 110])
     const input = handleOf([105, 110, 112, 117, 116, 0])
@@ -155,6 +167,7 @@ fn Open() Option<Glass> {
         pictures = [noPicture(); 6]
         first = 0
         waits = nothing()
+        format = format
     }
     if !glass.fit() return .None
     .Some(glass)
@@ -200,7 +213,7 @@ methods Glass {
             Width = one.width
             Height = one.height
             Line = self.screens.LineFor(one.width)
-            Format = .Rgbx
+            Format = self.format
         })
     }
 
@@ -221,6 +234,9 @@ methods Glass {
         }
     }
 
+    /// The values that a place on a device can have.
+    fn Range(self, device usize, code usize) inputs.Range { self.inputs.Range(device, code) }
+
     /// Whether `Show` would find a free picture. Otherwise news come once there is one.
     fn IsReady(self) bool {
         for number in self.first..self.first + inTurn { if self.pictures[number].isFree return true }
@@ -239,8 +255,7 @@ methods Glass {
         })
     }
 
-    /// Shows what changed from the next frame on. The whole frame lies at an address, line for line, with red in the
-    /// lowest byte of each pixel. Gives false when no picture is free, and then the changes are kept for the next time.
+    /// Shows what changed from the next frame on. The whole frame lies at an address, line for line. Gives false when no picture is free, and then the changes are kept for the next time.
     ///
     /// SAFETY: the frame has `Width` times `Height` pixels of 4 bytes.
     fn Show(&self, frame usize) bool {
@@ -331,6 +346,16 @@ methods Glass {
 
     /// The next news. Waits for them until a date, a value of `call.Ticks`, or for good with 0.
     fn Next(&self, date usize) News {
+        var list [2]call.Expected = [call.Expected { Address = 0 Value = 0 }; 2]
+        // SAFETY: bounds: the list has room for two, and lives as long as the call.
+        unsafe { return self.NextAmong(date, pointerAddress(addressOf(list[0])), 0) }
+    }
+
+    /// The same, but it also waits for other numbers. The list of `call.Expected` lies at an address and has room for two
+    /// more. A date that is over only looks what is there.
+    ///
+    /// SAFETY: the caller owns the list.
+    fn NextAmong(&self, date usize, list usize, others usize) News {
         while true {
             const event = self.inputs.Take()
             match event {
@@ -346,37 +371,39 @@ methods Glass {
                 while !self.inputs.Again() { call.Sleep(call.Ticks() + call.TicksPerMillisecond()) }
                 continue
             }
-            var list [2]call.Expected = [call.Expected { Address = 0 Value = 0 }; 2]
-            var count usize = 0
+            var count = others
             const first = self.inputs.Meeting.Rest()
             const second = self.screens.Meeting.Rest()
             match first {
                 Some(one): {
-                    list[count] = one
+                    putExpected(list + count * 16, one)
                     count += 1
                 }
                 None: {}
             }
             match second {
                 Some(one): {
-                    list[count] = one
+                    putExpected(list + count * 16, one)
                     count += 1
                 }
                 None: {}
             }
             var isLate = false
+            var isCalled = false
             // Both have to sleep, or there is something to take already.
-            if count == 2 {
-                // SAFETY: the list lives as long as the call.
-                unsafe {
-                    match call.WaitAny(pointerAddress(addressOf(list[0])), 2, date) {
-                        Ok(index): { discard index }
-                        Err(error): { isLate = error == .Late }
+            if count == others + 2 {
+                match call.WaitAny(list, count, date) {
+                    Ok(index): { isCalled = index < others }
+                    Err(error): {
+                        isLate = error == .Late
+                        // One of them has another value already, and nobody says which.
+                        isCalled = error == .Changed && others != 0
                     }
                 }
             }
             self.inputs.Meeting.Rise()
             self.screens.Meeting.Rise()
+            if isCalled return .Called
             if isLate return .Late
         }
         .Late

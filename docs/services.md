@@ -64,6 +64,7 @@ One line for each service, in the order in which they start. A line that begins 
 | Program | What it does | Its number |
 | --- | --- | --- |
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
+| `nvme` | an NVMe disk, protocol in `blocks` | which disk, from 0 |
 | `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. The last thing is `keep:641`, memory for the users of its clients. From bit 8 on: megabytes of cache |
 | `screen` | a virtio graphics card, protocol in `screens` | which card, from 0 |
 | `input` | virtio keyboards, mice, and touch screens, protocol in `inputs` | none |
@@ -177,6 +178,34 @@ to be on the screen. The test presses keys and moves the pointer by chance:
     tests/window/watch.py window.cpio DISK FONT SEED ROUNDS
 
 DRAWING is a folder with the packages for fonts and drawing, which are not part of this repository.
+
+## Windows
+
+`compositor` is the desktop. Programs connect to its socket among the files and speak Wayland with it, over `pairs` with
+the memory of their pictures as handles in parcels. The package `lines` has both ends of such a connection.
+
+What the desktop does lies in the package `desktop`, which makes no system calls. It gets bytes and memory, and gives
+events and points back. A picture is copied when the program commits it, so that a program that ends or changes its
+memory later changes nothing on the screen, and only what changed is drawn again. It draws with the processor.
+
+It knows `wl_compositor`, `wl_subcompositor`, `wl_shm` with 32 bits for each pixel, `wl_seat` with pointer and keyboard,
+`wl_output`, `xdg_wm_base` 5 with windows and menus, `wp_viewporter`, `wp_cursor_shape_manager_v1` with one shape, and
+`xdg_decoration`, where it leaves the borders to the program. There is one screen, and no clipboard, no touch, and no
+picture from a graphics card.
+
+`tests/desktop` runs on any computer. Five programs ask for windows, menus, parts, and nonsense by chance, and after each
+step the screen that was drawn in parts has to be the same as one that is drawn whole. In the end no memory may be left:
+
+    foundationc build tests/desktop -o build/desktoptest
+    build/desktoptest SEED STEPS
+
+`tests/compositor` opens three windows on SIX, moves and closes them from outside, and compares every pixel:
+
+    tests/compositor/build.sh
+    system/make.sh panes.cpio KEYS system/panes.services
+    tests/compositor/watch.py panes.cpio DISK
+
+DISK is an empty disk from `mkfs.f2fs`.
 
 ## Input
 

@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.array
+import std.atomic
+import std.fs
+import std.text
+import six.call
+import six.desktop
+import six.glass
+import six.inputs
+import six.lines
+import six.pairs
+import six.store
+
+// The desktop: programs with windows speak Wayland with it over a socket, and it puts their pictures on the screen. What
+// it does with them is in the package `desktop`. Here is only what touches the system: lines, memory, time, the screen,
+// and the devices.
+//
+//   compositor SOCKET [KEYMAP]
+//
+// KEYMAP is a file that says what the keys of the keyboard mean, as XKB writes it. Without it programs get only the
+// numbers of the keys.
+
+extern c fn makeFile(folder i32, name *const u8, size usize, mode u32, device usize) isize as six_make
+extern c fn removeFile(folder i32, name *const u8, size usize, isFolder bool) isize as six_remove
+extern c fn meet(folder i32, name *const u8, size usize, limit usize, memory usize, offset usize) isize as six_meet
+extern c fn accept(number usize, token *usize) isize as six_accept
+
+const none usize = 0
+const page usize = store.PageSize
+const atHere i32 = -100
+const socketMode u32 = 0xc1c0
+const mostWaiting usize = 64
+// The runtime uses the addresses below, and `glass` some after them.
+const bellAt usize = 30 << 40
+const keysAt usize = 31 << 40
+const linesAt usize = 32 << 40
+const lineStep usize = 1 << 30
+// Memory of programs, each piece at a place of its own.
+const memoryAt usize = 40 << 40
+const memoryStep usize = 1 << 32
+const mostMemories usize = 4096
+
+struct Shown {
+    Handle usize
+    Size usize
+}
+
+struct Caller {
+    IsHere bool = false
+    Client usize = 0
+    Line lines.Line
+}
+
+struct House {
+    desk desktop.Desktop
+    screen glass.Glass
+    callers array.Array<Caller> = array.New<Caller>()
+    memories array.Array<Shown> = array.New<Shown>()
+    frame array.Array<u32> = array.New<u32>()
+    meets usize
+    // Where the pointer is, with parts of a point for tablets that are finer than the screen.
+    x i64 = 0
+    y i64 = 0
+    hasMoved bool = false
+    // Whether a frame is on its way to the screen.
+    isShowing bool = false
+}
+
+fn toNumber(value isize) usize {
+    const number = usize.From(value) else { return 0 }
+    number
+}
+
+fn isDone(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn show(memory usize, at usize, size usize, rights usize) bool {
+    isDone(call.Map(call.None, call.Stretch { Memory = memory Offset = 0 From = at End = at + size Rights = rights Private = false }))
+}
+
+fn newShared(at usize, size usize) usize {
+    const memory = call.NewMemory((size + page - 1) / page) else error {
+        discard error
+        return call.None
+    }
+    if show(memory, at, (size + page - 1) / page * page, call.Read | call.Write) return memory
+    discard call.Drop(memory)
+    call.None
+}
+
+fn bell() *atomic.Atomic<u32> {
+    // SAFETY: the page is shown before anybody asks.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(bellAt) }
+}
+
+// Milliseconds since some moment, in 32 bits as the programs get them.
+fn now() usize { call.Ticks() / call.TicksPerMillisecond() & 0xffffffff }
+
+// A socket among the files, which this program listens at. One that an earlier desktop left goes first.
+fn listen(path String) usize {
+    const memory = newShared(bellAt, page)
+    if memory == call.None return call.None
+    var name = array.New<u8>()
+    for at in none..usize.From(text.ByteLen(path)) {
+        const letter = text.ByteAt(path, u64.From(at)) else { return call.None }
+        const small = u8.From(letter) else { return call.None }
+        name.Push(small)
+    }
+    if len(name) == 0 return call.None
+    // SAFETY: bounds: the name has its size.
+    unsafe {
+        const from = addressOf(name[0])
+        discard removeFile(atHere, from, len(name), false)
+        if makeFile(atHere, from, len(name), socketMode, 0) < 0 return call.None
+        const answer = meet(atHere, from, len(name), mostWaiting, memory, 0)
+        return if answer < 0 { call.None } else { toNumber(answer) }
+    }
+}
+
+methods House {
+    // Takes everybody who came to the socket.
+    fn greet(&self) void {
+        // SAFETY: the number is atomic.
+        unsafe { (*bell()).Store(0, .SequentiallyConsistent) }
+        while true {
+            var token usize = 0
+            // SAFETY: the number lives as long as the call.
+            unsafe {
+                const pair = accept(self.meets, addressOf(token))
+                if pair < 0 return
+                self.join(toNumber(pair), token)
+            }
+        }
+    }
+
+    fn join(&self, pair usize, token usize) void {
+        var place = len(self.callers)
+        for at in none..len(self.callers) { if !self.callers[at].IsHere { place = at } }
+        const line = lines.New(pair, token, pairs.Second, linesAt + place * lineStep) else {
+            discard call.Drop(pair)
+            discard call.Drop(token)
+            return
+        }
+        var held = line
+        const client = self.desk.Join() else {
+            held.Close()
+            return
+        }
+        const caller = Caller { IsHere = true Client = client Line = $held }
+        if place == len(self.callers) { self.callers.Push($caller) } else { self.callers[place] = caller }
+    }
+
+    // Reads what a program wrote, and shows its memory here.
+    fn hear(&self, at usize) void {
+        var handles = array.New<usize>()
+        const data = self.callers[at].Line.Take(&handles)
+        const client = self.callers[at].Client
+        for index in none..len(handles) {
+            if !self.arrive(client, handles[index]) { self.callers[at].Line.Refuse() }
+        }
+        self.desk.Hear(client, data)
+        self.answer(at)
+    }
+
+    fn arrive(&self, client usize, handle usize) bool {
+        var place = len(self.memories)
+        for at in none..len(self.memories) { if self.memories[at].Handle == call.None { place = at } }
+        const pages = call.Look(handle) else error {
+            discard error
+            0
+        }
+        const size = pages * page
+        const at = memoryAt + place * memoryStep
+        if place == mostMemories || size == 0 || size > memoryStep || !show(handle, at, size, call.Read) {
+            discard call.Drop(handle)
+            return false
+        }
+        const shown = Shown { Handle = handle Size = size }
+        if place == len(self.memories) { self.memories.Push(shown) } else { self.memories[place] = shown }
+        self.desk.Arrive(client, desktop.Memory { Name = place From = at Size = size })
+        true
+    }
+
+    // Gives a program its events.
+    fn answer(&self, at usize) void {
+        const client = self.callers[at].Client
+        const gifts = self.desk.TakeGifts(client)
+        const data = self.desk.TakeEvents(client)
+        self.callers[at].Line.Send(data, gifts)
+    }
+
+    fn answerAll(&self) void {
+        for at in none..len(self.callers) {
+            if !self.callers[at].IsHere continue
+            self.answer(at)
+            const isOver = self.callers[at].Line.State() == .Over
+            // Whoever broke a rule still finds in the line what the desktop said about it.
+            if isOver || self.desk.IsOver(self.callers[at].Client) {
+                self.desk.Leave(self.callers[at].Client)
+                self.callers[at].Line.Close()
+                self.callers[at].IsHere = false
+            }
+        }
+        for index in none..len(self.desk.Gone) { self.forget(self.desk.Gone[index]) }
+        self.desk.Gone.Clear()
+    }
+
+    fn forget(&self, place usize) void {
+        const shown = self.memories[place]
+        const at = memoryAt + place * memoryStep
+        discard call.TakeAway(call.None, at, at + shown.Size)
+        discard call.Drop(shown.Handle)
+        self.memories[place] = Shown { Handle = call.None Size = 0 }
+    }
+
+    // Listens to all programs. Gives false when none of them had anything to say.
+    fn serve(&self) bool {
+        var isBusy = false
+        // SAFETY: the number is atomic.
+        unsafe {
+            if (*bell()).Load(.SequentiallyConsistent) != 0 {
+                self.greet()
+                isBusy = true
+            }
+        }
+        for at in none..len(self.callers) {
+            if !self.callers[at].IsHere || !self.callers[at].Line.IsBusy() continue
+            isBusy = true
+            self.callers[at].Line.Go()
+            self.hear(at)
+        }
+        isBusy
+    }
+
+    // Sleeps until something happens, or takes the next thing that did.
+    fn next(&self) glass.News {
+        var list = array.New<call.Expected>()
+        list.Push(call.Expected { Address = bellAt Value = 0 })
+        for at in none..len(self.callers) {
+            if self.callers[at].IsHere { list.Push(self.callers[at].Line.Await()) }
+        }
+        const count = len(list)
+        for extra in none..2 {
+            discard extra
+            list.Push(call.Expected { Address = 0 Value = 0 })
+        }
+        // Programs that wait for the next frame get it with the beat of the screen, also when nothing changed.
+        var date usize = 0
+        if self.desk.IsAwaited() && !self.isShowing { date = call.Ticks() + 16 * call.TicksPerMillisecond() }
+        // Whoever wrote before this thread said that it waits woke nobody.
+        var isBusy = false
+        for at in none..len(self.callers) { if self.callers[at].IsHere && self.callers[at].Line.IsBusy() { isBusy = true } }
+        if isBusy { date = 1 }
+        // SAFETY: bounds: the list has room for two more.
+        unsafe {
+            const news = self.screen.NextAmong(date, pointerAddress(addressOf(list[0])), count)
+            for at in none..len(self.callers) { if self.callers[at].IsHere { self.callers[at].Line.Rest() } }
+            if isBusy {
+                match news {
+                    Late: { return .Called }
+                    _: {}
+                }
+            }
+            return news
+        }
+    }
+
+    fn fit(&self) void {
+        const count = self.screen.Width * self.screen.Height
+        if len(self.frame) > count { self.frame.Truncate(count) }
+        while len(self.frame) < count { self.frame.Push(0) }
+        self.desk.Resize(self.screen.Width, self.screen.Height)
+    }
+
+    // Draws what changed, if a picture is free for it.
+    fn draw(&self) void {
+        if !self.screen.IsReady() return
+        const area = self.desk.TakeChanged()
+        if area.IsEmpty() return
+        // SAFETY: bounds: the frame has the size of the screen.
+        unsafe {
+            const from = pointerAddress(addressOf(self.frame[0]))
+            self.desk.Draw(desktop.Target { From = from Line = self.screen.Width * 4 }, area)
+            self.screen.Change(toNumber(area.Left), toNumber(area.Top), toNumber(area.Width()), toNumber(area.Height()))
+            self.isShowing = self.screen.Show(from)
+        }
+    }
+
+    fn take(&self, event inputs.Event) void {
+        if event.Kind == inputs.End {
+            self.move()
+            return
+        }
+        const width = i64.From(self.screen.Width) else { 1 }
+        const height = i64.From(self.screen.Height) else { 1 }
+        if event.Kind == inputs.Relative {
+            if event.Code == 0 { self.x = within(self.x + event.Value, width) }
+            if event.Code == 1 { self.y = within(self.y + event.Value, height) }
+            if event.Code == 8 { self.desk.Turn(steps(0 - event.Value), false, now()) }
+            if event.Code == 6 { self.desk.Turn(steps(event.Value), true, now()) }
+            if event.Code < 2 { self.hasMoved = true }
+        } else if event.Kind == inputs.Absolute && event.Code < 2 {
+            const range = self.screen.Range(event.Device, event.Code)
+            const span = range.Most - range.Least + 1
+            if span < 2 return
+            const place = event.Value - range.Least
+            if event.Code == 0 { self.x = within(place * width / span, width) } else { self.y = within(place * height / span, height) }
+            self.hasMoved = true
+        } else if event.Kind == inputs.Key && event.Value < 2 {
+            // The place first, so that the button goes to the window below the pointer.
+            self.move()
+            if event.Code >= 0x100 && event.Code < 0x160 { self.desk.Press(event.Code, event.Value == 1, now()) } else {
+                self.desk.Type(event.Code, event.Value == 1, now())
+            }
+        }
+    }
+
+    fn move(&self) void {
+        if !self.hasMoved return
+        self.hasMoved = false
+        const x = usize.From(self.x) else { 0 }
+        const y = usize.From(self.y) else { 0 }
+        self.desk.Point(x, y, now())
+    }
+
+    fn run(&self) void {
+        self.fit()
+        var isFirst = true
+        while true {
+            while self.serve() { self.answerAll() }
+            self.answerAll()
+            self.draw()
+            const news = self.next()
+            match news {
+                Input(event): { self.take(event) }
+                Shown: {
+                    if isFirst { print(f"compositor: begins at ${self.screen.Width} ${self.screen.Height}") }
+                    isFirst = false
+                    self.isShowing = false
+                    self.desk.Shown(now())
+                }
+                Resized: { self.fit() }
+                Late: { self.desk.Shown(now()) }
+                Called: {}
+            }
+        }
+    }
+}
+
+fn within(value i64, most i64) i64 { if value < 0 { 0 } else if value >= most { most - 1 } else { value } }
+
+fn steps(value i64) isize { isize.From(value) }
+
+// The file with the keymap as memory for all programs, with a zero behind it, or nothing.
+fn readKeys(path String) desktop.Memory {
+    const nothing = desktop.Memory { Name = call.None From = 0 Size = 0 }
+    const data = fs.ReadArraySync(path, 1 << 20) else error {
+        discard error
+        return nothing
+    }
+    const size = len(data)
+    const memory = newShared(keysAt, size + 1)
+    if memory == call.None return nothing
+    for at in none..size { store.PutByte(keysAt + at, usize.From(data[at])) }
+    desktop.Memory { Name = memory From = keysAt Size = size + 1 }
+}
+
+fn main(args [String]) i32 {
+    if len(args) == 0 {
+        print("compositor: no socket is named")
+        return 2
+    }
+    const screenFound = glass.OpenAs(.Bgrx) else {
+        print("compositor: no screen")
+        return 1
+    }
+    var screen = screenFound
+    const meets = listen(args[0])
+    if meets == call.None {
+        print("compositor: nobody can listen at the socket")
+        return 1
+    }
+    var desk = desktop.New(screen.Width, screen.Height)
+    if len(args) > 1 { desk.Keys = readKeys(args[1]) }
+    var house = House { desk = $desk screen = $screen meets = meets }
+    house.run()
+    0
+}

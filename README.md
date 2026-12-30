@@ -11,7 +11,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | --- | --- |
 | `core` | The kernel. `start.S` holds the entry and exit, everything else is Foundation |
 | `call` | The system calls, for programs written for SIX |
-| `programs` | Programs: `sinit` starts the services, `disk` and `net` are drivers, `files`, `inet` and `linux` are services. `first`, `ask`, `many`, `rules`, `stray` and `device` test the kernel |
+| `programs` | Programs: `sinit` starts the services, `disk`, `nvme` and `net` are drivers, `cage` runs a driver of Linux, `files`, `inet` and `linux` are services, `compositor` is the desktop. `first`, `ask`, `many`, `rules`, `stray` and `device` test the kernel |
 | `library` | What `std.fs`, `std.io` and `std.time` of Foundation need from the system, for programs written for SIX |
 | `personality` | The Linux system calls. It is mapped into each Linux process and answers most calls there |
 | `session` | What `personality` and the service `linux` share: processes, open files, terminals |
@@ -19,6 +19,9 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `erofs`, `f2fs`, `verity` | The two file systems, and the check of a read-only image against its root hash |
 | `files`, `store`, `tree`, `blocks`, `paths` | What both file systems share, the page cache, and how programs reach disks and files |
 | `pci`, `virtio`, `queue` | Finding devices and talking to those of a virtual machine |
+| `drives` | What the drivers of disks share: their clients, the requests of these, and what happens when a driver fails |
+| `container` | What makes Linux itself a program that lends SIX one of its drivers: settings and one module |
+| `desktop`, `wayland`, `lines`, `glass` | Windows, menus, pointer and keyboard after the protocols of Wayland, and how programs and the screen reach them |
 | `ring`, `flow` | Passing numbers and bytes between programs through shared memory |
 | `pairs` | Two programs that talk both ways through shared memory, as a stream or in messages, and hand each other files |
 | `inet`, `talks`, `links`, `echoes`, `names`, `address` | TCP, UDP, ICMP, ARP, DHCP and DNS, and how programs reach the network and its card |
@@ -27,7 +30,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `userland` | The layer under `cat`, `ls`, `grep`, `sort` and other commands of the Foundation userland |
 | `boot`, `release`, `sign` | The UEFI loader and the check of signatures |
 | `linux` | Programs that run the same file system and network code on Linux, to test it there |
-| `docs` | [How the kernel works](docs/design.md) and [how the services work](docs/services.md) |
+| `docs` | [How the kernel works](docs/design.md) and [how the services work](docs/services.md), and [how drivers of Linux run](docs/drivers.md) |
 
 ## Build and run
 
@@ -89,4 +92,4 @@ python3 tests/commands/judge.py cases.json output
 
 ## License
 
-[Mozilla Public License 2.0](LICENSE)
+[Mozilla Public License 2.0](LICENSE), apart from the folder `container`, which is GPL-2.0 because it is built into Linux.

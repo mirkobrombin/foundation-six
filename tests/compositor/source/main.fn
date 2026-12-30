@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.array
+import std.text
+import six.call
+import six.lines
+import six.pairs
+import six.store
+import six.wayland
+
+// A program with three windows for the test of the compositor (watch.py). It says what it hears. A window goes along with
+// the pointer when somebody presses a button on it, and the key Q takes the active one away. Without windows it ends.
+//
+//   panes SOCKET
+
+extern c fn reach(folder i32, name *const u8, size usize, pair usize) isize as six_reach
+
+const none usize = 0
+const page usize = store.PageSize
+const lineAt usize = 30 << 40
+const poolAt usize = 31 << 40
+const windows usize = 3
+const wide usize = 400
+const high usize = 300
+// The objects: those that the desktop offers in their order from 3 on, the devices, the pool, and four for each window.
+const compositor usize = 3
+const shm usize = 5
+const seat usize = 6
+const shell usize = 8
+const pointer usize = 12
+const keyboard usize = 13
+const pool usize = 14
+const firstPane usize = 15
+const perPane usize = 4
+const keyQ usize = 16
+
+struct Panes {
+    line lines.Line
+    out wayland.Events = wayland.Events {}
+    heard array.Array<u8> = array.New<u8>()
+    isShown [3]bool = [false; 3]
+    isGone [3]bool = [false; 3]
+    // The surfaces with the pointer and the keys.
+    under usize = 0
+    active usize = 0
+}
+
+fn surfaceOf(pane usize) usize { firstPane + pane * perPane }
+
+fn widthOf(pane usize) usize { wide - pane * 60 }
+
+fn heightOf(pane usize) usize { high - pane * 40 }
+
+fn paneOf(object usize) usize { (object - firstPane) / perPane }
+
+fn connect(path String) Option<lines.Line> {
+    var name = array.New<u8>()
+    for at in none..usize.From(text.ByteLen(path)) {
+        const letter = text.ByteAt(path, u64.From(at)) else { return .None }
+        const small = u8.From(letter) else { return .None }
+        name.Push(small)
+    }
+    const pair = pairs.NewPair(lines.Room) else error {
+        discard error
+        return .None
+    }
+    const token = pairs.NewToken(pair, pairs.First) else error {
+        discard error
+        return .None
+    }
+    // SAFETY: bounds: the name has its size.
+    unsafe { if reach(-100, addressOf(name[0]), len(name), pair) < 0 return .None }
+    lines.New(pair, token, pairs.First, lineAt)
+}
+
+methods Panes {
+    fn ask(&self, object usize, code usize, words array.Array<usize>) void {
+        self.out.Begin(object, code)
+        for at in none..len(words) { self.out.Word(words[at]) }
+        self.out.End()
+    }
+
+    fn send(&self, handles array.Array<usize>) void {
+        const bytes = self.out.Take()
+        self.line.Send(bytes, handles)
+    }
+
+    fn bind(&self, name usize, kind usize, version usize) void {
+        self.out.Begin(2, wayland.RegistryBind)
+        self.out.Word(name)
+        self.out.Text(wayland.NameOf(kind))
+        self.out.Word(version)
+        self.out.Word(name + 2)
+        self.out.End()
+    }
+
+    fn begin(&self) bool {
+        self.ask(1, wayland.DisplayGetRegistry, words([2, 0, 0], 1))
+        const kinds = [wayland.Compositor, wayland.Subcompositor, wayland.Shm, wayland.Seat, wayland.Output, wayland.XdgWmBase,
+            wayland.WpViewporter, wayland.WpCursorShapeManager, wayland.XdgDecorationManager]
+        const versions = [none + 5, 1, 1, 7, 4, 5, 1, 1, 1]
+        for at in none..9 { self.bind(at + 1, kinds[at], versions[at]) }
+        self.ask(seat, wayland.SeatGetPointer, words([pointer, 0, 0], 1))
+        self.ask(seat, wayland.SeatGetKeyboard, words([keyboard, 0, 0], 1))
+        const size = (windows * wide * high * 4 + page - 1) / page * page
+        const memory = call.NewMemory(size / page) else error {
+            discard error
+            return false
+        }
+        const shown = call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = poolAt End = poolAt + size Rights = call.Read | call.Write Private = false
+        })
+        match shown {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                return false
+            }
+        }
+        for pane in none..windows {
+            for at in none..widthOf(pane) * heightOf(pane) { paint(pane, at) }
+        }
+        self.ask(shm, wayland.ShmCreatePool, words([pool, size, 0], 2))
+        for pane in none..windows {
+            const surface = surfaceOf(pane)
+            self.ask(compositor, wayland.CompositorCreateSurface, words([surface, 0, 0], 1))
+            self.ask(shell, wayland.XdgWmBaseGetXdgSurface, words([surface + 1, surface, 0], 2))
+            self.ask(surface + 1, wayland.XdgSurfaceGetToplevel, words([surface + 2, 0, 0], 1))
+            self.out.Begin(pool, wayland.ShmPoolCreateBuffer)
+            for value in [surface + 3, pane * wide * high * 4, widthOf(pane), heightOf(pane), widthOf(pane) * 4, 1] { self.out.Word(value) }
+            self.out.End()
+            self.ask(surface, wayland.SurfaceCommit, words([0, 0, 0], 0))
+        }
+        var handles = array.New<usize>()
+        handles.Push(memory)
+        self.send(handles)
+        discard call.Drop(memory)
+        true
+    }
+
+    fn hear(&self, head wayland.Head, at usize) void {
+        const object = head.Object
+        if object == 1 && head.Code == wayland.OnDisplayError {
+            print("panes: the desktop calls something wrong")
+            panic("an error of the protocol")
+        }
+        if object == pointer {
+            if head.Code == wayland.OnPointerEnter { self.under = self.word(at, 1) }
+            if head.Code == wayland.OnPointerLeave { self.under = 0 }
+            if head.Code == wayland.OnPointerButton && self.word(at, 3) == 1 && self.under != 0 {
+                print(f"panes: button on ${paneOf(self.under)}")
+                self.ask(self.under + 2, wayland.XdgToplevelMove, words([seat, self.word(at, 0), 0], 2))
+            }
+        } else if object == keyboard {
+            if head.Code == wayland.OnKeyboardEnter {
+                self.active = self.word(at, 1)
+                print(f"panes: keys for ${paneOf(self.active)}")
+            }
+            if head.Code == wayland.OnKeyboardLeave { self.active = 0 }
+            if head.Code == wayland.OnKeyboardKey && self.word(at, 3) == 1 && self.active != 0 {
+                print(f"panes: key ${self.word(at, 2)} on ${paneOf(self.active)}")
+                if self.word(at, 2) == keyQ { self.end(paneOf(self.active)) }
+            }
+        } else if object >= firstPane && object < firstPane + windows * perPane {
+            const pane = paneOf(object)
+            const surface = surfaceOf(pane)
+            if object == surface + 1 && head.Code == wayland.OnXdgSurfaceConfigure && !self.isGone[pane] {
+                self.ask(surface + 1, wayland.XdgSurfaceAckConfigure, words([self.word(at, 0), 0, 0], 1))
+                if !self.isShown[pane] {
+                    self.isShown[pane] = true
+                    self.ask(surface, wayland.SurfaceAttach, words([surface + 3, 0, 0], 3))
+                    self.ask(surface, wayland.SurfaceCommit, words([0, 0, 0], 0))
+                }
+            }
+        }
+    }
+
+    // Takes a window away, from its highest object to the lowest.
+    fn end(&self, pane usize) void {
+        const surface = surfaceOf(pane)
+        self.isGone[pane] = true
+        self.ask(surface + 2, wayland.XdgToplevelDestroy, words([0, 0, 0], 0))
+        self.ask(surface + 1, wayland.XdgSurfaceDestroy, words([0, 0, 0], 0))
+        self.ask(surface, wayland.SurfaceDestroy, words([0, 0, 0], 0))
+    }
+
+    fn word(self, at usize, index usize) usize {
+        var value usize = 0
+        for part in none..4 { value = value | usize.From(self.heard[at + 8 + index * 4 + part]) << part * 8 }
+        value
+    }
+
+    fn run(&self) void {
+        while !self.isGone[0] || !self.isGone[1] || !self.isGone[2] {
+            const word = self.line.Await()
+            if !self.line.IsBusy() {
+                // SAFETY: the number lives as long as the call.
+                unsafe { discard call.WaitAny(pointerAddress(addressOf(word)), 1, 0) }
+            }
+            self.line.Rest()
+            self.line.Go()
+            var handles = array.New<usize>()
+            const more = self.line.Take(&handles)
+            for at in none..len(handles) { discard call.Drop(handles[at]) }
+            for at in none..len(more) { self.heard.Push(more[at]) }
+            var at usize = 0
+            while true {
+                const head = wayland.Peek(self.heard, at) else { break }
+                if head.Size == 0 { panic("an event has a wrong size") }
+                self.hear(head, at)
+                at += head.Size
+            }
+            var rest = array.New<u8>()
+            for left in at..len(self.heard) { rest.Push(self.heard[left]) }
+            self.heard = $rest
+            self.send(array.New<usize>())
+            if self.line.State() == .Over { panic("the desktop is gone") }
+        }
+    }
+}
+
+fn words(values [3]usize, count usize) array.Array<usize> {
+    var list = array.New<usize>()
+    for at in none..count { list.Push(values[at]) }
+    list
+}
+
+// The points of a window say which one it is and where in it they are.
+fn paint(pane usize, at usize) void {
+    const width = widthOf(pane)
+    const color = (at % width & 255) << 16 | (at / width & 255) << 8 | pane * 70 + 40
+    const small = u32.From(color) else { 0 }
+    // SAFETY: bounds: the pool has room for all windows.
+    unsafe { *pointerFromAddress<*u32>(poolAt + (pane * wide * high + at) * 4) = small }
+}
+
+fn main(args [String]) i32 {
+    if len(args) == 0 return 2
+    var tries usize = 0
+    while tries < 500 {
+        const line = connect(args[0]) else {
+            // The desktop is still on its way.
+            tries += 1
+            call.Sleep(call.Ticks() + 10 * call.TicksPerMillisecond())
+            continue
+        }
+        var panes = Panes { line = $line }
+        if !panes.begin() return 1
+        panes.run()
+        print("panes: ok")
+        return 0
+    }
+    print("panes: no desktop")
+    1
+}

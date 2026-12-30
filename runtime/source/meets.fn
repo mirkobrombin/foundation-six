@@ -70,6 +70,56 @@ extern c fn accept(number usize, token *usize) isize as six_accept {
     }
 }
 
+// A new parcel for whoever has the other end of a pair, with some handles of this program. Its key goes along with some
+// bytes. It is 0 when the files are gone.
+extern c fn parcel(pair usize, handles *const usize, count usize) usize as six_parcel {
+    const key = tree().NewParcel(pair) else why {
+        discard why
+        return 0
+    }
+    for index in none..count {
+        // SAFETY: bounds: the caller has as many handles.
+        const handle = unsafeHandle(pointerAddress(handles) + index * 8)
+        const isPacked = tree().Pack(key, paths.Part {
+            Words = [0, 0, 0, 0]
+            File = paths.Root
+            Rights = 0
+            Handle = handle
+        })
+        match isPacked {
+            Ok: {}
+            Err(why): {
+                discard why
+                tree().DropParcel(key)
+                return 0
+            }
+        }
+    }
+    key
+}
+
+fn unsafeHandle(at usize) usize {
+    // SAFETY: bounds: the address is that of a number in the list of a caller.
+    unsafe { return *pointerFromAddress<*const usize>(at) }
+}
+
+// Takes the next handle out of a parcel, and says how many are left. It is `call.None` when the parcel is gone, or when
+// there was something else in it.
+extern c fn unpack(key usize, left *usize) usize as six_unpack {
+    var others usize = 0
+    const part = tree().Unpack(key, &others) else why {
+        discard why
+        others = 0
+        // SAFETY: the caller has room for the number.
+        unsafe { *left = 0 }
+        return call.None
+    }
+    // SAFETY: the same.
+    unsafe { *left = others }
+    if part.File != paths.Root { discard tree().LetGo(part.File) }
+    part.Handle
+}
+
 // The gate to the network, or `call.None`.
 extern c fn netGate() usize as six_net_gate {
     // SAFETY: the block stays as long as the program.
