@@ -284,7 +284,11 @@ fn follow(&disk store.Store, &volume Volume, from files.Node, path store.Piece, 
         var skipped usize = 0
         while left.Byte(skipped) == slash { skipped += 1 }
         left = left.Part(skipped, left.Size - skipped)
-        if left.Size == 0 return .Ok(here)
+        if left.Size == 0 {
+            // A slash at the end says that the name is one of a folder.
+            if skipped != 0 && files.KindOf(here.Mode) != .Folder return .Err(.Wrong)
+            return .Ok(here)
+        }
         var size usize = 0
         while size < left.Size && left.Byte(size) != slash { size += 1 }
         const name = left.Part(0, size)
@@ -312,7 +316,8 @@ fn follow(&disk store.Store, &volume Volume, from files.Node, path store.Piece, 
         const user = volume.Person.User
         const isOpen = (folder.Mode & OnlyOwn) != 0 && (folder.Mode & ToWrite) != 0
         if user != 0 && isOpen && here.User != user && here.User != folder.User return .Err(.Denied)
-        if links > mostLinks || here.Size == 0 || here.Size + left.Size > most return .Err(.Broken)
+        if links > mostLinks return .Err(.Circle)
+        if here.Size == 0 || here.Size + left.Size > most return .Err(.Broken)
         const place = volume.path + side * most
         side = 1 - side
         const read = Read(&disk, &volume, here, 0, place, here.Size) else error {
