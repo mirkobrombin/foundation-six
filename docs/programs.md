@@ -15,6 +15,8 @@ program can only read it.
 | `files` | a gate to the service for files |
 | `desk` | the memory that it shares with that service |
 | `clock` | a page with the time of day |
+| `inet` | a gate to the service for the network |
+| `names` | a gate to the service that finds the addresses of names |
 | `terminal` | the memory of the terminal that it belongs to |
 
 A program that is missing one of them starts anyway, and what needs it gives an error.
@@ -96,10 +98,20 @@ A device file on the disk opens the device with its number.
 
 `std.fs`, `std.io` and `std.time` of Foundation call functions of the runtime. For SIX these functions are in the package
 `library`, written in Foundation. They give the same answers as on Linux, also for names that are wrong, too long, or
-lead in a circle. `WatchNext` looks at a file as often as the program asks for, in one thread for all. `std.net` is not
-there yet.
+lead in a circle. `WatchNext` looks at a file as often as the program asks for, in one thread for all.
+
+`std.net` needs the gates `inet` and `names`, which a program hands on to those that it starts. Without them its
+functions give the error `Io`, and only sockets among the files work. One thread waits for everything that the network
+owes to the tasks of a program, and up to eight for the pairs between programs of this machine.
+
+What differs from Linux:
+
+- A program has at most 256 connections, listeners in waiting and ports for messages together, and 960 ends of pairs.
+- At most 32 callers wait at a port until they are accepted.
+- `JoinIPv4Multicast` gives `Io` for a group, and two programs never share a port for messages.
+- No other program can take over the socket of a connection.
 
 `tests/library/build.sh` builds a program that does the same random operations on both systems, and
 `tests/library/run.sh KEYS SEED COUNT` runs it on Linux and in a virtual machine, and compares every answer and the
-files that are there at the end. It does the same with `usual`, an ordinary program with files, folders, text and time
-that names nothing of SIX.
+files that are there at the end. It does the same with two ordinary programs that name nothing of SIX: `usual`, with
+files, folders, text and time, and `chatter`, with connections, sockets among the files, and messages.

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import six.call
+import six.paths
+import six.start
+
+// Sockets with a name among the files, and the gates to the network, for the standard library.
+
+const nobodyThere usize = 111
+
+fn meetError(why usize) usize {
+    match why {
+        11: nobodyThere
+        12: nobodyThere
+        13: again
+        5: again
+        18: nobodyThere
+        _: nameError(why)
+    }
+}
+
+// Listens at a socket, which is a file already. Gives a number that ends with `six_leave_meet`. A place in the memory
+// says when somebody came, as with `paths.Meet`.
+extern c fn meet(folder i32, name *const u8, size usize, limit usize, memory usize, offset usize) isize as six_meet {
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, folder, pointerAddress(name), size)
+    var outcome = fail(named.Why)
+    if named.Why == 0 {
+        match tree().Meet(named.Folder, named.Place, 0, limit, memory, offset) {
+            Ok(number): { outcome = toSigned(number) }
+            Err(why): { outcome = fail(meetError(why)) }
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+extern c fn leaveMeet(number usize) void as six_leave_meet { discard tree().LetGo(number) }
+
+// Connects to whoever listens at a socket, with the memory of a pair. It is 1 when others were first, so that this one
+// has to wait for its turn.
+extern c fn reach(folder i32, name *const u8, size usize, pair usize) isize as six_reach {
+    const slot = takeSlot()
+    const named = nameInto(slot, 0, folder, pointerAddress(name), size)
+    var outcome = fail(named.Why)
+    if named.Why == 0 {
+        var isLate = false
+        match tree().Reach(named.Folder, named.Place, 0, pair, 0, &isLate) {
+            Ok(who): {
+                discard who
+                outcome = if isLate { 1 } else { 0 }
+            }
+            Err(why): { outcome = fail(meetError(why)) }
+        }
+    }
+    dropSlot(slot)
+    outcome
+}
+
+// The next one who came to a socket: the pair is the answer, and the token goes to the caller.
+extern c fn accept(number usize, token *usize) isize as six_accept {
+    match tree().Accept(number, paths.NoPlace()) {
+        Ok(guest): {
+            // SAFETY: the caller has room for the number.
+            unsafe { *token = guest.Token }
+            return toSigned(guest.Pair)
+        }
+        Err(why): { return fail(meetError(why)) }
+    }
+}
+
+// The gate to the network, or `call.None`.
+extern c fn netGate() usize as six_net_gate {
+    // SAFETY: the block stays as long as the program.
+    unsafe { return start.Find(here.Block, "inet") }
+}
+
+// The gate to whoever knows the addresses of names, or `call.None`.
+extern c fn namesGate() usize as six_names_gate {
+    // SAFETY: the block stays as long as the program.
+    unsafe { return start.Find(here.Block, "names") }
+}
+
+// Shows memory of this program at an address.
+extern c fn show(memory usize, at usize, size usize) bool as six_show { showShared(memory, at, size) }

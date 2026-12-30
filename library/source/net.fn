@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import std.bare
+import six.address
+import six.bytes
+import six.call
+import six.house
+import six.names
+import six.pairs
+import six.store
+import six.talks
+
+// The functions behind std.net that are over when they return: names, listeners, the halves of connections, messages,
+// and the addresses of this machine.
+
+extern c fn namesGate() usize as six_names_gate
+extern c fn meetAt(
+    folder i32,
+    name *const u8,
+    size usize,
+    limit usize,
+    memory usize,
+    offset usize
+) isize as six_meet
+extern c fn reachAt(folder i32, name *const u8, size usize, pair usize) isize as six_reach
+
+const mostPort usize = 0xffff
+const mostQueue usize = 0x7fffffff
+// Linux has room for 108 bytes with the zero at the end.
+const mostSocketName usize = 107
+const largestMessage usize = 65507
+const mostBytesOfMessage usize = 1 << 24
+const socketKind usize = 0xc000
+const ownerOnly usize = 0x180
+const nobodyListens usize = 111
+const isThereAlready usize = 17
+const mostHomes usize = 16
+
+struct addresses {
+    port usize
+    count usize
+    items [16]address.Address
+}
+
+// Threads that ask for names at the same time need a page each.
+const askers usize = 8
+const askersAt usize = netGroundAt + (3 << 32)
+
+@layout(c)
+struct Asking {
+    Locks [8]atomic.Atomic<u32>
+    Memories [8]usize
+}
+
+export c var asking Asking as six_library_asking = Asking {}
+
+// Whether a text can be the name of a host.
+fn isHost(what name) bool { what.size != 0 && isText(what.from, what.size) && !hasByte(what, 0) }
+
+// One part of an address such as 10.1 or 0x7f.1, in which the last part fills what is left.
+fn partOfOld(what name, &at usize) Option<usize> {
+    var base usize = 10
+    const first = at + 0
+    if at < what.size && byteAt(what.from + at) == 48 {
+        base = 8
+        if at + 1 < what.size && (byteAt(what.from + at + 1) | 32) == 120 {
+            base = 16
+            at += 2
+            if at == what.size return .None
+        }
+    }
+    var value usize = 0
+    while at < what.size && byteAt(what.from + at) != 46 {
+        const letter = byteAt(what.from + at) | 32
+        const digit = if letter >= 97 { letter - 87 } else if letter >= 48 { letter - 48 } else { base }
+        if digit >= base return .None
+        value = value * base + digit
+        if value > 0xffffffff return .None
+        at += 1
+    }
+    if at == first { .None } else { .Some(value) }
+}
+
+// The old ways to write an address, which most systems still take for one.
+fn looseAddress(what name) Option<address.Address> {
+    var at usize = 0
+    var value usize = 0
+    for turn in none..4 {
+        const found = partOfOld(what, &at) else { return .None }
+        const left usize = 32 - turn * 8
+        if at == what.size {
+            if found >> left != 0 return .None
+            return .Some(address.Old(value | found))
+        }
+        if found > 255 return .None
+        value = value | found << left - 8
+        at += 1
+    }
+    .None
+}
+
+fn literalAddress(what name) Option<address.Address> {
+    match address.Read(pieceOf(what.from, what.size)) {
+        Some(value): .Some(value)
+        None: looseAddress(what)
+    }
+}
+
+// Asks for the addresses of a name. Gives how many there are, or 0.
+fn askNames(what name, kinds usize, into usize) usize {
+    const gate = namesGate()
+    if gate == call.None return 0
+    var index usize = 0
+    // SAFETY: bounds: there is a lock and a page for each of them, and whoever has the lock has the page.
+    unsafe {
+        while index < askers - 1 && asking.Locks[index].Load(.Relaxed) != 0 { index += 1 }
+        house.Lock(asking.Locks[index])
+        const at = askersAt + index * netPage
+        if asking.Memories[index] == 0 {
+            const memory = madeMemory(netPage, at)
+            if memory != call.None { asking.Memories[index] = memory + 1 }
+        }
+        var found usize = 0
+        if asking.Memories[index] != 0 {
+            const way = names.Way { Gate = gate Memory = asking.Memories[index] - 1 Ground = at }
+            match way.Find(pieceOf(what.from, what.size), kinds, into) {
+                Ok(count): { found = count }
+                Err(answer): { discard answer }
+            }
+        }
+        house.Unlock(asking.Locks[index])
+        return found
+    }
+}
+
+extern c fn resolve(host *const bare.TextValue, port usize, result *usize) i32 as foundation_runtime_net_resolve {
+    const what = nameOf(host)
+    // SAFETY: ownership: the addresses belong to the program until it gives them back.
+    unsafe {
+        *result = 0
+        if !isHost(what) || port == 0 || port > mostPort return netInvalidAddress
+        const at = newBlock(sizeOf<addresses>())
+        const all = pointerFromAddress<*addresses>(at)
+        (*all).port = port
+        match literalAddress(what) {
+            Some(value): {
+                (*all).items[0] = value
+                (*all).count = 1
+            }
+            None: { (*all).count = askNames(what, names.Old | names.New, pointerAddress(addressOf((*all).items[0]))) }
+        }
+        if (*all).count == 0 {
+            giveBack(at)
+            return netResolveFailed
+        }
+        discard network.Addresses.Add(1, .Relaxed)
+        *result = at
+    }
+    0
+}
+
+extern c fn closeAddresses(at usize) void as foundation_runtime_net_addresses_close {
+    if at == 0 return
+    giveBack(at)
+    // SAFETY: the count stays as long as the program.
+    unsafe { discard network.Addresses.Subtract(1, .Relaxed) }
+}
+
+// An address of this machine: nothing means every old one.
+fn ownAddress(what name, isLoose bool) Option<address.Address> {
+    if what.size == 0 return .Some(address.Old(0))
+    if !isHost(what) return .None
+    if isLoose { literalAddress(what) } else { address.Read(pieceOf(what.from, what.size)) }
+}
+
+fn openStatus(trouble talks.Trouble) i32 { if trouble == .Taken { netTaken } else { netTrouble } }
+
+extern c fn listen(
+    host *const bare.TextValue,
+    port usize,
+    queue usize,
+    result *usize,
+    boundPort *usize
+) i32 as foundation_runtime_net_listen {
+    // SAFETY: the program has room for both numbers.
+    unsafe {
+        *result = 0
+        *boundPort = 0
+        const mine = ownAddress(nameOf(host), false) else { return netInvalidAddress }
+        if port > mostPort || queue == 0 || queue > mostQueue return netInvalidAddress
+        const net = sockets() else { return netTrouble }
+        const wanted = talks.Peer { Address = mine Port = port }
+        const number = net.Listen(wanted, queue) else trouble { return openStatus(trouble) }
+        const made = newListener()
+        const one = listenerAt(made)
+        (*one).number = number
+        (*one).isNew = !mine.IsOld()
+        match net.ListensAt(number) {
+            Some(peer): { *boundPort = peer.Port }
+            None: {}
+        }
+        *result = made
+    }
+    0
+}
+
+extern c fn listenLocal(
+    path *const bare.TextValue,
+    queue usize,
+    result *usize
+) i32 as foundation_runtime_net_local_listen {
+    const what = nameOf(path)
+    // SAFETY: ownership: the listener belongs to the program until it is closed.
+    unsafe {
+        *result = 0
+        if !isHost(what) || queue == 0 || queue > mostQueue || what.size > mostSocketName return netInvalidAddress
+        const why = whyOf(systemMake(atHere, letters(what.from), what.size, small(socketKind | ownerOnly), 0))
+        if why != 0 return if why == isThereAlready { netTaken } else { netTrouble }
+        const bell = takeBell()
+        if bell != noNumber {
+            // More than this never wait on Linux either.
+            const answer = meetAt(atHere, letters(what.from), what.size, earlier(queue, 4096), network.Bells, bell * 64)
+            if answer >= 0 {
+                const copy = newBlock(what.size)
+                bytes.Copy(what.from, copy, what.size)
+                const made = newListener()
+                const one = listenerAt(made)
+                (*one).isLocal = true
+                (*one).number = valueOf(answer)
+                (*one).bell = bell
+                (*one).path = name { from = copy size = what.size }
+                *result = made
+                return 0
+            }
+            dropBell(bell)
+        }
+        discard remove(atHere, what, false)
+    }
+    netTrouble
+}
+
+extern c fn dialLocal(path *const bare.TextValue, result *usize) i32 as foundation_runtime_net_local_dial {
+    const what = nameOf(path)
+    // SAFETY: ownership: the connection belongs to the program until it is closed.
+    unsafe {
+        *result = 0
+        if !isHost(what) || what.size > mostSocketName return netInvalidAddress
+        const memory = pairs.NewPair(streamSize) else error {
+            discard error
+            return netTrouble
+        }
+        const token = pairs.NewToken(memory, 0) else error {
+            discard error
+            dropHandle(memory)
+            return netTrouble
+        }
+        // The other side gets a copy, and this end keeps its own.
+        const copy = call.Copy(memory, call.All) else error {
+            discard error
+            dropHandle(token)
+            dropHandle(memory)
+            return netTrouble
+        }
+        const answer = reachAt(atHere, letters(what.from), what.size, copy)
+        dropHandle(copy)
+        if answer < 0 {
+            dropHandle(token)
+            dropHandle(memory)
+            return if whyOf(answer) == nobodyListens { netRefused } else { netTrouble }
+        }
+        const made = connectionThrough(memory, token, 0)
+        if made == 0 return netTrouble
+        if answer > 0 && !(*connectionAt(made)).end.AwaitTurn(0) {
+            dropConnection(made)
+            return netRefused
+        }
+        *result = made
+    }
+    0
+}
+
+extern c fn controlListener(from usize, result *usize) i32 as foundation_runtime_net_listener_control {
+    // SAFETY: the program has room for the number.
+    unsafe {
+        *result = 0
+        if from == 0 || !shareListener(from) return netClosed
+        *result = from
+    }
+    0
+}
+
+extern c fn endListener(from usize) void as foundation_runtime_net_listener_close {
+    if from == 0 return
+    closeListener(from)
+    dropListener(from)
+}
+
+extern c fn endListenerFromAside(from usize) void as foundation_runtime_net_listener_controller_close {
+    endListener(from)
+}
+
+extern c fn releaseListener(from usize) void as foundation_runtime_net_listener_controller_release {
+    if from != 0 { dropListener(from) }
+}
+
+// Lets several tasks use a connection. The one that had it still gives its share back.
+fn splitInto(from usize, shares usize) bool {
+    if from == 0 return false
+    // SAFETY: the caller has the only share, and the lock guards what is open.
+    unsafe {
+        const one = connectionAt(from)
+        house.Lock((*one).lock)
+        const isGood = (*one).isWhole && (*one).socket != noNumber
+        if isGood {
+            (*one).isWhole = false
+            (*one).references += shares
+        }
+        house.Unlock((*one).lock)
+        return isGood
+    }
+}
+
+extern c fn split(from usize, reader *usize, writer *usize) i32 as foundation_runtime_net_split {
+    // SAFETY: the program has room for the numbers.
+    unsafe {
+        *reader = 0
+        *writer = 0
+        if !splitInto(from, 2) return netClosed
+        *reader = from
+        *writer = from
+    }
+    0
+}
+
+extern c fn splitWithControl(
+    from usize,
+    reader *usize,
+    writer *usize,
+    controller *usize
+) i32 as foundation_runtime_net_split_controlled {
+    // SAFETY: the program has room for the numbers.
+    unsafe {
+        *reader = 0
+        *writer = 0
+        *controller = 0
+        if !splitInto(from, 3) return netClosed
+        *reader = from
+        *writer = from
+        *controller = from
+    }
+    0
+}
+
+extern c fn closeConnection(from usize) void as foundation_runtime_net_connection_close {
+    if from == 0 return
+    // SAFETY: the caller has a share, and the lock guards what is open.
+    unsafe {
+        const one = connectionAt(from)
+        house.Lock((*one).lock)
+        const wasWhole = (*one).isWhole
+        (*one).isWhole = false
+        house.Unlock((*one).lock)
+        if wasWhole { closeHalves(from, true, true, false) }
+    }
+    dropConnection(from)
+}
+
+extern c fn closeReader(from usize) void as foundation_runtime_net_reader_close {
+    if from == 0 return
+    closeHalves(from, true, false, false)
+    dropConnection(from)
+}
+
+extern c fn closeWriter(to usize) void as foundation_runtime_net_writer_close {
+    if to == 0 return
+    closeHalves(to, false, true, false)
+    dropConnection(to)
+}
+
+extern c fn closeController(from usize) void as foundation_runtime_net_controller_close {
+    if from != 0 { dropConnection(from) }
+}
+
+extern c fn abortConnection(from usize) void as foundation_runtime_net_controller_abort {
+    if from == 0 return
+    closeHalves(from, true, true, true)
+    dropConnection(from)
+}
+
+// A connection of SIX is no number that another program could use.
+extern c fn takeSocket(from usize, result *usize) i32 as foundation_runtime_net_connection_take_socket {
+    discard from
+    // SAFETY: the program has room for the number.
+    unsafe { if !isNull(result) { *result = 0 } }
+    netClosed
+}
+
+fn giveAddress(result *bare.TextValue, one address.Address, isMapped bool) void {
+    const start = "::ffff:"
+    var text [64]u8 = [0; 64]
+    // SAFETY: bounds: the letters of an address and what stands before it have room.
+    unsafe {
+        const at = pointerAddress(addressOf(text[0]))
+        var size usize = 0
+        if isMapped {
+            size = 7
+            for index in none..size { putByte(at + index, call.Letter(start, index)) }
+        }
+        size += one.Say(at + size)
+        giveCopy(result, name { from = at size = size })
+    }
+}
+
+extern c fn peerAddress(from usize, result *bare.TextValue) i32 as foundation_runtime_net_peer_address {
+    emptyText(result)
+    if from == 0 return netClosed
+    // SAFETY: the caller has a share, and the lock guards what is open.
+    unsafe {
+        const one = connectionAt(from)
+        house.Lock((*one).lock)
+        const isOpen = (*one).canRead || (*one).canWrite || (*one).socket != noNumber
+        const socket = (*one).socket
+        house.Unlock((*one).lock)
+        if !isOpen || socket == noNumber return netClosed
+        if (*one).isLocal return netTrouble
+        const net = sockets() else { return netTrouble }
+        const peer = net.Peer(socket) else { return netTrouble }
+        giveAddress(result, peer.Address, (*one).isMapped)
+    }
+    0
+}
+
+extern c fn openMessages(
+    host *const bare.TextValue,
+    port usize,
+    shares bool,
+    result *usize,
+    boundPort *usize
+) i32 as foundation_runtime_net_datagram_open {
+    discard shares
+    // SAFETY: the program has room for both numbers.
+    unsafe {
+        *result = 0
+        *boundPort = 0
+        const mine = ownAddress(nameOf(host), true) else { return netInvalidAddress }
+        if port > mostPort return netInvalidAddress
+        const net = sockets() else { return netTrouble }
+        const wanted = talks.Peer { Address = mine Port = port }
+        const socket = net.OpenPort(wanted) else trouble { return openStatus(trouble) }
+        match net.Mine(socket) {
+            Some(peer): { *boundPort = peer.Port }
+            None: {}
+        }
+        // Each socket is kept as its number and whether it has a new address.
+        const at = newBlock(16)
+        putWord(at, socket)
+        putWord(at + 8, if mine.IsOld() { 0 } else { 1 })
+        discard network.Datagrams.Add(1, .Relaxed)
+        *result = at
+    }
+    0
+}
+
+extern c fn joinGroup(from usize, group *const bare.TextValue) i32 as foundation_runtime_net_datagram_join_ipv4 {
+    if from == 0 return netClosed
+    const what = nameOf(group)
+    if !isHost(what) return netInvalidAddress
+    const one = address.Read(pieceOf(what.from, what.size)) else { return netInvalidAddress }
+    if !one.IsOld() || hasByte(what, 58) || one.Number() >> 28 != 14 return netInvalidAddress
+    // The network does not pass on messages to groups.
+    netTrouble
+}
+
+extern c fn sendMessage(
+    from usize,
+    host *const bare.TextValue,
+    port usize,
+    value usize
+) i32 as foundation_runtime_net_datagram_send {
+    if from == 0 return netClosed
+    const what = nameOf(host)
+    if !isHost(what) || port == 0 || port > mostPort return netInvalidAddress
+    const content = bytesOf(value)
+    if value == 0 || content.size > largestMessage return netInvalidLimit
+    const net = sockets() else { return netTrouble }
+    const socket = wordAt(from)
+    const isNew = wordAt(from + 8) != 0
+    var goals [16]address.Address = [address.Nobody(); 16]
+    var count usize = 0
+    // SAFETY: bounds: there is room for as many addresses as an answer has.
+    unsafe {
+        match literalAddress(what) {
+            Some(one): {
+                goals[0] = one
+                count = if isNew == hasByte(what, 58) { 1 } else { 0 }
+            }
+            None: {
+                const kinds = if isNew { names.New } else { names.Old }
+                count = askNames(what, kinds, pointerAddress(addressOf(goals[0])))
+            }
+        }
+    }
+    if count == 0 return netResolveFailed
+    for index in none..count {
+        const goal = talks.Peer { Address = goals[index] Port = port }
+        match net.Send(socket, goal, pieceOf(content.from, content.size), 0) {
+            Ok: { return 0 }
+            Err(trouble): { if trouble == .Closed || trouble == .Lost return netTrouble }
+        }
+    }
+    netTrouble
+}
+
+extern c fn receiveMessage(
+    from usize,
+    limit usize,
+    date usize,
+    value *usize,
+    host *bare.TextValue,
+    port *usize
+) i32 as foundation_runtime_net_datagram_receive {
+    emptyText(host)
+    // SAFETY: the program has room for what it gets.
+    unsafe {
+        *value = 0
+        *port = 0
+        if from == 0 return netClosed
+        if limit == 0 || limit > mostBytesOfMessage return netInvalidLimit
+        const net = sockets() else { return netTrouble }
+        const made = newSequence(earlier(limit, streamSize))
+        var peer = talks.NoPeer()
+        // Whoever is late gets what is there already.
+        const until usize = if date == noDate { 0 } else if date == 0 { 1 } else { date }
+        match net.Hear(wordAt(from), (*made).Data, (*made).Room, &peer, until) {
+            Ok(size): {
+                (*made).Length = size
+                *value = pointerAddress(made)
+                *port = peer.Port
+                giveAddress(host, peer.Address, wordAt(from + 8) != 0 && peer.Address.IsOld())
+                return 0
+            }
+            Err(trouble): {
+                giveBack(pointerAddress(made))
+                return if trouble == .Late { netLate } else { netTrouble }
+            }
+        }
+    }
+}
+
+extern c fn closeMessages(from *usize) void as foundation_runtime_net_datagram_close {
+    // SAFETY: ownership: the program has the socket until now.
+    unsafe {
+        if isNull(from) || *from == 0 return
+        const at = *from
+        *from = 0
+        closeSocket(wordAt(at))
+        giveBack(at)
+        discard network.Datagrams.Subtract(1, .Relaxed)
+    }
+}
+
+// The order in which programs see addresses of this machine, or 5 for one that is none for others.
+fn rankOf(one address.Address, withLoop bool) usize {
+    if one.IsNobody() || one.IsLoop() && !withLoop return 5
+    if one.IsLoop() return 4
+    if one.IsOld() {
+        const number = one.Number()
+        if number >> 28 == 14 || number >> 16 == 0xa9fe return 5
+        const isOwn = number >> 24 == 10 || number >> 20 == 0xac1 || number >> 16 == 0xc0a8
+        return if isOwn { 0 } else { 1 }
+    }
+    const first = one.Byte(0)
+    if first == 0xff || first == 0xfe && one.Byte(1) >> 6 == 2 return 5
+    if first >> 1 == 0x7e { 2 } else { 3 }
+}
+
+extern c fn openHomes(withLoop bool, result *usize, count *usize) i32 as foundation_runtime_net_local_addresses_open {
+    // SAFETY: ownership: the list belongs to the program until it is closed.
+    unsafe {
+        *result = 0
+        *count = 0
+        const net = sockets() else { return netTrouble }
+        const at = newBlock(sizeOf<addresses>())
+        const all = pointerFromAddress<*addresses>(at)
+        (*all).count = 0
+        for rank in none..5 {
+            for index in none..mostHomes {
+                const one = if index == 0 { address.Loop(true) } else if index == 1 { address.Loop(false) } else {
+                    const home = net.Home(index - 2) else { break }
+                    home.Address
+                }
+                if rankOf(one, withLoop) != rank || (*all).count == mostHomes { continue }
+                (*all).items[(*all).count] = one
+                (*all).count += 1
+            }
+        }
+        discard network.Lists.Add(1, .Relaxed)
+        *result = at
+        *count = (*all).count
+    }
+    0
+}
+
+extern c fn homeAt(from usize, index usize, result *bare.TextValue) i32 as foundation_runtime_net_local_address_at {
+    emptyText(result)
+    if from == 0 return netInvalidAddress
+    // SAFETY: the program has the list.
+    unsafe {
+        const all = pointerFromAddress<*const addresses>(from)
+        if index >= (*all).count return netInvalidAddress
+        giveAddress(result, (*all).items[index], false)
+    }
+    0
+}
+
+extern c fn closeHomes(from *usize) void as foundation_runtime_net_local_addresses_close {
+    // SAFETY: ownership: the program has the list until now.
+    unsafe {
+        if isNull(from) || *from == 0 return
+        giveBack(*from)
+        *from = 0
+        discard network.Lists.Subtract(1, .Relaxed)
+    }
+}
+
+extern c fn liveAddresses() usize as foundation_runtime_net_live_addresses {
+    // SAFETY: the counts stay as long as the program.
+    unsafe { return network.Addresses.Load(.Relaxed) }
+}
+
+extern c fn liveListeners() usize as foundation_runtime_net_live_listeners {
+    // SAFETY: the counts stay as long as the program.
+    unsafe { return network.Listeners.Load(.Relaxed) }
+}
+
+extern c fn liveConnections() usize as foundation_runtime_net_live_connections {
+    // SAFETY: the counts stay as long as the program.
+    unsafe { return network.Connections.Load(.Relaxed) }
+}
+
+extern c fn liveDatagrams() usize as foundation_runtime_net_live_datagrams {
+    // SAFETY: the counts stay as long as the program.
+    unsafe { return network.Datagrams.Load(.Relaxed) }
+}
+
+extern c fn liveLists() usize as foundation_runtime_net_live_local_addresses {
+    // SAFETY: the counts stay as long as the program.
+    unsafe { return network.Lists.Load(.Relaxed) }
+}

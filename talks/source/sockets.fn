@@ -85,6 +85,9 @@ struct heart {
     Deaths atomic.Atomic<u32>
     // 1 while a listener has fewer places than it wants.
     IsShort atomic.Atomic<u32>
+    // How often anything happened to any place, and how many threads wait for that.
+    News atomic.Atomic<u32>
+    Hears atomic.Atomic<u32>
     IsGone usize
     Net Net
 }
@@ -193,8 +196,10 @@ methods Sockets {
         unsafe {
             const all = self.all()
             discard (*wordOf(at)).Add(1, .SequentiallyConsistent)
+            discard (*all).News.Add(1, .SequentiallyConsistent)
             if (*all).Waits.Load(.SequentiallyConsistent) == 0 return
             discard call.Wake(*wordOf(at), 1 << 30)
+            if (*all).Hears.Load(.SequentiallyConsistent) != 0 { discard call.Wake((*all).News, 1 << 30) }
             if !isLooker && (*all).Looks.Load(.SequentiallyConsistent) != 0 {
                 discard call.Note((*all).Ringer, nudge)
             }
@@ -380,7 +385,19 @@ methods Sockets {
             const one = self.listenerOf(index)
             // With the lock it is certain which service answered.
             house.Lock((*all).Lock)
-            const outcome = (*all).Net.Listen((*one).Mine)
+            var outcome = (*all).Net.Listen((*one).Mine)
+            match outcome {
+                Ok(number): {
+                    // The next service gets the same port.
+                    if (*one).Mine.Port == 0 {
+                        match (*all).Net.PortOf(number) {
+                            Ok(port): { (*one).Mine.Port = port }
+                            Err(answer): { outcome = .Err(answer) }
+                        }
+                    }
+                }
+                Err(answer): { discard answer }
+            }
             (*one).Deaths = self.deaths()
             house.Unlock((*all).Lock)
             match outcome {
@@ -549,19 +566,65 @@ methods Sockets {
         unsafe { return ReadLine((*self.all()).Net.Ground, place) }
     }
 
+    /// How often anything happened to any socket. Whoever does many things with one thread reads this, tries all of
+    /// them with a date that is over, and waits with `WaitNews`.
+    fn News(self) u32 {
+        // SAFETY: the memory lives as long as the program.
+        unsafe { return (*self.all()).News.Load(.SequentiallyConsistent) }
+    }
+
+    /// Waits until something happened since `News` gave a number. Gives false when the date came first.
+    fn WaitNews(self, seen u32, date usize) bool {
+        // SAFETY: the memory lives as long as the program.
+        unsafe {
+            const all = self.all()
+            discard (*all).Hears.Add(1, .SequentiallyConsistent)
+            const isRight = self.wait(pointerAddress(addressOf((*all).News)), seen, date)
+            discard (*all).Hears.Subtract(1, .SequentiallyConsistent)
+            return isRight
+        }
+    }
+
+    /// Counts as news, so that whoever waits for them looks again.
+    fn Stir(self) void {
+        // SAFETY: the memory lives as long as the program.
+        unsafe { self.ring(pointerAddress(addressOf((*self.all()).News)), false) }
+    }
+
+    /// How often something happened to a socket. As long as it is the same number, what did not work before does not
+    /// work now.
+    fn EventOf(self, socket usize) u32 { self.load(self.placeAt(socket & 0xffff, eventAt)) }
+
+    /// The same for a listener.
+    fn EventOfListener(self, number usize) u32 {
+        // SAFETY: bounds: the number is one that `Listen` gave.
+        unsafe { return (*self.listenerOf(number & 0xffff)).Event.Load(.SequentiallyConsistent) }
+    }
+
+    /// Calls a port of an address without waiting for the answer, which `HasAnswer` tells. The date only counts while
+    /// the service of the network begins anew.
+    fn Call(self, to Peer, date usize) Result<usize, Trouble> { self.open(Connect, to.Port, to.Address, date) }
+
+    /// Whether the other side answered. After trouble the socket is closed.
+    fn HasAnswer(self, socket usize) Result<bool, Trouble> {
+        const place = socket & 0xffff
+        if self.turnOf(place) != socket >> 16 return .Err(self.whyGone(socket))
+        const line = self.lineOf(place)
+        if line.State == Over {
+            self.Close(socket)
+            return .Err(whyOver(line.Reason))
+        }
+        .Ok(line.State != Asking && line.State != Free)
+    }
+
     /// Calls a port of an address, and gives a socket when the other side answered.
     fn Connect(self, to Peer, date usize) Result<usize, Trouble> {
-        const socket = self.open(Connect, to.Port, to.Address, date) else error { return .Err(error) }
+        const socket = self.Call(to, date) else error { return .Err(error) }
         const place = socket & 0xffff
         while true {
             const seen = self.load(self.placeAt(place, eventAt))
-            if self.turnOf(place) != socket >> 16 return .Err(self.whyGone(socket))
-            const line = self.lineOf(place)
-            if line.State == Over {
-                self.Close(socket)
-                return .Err(whyOver(line.Reason))
-            }
-            if line.State != Asking && line.State != Free return .Ok(socket)
+            const isOpen = self.HasAnswer(socket) else error { return .Err(error) }
+            if isOpen return .Ok(socket)
             if !self.wait(self.placeAt(place, eventAt), seen, date) {
                 self.Close(socket)
                 return .Err(self.whyLate())
@@ -743,35 +806,40 @@ methods Sockets {
         .Err(.Closed)
     }
 
+    /// Gives as many bytes to the other side as there is room for now, which can be none.
+    fn Put(self, socket usize, piece store.Piece) Result<usize, Trouble> {
+        const place = self.placeOf(socket) else { return .Err(self.whyGone(socket)) }
+        const giving = self.placeAt(place, giveLockAt)
+        self.lock(giving)
+        if self.turnOf(place) != socket >> 16 {
+            self.unlock(giving)
+            return .Err(self.whyGone(socket))
+        }
+        const line = self.lineOf(place)
+        var size usize = 0
+        if line.State != Over && line.State != Resting {
+            // SAFETY: bounds: the place is one of the table, and its direction is locked.
+            unsafe { size = (*(*self.all()).Net.endAt(place, true)).Put(piece) }
+        }
+        self.unlock(giving)
+        if size != 0 {
+            self.tellService(place)
+            return .Ok(size)
+        }
+        if line.State == Over return .Err(if line.Reason == Ended { .Broken } else { whyOver(line.Reason) })
+        if line.State == Resting return .Err(.Broken)
+        .Ok(0)
+    }
+
     /// Gives all bytes to the other side. Those that were given before trouble came are lost or not, as on the way.
     fn Write(self, socket usize, piece store.Piece, date usize) Result<usize, Trouble> {
         const place = self.placeOf(socket) else { return .Err(self.whyGone(socket)) }
         var given usize = 0
         while given < piece.Size {
             const seen = self.load(self.placeAt(place, eventAt))
-            const giving = self.placeAt(place, giveLockAt)
-            self.lock(giving)
-            if self.turnOf(place) != socket >> 16 {
-                self.unlock(giving)
-                return .Err(self.whyGone(socket))
-            }
-            const line = self.lineOf(place)
-            var size usize = 0
-            if line.State != Over && line.State != Resting {
-                // SAFETY: bounds: the place is one of the table, and its direction is locked.
-                unsafe {
-                    size = (*(*self.all()).Net.endAt(place, true)).Put(piece.Part(given, piece.Size - given))
-                }
-            }
-            self.unlock(giving)
-            if size != 0 {
-                given += size
-                self.tellService(place)
-                continue
-            }
-            if line.State == Over return .Err(if line.Reason == Ended { .Broken } else { whyOver(line.Reason) })
-            if line.State == Resting return .Err(.Broken)
-            if !self.wait(self.placeAt(place, eventAt), seen, date) return .Err(self.whyLate())
+            const size = self.Put(socket, piece.Part(given, piece.Size - given)) else error { return .Err(error) }
+            given += size
+            if size == 0 && !self.wait(self.placeAt(place, eventAt), seen, date) return .Err(self.whyLate())
         }
         .Ok(given)
     }
@@ -842,6 +910,12 @@ methods Sockets {
             house.Unlock((*one).Lock)
             return if isRight { .Some(mine) } else { .None }
         }
+    }
+
+    /// The servers that know the addresses of names, as `Net.NameServer` gives them.
+    fn NameServer(self, index usize) Option<address.Address> {
+        // SAFETY: the request does not change what others see.
+        unsafe { return (*self.all()).Net.NameServer(index) }
     }
 
     /// Opens a port for messages, as `Net.OpenPort` does.

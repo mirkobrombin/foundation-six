@@ -1,0 +1,712 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.bytes
+import std.fs
+import std.net
+import std.text
+import std.time
+
+// An ordinary program that talks to itself through the network, through files, and with messages. It names nothing of
+// the system below, and says the same everywhere.
+
+extern c fn liveAddresses() u64 as foundation_runtime_net_live_addresses
+extern c fn liveListeners() u64 as foundation_runtime_net_live_listeners
+extern c fn liveConnections() u64 as foundation_runtime_net_live_connections
+extern c fn liveDatagrams() u64 as foundation_runtime_net_live_datagrams
+extern c fn liveRequests() u64 as foundation_runtime_net_live_requests
+
+fn why(error net.Error) String {
+    match error {
+        InvalidAddress: "no address"
+        ResolveFailed: "no such host"
+        Refused: "refused"
+        Closed: "closed"
+        Cancelled: "cancelled"
+        InvalidUtf8: "no text"
+        LineTooLong: "too long"
+        AddressInUse: "in use"
+        Timeout: "late"
+        InvalidLimit: "no limit"
+        Io: "trouble"
+    }
+}
+
+fn lengthOf(value bytes.Bytes) u64 {
+    const size = value.Len() else error {
+        discard error
+        panic("closed bytes")
+    }
+    size
+}
+
+fn soon(milliseconds u64) net.Deadline {
+    const date = net.DeadlineAfter(time.Milliseconds(milliseconds)) else error {
+        discard error
+        panic("no date")
+    }
+    date
+}
+
+fn listener(address String) own net.TcpListener {
+    const found = net.Listen(text.Copy(address), 0) else error { panic(why(error)) }
+    found
+}
+
+fn split($connection own net.TcpConnection) net.StreamPair {
+    const pair = connection.Split() else error { panic(why(error)) }
+    pair
+}
+
+// Two connected ends: the one that called and the one that was called.
+struct Both {
+    First own net.TcpConnection
+    Second own net.TcpConnection
+}
+
+fn throughNetwork(address String) Both {
+    const waiting = listener(address)
+    const port = waiting.Port
+    const accepting = spawn net.Accept($waiting)
+    const calling = spawn net.Connect(text.Copy(address), port)
+    const first = $calling.wait() else error { panic(why(error)) }
+    const net.AcceptOutcome { Listener Value } = $accepting.wait()
+    discard Listener
+    const second = Value else error { panic(why(error)) }
+    Both { First = first Second = second }
+}
+
+fn throughFile() Both {
+    const waiting = net.ListenLocal("talks/door") else error { panic(why(error)) }
+    const accepting = spawn net.AcceptLocal($waiting)
+    const first = net.DialLocal("talks/door") else error { panic(why(error)) }
+    const net.LocalAcceptOutcome { Listener Value } = $accepting.wait()
+    discard Listener
+    const second = Value else error { panic(why(error)) }
+    Both { First = first Second = second }
+}
+
+fn both(way u64) Both {
+    if way == 0 { throughNetwork("127.0.0.1") } else if way == 1 { throughFile() } else { throughNetwork("::1") }
+}
+
+fn nameOf(way u64) String { if way == 0 { "network" } else if way == 1 { "file" } else { "new network" } }
+
+fn wrote($outcome net.WriteOutcome) own net.TcpWriter {
+    const net.WriteOutcome { Writer Value } = outcome
+    match Value {
+        Ok: {}
+        Err(error): print(f"  write: ${why(error)}")
+    }
+    Writer
+}
+
+fn say($writer own net.TcpWriter, value String) own net.TcpWriter {
+    wrote($(spawn net.WriteAll($writer, text.Copy(value))).wait())
+}
+
+fn sayLine($outcome net.ReadLineOutcome) own net.TcpReader {
+    const net.ReadLineOutcome { Reader Value } = outcome
+    match Value {
+        Ok(line): match line {
+            Some(found): print(f"  line: '${found}'")
+            None: print("  line: the end")
+        }
+        Err(error): print(f"  line: ${why(error)}")
+    }
+    Reader
+}
+
+fn line($reader own net.TcpReader, limit u64) own net.TcpReader {
+    sayLine($(spawn net.ReadLineLimited($reader, limit)).wait())
+}
+
+fn lineSoon($reader own net.TcpReader, limit u64) own net.TcpReader {
+    sayLine($(spawn net.ReadLineLimitedUntil($reader, limit, soon(30))).wait())
+}
+
+fn exact($reader own net.TcpReader, size u64) own net.TcpReader {
+    const net.ReadOutcome { Reader Value } = $(spawn net.ReadExact($reader, size)).wait()
+    match Value {
+        Ok(found): print(f"  text: '${found}'")
+        Err(error): print(f"  text: ${why(error)}")
+    }
+    Reader
+}
+
+fn some($reader own net.TcpReader, limit u64) own net.TcpReader {
+    sayBytes($(spawn net.ReadSomeBytes($reader, limit)).wait())
+}
+
+fn sayBytes($outcome net.ReadSomeBytesOutcome) own net.TcpReader {
+    const net.ReadSomeBytesOutcome { Reader Value } = outcome
+    match Value {
+        Ok(found): match found {
+            Some(data): print(f"  bytes: ${lengthOf(data)}")
+            None: print("  bytes: the end")
+        }
+        Err(error): print(f"  bytes: ${why(error)}")
+    }
+    Reader
+}
+
+fn wrongBytes() own bytes.Bytes {
+    const opened = bytes.NewBuilder(8) else error {
+        discard error
+        panic("no builder")
+    }
+    var builder = opened
+    const all [4]u64 = [97, 195, 40, 10]
+    for value in all {
+        builder.WriteByte(value) else error {
+            discard error
+            panic("no room")
+        }
+    }
+    const made = builder.Finish() else error {
+        discard error
+        panic("no bytes")
+    }
+    made
+}
+
+fn reads(way u64) void {
+    print(f"reads through ${nameOf(way)}")
+    const Both { First Second } = both(way)
+    const net.StreamPair { Reader as firstReader Writer as firstWriter } = split($First)
+    const net.StreamPair { Reader as secondReader Writer as secondWriter } = split($Second)
+    var writer = say($firstWriter, "one\ntwo\r\n\n\r\nno end yet")
+    var reader = line($secondReader, 100)
+    reader = line($reader, 3)
+    reader = line($reader, 0)
+    reader = line($reader, 0)
+    reader = lineSoon($reader, 100)
+    writer = say($writer, "\nfour")
+    reader = line($reader, 10)
+    reader = exact($reader, 0)
+    reader = exact($reader, 2)
+    reader = some($reader, 100)
+    reader = some($reader, 0)
+    const written = $(spawn net.WriteAllBytes($writer, $wrongBytes())).wait()
+    writer = wrote($written)
+    reader = exact($reader, 1)
+    reader = some($reader, 100)
+    writer = say($writer, "the last one\r")
+    discard writer
+    reader = exact($reader, 4)
+    reader = line($reader, 100)
+    reader = line($reader, 100)
+    reader = exact($reader, 1)
+    reader = exact($reader, 0)
+    reader = some($reader, 1)
+    // The other direction goes on.
+    const back = say($secondWriter, "back\n1234567890\n")
+    var other = line($firstReader, 100)
+    other = line($other, 9)
+    // What follows a line that is too long is gone.
+    other = line($other, 9)
+    discard back
+    discard reader
+    discard other
+}
+
+fn noText(way u64) void {
+    print(f"no text through ${nameOf(way)}")
+    const Both { First Second } = both(way)
+    const net.StreamPair { Reader Writer } = split($First)
+    const net.StreamPair { Reader as other Writer as unused } = split($Second)
+    const writer = wrote($(spawn net.WriteAllBytes($Writer, $wrongBytes())).wait())
+    const once = line($other, 100)
+    const again = line($once, 100)
+    discard again
+    discard writer
+    discard Reader
+    discard unused
+}
+
+task abortLater($controller own net.TcpController) bool {
+    var one = controller
+    const began = time.MonotonicNow().Nanoseconds()
+    while time.MonotonicNow().Nanoseconds() - began < 20000000 {}
+    one.Abort() && !one.Abort()
+}
+
+fn aborts(way u64) void {
+    print(f"ends through ${nameOf(way)}")
+    const Both { First Second } = both(way)
+    const stream = First.SplitControlled() else error { panic(why(error)) }
+    const net.ControlledStream { Reader Writer Controller } = stream
+    const net.StreamPair { Reader as other Writer as otherWriter } = split($Second)
+    const reading = spawn net.ReadSomeBytes($Reader, 10)
+    const aborting = spawn abortLater($Controller)
+    var reader = sayBytes($reading.wait())
+    print(f"  aborted: ${$aborting.wait()}")
+    reader = some($reader, 10)
+    const writer = say($Writer, "too late")
+    const rest = some($other, 10)
+    discard reader
+    discard writer
+    discard rest
+    discard otherWriter
+}
+
+// Tasks that nobody waits for any more leave nothing behind.
+fn leaves(way u64) void {
+    print(f"left alone through ${nameOf(way)}")
+    const Both { First Second } = both(way)
+    const net.StreamPair { Reader Writer } = split($First)
+    const reading = spawn net.ReadLine($Reader)
+    discard reading
+    discard Writer
+    discard Second
+}
+
+struct Dice {
+    state u64
+
+    fn Next(&self, below u64) u64 {
+        self.state = (self.state * 48271 + 11) % 2147483647
+        self.state / 7 % below
+    }
+}
+
+fn shortened(word String, size u64) String {
+    const found = text.Slice(word, 0, size) else error {
+        discard error
+        panic("no part")
+    }
+    found
+}
+
+fn letters(size u64, seed u64) String {
+    var words = text.NewBuilder()
+    var left = size
+    var turn = seed
+    while left != 0 {
+        turn = (turn * 48271 + 11) % 2147483647
+        const word = f"${turn} "
+        const wide = u64.From(len(word))
+        const next = if wide <= left { word } else { shortened(word, left) }
+        left -= u64.From(len(next))
+        discard words.Write(next)
+    }
+    const made = words.Finish() else error {
+        discard error
+        panic("no letters")
+    }
+    made
+}
+
+// One side of a conversation in which both know who says what next. Gives a number for all that it heard.
+task converse($connection own net.TcpConnection, seed u64, side u64, steps u64) u64 {
+    var dice = Dice { state = seed }
+    const net.StreamPair { Reader Writer } = split($connection)
+    var reader = Reader
+    var writer = Writer
+    var heard u64 = 0
+    var step u64 = 0
+    while step < steps {
+        step += 1
+        const who = dice.Next(2)
+        const kind = dice.Next(2)
+        const wide = dice.Next(4)
+        const most u64 = if wide == 0 { 200000 } else if wide == 1 { 5000 } else { 60 }
+        const size = dice.Next(most) + 1
+        const content = letters(size, seed + step)
+        if who == side {
+            const sent = if kind == 0 { f"${content}\n" } else { content }
+            const running1 = spawn net.WriteAll($writer, $sent)
+            const ended1 = $running1.wait()
+            const net.WriteOutcome { Writer as after Value } = ended1
+            writer = after
+            match Value {
+                Ok: {}
+                Err(error): { heard += 1 }
+            }
+            continue
+        }
+        var found = ""
+        if kind == 0 {
+            const running2 = spawn net.ReadLine($reader)
+            const ended2 = $running2.wait()
+            const net.ReadLineOutcome { Reader as after Value } = ended2
+            reader = after
+            match Value {
+                Ok(line): match line {
+                    Some(one): { found = one }
+                    None: { found = "the end" }
+                }
+                Err(error): { found = why(error) }
+            }
+        } else {
+            const running3 = spawn net.ReadExact($reader, size)
+            const ended3 = $running3.wait()
+            const net.ReadOutcome { Reader as after Value } = ended3
+            reader = after
+            match Value {
+                Ok(one): { found = one }
+                Err(error): { found = why(error) }
+            }
+        }
+        if found != content { panic("something else was heard") }
+        heard = (heard * 31 + u64.From(len(found))) % 1000000007
+    }
+    discard writer
+    const running4 = spawn net.ReadLine($reader)
+    const ended4 = $running4.wait()
+    const net.ReadLineOutcome { Reader as last Value } = ended4
+    discard last
+    match Value {
+        Ok(line): match line {
+            Some(one): { heard += 1 }
+            None: {}
+        }
+        Err(error): { heard += 2 }
+    }
+    heard
+}
+
+// Begins one conversation after the other, and then waits for all of them.
+fn allFrom(way u64, turn u64, count u64, steps u64) u64 {
+    if turn == count return 0
+    const Both { First Second } = both(way)
+    const one = spawn converse($First, 100 + turn, 0, steps)
+    const two = spawn converse($Second, 100 + turn, 1, steps)
+    const others = allFrom(way, turn + 1, count, steps)
+    const first = $one.wait()
+    const second = $two.wait()
+    (others * 31 + first * 7 + second) % 1000000007
+}
+
+fn conversations(way u64, count u64, steps u64) void {
+    print(f"${count} conversations through ${nameOf(way)}: ${allFrom(way, 0, count, steps)}")
+}
+
+task sendMuch($writer own net.TcpWriter, seed u64) bool {
+    var one = writer
+    var turn u64 = 0
+    var isGood = true
+    while turn < 20 {
+        const running1 = spawn net.WriteAll($one, letters(100000, seed + turn))
+        const ended1 = $running1.wait()
+        const net.WriteOutcome { Writer Value } = ended1
+        one = Writer
+        match Value {
+            Ok: {}
+            Err(error): { isGood = false }
+        }
+        turn += 1
+    }
+    discard one
+    isGood
+}
+
+task takeMuch($reader own net.TcpReader, seed u64) String {
+    var one = reader
+    var turn u64 = 0
+    var same u64 = 0
+    while turn < 20 {
+        const running2 = spawn net.ReadExact($one, 100000)
+        const ended2 = $running2.wait()
+        const net.ReadOutcome { Reader Value } = ended2
+        one = Reader
+        match Value {
+            Ok(found): { if found == letters(100000, seed + turn) { same += 1 } }
+            Err(error): {}
+        }
+        turn += 1
+    }
+    const running3 = spawn net.ReadSomeBytes($one, 5)
+    const ended3 = $running3.wait()
+    const net.ReadSomeBytesOutcome { Reader Value } = ended3
+    discard Reader
+    const isOver = match Value {
+        Ok(found): match found {
+            Some(data): false
+            None: true
+        }
+        Err(error): false
+    }
+    f"${same} same, over ${isOver}"
+}
+
+// Both sides give more than any memory between them holds, at the same time.
+fn much(way u64) void {
+    const Both { First Second } = both(way)
+    const net.StreamPair { Reader Writer } = split($First)
+    const net.StreamPair { Reader as other Writer as otherWriter } = split($Second)
+    const one = spawn sendMuch($Writer, 1)
+    const two = spawn sendMuch($otherWriter, 1000)
+    const three = spawn takeMuch($Reader, 1000)
+    const four = spawn takeMuch($other, 1)
+    const sent = $one.wait() && $two.wait()
+    print(f"much through ${nameOf(way)}: ${sent}, ${$three.wait()}, ${$four.wait()}")
+}
+
+// Nobody reads, so that the write has to end by its date, and nothing can be written any more.
+fn tooMuch(way u64) void {
+    const Both { First Second } = both(way)
+    const net.StreamPair { Reader Writer } = split($First)
+    var writer = Writer
+    var isLate = false
+    while !isLate {
+        const net.WriteOutcome { Writer as after Value } =
+            $(spawn net.WriteAllUntil($writer, letters(200000, 1), soon(300))).wait()
+        writer = after
+        match Value {
+            Ok: {}
+            Err(error): {
+                print(f"too much through ${nameOf(way)}: ${why(error)}")
+                isLate = true
+            }
+        }
+    }
+    writer = say($writer, "x")
+    discard writer
+    discard Reader
+    discard Second
+}
+
+fn listening($address String, port u64) String {
+    match net.Listen($address, port) {
+        Ok(found): {
+            const isRight = found.Port != 0 && (port == 0 || found.Port == port)
+            if isRight { "listens" } else { "another port" }
+        }
+        Err(error): why(error)
+    }
+}
+
+fn calling($address String, port u64) String {
+    match $(spawn net.Connect($address, port)).wait() {
+        Ok(found): {
+            const peer = found.PeerAddress() else error { why(error) }
+            f"connected to ${peer}"
+        }
+        Err(error): why(error)
+    }
+}
+
+fn dialling(path String) String {
+    match net.DialLocal(path) {
+        Ok(found): {
+            const peer = found.PeerAddress() else error { why(error) }
+            f"connected to ${peer}"
+        }
+        Err(error): why(error)
+    }
+}
+
+fn listeningAt(path String) String {
+    match net.ListenLocal(text.Copy(path)) {
+        Ok(found): f"listens at ${found.Path}"
+        Err(error): why(error)
+    }
+}
+
+fn addresses() void {
+    for host in ["", "127.0.0.1", "::1", "::", "0.0.0.0", "127.1", "localhost", "a\0b", "1.2.3.4.5"] {
+        print(f"listen at '${len(host)}': ${listening(text.Copy(host), 0)}")
+    }
+    print(f"listen: ${listening("", 65536)}, ${listening("240.1.1.1", 0)}")
+    const taken = listener("127.0.0.1")
+    const port = taken.Port
+    print(f"twice: ${listening("127.0.0.1", port)}, ${listening("", port)}")
+    print(f"another address: ${listening("::1", port)}")
+    print(f"call: ${calling("", 1)}, ${calling("a\0b", 1)}, ${calling("127.0.0.1", 0)}, ${calling("127.0.0.1", 65536)}")
+    print(f"call: ${calling("127.0.0.1", port)}, ${calling("127.1", port)}, ${calling("0x7f.0.0.1", port)}")
+    print(f"call: ${calling("::1", port)}, ${calling("256.0.0.1", port)}, ${calling("no such name", port)}")
+    print(f"call: ${calling("localhost", port)}")
+    discard taken
+    print(f"call nobody: ${calling("127.0.0.1", port)}")
+    print(f"again: ${listening("127.0.0.1", port)}")
+    const wide = listener("::")
+    print(f"at any address: ${calling("127.0.0.1", wide.Port)}, ${calling("::1", wide.Port)}")
+    const accepting = spawn net.Accept($wide)
+    const net.AcceptOutcome { Listener Value } = $accepting.wait()
+    match Value {
+        Ok(found): {
+            const peer = found.PeerAddress() else error { why(error) }
+            print(f"the first one is ${peer}")
+        }
+        Err(error): print(why(error))
+    }
+    discard Listener
+}
+
+fn files() void {
+    const long = "talks/a234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"
+    print(f"listen: ${listeningAt("")}, ${listeningAt("a\0b")}, ${listeningAt("nowhere/a")}, ${listeningAt("talks")}")
+    print(f"listen: ${listeningAt(f"${long}1")}, ${listeningAt(f"${long}12")}")
+    print(f"dial: ${dialling("")}, ${dialling("talks/nobody")}, ${dialling("talks")}, ${dialling("talks/plain")}")
+    print(f"dial: ${dialling("talks/plain/more")}, ${dialling(f"${long}12")}")
+    const waiting = net.ListenLocal("talks/door") else error { panic(why(error)) }
+    print(f"twice: ${listeningAt("talks/door")}")
+    match fs.Exists("talks/door") {
+        Ok(isThere): print(f"there: ${isThere}")
+        Err(error): print("the file is missing")
+    }
+    print(f"dial: ${dialling("talks/door")}, ${dialling("talks/door")}")
+    fs.Rename("talks/door", "talks/moved") else error {
+        discard error
+        panic("not moved")
+    }
+    print(f"moved: ${dialling("talks/door")}, ${dialling("talks/moved")}")
+    discard waiting
+    print(f"after: ${dialling("talks/moved")}")
+    fs.RemoveFile("talks/moved") else error {
+        discard error
+        panic("not removed")
+    }
+}
+
+fn closing() void {
+    const waiting = listener("127.0.0.1")
+    const port = waiting.Port
+    const made = waiting.Control() else error { panic(why(error)) }
+    var control = made
+    const accepting = spawn net.Accept($waiting)
+    const isClosed = control.Close()
+    const net.AcceptOutcome { Listener Value } = $accepting.wait()
+    match Value {
+        Ok(found): print("somebody came")
+        Err(error): print(f"closing: ${isClosed}, ${why(error)}, ${calling("127.0.0.1", port)}")
+    }
+    const again = spawn net.Accept($Listener)
+    const net.AcceptOutcome { Listener as after Value as last } = $again.wait()
+    match last {
+        Ok(found): print("somebody came")
+        Err(error): print(f"after closing: ${why(error)}")
+    }
+    discard after
+}
+
+fn message($socket own net.UdpSocket, $host String, port u64, $value own bytes.Bytes) own net.UdpSocket {
+    const size = lengthOf(value)
+    const net.DatagramSendOutcome { Socket Value } = $(spawn net.SendDatagram($socket, $host, port, $value)).wait()
+    match Value {
+        Ok: print(f"  sent ${size}")
+        Err(error): print(f"  sent ${size}: ${why(error)}")
+    }
+    Socket
+}
+
+fn hear($socket own net.UdpSocket, limit u64, from u64) own net.UdpSocket {
+    const net.DatagramReceiveOutcome { Socket Value } =
+        $(spawn net.ReceiveDatagramUntil($socket, limit, soon(if limit == 1 { 20 } else { 5000 }))).wait()
+    match Value {
+        Ok(found): print(f"  heard ${lengthOf(found.Data)} from ${found.Address}, ${found.Port == from}")
+        Err(error): print(f"  heard: ${why(error)}")
+    }
+    Socket
+}
+
+fn port($address String, number u64) own net.UdpSocket {
+    const found = net.OpenDatagram($address, number, false) else error { panic(why(error)) }
+    found
+}
+
+fn opening($address String, number u64) String {
+    match net.OpenDatagram($address, number, false) {
+        Ok(found): "opens"
+        Err(error): why(error)
+    }
+}
+
+fn messages() void {
+    print("messages")
+    var one = port("127.0.0.1", 0)
+    var two = port("", 0)
+    const first = one.Port
+    const second = two.Port
+    print(f"  ${opening("127.0.0.1", first)}, ${opening("", second)}, ${opening("a name", 0)}, ${opening("", 65536)}")
+    print(f"  ${opening("127.1", 0)}, ${opening("::1", first)}, ${opening("240.1.1.1", 0)}")
+    for size in [0, 1, 1472, 1473, 9000, 65507, 65508] {
+        const wide = u64.From(size) else { panic("no size") }
+        one = message($one, "127.0.0.1", second, $bytes.FromText(letters(wide, 5)))
+        if wide <= 65507 { two = hear($two, 70000, first) }
+    }
+    two = message($two, "localhost", first, $bytes.FromText("answer"))
+    one = hear($one, 3, second)
+    one = hear($one, 1, second)
+    one = message($one, "::1", second, $bytes.FromText("x"))
+    one = message($one, "", second, $bytes.FromText("x"))
+    one = message($one, "127.0.0.1", 0, $bytes.FromText("x"))
+    one = hear($one, 0, second)
+    match one.JoinIPv4Multicast("127.0.0.1") {
+        Ok: print("  joined")
+        Err(error): print(f"  join: ${why(error)}")
+    }
+    var three = port("::1", 0)
+    const third = three.Port
+    three = message($three, "::1", third, $bytes.FromText("to itself"))
+    three = hear($three, 100, third)
+    three = message($three, "127.0.0.1", third, $bytes.FromText("x"))
+    print(f"  closed: ${one.Close()}, ${one.Close()}")
+    discard one
+    discard two
+    discard three
+}
+
+fn homes() void {
+    match $(spawn net.LocalAddresses(true)).wait() {
+        Ok(found): {
+            var list = found
+            var loops u64 = 0
+            while !list.IsEmpty() {
+                match list.PopFront() {
+                    Some(one): { if one == "127.0.0.1" || one == "::1" { loops += 1 } }
+                    None: {}
+                }
+            }
+            print(f"own addresses: ${loops}")
+        }
+        Err(error): print(why(error))
+    }
+}
+
+fn live() void {
+    // Tasks that nobody waited for end on their own.
+    const began = time.MonotonicNow().Nanoseconds()
+    while time.MonotonicNow().Nanoseconds() - began < 300000000 {}
+    print(f"left: ${liveAddresses()} ${liveListeners()} ${liveConnections()} ${liveDatagrams()} ${liveRequests()}")
+}
+
+fn main(words [String]) i32 {
+    print("BEGIN")
+    print(f"${len(words)} words")
+    if len(words) != 0 {
+        survive()
+        print("END")
+        return 0
+    }
+    discard fs.RemoveTree("talks", 100, 10)
+    fs.CreateDirectory("talks") else error {
+        discard error
+        panic("no folder")
+    }
+    fs.WriteTextAtomic("talks/plain", "x", 10) else error {
+        discard error
+        panic("no file")
+    }
+    addresses()
+    files()
+    closing()
+    var way u64 = 0
+    while way < 3 {
+        reads(way)
+        noText(way)
+        aborts(way)
+        leaves(way)
+        much(way)
+        tooMuch(way)
+        conversations(way, 1, 200)
+        conversations(way, 20, 30)
+        way += 1
+    }
+    messages()
+    homes()
+    live()
+    print("END")
+    0
+}

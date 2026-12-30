@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.library
 
-import std.atomic
 import std.bare
 import six.bytes
 import six.call
 
 // Tells a task when a file changes, comes, or goes. One thread looks at all of them, each as often as its task wants.
-
-extern c fn finishOperation(operation *void, status i32) void as six_finish_operation
-extern c fn runThread(work extern c fn(*void) *void, data *void) usize as six_run
 
 const sayStopped i32 = 2
 const sayManyWatches i32 = 4
@@ -30,7 +26,7 @@ struct sight {
 }
 
 struct watch {
-    next *watch
+    head request
     path usize
     size usize
     pause usize
@@ -39,44 +35,13 @@ struct watch {
     before sight
     kind *u32
     changedPath *bare.TextValue
-    operation *void
-    isStopped atomic.Atomic<u32>
 }
 
-@layout(c)
-struct Guard {
-    // 1 while somebody changes the list.
-    Lock atomic.Atomic<u32>
-    // Goes up when the list has something new.
-    Bell atomic.Atomic<u32>
-    First usize
-    Count usize
-    HasThread bool
-}
-
-export c var guard Guard as six_library_guard = Guard {}
+export c var watches Requests as six_library_watches = Requests {}
 
 fn watchAt(at usize) *watch {
     // SAFETY: the callers name a watch of the list.
     unsafe { return pointerFromAddress<*watch>(at) }
-}
-
-fn lockGuard() void {
-    // SAFETY: lifetime: the guard stays as long as the program.
-    unsafe { while guard.Lock.Swap(1, .Acquire) != 0 { call.Sleep(call.Ticks() + 1) } }
-}
-
-fn unlockGuard() void {
-    // SAFETY: lifetime: the guard stays as long as the program.
-    unsafe { guard.Lock.Store(0, .Release) }
-}
-
-fn ringGuard() void {
-    // SAFETY: lifetime: the guard stays as long as the program.
-    unsafe {
-        discard guard.Bell.Add(1, .Release)
-        discard call.Wake(guard.Bell, 1)
-    }
 }
 
 extern c fn startWatch(
@@ -96,53 +61,29 @@ extern c fn startWatch(
         const at = newBlock(sizeOf<watch>())
         const copy = newBlock(found.size)
         bytes.Copy(found.from, copy, found.size)
-        lockGuard()
-        const isFull = guard.Count == mostWatches
-        if !isFull {
-            *watchAt(at) = watch {
-                next = watchAt(guard.First)
-                path = copy
-                size = found.size
-                pause = if milliseconds > longestPause { longestPause } else { milliseconds }
-                due = 0
-                before = sight { isThere = false size = 0 seconds = 0 nanoseconds = 0 }
-                kind = kind
-                changedPath = changedPath
-                operation = operation
-                isStopped = atomic.New<u32>(0)
-            }
-            guard.First = at
-            guard.Count += 1
-            if !guard.HasThread { guard.HasThread = runThread(watchAll, null<*void>()) != 0 }
+        *watchAt(at) = watch {
+            head = newRequest(operation)
+            path = copy
+            size = found.size
+            pause = if milliseconds > longestPause { longestPause } else { milliseconds }
+            due = 0
+            before = sight { isThere = false size = 0 seconds = 0 nanoseconds = 0 }
+            kind = kind
+            changedPath = changedPath
         }
-        const isServed = isFull || guard.HasThread
-        if !isServed {
-            guard.First = pointerAddress((*watchAt(at)).next)
-            guard.Count -= 1
-        }
-        unlockGuard()
-        if isFull || !isServed {
+        if !enter(addressOf(watches), at, mostWatches, watchAll) {
             giveBack(copy)
             giveBack(at)
-            finishOperation(operation, if isFull { sayManyWatches } else { sayMissing })
+            finishOperation(operation, sayManyWatches)
             return
         }
+        ringFor(addressOf(watches))
     }
-    ringGuard()
 }
 
 extern c fn stopWatch(operation *void) void as foundation_runtime_fs_watch_cancel {
-    lockGuard()
-    // SAFETY: the lock keeps the list as it is.
-    unsafe {
-        var at = guard.First
-        while at != 0 {
-            if (*watchAt(at)).operation == operation { (*watchAt(at)).isStopped.Store(1, .Release) }
-            at = pointerAddress((*watchAt(at)).next)
-        }
-    }
-    unlockGuard()
-    ringGuard()
+    // SAFETY: lifetime: the list stays as long as the program.
+    unsafe { if stopIn(addressOf(watches), operation) { ringFor(addressOf(watches)) } }
 }
 
 extern c fn watchAll(data *void) *void as six_library_watch_all {
@@ -150,17 +91,15 @@ extern c fn watchAll(data *void) *void as six_library_watch_all {
         var due usize = 0
         // SAFETY: only this thread takes a watch away, so each one that it meets stays until it does so.
         unsafe {
-            const seen = guard.Bell.Load(.Acquire)
-            lockGuard()
-            var at = guard.First
-            unlockGuard()
+            const seen = watches.Bell.Load(.SequentiallyConsistent)
+            var at = firstOf(addressOf(watches))
             while at != 0 {
-                const next = pointerAddress((*watchAt(at)).next)
+                const next = (*requestAt(at)).next
                 const again = serveWatch(at)
                 if again != 0 && (due == 0 || again < due) { due = again }
                 at = next
             }
-            discard call.Wait(guard.Bell, seen, due)
+            discard call.Wait(watches.Bell, seen, due)
         }
     }
     data
@@ -171,7 +110,7 @@ fn serveWatch(at usize) usize {
     // SAFETY: only the thread that calls this takes a watch away.
     unsafe {
         const item = watchAt(at)
-        if (*item).isStopped.Load(.Acquire) != 0 {
+        if isStopped(at) {
             endWatch(at, sayStopped)
             return 0
         }
@@ -208,18 +147,10 @@ fn serveWatch(at usize) usize {
 }
 
 fn endWatch(at usize, status i32) void {
-    // SAFETY: the lock guards the list. Nobody else has the watch once it is out of it.
+    // SAFETY: ownership: nobody else has the watch once it is out of the list.
     unsafe {
-        lockGuard()
-        const operation = (*watchAt(at)).operation
-        const next = (*watchAt(at)).next
-        if guard.First == at { guard.First = pointerAddress(next) } else {
-            var other = guard.First
-            while pointerAddress((*watchAt(other)).next) != at { other = pointerAddress((*watchAt(other)).next) }
-            (*watchAt(other)).next = next
-        }
-        guard.Count -= 1
-        unlockGuard()
+        takeOut(addressOf(watches), at)
+        const operation = (*requestAt(at)).operation
         giveBack((*watchAt(at)).path)
         giveBack(at)
         finishOperation(operation, status)

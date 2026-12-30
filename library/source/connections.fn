@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import std.bare
+import six.address
+import six.bytes
+import six.call
+import six.house
+import six.pairs
+import six.store
+import six.talks
+
+// Connections and those who wait for them, through the network and through a file. The tasks of a program share one, so
+// it stays until its last share is given back.
+
+extern c fn showMemory(memory usize, at usize, size usize) bool as six_show
+extern c fn netGate() usize as six_net_gate
+extern c fn leaveMeet(number usize) void as six_leave_meet
+
+const netInvalidAddress i32 = 1
+const netResolveFailed i32 = 2
+const netRefused i32 = 3
+const netClosed i32 = 4
+const netCancelled i32 = 5
+const netInvalidText i32 = 6
+const netLongLine i32 = 7
+const netTrouble i32 = 8
+const netEnded i32 = 9
+const netTaken i32 = 10
+const netLate i32 = 11
+const netInvalidLimit i32 = 12
+// Not done yet. The program never sees this.
+const netWaits i32 = 100
+
+const netPage usize = 4096
+const netGroundAt usize = 14 << 40
+const netMineAt usize = netGroundAt + (1 << 32)
+const bellsAt usize = netGroundAt + (2 << 32)
+const endsAt usize = 15 << 40
+const endRoom usize = 1 << 18
+// How many bytes a stream holds. The largest message of the internet fits as well.
+const streamSize usize = 1 << 16
+const mostEnds usize = 960
+const mostMeets usize = 256
+const noNumber usize = 0xffffffff << 32 | 0xffffffff
+
+@layout(c)
+struct Network {
+    Lock atomic.Atomic<u32>
+    // Whether the network was asked for, and where it is.
+    IsReady atomic.Atomic<u32>
+    At usize
+    // Which places for the ends of pairs are taken, and which words of listeners.
+    Ends [15]usize
+    Meets [4]usize
+    HasBells bool
+    Bells usize
+    Addresses atomic.Atomic<usize>
+    Listeners atomic.Atomic<usize>
+    Connections atomic.Atomic<usize>
+    Datagrams atomic.Atomic<usize>
+    Lists atomic.Atomic<usize>
+}
+
+export c var network Network as six_library_network = Network {}
+
+struct connection {
+    lock atomic.Atomic<u32>
+    references usize
+    // Goes up when this side closed something.
+    changes atomic.Atomic<u32>
+    isLocal bool
+    // Nobody split it yet.
+    isWhole bool
+    canRead bool
+    canWrite bool
+    hasEnded bool
+    // The other side has an old address, but this one listened at a new one.
+    isMapped bool
+    // A number of the network, or the place of the end.
+    socket usize
+    end pairs.End
+    // Bytes that came and that nobody took, and how many of them are known to have no end of a line.
+    block usize
+    from usize
+    size usize
+    room usize
+    looked usize
+}
+
+struct listener {
+    lock atomic.Atomic<u32>
+    references usize
+    isLocal bool
+    isOpen bool
+    isNew bool
+    number usize
+    // The place of its word, and the name of its file.
+    bell usize
+    path name
+}
+
+fn connectionAt(at usize) *connection {
+    // SAFETY: the callers have a share of the connection.
+    unsafe { return pointerFromAddress<*connection>(at) }
+}
+
+fn listenerAt(at usize) *listener {
+    // SAFETY: the callers have a share of the listener.
+    unsafe { return pointerFromAddress<*listener>(at) }
+}
+
+fn dropHandle(handle usize) void { if handle != call.None { discard call.Drop(handle) } }
+
+fn madeMemory(size usize, at usize) usize {
+    const memory = call.NewMemory(size / netPage) else error {
+        discard error
+        return call.None
+    }
+    if showMemory(memory, at, size) return memory
+    dropHandle(memory)
+    call.None
+}
+
+// The network, which the first call that needs it opens. A program without a gate to it has none.
+fn sockets() Option<talks.Sockets> {
+    // SAFETY: the network stays as it is once it is ready, and the lock guards it before.
+    unsafe {
+        if network.IsReady.Load(.Acquire) == 0 {
+            house.Lock(network.Lock)
+            if network.IsReady.Load(.Relaxed) == 0 { openNetwork() }
+            house.Unlock(network.Lock)
+            if network.IsReady.Load(.Acquire) == 0 return .None
+        }
+        return .Some(talks.Sockets { At = network.At })
+    }
+}
+
+fn openNetwork() void {
+    const gate = netGate()
+    if gate == call.None return
+    const places = talks.MostPlaces
+    const size = talks.PagesFor(places, streamSize) * netPage
+    const memory = madeMemory(size, netGroundAt)
+    const ownSize = talks.SocketsSize(places)
+    const mine = madeMemory(ownSize, netMineAt)
+    // SAFETY: the caller has the lock, and the memory belongs to the network from now on.
+    unsafe {
+        if memory != call.None && mine != call.None {
+            const found = talks.BeginSockets(gate, memory, netGroundAt, places, streamSize, netMineAt)
+            match found {
+                Some(all): {
+                    network.At = all.At
+                    network.IsReady.Store(1, .Release)
+                    return
+                }
+                None: {}
+            }
+        }
+    }
+    // The next call tries again.
+    discard call.TakeAway(call.None, netGroundAt, netGroundAt + size)
+    discard call.TakeAway(call.None, netMineAt, netMineAt + ownSize)
+    dropHandle(memory)
+    dropHandle(mine)
+}
+
+fn pieceOf(from usize, size usize) store.Piece { store.Piece { From = from Size = size } }
+
+// Takes the first free bit of some numbers, or gives `noNumber`.
+fn takeBit(words *usize, count usize) usize {
+    const one usize = 1
+    var found = noNumber
+    // SAFETY: bounds: the caller has as many numbers, and the lock guards them.
+    unsafe {
+        house.Lock(network.Lock)
+        const first = pointerAddress(words)
+        var at usize = 0
+        while at < count * 64 && found == noNumber {
+            const taken = wordAt(first + at / 64 * 8)
+            if (taken >> at % 64 & 1) == 0 {
+                putWord(first + at / 64 * 8, taken | one << at % 64)
+                found = at
+            }
+            at += 1
+        }
+        house.Unlock(network.Lock)
+    }
+    found
+}
+
+fn dropBit(words *usize, at usize) void {
+    const one usize = 1
+    // SAFETY: the caller took the bit, and the lock guards the numbers.
+    unsafe {
+        house.Lock(network.Lock)
+        const word = pointerAddress(words) + at / 64 * 8
+        putWord(word, wordAt(word) - (one << at % 64))
+        house.Unlock(network.Lock)
+    }
+}
+
+fn takeEnd() usize {
+    // SAFETY: bounds: there are as many numbers as said.
+    unsafe { return takeBit(addressOf(network.Ends[0]), mostEnds / 64) }
+}
+
+fn dropEnd(at usize) void {
+    // SAFETY: the end belongs to the caller.
+    unsafe { dropBit(addressOf(network.Ends[0]), at) }
+}
+
+// Has one share, which belongs to the caller.
+fn newConnection() usize {
+    const at = newBlock(sizeOf<connection>())
+    // SAFETY: ownership: the block is new.
+    unsafe {
+        *connectionAt(at) = connection {
+            lock = atomic.New<u32>(0)
+            references = 1
+            changes = atomic.New<u32>(0)
+            isLocal = false
+            isWhole = true
+            canRead = true
+            canWrite = true
+            hasEnded = false
+            isMapped = false
+            socket = noNumber
+            end = pairs.NoEnd()
+            block = 0
+            from = 0
+            size = 0
+            room = 0
+            looked = 0
+        }
+        discard network.Connections.Add(1, .Relaxed)
+    }
+    at
+}
+
+fn connectionTo(socket usize, isMapped bool) usize {
+    const at = newConnection()
+    // SAFETY: nobody else knows the connection yet.
+    unsafe {
+        (*connectionAt(at)).socket = socket
+        (*connectionAt(at)).isMapped = isMapped
+    }
+    at
+}
+
+// A connection with one end of a pair, whose handles belong to it. Gives 0 when there is no room for one more.
+fn connectionThrough(memory usize, token usize, side usize) usize {
+    const place = takeEnd()
+    if place != noNumber {
+        const opened = pairs.Open(memory, call.None, token, side, .Stream, endsAt + place * endRoom)
+        match opened {
+            Some(end): {
+                const at = newConnection()
+                // SAFETY: nobody else knows the connection yet.
+                unsafe {
+                    (*connectionAt(at)).isLocal = true
+                    (*connectionAt(at)).socket = place
+                    (*connectionAt(at)).end = end
+                }
+                return at
+            }
+            None: { dropEnd(place) }
+        }
+    }
+    dropHandle(memory)
+    dropHandle(token)
+    0
+}
+
+fn shareConnection(at usize) void {
+    // SAFETY: the caller has a share, and the lock guards the count.
+    unsafe {
+        house.Lock((*connectionAt(at)).lock)
+        (*connectionAt(at)).references += 1
+        house.Unlock((*connectionAt(at)).lock)
+    }
+}
+
+fn dropConnection(at usize) void {
+    // SAFETY: the caller gives its share back. After the last one nobody has the connection.
+    unsafe {
+        const one = connectionAt(at)
+        house.Lock((*one).lock)
+        (*one).references -= 1
+        const isLast = (*one).references == 0
+        house.Unlock((*one).lock)
+        if !isLast return
+        if (*one).isLocal {
+            (*one).end.Close()
+            dropEnd((*one).socket)
+        } else { closeSocket((*one).socket) }
+        if (*one).block != 0 { giveBack((*one).block) }
+        giveBack(at)
+        discard network.Connections.Subtract(1, .Relaxed)
+    }
+}
+
+fn closeSocket(socket usize) void {
+    if socket == noNumber return
+    const net = sockets() else { return }
+    net.Close(socket)
+}
+
+// Closes what a side does not need any more. The other side hears of it.
+fn closeHalves(at usize, reads bool, writes bool, isAbort bool) void {
+    // SAFETY: the caller has a share, and the lock guards what is open.
+    unsafe {
+        const one = connectionAt(at)
+        house.Lock((*one).lock)
+        const endsReads = reads && (*one).canRead
+        const endsWrites = writes && (*one).canWrite
+        if reads { (*one).canRead = false }
+        if writes { (*one).canWrite = false }
+        const isOver = !(*one).canRead && !(*one).canWrite && !isAbort
+        const socket = (*one).socket
+        const isLocal = (*one).isLocal
+        if isOver && !isLocal { (*one).socket = noNumber }
+        house.Unlock((*one).lock)
+        discard (*one).changes.Add(1, .SequentiallyConsistent)
+        if isLocal {
+            if endsWrites { (*one).end.EndWrites() }
+            if endsReads { (*one).end.EndReads() }
+            return
+        }
+        if socket == noNumber return
+        const net = sockets() else { return }
+        if isOver { net.Close(socket) } else if endsWrites { net.End(socket) }
+        net.Stir()
+    }
+}
+
+fn isOpenFor(at usize, reads bool) bool {
+    // SAFETY: the caller has a share, and the lock guards what is open.
+    unsafe {
+        const one = connectionAt(at)
+        house.Lock((*one).lock)
+        const isOpen = if reads { (*one).canRead } else { (*one).canWrite }
+        house.Unlock((*one).lock)
+        return isOpen
+    }
+}
+
+fn statusFrom(trouble talks.Trouble) i32 {
+    match trouble {
+        Broken: netClosed
+        Closed: netClosed
+        Lost: netClosed
+        Late: netWaits
+        _: netTrouble
+    }
+}
+
+// Takes what came into the block of a connection. Gives 0 when something did, also the end.
+fn fillConnection(one *connection) i32 {
+    // SAFETY: ownership: one task at a time reads from a connection, and the block has room for the bytes.
+    unsafe {
+        if (*one).size == 0 { (*one).from = 0 }
+        if (*one).room - (*one).from - (*one).size < netPage {
+            if (*one).from >= netPage && (*one).from >= (*one).size {
+                bytes.Copy((*one).block + (*one).from, (*one).block, (*one).size)
+            } else {
+                const room = ((*one).size + netPage) * 2
+                const wider = newBlock(room)
+                bytes.Copy((*one).block + (*one).from, wider, (*one).size)
+                if (*one).block != 0 { giveBack((*one).block) }
+                (*one).block = wider
+                (*one).room = room
+            }
+            (*one).from = 0
+        }
+        const into = (*one).block + (*one).from + (*one).size
+        const most = (*one).room - (*one).from - (*one).size
+        // Said before the bytes are taken, because those that came before the end count as well.
+        const isOver = !isOpenFor(pointerAddress(one), true)
+        var taken usize = 0
+        if (*one).isLocal {
+            match (*one).end.Take(into, most, false) {
+                Ok(got): { taken = got.Size }
+                Err(trouble): {
+                    if trouble == .Nothing { if !isOver return netWaits } else if trouble != .Ended { return netClosed }
+                }
+            }
+        } else {
+            const net = sockets() else { return netTrouble }
+            match net.Read((*one).socket, into, most, 1) {
+                Ok(size): { taken = size }
+                Err(trouble): { if trouble != .Late || !isOver return statusFrom(trouble) }
+            }
+        }
+        if taken == 0 { (*one).hasEnded = true }
+        (*one).size += taken
+    }
+    0
+}
+
+// Gives bytes to the other side, as many as there is room for.
+fn putInto(one *connection, from usize, size usize, &done usize) i32 {
+    // SAFETY: the caller has a share of the connection, and the bytes stay as long as the call.
+    unsafe {
+        if !isOpenFor(pointerAddress(one), false) return netClosed
+        while done < size {
+            const piece = pieceOf(from + done, size - done)
+            var given usize = 0
+            if (*one).isLocal {
+                match (*one).end.Put(piece, 0) {
+                    Ok(part): { given = part }
+                    Err(trouble): { return if trouble == .Nothing { netWaits } else { netClosed } }
+                }
+            } else {
+                const net = sockets() else { return netTrouble }
+                match net.Put((*one).socket, piece) {
+                    Ok(part): { given = part }
+                    Err(trouble): { return statusFrom(trouble) }
+                }
+            }
+            if given == 0 return netWaits
+            done += given
+        }
+    }
+    0
+}
+
+// Has one share, which belongs to the caller.
+fn newListener() usize {
+    const at = newBlock(sizeOf<listener>())
+    // SAFETY: ownership: the block is new.
+    unsafe {
+        *listenerAt(at) = listener {
+            lock = atomic.New<u32>(0)
+            references = 1
+            isLocal = false
+            isOpen = true
+            isNew = false
+            number = 0
+            bell = 0
+            path = name { from = 0 size = 0 }
+        }
+        discard network.Listeners.Add(1, .Relaxed)
+    }
+    at
+}
+
+// A word that says when somebody came to a socket among the files, or `noNumber`.
+fn takeBell() usize {
+    // SAFETY: bounds: there are as many numbers as said, and the lock guards the memory of the words.
+    unsafe {
+        const at = takeBit(addressOf(network.Meets[0]), mostMeets / 64)
+        if at == noNumber return at
+        house.Lock(network.Lock)
+        if !network.HasBells {
+            const memory = madeMemory(mostMeets * 64, bellsAt)
+            network.HasBells = memory != call.None
+            if network.HasBells { network.Bells = memory }
+        }
+        const isGood = network.HasBells
+        house.Unlock(network.Lock)
+        if !isGood {
+            dropBit(addressOf(network.Meets[0]), at)
+            return noNumber
+        }
+        (*bellOf(at)).Store(0, .SequentiallyConsistent)
+        return at
+    }
+}
+
+fn dropBell(at usize) void {
+    // SAFETY: the word belongs to the caller.
+    unsafe { dropBit(addressOf(network.Meets[0]), at) }
+}
+
+fn bellOf(at usize) *atomic.Atomic<u32> {
+    // SAFETY: bounds: the page with the words is shown before anybody has one.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(bellsAt + at * 64) }
+}
+
+fn shareListener(at usize) bool {
+    // SAFETY: the caller has a share, and the lock guards the count.
+    unsafe {
+        const one = listenerAt(at)
+        house.Lock((*one).lock)
+        const isOpen = (*one).isOpen
+        if isOpen { (*one).references += 1 }
+        house.Unlock((*one).lock)
+        return isOpen
+    }
+}
+
+// Nobody can call any more, and tasks that wait hear that it is closed.
+fn closeListener(at usize) void {
+    // SAFETY: the caller has a share, and the lock guards what is open.
+    unsafe {
+        const one = listenerAt(at)
+        house.Lock((*one).lock)
+        const wasOpen = (*one).isOpen
+        (*one).isOpen = false
+        house.Unlock((*one).lock)
+        if !wasOpen return
+        if (*one).isLocal {
+            leaveMeet((*one).number)
+            (*bellOf((*one).bell)).Store(1, .SequentiallyConsistent)
+            discard call.Wake(*bellOf((*one).bell), 1 << 30)
+            return
+        }
+        const net = sockets() else { return }
+        net.Unlisten((*one).number)
+        net.Stir()
+    }
+}
+
+fn dropListener(at usize) void {
+    // SAFETY: the caller gives its share back. After the last one nobody has the listener.
+    unsafe {
+        const one = listenerAt(at)
+        house.Lock((*one).lock)
+        (*one).references -= 1
+        const isLast = (*one).references == 0
+        house.Unlock((*one).lock)
+        if !isLast return
+        closeListener(at)
+        if (*one).isLocal {
+            discard remove(atHere, (*one).path, false)
+            giveBack((*one).path.from)
+            dropBell((*one).bell)
+        }
+        giveBack(at)
+        discard network.Listeners.Subtract(1, .Relaxed)
+    }
+}

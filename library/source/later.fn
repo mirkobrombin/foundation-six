@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import six.call
+import six.house
+
+// Work that ends later. A thread looks after each list of requests until all of them are finished, and then waits for
+// new ones. Only that thread takes a request out of its list.
+
+extern c fn finishOperation(operation *void, status i32) void as six_finish_operation
+extern c fn runThread(work extern c fn(*void) *void, data *void) usize as six_run
+
+// What stands at the beginning of each request.
+struct request {
+    next usize
+    operation *void
+    isStopped atomic.Atomic<u32>
+}
+
+@layout(c)
+struct Requests {
+    Lock atomic.Atomic<u32>
+    // Goes up when the list has something new.
+    Bell atomic.Atomic<u32>
+    First usize
+    Count usize
+    HasThread bool
+}
+
+fn requestAt(at usize) *request {
+    // SAFETY: the callers name a request of a list.
+    unsafe { return pointerFromAddress<*request>(at) }
+}
+
+fn newRequest(operation *void) request {
+    request { next = 0 operation = operation isStopped = atomic.New<u32>(0) }
+}
+
+// Puts a request into a list that has room for so many, and begins its thread. Gives false when there is no room, or
+// no thread.
+fn enter(list *Requests, at usize, most usize, work extern c fn(*void) *void) bool {
+    // SAFETY: the list stays as long as the program, and the lock guards it.
+    unsafe {
+        house.Lock((*list).Lock)
+        if (*list).Count < most && !(*list).HasThread {
+            (*list).HasThread = runThread(work, pointerFromAddress<*void>(pointerAddress(list))) != 0
+        }
+        const isGood = (*list).Count < most && (*list).HasThread
+        if isGood {
+            (*requestAt(at)).next = (*list).First
+            (*list).First = at
+            (*list).Count += 1
+        }
+        house.Unlock((*list).Lock)
+        return isGood
+    }
+}
+
+fn ringFor(list *Requests) void {
+    // SAFETY: lifetime: the list stays as long as the program.
+    unsafe {
+        discard (*list).Bell.Add(1, .SequentiallyConsistent)
+        discard call.Wake((*list).Bell, 1)
+    }
+}
+
+// Marks the request of an operation, if it is still in the list.
+fn stopIn(list *Requests, operation *void) bool {
+    var isFound = false
+    // SAFETY: the lock keeps the list as it is.
+    unsafe {
+        house.Lock((*list).Lock)
+        var at = (*list).First
+        while at != 0 && !isFound {
+            isFound = pointerAddress((*requestAt(at)).operation) == pointerAddress(operation)
+            if isFound { (*requestAt(at)).isStopped.Store(1, .SequentiallyConsistent) }
+            at = (*requestAt(at)).next
+        }
+        house.Unlock((*list).Lock)
+    }
+    isFound
+}
+
+fn firstOf(list *Requests) usize {
+    // SAFETY: the lock guards the list. New requests come before the first one.
+    unsafe {
+        house.Lock((*list).Lock)
+        const first = (*list).First
+        house.Unlock((*list).Lock)
+        return first
+    }
+}
+
+fn isStopped(at usize) bool {
+    // SAFETY: the request is in its list.
+    unsafe { return (*requestAt(at)).isStopped.Load(.SequentiallyConsistent) != 0 }
+}
+
+// Takes a request out of its list. Nobody else has it afterwards.
+fn takeOut(list *Requests, at usize) void {
+    // SAFETY: the lock guards the list.
+    unsafe {
+        house.Lock((*list).Lock)
+        const next = (*requestAt(at)).next
+        if (*list).First == at { (*list).First = next } else {
+            var other = (*list).First
+            while (*requestAt(other)).next != at { other = (*requestAt(other)).next }
+            (*requestAt(other)).next = next
+        }
+        (*list).Count -= 1
+        house.Unlock((*list).Lock)
+    }
+}
+
+fn countOf(list *Requests) usize {
+    // SAFETY: lifetime: the list stays as long as the program.
+    unsafe {
+        house.Lock((*list).Lock)
+        const count = (*list).Count
+        house.Unlock((*list).Lock)
+        return count
+    }
+}

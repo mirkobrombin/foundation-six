@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.call
+import six.house
+import six.talks
+
+// What tasks do with connections. Each request is tried at once, and what has to wait goes into a list: one thread
+// waits for everything of the network, and a few others for the pairs between programs of this machine.
+
+extern c fn acceptAt(number usize, token *usize) isize as six_accept
+
+const toAccept usize = 0
+const toConnect usize = 1
+const toReadLine usize = 2
+const toReadExact usize = 3
+const toReadSome usize = 4
+const toGive usize = 5
+
+const comesLater usize = 11
+const noDate usize = 0xffffffff << 32 | 0xffffffff
+const mostJobs usize = 1 << 20
+// A thread can wait for 256 numbers at once, and one of them says that there is something new.
+const mostLocalJobs usize = 255
+const localLists usize = 8
+
+struct job {
+    head request
+    what usize
+    // The connection, the listener, or the addresses that are called.
+    thing usize
+    // Where the result goes: a number, a text, or a sequence of bytes.
+    number *usize
+    text *bare.TextValue
+    isBytes bool
+    limit usize
+    // Bytes to write, and how many of them are gone.
+    from usize
+    done usize
+    date usize
+    // The next address to call, the socket that calls just now, and whether anybody refused.
+    turn usize
+    socket usize
+    wasRefused bool
+    // How often something had happened before the last look.
+    seen u32
+    wasTried bool
+    isAwaiting bool
+}
+
+export c var netJobs Requests as six_library_net_jobs = Requests {}
+@layout(c)
+struct LocalJobs { Lists [8]Requests }
+export c var localJobs LocalJobs as six_library_local_jobs = LocalJobs {}
+
+fn jobAt(at usize) *job {
+    // SAFETY: the callers name a request of these lists.
+    unsafe { return pointerFromAddress<*job>(at) }
+}
+
+fn newJob(operation *void, what usize, thing usize, date usize) *job {
+    const at = newBlock(sizeOf<job>())
+    // SAFETY: ownership: the block is new.
+    unsafe {
+        *jobAt(at) = job {
+            head = newRequest(operation)
+            what = what
+            thing = thing
+            number = null<*usize>()
+            text = null<*bare.TextValue>()
+            isBytes = false
+            limit = 0
+            from = 0
+            done = 0
+            date = date
+            turn = 0
+            socket = noNumber
+            wasRefused = false
+            seen = 0
+            wasTried = false
+            isAwaiting = false
+        }
+    }
+    jobAt(at)
+}
+
+fn isPast(date usize) bool { date != noDate && house.Elapsed() >= date }
+
+fn localList(index usize) *Requests {
+    // SAFETY: bounds: the rest is below the number of lists.
+    unsafe { return addressOf(localJobs.Lists[index % localLists]) }
+}
+
+// The list of a job, by what it waits for.
+fn listFor(one *job) *Requests {
+    // SAFETY: the job has a share of what it waits for.
+    unsafe {
+        if (*one).what == toAccept {
+            const from = listenerAt((*one).thing)
+            if (*from).isLocal return localList((*from).bell)
+        } else if (*one).what != toConnect {
+            const line = connectionAt((*one).thing)
+            if (*line).isLocal return localList((*line).socket)
+        }
+        return addressOf(netJobs)
+    }
+}
+
+// Tries a job, and lets it wait if that is not enough. The caller gave it a share of what it needs.
+fn submit(one *job) void {
+    // SAFETY: ownership: the job belongs to its list once it is in it.
+    unsafe {
+        var status = attempt(one)
+        if status == netWaits {
+            const list = listFor(one)
+            const isLocal = pointerAddress(list) != pointerAddress(addressOf(netJobs))
+            const at = pointerAddress(one)
+            const isIn = if isLocal { enter(list, at, mostLocalJobs, waitLocal) } else {
+                enter(list, at, mostJobs, waitNet)
+            }
+            if isIn {
+                ringFor(list)
+                if !isLocal { stirNet() }
+                return
+            }
+            status = netTrouble
+        }
+        endJob(one, status)
+    }
+}
+
+fn stirNet() void {
+    const net = sockets() else { return }
+    net.Stir()
+}
+
+// Tells the program how a job went, and gives back what it had. It is in no list any more.
+fn endJob(one *job, status i32) void {
+    // SAFETY: ownership: nobody else has the job any more.
+    unsafe {
+        const operation = (*one).head.operation
+        if (*one).what == toConnect { closeSocket((*one).socket) } else if (*one).what == toAccept {
+            dropListener((*one).thing)
+        } else {
+            if (*one).what == toGive && status != 0 { closeHalves((*one).thing, false, true, false) }
+            dropConnection((*one).thing)
+        }
+        giveBack(pointerAddress(one))
+        finishOperation(operation, status)
+    }
+}
+
+fn stopJob(operation *void) void {
+    // SAFETY: the lists stay as long as the program.
+    unsafe {
+        if stopIn(addressOf(netJobs), operation) {
+            ringFor(addressOf(netJobs))
+            stirNet()
+            return
+        }
+        for index in none..localLists {
+            if stopIn(localList(index), operation) {
+                ringFor(localList(index))
+                return
+            }
+        }
+    }
+}
+
+// How a job goes on in its list.
+fn serveJob(at usize) i32 {
+    // SAFETY: the job is in the list of this thread.
+    unsafe {
+        const one = jobAt(at)
+        if (*one).what == toAccept && !(*listenerAt((*one).thing)).isOpen return netClosed
+        if isStopped(at) return netCancelled
+        if isPast((*one).date) return netLate
+        return attempt(one)
+    }
+}
+
+fn finishJob(list *Requests, at usize, status i32) void {
+    takeOut(list, at)
+    endJob(jobAt(at), status)
+}
+
+fn earlier(one usize, other usize) usize { if one < other { one } else { other } }
+
+extern c fn waitNet(data *void) *void as six_library_wait_net {
+    // SAFETY: only this thread takes a job out of this list, so each one that it meets stays until it does so.
+    unsafe {
+        const list = addressOf(netJobs)
+        while true {
+            const bell = (*list).Bell.Load(.SequentiallyConsistent)
+            const net = sockets() else {
+                // Without a network nothing waits for it.
+                discard call.Wait((*list).Bell, bell, 0)
+                continue
+            }
+            const news = net.News()
+            var date = noDate
+            var at = firstOf(list)
+            if at == 0 {
+                // Other threads look after the network themselves now.
+                discard call.Wait((*list).Bell, bell, 0)
+                continue
+            }
+            while at != 0 {
+                const next = (*requestAt(at)).next
+                const one = jobAt(at)
+                const seen = eventOf(net, one)
+                const isDue = !(*one).wasTried || seen != (*one).seen || isStopped(at) || isPast((*one).date)
+                (*one).seen = seen
+                (*one).wasTried = true
+                const status = if isDue { serveJob(at) } else { netWaits }
+                if status == netWaits { date = earlier(date, (*one).date) } else { finishJob(list, at, status) }
+                at = next
+            }
+            discard net.WaitNews(news, if date == noDate { 0 } else { date })
+        }
+    }
+    data
+}
+
+// A number that is another one when a job is worth another look.
+fn eventOf(net talks.Sockets, one *job) u32 {
+    // SAFETY: the job has a share of what it waits for.
+    unsafe {
+        if (*one).what == toAccept return net.EventOfListener((*listenerAt((*one).thing)).number)
+        // A call that has no socket waits for the network to begin anew.
+        if (*one).what == toConnect {
+            return if (*one).socket == noNumber { (*one).seen + 1 } else { net.EventOf((*one).socket) }
+        }
+        const line = connectionAt((*one).thing)
+        const socket = (*line).socket
+        const changes = (*line).changes.Load(.SequentiallyConsistent)
+        return if socket == noNumber { changes } else { changes + net.EventOf(socket) }
+    }
+}
+
+extern c fn waitLocal(data *void) *void as six_library_wait_local {
+    // SAFETY: only this thread takes a job out of this list, so each one that it meets stays until it does so.
+    unsafe {
+        const list = pointerFromAddress<*Requests>(pointerAddress(data))
+        var all [256]call.Expected = [call.Expected { Address = 0 Value = 0 }; 256]
+        while true {
+            const bell = (*list).Bell.Load(.SequentiallyConsistent)
+            all[0] = call.Expected { Address = pointerAddress(addressOf((*list).Bell)) Value = usize.From(bell) }
+            var count usize = 1
+            var date = noDate
+            const first = firstOf(list)
+            var at = first
+            while at != 0 && count < 256 {
+                const next = (*requestAt(at)).next
+                const one = jobAt(at)
+                const seen = expectFor(one)
+                const status = serveJob(at)
+                if status == netWaits {
+                    all[count] = seen
+                    count += 1
+                    date = earlier(date, (*one).date)
+                } else {
+                    restFrom(one)
+                    finishJob(list, at, status)
+                }
+                at = next
+            }
+            const limit usize = if date == noDate { 0 } else { house.TicksAt(date) }
+            discard call.WaitAny(pointerAddress(addressOf(all[0])), count, limit)
+            at = firstOf(list)
+            while at != 0 {
+                restFrom(jobAt(at))
+                at = (*requestAt(at)).next
+            }
+        }
+    }
+    data
+}
+
+// What changes when a job among the programs of this machine is worth another look.
+fn expectFor(one *job) call.Expected {
+    // SAFETY: the job has a share of what it waits for.
+    unsafe {
+        if (*one).what == toAccept {
+            const word = bellOf((*listenerAt((*one).thing)).bell)
+            discard (*word).Swap(0, .SequentiallyConsistent)
+            return call.Expected { Address = pointerAddress(word) Value = 0 }
+        }
+        (*one).isAwaiting = true
+        return (*connectionAt((*one).thing)).end.Await()
+    }
+}
+
+fn restFrom(one *job) void {
+    // SAFETY: the job has a share of its connection.
+    unsafe {
+        if !(*one).isAwaiting return
+        (*one).isAwaiting = false
+        (*connectionAt((*one).thing)).end.Rest()
+    }
+}
+
+// Does as much of a job as goes without waiting.
+fn attempt(one *job) i32 {
+    // SAFETY: the caller has the job.
+    unsafe {
+        if (*one).what == toAccept return acceptFor(one)
+        if (*one).what == toConnect return connectFor(one)
+        if (*one).what == toGive {
+            return putInto(connectionAt((*one).thing), (*one).from, (*one).limit, &(*one).done)
+        }
+        const line = connectionAt((*one).thing)
+        while true {
+            const status = takeFor(one, line)
+            if status != netWaits return status
+            const filled = fillConnection(line)
+            if filled != 0 return filled
+        }
+    }
+    netTrouble
+}
+
+fn acceptFor(one *job) i32 {
+    // SAFETY: the job has a share of the listener, and the program has room for the number.
+    unsafe {
+        const from = listenerAt((*one).thing)
+        if !(*from).isLocal {
+            const net = sockets() else { return netTrouble }
+            const socket = net.Accept((*from).number, 1) else trouble { return statusFrom(trouble) }
+            var isMapped = false
+            if (*from).isNew {
+                match net.Peer(socket) {
+                    Some(peer): { isMapped = peer.Address.IsOld() }
+                    None: {}
+                }
+            }
+            *(*one).number = connectionTo(socket, isMapped)
+            return 0
+        }
+        var token usize = 0
+        const answer = acceptAt((*from).number, addressOf(token))
+        if answer >= 0 {
+            const made = connectionThrough(valueOf(answer), token, 1)
+            *(*one).number = made
+            return if made == 0 { netTrouble } else { 0 }
+        }
+        if whyOf(answer) == comesLater return netWaits
+        return if (*from).isOpen { netTrouble } else { netClosed }
+    }
+}
+
+// Calls one address after the other until somebody answers.
+fn connectFor(one *job) i32 {
+    const net = sockets() else { return netTrouble }
+    // SAFETY: the program keeps the addresses until the operation is over, and has room for the number.
+    unsafe {
+        const all = pointerFromAddress<*addresses>((*one).thing)
+        while true {
+            if (*one).socket == noNumber {
+                if (*one).turn == (*all).count return if (*one).wasRefused { netRefused } else { netTrouble }
+                match net.Call(talks.Peer { Address = (*all).items[(*one).turn] Port = (*all).port }, 1) {
+                    Ok(socket): { (*one).socket = socket }
+                    Err(trouble): {
+                        if trouble == .Late return netWaits
+                        (*one).turn += 1
+                        continue
+                    }
+                }
+            }
+            match net.HasAnswer((*one).socket) {
+                Ok(isOpen): {
+                    if !isOpen return netWaits
+                    *(*one).number = connectionTo((*one).socket, false)
+                    (*one).socket = noNumber
+                    return 0
+                }
+                Err(trouble): {
+                    if trouble == .Broken { (*one).wasRefused = true }
+                    (*one).socket = noNumber
+                    (*one).turn += 1
+                }
+            }
+        }
+    }
+    netTrouble
+}
+
+// Gives the program what it wants, if enough of it is in the block of the connection.
+fn takeFor(one *job, line *connection) i32 {
+    // SAFETY: bounds: the bytes are those that the block has.
+    unsafe {
+        const size = (*line).size
+        if (*one).what == toReadExact {
+            if size >= (*one).limit return publish(one, line, (*one).limit, (*one).limit)
+            return if (*line).hasEnded { netEnded } else { netWaits }
+        }
+        if (*one).what == toReadSome {
+            if size != 0 {
+                const some = earlier(size, (*one).limit)
+                return publish(one, line, some, some)
+            }
+            return if (*line).hasEnded { netEnded } else { netWaits }
+        }
+        const from = (*line).block + (*line).from
+        var at = (*line).looked
+        while at < size && byteAt(from + at) != 10 { at += 1 }
+        (*line).looked = at
+        const isWhole = at < size
+        const text = if at != 0 && byteAt(from + at - 1) == 13 { at - 1 } else { at }
+        if text > (*one).limit {
+            forget(line)
+            return netLongLine
+        }
+        if isWhole return publish(one, line, text, at + 1)
+        if !(*line).hasEnded return netWaits
+        return if size == 0 { netEnded } else { publish(one, line, text, size) }
+    }
+}
+
+// A line that is none ends the reading.
+fn forget(line *connection) void {
+    // SAFETY: only the task that reads has the block.
+    unsafe {
+        (*line).size = 0
+        (*line).looked = 0
+    }
+    closeHalves(pointerAddress(line), true, false, false)
+}
+
+fn publish(one *job, line *connection, size usize, taken usize) i32 {
+    // SAFETY: bounds: the block has as many bytes, and the program has room for what it gets.
+    unsafe {
+        const from = (*line).block + (*line).from
+        if !(*one).isBytes && !isText(from, size) {
+            forget(line)
+            return netInvalidText
+        }
+        if (*one).isBytes {
+            const made = newSequence(size)
+            bytes.Copy(from, (*made).Data, size)
+            (*made).Length = size
+            *(*one).number = pointerAddress(made)
+        } else if size == 0 { emptyText((*one).text) } else {
+            const block = newBlock(size)
+            bytes.Copy(from, block, size)
+            giveText((*one).text, block, size)
+        }
+        (*line).from += taken
+        (*line).size -= taken
+        (*line).looked = 0
+    }
+    0
+}
+
+extern c fn startAccept(from usize, number *usize, operation *void) void as foundation_runtime_net_accept_start {
+    // SAFETY: ownership: the job is new, and the program has room for the number until the operation is over.
+    unsafe {
+        *number = 0
+        if from == 0 || !shareListener(from) {
+            finishOperation(operation, netClosed)
+            return
+        }
+        const one = newJob(operation, toAccept, from, noDate)
+        (*one).number = number
+        submit(one)
+    }
+}
+
+extern c fn stopAccept(operation *void) void as foundation_runtime_net_accept_cancel { stopJob(operation) }
+
+extern c fn startConnectUntil(
+    to usize,
+    date usize,
+    number *usize,
+    operation *void
+) void as foundation_runtime_net_connect_until_start {
+    // SAFETY: ownership: the job is new, and the program has room for the number until the operation is over.
+    unsafe {
+        *number = 0
+        if to == 0 || isPast(date) {
+            finishOperation(operation, if to == 0 { netInvalidAddress } else { netLate })
+            return
+        }
+        const one = newJob(operation, toConnect, to, date)
+        (*one).number = number
+        submit(one)
+    }
+}
+
+extern c fn startConnect(
+    to usize,
+    number *usize,
+    operation *void
+) void as foundation_runtime_net_connect_start {
+    // SAFETY: the caller answers for the pointers.
+    unsafe { startConnectUntil(to, noDate, number, operation) }
+}
+
+extern c fn stopConnect(operation *void) void as foundation_runtime_net_connect_cancel { stopJob(operation) }
+
+// How much a task wants to read, and by when.
+struct wish {
+    what usize
+    limit usize
+    date usize
+}
+
+fn wishFor(what usize, limit usize, date usize) wish { wish { what = what limit = limit date = date } }
+
+fn whyNotRead(from usize, wanted wish) i32 {
+    if wanted.what == toReadSome && wanted.limit == 0 return netInvalidLimit
+    if isPast(wanted.date) return netLate
+    if from == 0 || !isOpenFor(from, true) { netClosed } else { 0 }
+}
+
+fn startReading(from usize, wanted wish, text *bare.TextValue, number *usize, operation *void) void {
+    // SAFETY: ownership: the job is new, and the program has room for the result until the operation is over.
+    unsafe {
+        const why = whyNotRead(from, wanted)
+        if why != 0 {
+            finishOperation(operation, why)
+            return
+        }
+        shareConnection(from)
+        const one = newJob(operation, wanted.what, from, wanted.date)
+        (*one).limit = wanted.limit
+        (*one).text = text
+        (*one).number = number
+        (*one).isBytes = isNull(text)
+        submit(one)
+    }
+}
+
+fn readTextFrom(from usize, wanted wish, text *bare.TextValue, operation *void) void {
+    emptyText(text)
+    // SAFETY: the result is a text.
+    unsafe { startReading(from, wanted, text, null<*usize>(), operation) }
+}
+
+fn readBytesFrom(from usize, wanted wish, number *usize, operation *void) void {
+    // SAFETY: the program has room for the number until the operation is over.
+    unsafe {
+        *number = 0
+        startReading(from, wanted, null<*bare.TextValue>(), number, operation)
+    }
+}
+
+extern c fn startLine(
+    from usize,
+    limit usize,
+    text *bare.TextValue,
+    operation *void
+) void as foundation_runtime_net_read_line_start {
+    readTextFrom(from, wishFor(toReadLine, limit, noDate), text, operation)
+}
+
+extern c fn startLineUntil(
+    from usize,
+    limit usize,
+    date usize,
+    text *bare.TextValue,
+    operation *void
+) void as foundation_runtime_net_read_line_until_start {
+    readTextFrom(from, wishFor(toReadLine, limit, date), text, operation)
+}
+
+extern c fn stopLine(operation *void) void as foundation_runtime_net_read_line_cancel { stopJob(operation) }
+
+extern c fn startExact(
+    from usize,
+    size usize,
+    text *bare.TextValue,
+    operation *void
+) void as foundation_runtime_net_read_exact_start {
+    readTextFrom(from, wishFor(toReadExact, size, noDate), text, operation)
+}
+
+extern c fn startExactUntil(
+    from usize,
+    size usize,
+    date usize,
+    text *bare.TextValue,
+    operation *void
+) void as foundation_runtime_net_read_exact_until_start {
+    readTextFrom(from, wishFor(toReadExact, size, date), text, operation)
+}
+
+extern c fn stopExact(operation *void) void as foundation_runtime_net_read_exact_cancel { stopJob(operation) }
+
+extern c fn startExactBytes(
+    from usize,
+    size usize,
+    number *usize,
+    operation *void
+) void as foundation_runtime_net_read_exact_bytes_start {
+    readBytesFrom(from, wishFor(toReadExact, size, noDate), number, operation)
+}
+
+extern c fn startExactBytesUntil(
+    from usize,
+    size usize,
+    date usize,
+    number *usize,
+    operation *void
+) void as foundation_runtime_net_read_exact_bytes_until_start {
+    readBytesFrom(from, wishFor(toReadExact, size, date), number, operation)
+}
+
+extern c fn startSomeBytes(
+    from usize,
+    limit usize,
+    number *usize,
+    operation *void
+) void as foundation_runtime_net_read_some_bytes_start {
+    readBytesFrom(from, wishFor(toReadSome, limit, noDate), number, operation)
+}
+
+extern c fn startSomeBytesUntil(
+    from usize,
+    limit usize,
+    date usize,
+    number *usize,
+    operation *void
+) void as foundation_runtime_net_read_some_bytes_until_start {
+    readBytesFrom(from, wishFor(toReadSome, limit, date), number, operation)
+}
+
+extern c fn stopSomeBytes(operation *void) void as foundation_runtime_net_read_some_bytes_cancel { stopJob(operation) }
+
+fn whyNotWrite(to usize, date usize) i32 {
+    if to == 0 return netClosed
+    if isPast(date) return netLate
+    if isOpenFor(to, false) { 0 } else { netClosed }
+}
+
+fn startWrite(to usize, what name, date usize, operation *void) void {
+    // SAFETY: ownership: the job is new, and the program keeps the bytes until the operation is over.
+    unsafe {
+        const why = whyNotWrite(to, date)
+        if why != 0 || what.size == 0 {
+            finishOperation(operation, why)
+            return
+        }
+        shareConnection(to)
+        const one = newJob(operation, toGive, to, date)
+        (*one).from = what.from
+        (*one).limit = what.size
+        submit(one)
+    }
+}
+
+extern c fn startText(
+    to usize,
+    text *const bare.TextValue,
+    operation *void
+) void as foundation_runtime_net_write_all_start {
+    startWrite(to, nameOf(text), noDate, operation)
+}
+
+extern c fn startTextUntil(
+    to usize,
+    text *const bare.TextValue,
+    date usize,
+    operation *void
+) void as foundation_runtime_net_write_all_until_start {
+    startWrite(to, nameOf(text), date, operation)
+}
+
+extern c fn stopWrite(operation *void) void as foundation_runtime_net_write_all_cancel { stopJob(operation) }
+
+extern c fn startBytesUntil(
+    to usize,
+    value usize,
+    date usize,
+    operation *void
+) void as foundation_runtime_net_write_all_bytes_until_start {
+    startWrite(if value == 0 { 0 } else { to }, bytesOf(value), date, operation)
+}
+
+extern c fn startBytes(to usize, value usize, operation *void) void as foundation_runtime_net_write_all_bytes_start {
+    // SAFETY: the caller answers for the operation.
+    unsafe { startBytesUntil(to, value, noDate, operation) }
+}
+
+extern c fn liveRequests() usize as foundation_runtime_net_live_requests {
+    // SAFETY: the lists stay as long as the program.
+    unsafe {
+        var count = countOf(addressOf(netJobs))
+        for index in none..localLists { count += countOf(localList(index)) }
+        return count
+    }
+}
+
+// On other systems a thread is there as long as something waits.
+extern c fn liveServices() usize as foundation_runtime_net_live_services { if liveRequests() == 0 { 0 } else { 1 } }

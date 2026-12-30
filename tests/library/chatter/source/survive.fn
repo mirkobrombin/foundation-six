@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.net
+import std.text
+import std.time
+
+// The service for the network may fail at any time. Its connections are gone then, which every task that waits has to
+// hear soon, and whoever listens goes on doing so.
+
+struct Seen {
+    Whole u64
+    Broken u64
+    Late u64
+
+    fn Add(&self, error net.Error) void {
+        match error {
+            Timeout: { self.Late += 1 }
+            _: { self.Broken += 1 }
+        }
+    }
+}
+
+task answerOne($connection own net.TcpConnection) bool {
+    const net.StreamPair { Reader Writer } = split($connection)
+    const reading = spawn net.ReadExactUntil($Reader, 5000, soon(10000))
+    const heard = $reading.wait()
+    const net.ReadOutcome { Reader as after Value } = heard
+    discard after
+    match Value {
+        Ok(content): {
+            const writing = spawn net.WriteAllUntil($Writer, $content, soon(10000))
+            const written = $writing.wait()
+            const net.WriteOutcome { Writer as last Value as status } = written
+            discard last
+            return match status {
+                Ok: true
+                Err(error): {
+                    if error == .Timeout { panic("an answer hangs") }
+                    false
+                }
+            }
+        }
+        Err(error): {
+            if error == .Timeout { panic("a question never comes") }
+            discard Writer
+            return false
+        }
+    }
+}
+
+fn askOnce($connection own net.TcpConnection, turn u64, &seen Seen) void {
+    const net.StreamPair { Reader Writer } = split($connection)
+    const content = letters(5000, turn + 1)
+    const net.WriteOutcome { Writer as after Value } =
+        $(spawn net.WriteAllUntil($Writer, text.Copy(content), soon(10000))).wait()
+    match Value {
+        Ok: {}
+        Err(error): {
+            seen.Add(error)
+            discard after
+            discard Reader
+            return
+        }
+    }
+    const net.ReadOutcome { Reader as last Value as answer } =
+        $(spawn net.ReadExactUntil($Reader, 5000, soon(10000))).wait()
+    discard after
+    discard last
+    match answer {
+        Ok(found): {
+            if found != content { panic("another answer came") }
+            seen.Whole += 1
+        }
+        Err(error): seen.Add(error)
+    }
+}
+
+// Answers one caller after the other until nobody can call any more.
+task serve($waiting own net.TcpListener) u64 {
+    var here = waiting
+    var count u64 = 0
+    while true {
+        const accepting = spawn net.Accept($here)
+        const accepted = $accepting.wait()
+        const net.AcceptOutcome { Listener Value } = accepted
+        here = Listener
+        match Value {
+            Ok(connection): {
+                const answering = spawn answerOne($connection)
+                const isWhole = $answering.wait()
+                if isWhole { count += 1 }
+            }
+            Err(error): {
+                if error != .Closed { panic("a listener does not go on") }
+                break
+            }
+        }
+    }
+    discard here
+    count
+}
+
+fn survive() void {
+    const waiting = listener("127.0.0.1")
+    const goal = waiting.Port
+    const made = waiting.Control() else error { panic(why(error)) }
+    var control = made
+    var seen = Seen { Whole = 0 Broken = 0 Late = 0 }
+    const serving = spawn serve($waiting)
+    const began = time.MonotonicNow().Nanoseconds()
+    var turn u64 = 0
+    while time.MonotonicNow().Nanoseconds() - began < 20000000000 {
+        turn += 1
+        const calling = spawn net.ConnectUntil("127.0.0.1", goal, soon(10000))
+        match $calling.wait() {
+            Ok(connection): askOnce($connection, turn, &seen)
+            Err(error): seen.Add(error)
+        }
+    }
+    discard control.Close()
+    discard control
+    print(f"answered ${$serving.wait()} of ${turn}")
+    print(f"whole ${seen.Whole}, broken ${seen.Broken}, late ${seen.Late}")
+    live()
+}
