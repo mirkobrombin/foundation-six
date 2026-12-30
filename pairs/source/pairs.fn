@@ -33,9 +33,13 @@ const eventAt usize = 0
 const waitsAt usize = 4
 const shutAt usize = 8
 const keysAt usize = 12
+/// Where a service says to the first end that it has its turn, with 1.
+const GreetAt usize = 16
 const writtenAt usize = 64
 const readAt usize = 128
 const marksAt usize = 512
+// No pair ever moves so many bytes. The other side can write such numbers all the same.
+const mostCount usize = 1 << 62
 /// So many keys can be on their way in one direction.
 const MostKeys usize = 32
 
@@ -155,9 +159,9 @@ fn NewToken(memory usize, side usize) Result<usize, call.Refusal> {
     call.NewToken(memory, (1 - side) * sideRoom + eventAt, allGone)
 }
 
-/// Lets this program use an end. The memory, the token and `own` belong to the end afterwards. `common` is memory that all
-/// programs with this end share, or `call.None` for the first of them. The addresses have to be free, and there are
-/// `ShownSize` of them.
+/// Lets this program use an end. The memory, the token and `common` belong to the end afterwards. `common` is memory
+/// that all programs with this end share, or `call.None` for the first of them. The addresses have to be free, and
+/// there are `ShownSize` of them.
 fn Open(memory usize, common usize, token usize, side usize, form Form, at usize) Option<End> {
     const room = RoomOf(memory)
     const pages = PagesFor(room)
@@ -189,6 +193,29 @@ fn Open(memory usize, common usize, token usize, side usize, form Form, at usize
     for handle in [end.placeToken, end.goneToken] { if handle != call.None { discard call.Drop(handle) } }
     if common == call.None { discard call.Drop(mine) }
     .None
+}
+
+/// Whether nobody has either end any more. This is for whoever keeps something for a pair without showing it.
+fn IsOver(memory usize) bool {
+    var words [2]usize = [0; 2]
+    // SAFETY: the parts live as long as the call.
+    unsafe {
+        const parts = [call.Part {
+            Offset = eventAt
+            To = pointerAddress(addressOf(words[0]))
+            Size = 8
+        }, call.Part {
+            Offset = sideRoom + eventAt
+            To = pointerAddress(addressOf(words[1]))
+            Size = 8
+        }]
+        const read = call.ReadMemory(memory, addressOf(parts[0]), 2) else error {
+            discard error
+            return true
+        }
+        discard read
+    }
+    (words[0] & words[1] & allGone) != 0
 }
 
 fn numberOf(outcome Result<usize, call.Refusal>) usize {
@@ -284,6 +311,32 @@ methods End {
         unsafe { discard (*wordAt(self.mine(waitsAt))).Subtract(1, .SequentiallyConsistent) }
     }
 
+    /// Waits until a service lets this first end have its turn. Gives false when nobody takes the other end, or when
+    /// the date came first. The bytes that were written before are there in any case.
+    fn AwaitTurn(self, date usize) bool {
+        const greet = self.At + GreetAt
+        while load(greet) == 0 {
+            const seen = self.Await()
+            var isLate = false
+            if !self.IsAlone() && load(greet) == 0 {
+                var both = [seen, call.Expected {
+                    Address = greet
+                    Value = 0
+                }]
+                // SAFETY: the list lives as long as the call.
+                unsafe {
+                    match call.WaitAny(pointerAddress(addressOf(both[0])), 2, date) {
+                        Ok(value): { discard value }
+                        Err(error): { isLate = error == .Late }
+                    }
+                }
+            }
+            self.Rest()
+            if load(greet) == 0 && (isLate || self.IsAlone()) return false
+        }
+        true
+    }
+
     /// Whether nobody has the other end any more.
     fn IsAlone(self) bool { (load(self.mine(eventAt)) & allGone) != 0 }
 
@@ -366,6 +419,10 @@ methods End {
         Lock(lock, self.name)
         const written = count(self.mine(writtenAt))
         const read = count(self.other(readAt))
+        if written >= mostCount {
+            Unlock(lock)
+            return .Err(.Broken)
+        }
         const room = self.Room - self.heldFrom(written, read)
         const wanted = if isStream { piece.Size } else { whole }
         const part = if wanted <= room { wanted } else if isStream { room } else { 0 }
@@ -375,7 +432,7 @@ methods End {
             isGood = self.putKey(written, read, key)
             if isGood { self.turn(ring, written, piece.From, part, true) }
         } else if isGood {
-            const head = [piece.Size, key, call.Ticks()]
+            const head = [piece.Size, key, call.TicksInOrder()]
             // SAFETY: the head lives as long as the copy.
             unsafe { self.turn(ring, written, pointerAddress(addressOf(head[0])), headSize, true) }
             self.turn(ring, written + headSize, piece.From, piece.Size, true)
@@ -398,6 +455,7 @@ methods End {
         const ring = self.ringOf(from)
         while true {
             const read = count(self.mine(readAt))
+            if read >= mostCount return .Err(.Ended)
             // Said before the count, because bytes that came before the end count as well.
             const isOver = self.IsAlone() || (load(self.other(shutAt)) & noMoreWrites) != 0 ||
                 (load(self.mine(shutAt)) & noMoreReads) != 0

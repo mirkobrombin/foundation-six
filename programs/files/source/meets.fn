@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.files
+import six.pairs
+import six.paths
+import six.store
+import six.tree
+
+// Where programs of this machine find each other: at a file of the kind Socket, whose rights say who gets in, or at a
+// name that only exists here. Whoever connects brings the memory of a pair, and whoever listens gets it. The bytes
+// then go between the two without this program.
+//
+// A place to meet is held like a file, under a number of its own, so several programs can listen at the same one, and
+// it ends with the last of them.
+
+const meetsAt usize = 19 << 40
+const callsAt usize = 20 << 40
+const mostMeets usize = 4096
+const mostCalls usize = 16384
+const meetSize usize = 256
+const callSize usize = 256
+const longestAddress usize = 128
+// Numbers with this bit are places to meet. Behind the lowest bits stands how often the place was used.
+const isMeet usize = 1 << 62
+const meetBits usize = 16
+
+@layout(c)
+struct Meet {
+    // Its number, or 0 for none.
+    Number usize
+    // The file, or 0 for a name without one.
+    File usize
+    Form usize
+    // The memory with the word that says that somebody came, and the token that says when this program is gone.
+    Memory usize
+    Offset usize
+    Token usize
+    // How many can wait until somebody accepts them, how many do, and the first and the last of them, from 1.
+    Limit usize
+    Count usize
+    First usize
+    Last usize
+    // For whom it listens.
+    User usize
+    Group usize
+    Program usize
+    Next usize
+    NameSize usize
+    padding usize
+    Name [16]usize
+}
+
+@layout(c)
+struct Caller {
+    Memory usize
+    // The token of the end that nobody has yet.
+    Token usize
+    User usize
+    Group usize
+    Program usize
+    Next usize
+    // It may wait for its turn until others were accepted.
+    IsLate usize
+    NameSize usize
+    Name [16]usize
+}
+
+fn meetAt(index usize) *Meet {
+    // SAFETY: bounds: the callers stay below the number of places.
+    unsafe { return pointerFromAddress<*Meet>(meetsAt + index * meetSize) }
+}
+
+fn callerAt(place usize) *Caller {
+    // SAFETY: bounds: a place counts from 1 to the number of callers.
+    unsafe { return pointerFromAddress<*Caller>(callsAt + (place - 1) * callSize) }
+}
+
+fn beginMeets() void {
+    discard give(meetsAt, mostMeets * meetSize)
+    discard give(callsAt, mostCalls * callSize)
+}
+
+// The number that a program has for others. It is never used again before the machine starts anew.
+fn programIn(mark usize) usize {
+    if (mark & madeHere) == 0 { mark & low } else { (mark >> 33 & 32767) << 32 | mark & low }
+}
+
+// A token that goes at once sets the bits and wakes whoever waits.
+fn ringAt(memory usize, offset usize, bits usize) void {
+    const token = numberOr(call.NewToken(memory, offset, bits))
+    if token != call.None { discard call.Drop(token) }
+}
+
+methods Server {
+    fn meetOf(self, number usize) usize {
+        const index = number & (1 << meetBits) - 1
+        if (number & isMeet) == 0 || index >= self.meets return mostMeets
+        // SAFETY: bounds: the place was used before.
+        unsafe { return if (*meetAt(index)).Number == number { index } else { mostMeets } }
+    }
+
+    // The place where a file or a name is met, or `mostMeets`.
+    fn meetFor(self, file usize, name store.Piece) usize {
+        for index in none..self.meets {
+            // SAFETY: bounds: the place was used before.
+            unsafe {
+                const one = meetAt(index)
+                if (*one).Number == 0 || (*one).File != file { continue }
+                if file != 0 || self.nameOf(index).Same(name) return index
+            }
+        }
+        mostMeets
+    }
+
+    fn nameOf(self, index usize) store.Piece {
+        // SAFETY: bounds: the place was used before.
+        unsafe {
+            return store.Piece {
+                From = pointerAddress(addressOf((*meetAt(index)).Name[0]))
+                Size = (*meetAt(index)).NameSize
+            }
+        }
+    }
+
+    // Finds the file of a socket by a path. The name goes to a page that no client changes.
+    fn socketAt(&self, &disk store.Store, client Client, folder usize,
+        path store.Piece) Result<files.Node, files.Problem> {
+        if self.check(&disk, client, folder, 0) != paths.Done return .Err(.Denied)
+        const first = self.look(&disk, folder) else error {
+            return .Err(error)
+        }
+        const node = tree.Walk(&disk, &self.volume, first, path, false) else error {
+            return .Err(error)
+        }
+        if files.KindOf(node.Mode) == .Socket { .Ok(node) } else { .Err(.Wrong) }
+    }
+
+    fn meet(&self, &disk store.Store, client Client, from usize, memory usize, &message call.Message) usize {
+        const answer = self.tryMeet(&disk, client, from, memory, &message)
+        if answer != paths.Done && memory != call.None { discard call.Drop(memory) }
+        answer
+    }
+
+    fn tryMeet(&self, &disk store.Store, client Client, from usize, memory usize, &message call.Message) usize {
+        const how = message.Words[3]
+        const name = self.pathFrom(client, from, message.Words[2], 0)
+        if memory == call.None || name.Size == 0 return paths.Wrong
+        var file usize = 0
+        if (how & paths.Nameless) == 0 {
+            const node = self.socketAt(&disk, client, message.Words[1], name) else error {
+                return why(error)
+            }
+            if !self.volume.Person.Owns(node) return paths.Denied
+            file = node.Number
+        } else if name.Size > longestAddress {
+            return paths.Wrong
+        }
+        if self.meetFor(file, name) != mostMeets return paths.Exists
+        const token = numberOr(call.NewToken(memory, message.Words[5], paths.WentAway))
+        if token == call.None return paths.Wrong
+        const index = self.placeForMeet()
+        // SAFETY: bounds: the place is a new one or was used before.
+        unsafe {
+            const one = if index == mostMeets { meetAt(0) } else { meetAt(index) }
+            const turn = if index == mostMeets { none } else { (*one).Program + 1 & low }
+            const number = isMeet | turn << meetBits | index
+            const isGood = index != mostMeets && self.holdWith(client.Place, number, 7)
+            if !isGood || file != 0 && !self.holdWith(self.transit, file, 0) {
+                if isGood { discard self.letGo(&disk, client.Place, number, true) }
+                if index != mostMeets { self.freeMeet(index) }
+                discard call.Drop(token)
+                return paths.Full
+            }
+            const who = self.whoIs(client, how, message.Words[6], message.Words[7])
+            *one = Meet {
+                Number = number
+                File = file
+                Form = how & paths.Borders
+                Memory = memory
+                Offset = message.Words[5]
+                Token = token
+                Limit = if message.Words[4] == 0 { 1 } else { message.Words[4] }
+                Count = 0
+                First = 0
+                Last = 0
+                User = who.User
+                Group = who.Group
+                Program = who.Program
+                Next = turn
+                NameSize = if name.Size > longestAddress { 0 } else { name.Size }
+                padding = 0
+                Name = [0; 16]
+            }
+            // SAFETY: bounds: a longer name is left out.
+            name.Part(0, (*one).NameSize).CopyTo(pointerAddress(addressOf((*one).Name[0])))
+            message.Words[1] = number
+        }
+        paths.Done
+    }
+
+    // The place for a new one, or `mostMeets`. Between two uses `Program` keeps how often the place was used.
+    fn placeForMeet(&self) usize {
+        if self.unusedMeet != 0 {
+            const index = self.unusedMeet - 1
+            // SAFETY: bounds: the place was used before.
+            unsafe { self.unusedMeet = (*meetAt(index)).Next }
+            return index
+        }
+        if self.meets == mostMeets return mostMeets
+        self.meets += 1
+        self.meets - 1
+    }
+
+    fn freeMeet(&self, index usize) void {
+        // SAFETY: bounds: the place was used before.
+        unsafe {
+            (*meetAt(index)).Number = 0
+            (*meetAt(index)).Next = self.unusedMeet
+        }
+        self.unusedMeet = index + 1
+    }
+
+    // For whom somebody meets: the user of the client. Only the user 0 can speak for others.
+    fn whoIs(self, client Client, how usize, who usize, program usize) Caller {
+        const isOther = (how & paths.Speaks) != 0 && self.isMaster()
+        Caller {
+            Memory = 0
+            Token = 0
+            User = if isOther { who >> 32 } else { self.volume.Person.User }
+            Group = if isOther { who & low } else { self.volume.Person.Group }
+            Program = if isOther { program } else { programIn(client.Mark) }
+            Next = 0
+            IsLate = 0
+            NameSize = 0
+            Name = [0; 16]
+        }
+    }
+
+    // Nobody listens there any more. Those who wait find that nobody has the other end.
+    fn endMeet(&self, &disk store.Store, number usize) void {
+        const index = self.meetOf(number)
+        if index == mostMeets return
+        // SAFETY: bounds: the place was used before.
+        unsafe {
+            const one = meetAt(index)
+            while (*one).Count != 0 {
+                const caller = self.nextCaller(index)
+                discard call.Drop(caller.Token)
+                discard call.Drop(caller.Memory)
+            }
+            discard call.Drop((*one).Token)
+            discard call.Drop((*one).Memory)
+            const file = (*one).File
+            (*one).Program = (*one).Next
+            self.freeMeet(index)
+            if file != 0 { discard self.letGo(&disk, self.transit, file, false) }
+        }
+    }
+
+    fn reach(&self, &disk store.Store, client Client, from usize, memory usize, &message call.Message) usize {
+        const answer = self.tryReach(&disk, client, from, memory, &message)
+        if answer != paths.Done && memory != call.None { discard call.Drop(memory) }
+        answer
+    }
+
+    fn tryReach(&self, &disk store.Store, client Client, from usize, memory usize, &message call.Message) usize {
+        const how = message.Words[3]
+        const name = self.pathFrom(client, from, message.Words[2], 0)
+        if memory == call.None || name.Size == 0 || pairs.RoomOf(memory) == 0 return paths.Wrong
+        var file usize = 0
+        if (how & paths.Nameless) == 0 {
+            const node = self.socketAt(&disk, client, message.Words[1], name) else error {
+                return why(error)
+            }
+            const allowed = self.allowsFile(&disk, node, tree.ToWrite)
+            if allowed != paths.Done return allowed
+            file = node.Number
+        }
+        const index = self.meetFor(file, name)
+        if index == mostMeets return paths.Nobody
+        const mine = message.Words[4]
+        const known = self.meetOf(mine)
+        if mine != 0 && (known == mostMeets || self.holdBy(client.Place, mine) == 0) return paths.Denied
+        // SAFETY: bounds: the places are in use.
+        unsafe {
+            const one = meetAt(index)
+            if (*one).Form != (how & paths.Borders) return paths.Other
+            const isLate = (*one).Count >= (*one).Limit
+            const most = (*one).Limit * 2 + 128
+            if isLate && ((how & paths.NoWait) != 0 || (*one).Count >= most) return paths.Full
+            const token = numberOr(pairs.NewToken(memory, pairs.Second))
+            if token == call.None return paths.Wrong
+            var place = self.freeCaller
+            if place != 0 { self.freeCaller = (*callerAt(place)).Next } else if self.callers < mostCalls {
+                self.callers += 1
+                place = self.callers
+            } else {
+                discard call.Drop(token)
+                return paths.Full
+            }
+            var caller = self.whoIs(client, how, message.Words[5], message.Words[6])
+            caller.Memory = memory
+            caller.Token = token
+            caller.IsLate = if isLate { 1 } else { 0 }
+            if mine != 0 {
+                caller.NameSize = (*meetAt(known)).NameSize
+                caller.Name = (*meetAt(known)).Name
+            }
+            *callerAt(place) = caller
+            if (*one).Last != 0 { (*callerAt((*one).Last)).Next = place } else { (*one).First = place }
+            (*one).Last = place
+            (*one).Count += 1
+            message.Words = [paths.Done, (*one).User << 32 | (*one).Group, (*one).Program, caller.IsLate, 0, 0, 0, 0]
+            ringAt((*one).Memory, (*one).Offset, paths.Called)
+        }
+        paths.Done
+    }
+
+    fn nextCaller(&self, index usize) Caller {
+        // SAFETY: bounds: the caller of this knows that somebody waits there.
+        unsafe {
+            const one = meetAt(index)
+            const place = (*one).First
+            const caller = *callerAt(place)
+            (*one).First = caller.Next
+            if caller.Next == 0 { (*one).Last = 0 }
+            (*one).Count -= 1
+            (*callerAt(place)).Next = self.freeCaller
+            self.freeCaller = place
+            return caller
+        }
+    }
+
+    // Gives the next one who came: the memory of the pair, who it is, and the key of a parcel with the token.
+    fn accept(&self, client Client, from usize, &message call.Message) usize {
+        const number = message.Words[1]
+        const index = self.meetOf(number)
+        const into = paths.PlaceOf(message.Words[2])
+        if index == mostMeets || self.holdBy(client.Place, number) == 0 return paths.Missing
+        if !holds(client, into.At, into.Size) return paths.Wrong
+        // SAFETY: bounds: the place is in use.
+        unsafe {
+            const one = meetAt(index)
+            if (*one).Count == 0 return paths.Nothing
+            const parcel = self.newParcel(call.None, client.Place)
+            if parcel == mostParcels return paths.Full
+            const caller = self.nextCaller(index)
+            const isAdded = self.addPart(parcel, Part {
+                Words = [0; 4]
+                Number = 0
+                Rights = 0
+                Handle = caller.Token
+                Next = 0
+            })
+            // Without a place for the token the one who came hears that nobody is there.
+            if !isAdded {
+                discard call.Drop(caller.Token)
+                discard call.Drop(caller.Memory)
+                return paths.Full
+            }
+            const size = if caller.NameSize < into.Size { caller.NameSize } else { into.Size }
+            const name = store.Piece {
+                From = pointerAddress(addressOf(caller.Name[0]))
+                Size = size
+            }
+            // SAFETY: bounds: the room was measured above.
+            name.CopyTo(from + into.At)
+            // Somebody who waited for a turn has it now, and others may listen here too.
+            var next = (*one).First
+            var before usize = 1
+            while next != 0 && before < (*one).Limit {
+                before += 1
+                next = (*callerAt(next)).Next
+            }
+            if next != 0 && (*callerAt(next)).IsLate != 0 {
+                (*callerAt(next)).IsLate = 0
+                ringAt((*callerAt(next)).Memory, pairs.GreetAt, 1)
+            }
+            if (*one).Count != 0 { ringAt((*one).Memory, (*one).Offset, paths.Called) }
+            message.Words = [paths.Done, caller.User << 32 | caller.Group, caller.Program, (*parcelAt(parcel)).Key,
+                (*one).Count, caller.NameSize, 0, 0]
+            call.Hand(&message, caller.Memory, call.All)
+        }
+        paths.Done
+    }
+
+    // Who the client is for others.
+    fn tellSelf(self, client Client, &message call.Message) usize {
+        message.Words[1] = programIn(client.Mark)
+        message.Words[2] = self.volume.Person.User
+        message.Words[3] = self.volume.Person.Group
+        paths.Done
+    }
+}

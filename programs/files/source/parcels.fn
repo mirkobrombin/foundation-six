@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.house
+import six.pairs
+import six.paths
+import six.store
+
+// Parcels: open files and handles on their way from one program to another. A program packs one part after the other,
+// and writes the key of the parcel into a pair. The other side unpacks it. Keys are random, so whoever knows one read
+// it there. A parcel goes away when nobody has either end of its pair any more, or, when it is for one client, with
+// that one.
+
+const parcelsAt usize = 17 << 40
+const partsAt usize = 18 << 40
+const parcelBits usize = 12
+const mostParcels usize = 1 << parcelBits
+const mostParts usize = 16384
+const parcelSize usize = 64
+const partSize usize = 64
+// The most parcels on their way that one user has packed.
+const mostOfUser usize = 512
+const mostOfMaster usize = mostParcels / 4 * 3
+const sweepEvery usize = 1000
+
+@layout(c)
+struct Parcel {
+    Key usize
+    Memory usize
+    Owner usize
+    User usize
+    // The parts count from 1.
+    First usize
+    Last usize
+    Count usize
+    Next usize
+}
+
+@layout(c)
+struct Part {
+    Words [4]usize
+    // A file that is held, or 0, and what may be done with it.
+    Number usize
+    Rights usize
+    // A handle, or `call.None`.
+    Handle usize
+    Next usize
+}
+
+fn parcelAt(index usize) *Parcel {
+    // SAFETY: bounds: the callers stay below the number of parcels.
+    unsafe { return pointerFromAddress<*Parcel>(parcelsAt + index * parcelSize) }
+}
+
+fn partAt(place usize) *Part {
+    // SAFETY: bounds: a place counts from 1 to the number of parts.
+    unsafe { return pointerFromAddress<*Part>(partsAt + (place - 1) * partSize) }
+}
+
+fn beginParcels() void {
+    discard give(parcelsAt, mostParcels * parcelSize)
+    discard give(partsAt, mostParts * partSize)
+}
+
+methods Server {
+    // The place of a parcel, or `mostParcels`.
+    fn parcelOf(self, key usize) usize {
+        const index = key & (mostParcels - 1)
+        // SAFETY: bounds: the index has as many bits as there are places.
+        unsafe { return if key != 0 && (*parcelAt(index)).Key == key { index } else { mostParcels } }
+    }
+
+    // A new parcel for whoever has its key. The memory belongs to it, unless there is no room.
+    fn newParcel(&self, memory usize, owner usize) usize {
+        var index = self.freeParcel
+        // SAFETY: bounds: the places stay below the number of parcels.
+        unsafe {
+            if self.parcels - self.freeParcels >= mostOfUser {
+                var count usize = 0
+                for at in none..self.parcels {
+                    const one = parcelAt(at)
+                    if (*one).Key != 0 && (*one).User == self.volume.Person.User { count += 1 }
+                }
+                if count >= (if self.isMaster() { mostOfMaster } else { mostOfUser }) return mostParcels
+            }
+            if index != 0 {
+                index -= 1
+                self.freeParcel = (*parcelAt(index)).Next
+                self.freeParcels -= 1
+            } else if self.parcels < mostParcels {
+                index = self.parcels
+                self.parcels += 1
+            } else {
+                return mostParcels
+            }
+            *parcelAt(index) = Parcel {
+                Key = house.Random() >> parcelBits << parcelBits | index
+                Memory = memory
+                Owner = owner
+                User = self.volume.Person.User
+                First = 0
+                Last = 0
+                Count = 0
+                Next = 0
+            }
+        }
+        if !self.isSweeping {
+            self.isSweeping = true
+            const each = sweepEvery * house.Pace()
+            discard must(call.SetTimer(self.sweeper, call.Ticks() + each, each), "to set a timer")
+        }
+        index
+    }
+
+    fn addPart(&self, index usize, one Part) bool {
+        var place = self.freePart
+        // SAFETY: bounds: the places stay below the number of parts.
+        unsafe {
+            if place != 0 { self.freePart = (*partAt(place)).Next } else if self.parts < mostParts {
+                self.parts += 1
+                place = self.parts
+            } else {
+                return false
+            }
+            *partAt(place) = one
+            (*partAt(place)).Next = 0
+            const parcel = parcelAt(index)
+            if (*parcel).Last != 0 { (*partAt((*parcel).Last)).Next = place } else { (*parcel).First = place }
+            (*parcel).Last = place
+            (*parcel).Count += 1
+        }
+        true
+    }
+
+    // Takes the first part out. With the last one the parcel goes.
+    fn takePart(&self, index usize) Part {
+        // SAFETY: bounds: the caller has a parcel with parts.
+        unsafe {
+            const parcel = parcelAt(index)
+            const place = (*parcel).First
+            const one = *partAt(place)
+            (*parcel).First = one.Next
+            if one.Next == 0 { (*parcel).Last = 0 }
+            (*parcel).Count -= 1
+            (*partAt(place)).Next = self.freePart
+            self.freePart = place
+            return one
+        }
+    }
+
+    fn endParcel(&self, &disk store.Store, index usize) void {
+        // SAFETY: bounds: the caller has a parcel.
+        unsafe {
+            const parcel = parcelAt(index)
+            while (*parcel).Count != 0 {
+                const one = self.takePart(index)
+                if one.Handle != call.None { discard call.Drop(one.Handle) }
+                if one.Number != 0 { discard self.letGo(&disk, self.transit, one.Number, false) }
+            }
+            if (*parcel).Memory != call.None { discard call.Drop((*parcel).Memory) }
+            (*parcel).Key = 0
+            (*parcel).Next = self.freeParcel
+        }
+        self.freeParcel = index + 1
+        self.freeParcels += 1
+    }
+
+    // Parcels that nobody can get any more.
+    fn sweepParcels(&self, &disk store.Store) void {
+        for index in none..self.parcels {
+            // SAFETY: bounds: the places stay below the number of parcels.
+            unsafe {
+                const one = *parcelAt(index)
+                if one.Key == 0 || one.Memory == call.None || !pairs.IsOver(one.Memory) { continue }
+            }
+            self.endParcel(&disk, index)
+        }
+        if self.parcels == self.freeParcels {
+            self.isSweeping = false
+            discard must(call.SetTimer(self.sweeper, 0, 0), "to stop a timer")
+        }
+    }
+
+    // A client is gone, and with it the parcels that were only for it.
+    fn endParcelsOf(&self, &disk store.Store, place usize) void {
+        if self.parcels == self.freeParcels return
+        for index in none..self.parcels {
+            // SAFETY: bounds: the places stay below the number of parcels.
+            unsafe { if (*parcelAt(index)).Key == 0 || (*parcelAt(index)).Owner != place { continue } }
+            self.endParcel(&disk, index)
+        }
+    }
+
+    // The first message brings the memory of the pair and gets the key. Each other one adds a part.
+    fn pack(&self, &disk store.Store, client Client, attached usize, &message call.Message) usize {
+        const key = message.Words[1]
+        if key == 0 {
+            if attached == call.None return paths.Wrong
+            if pairs.RoomOf(attached) == 0 {
+                discard call.Drop(attached)
+                return paths.Wrong
+            }
+            const made = self.newParcel(attached, 0)
+            if made == mostParcels {
+                discard call.Drop(attached)
+                return paths.Full
+            }
+            // SAFETY: bounds: the parcel is a new one.
+            unsafe { message.Words[1] = (*parcelAt(made)).Key }
+            return paths.Done
+        }
+        const index = self.parcelOf(key)
+        const hasFile = (message.Words[7] & paths.HasFile) != 0
+        const rights = message.Words[7] & 7
+        const number = if hasFile { self.realNumber(message.Words[6]) } else { 0 }
+        var answer = if index == mostParcels { paths.Missing } else { paths.Done }
+        if answer == paths.Done && hasFile {
+            answer = self.mayHand(&disk, client, number, rights)
+            if answer == paths.Done && !self.holdWith(self.transit, number, 0) { answer = paths.Full }
+        }
+        if answer == paths.Done {
+            const isAdded = self.addPart(index, Part {
+                Words = [message.Words[2], message.Words[3], message.Words[4], message.Words[5]]
+                Number = number
+                Rights = rights
+                Handle = attached
+                Next = 0
+            })
+            if isAdded return paths.Done
+            if hasFile { discard self.letGo(&disk, self.transit, number, false) }
+            answer = paths.Full
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        answer
+    }
+
+    fn unpack(&self, &disk store.Store, client Client, &message call.Message) usize {
+        const index = self.parcelOf(message.Words[1])
+        if index == mostParcels return paths.Missing
+        // SAFETY: bounds: the parcel is there.
+        unsafe {
+            const parcel = parcelAt(index)
+            if (*parcel).Owner != 0 && (*parcel).Owner != client.Place return paths.Missing
+            if message.Words[2] != 0 || (*parcel).Count == 0 {
+                self.endParcel(&disk, index)
+                message.Words[1] = 0
+                message.Words[7] = 0
+                return if message.Words[2] != 0 { paths.Done } else { paths.Missing }
+            }
+            const one = self.takePart(index)
+            var rights = one.Rights
+            if one.Number != 0 {
+                const isHeld = self.holdWith(client.Place, one.Number, one.Rights)
+                discard self.letGo(&disk, self.transit, one.Number, false)
+                if !isHeld {
+                    if one.Handle != call.None { discard call.Drop(one.Handle) }
+                    return paths.Full
+                }
+                rights = rights | paths.HasFile
+            }
+            const left = (*parcel).Count
+            message.Words = [paths.Done, left, one.Words[0], one.Words[1], one.Words[2], one.Words[3], one.Number,
+                rights]
+            if one.Handle != call.None { call.Hand(&message, one.Handle, call.All) }
+            if left == 0 { self.endParcel(&disk, index) }
+        }
+        paths.Done
+    }
+}

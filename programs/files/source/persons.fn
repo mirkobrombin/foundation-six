@@ -261,8 +261,7 @@ methods Server {
         const more = tree.FurtherOf(&disk, &self.volume, node) else error {
             return why(error)
         }
-        message.Words = [paths.Done, tree.IdentityOf(self.volume), more.Times.UseSeconds, more.ChangeSeconds,
-            more.BirthSeconds, more.Times.UseNanoseconds << 32 | more.ChangeNanoseconds & low, more.BirthNanoseconds, 0]
+        message.Words = wordsOf(tree.IdentityOf(self.volume), more)
         paths.Done
     }
 
@@ -285,6 +284,22 @@ methods Server {
         if isGood { paths.Done } else { paths.Denied }
     }
 
+    // Whether a client may give some rights for a file to another one.
+    fn mayHand(&self, &disk store.Store, client Client, number usize, rights usize) usize {
+        const mine = self.holdBy(client.Place, number)
+        if mine != 0 {
+            const isGood = self.isMaster() || (holdOf(mine).Rights & rights) == rights
+            return if isGood { paths.Done } else { paths.Denied }
+        }
+        if !self.isMaster() || (number & isMeet) != 0 return paths.Denied
+        // The user 0 needs none for a file, but it has to be there.
+        const node = self.look(&disk, number) else error {
+            return why(error)
+        }
+        discard node
+        paths.Done
+    }
+
     // Gives a new client the files that this one holds, with no more than was allowed here.
     fn handHolds(&self, &disk store.Store, client Client, from usize, place usize, list paths.Place) usize {
         if list.Size % 16 != 0 || !holds(client, list.At, list.Size) return paths.Wrong
@@ -297,21 +312,23 @@ methods Server {
             const number = self.realNumber(one.Long(0))
             const rights = one.Long(8) & 7
             at += 16
-            const mine = self.holdBy(client.Place, number)
-            if mine == 0 && !self.isMaster() return paths.Denied
-            if mine == 0 {
-                // The user 0 needs none for a file, but it has to be there.
-                const node = self.look(&disk, number) else error {
-                    return why(error)
-                }
-                discard node
-            } else if !self.isMaster() && (holdOf(mine).Rights & rights) != rights {
-                return paths.Denied
-            }
+            const allowed = self.mayHand(&disk, client, number, rights)
+            if allowed != paths.Done return allowed
             if !self.holdWith(place, number, rights) return paths.Full
         }
         paths.Done
     }
+}
+
+// The further facts as they travel, in a message and in memory.
+fn wordsOf(disk usize, more files.Further) [8]usize {
+    [paths.Done, disk, more.Times.UseSeconds, more.ChangeSeconds, more.BirthSeconds,
+        more.Times.UseNanoseconds << 32 | more.ChangeNanoseconds & low, more.BirthNanoseconds, 0]
+}
+
+fn putMore(at usize, disk usize, more files.Further) void {
+    const words = wordsOf(disk, more)
+    for index in none..8 { store.PutLong(at + index * 8, words[index]) }
 }
 
 fn withoutBits(mode usize, bits usize) usize { mode & (0xffff ^ bits) }

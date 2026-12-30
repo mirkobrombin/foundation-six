@@ -443,6 +443,58 @@ fn testPrograms(rounds usize) void {
     }
 }
 
+// The other side writes whatever it likes into the shared memory. This side may hear nonsense, and that is all.
+fn testNonsense(rounds usize) void {
+    const forms = [pairs.Form.Stream, pairs.Form.Messages]
+    var dice usize = 9
+    var heard usize = 0
+    for form in forms {
+        openBoth(form)
+        // SAFETY: only this thread runs, and the numbers lie within the memory of the pair.
+        unsafe {
+            const end = work.First
+            const size = (pairs.PagesFor(room) - 1) * page
+            for round in none..rounds * 100 {
+                const place = if round % 4 == 0 { chance.Below(&dice, size) / 8 * 8 } else {
+                    chance.Below(&dice, 256) * 8
+                }
+                const value = match chance.Below(&dice, 6) {
+                    0: none
+                    1: (1 << 63) - 1 + (1 << 63)
+                    2: chance.Below(&dice, 65536)
+                    3: (1 << 62) - chance.Below(&dice, 40000)
+                    4: chance.Below(&dice, 1 << 40) << 23
+                    _: chance.Below(&dice, 64)
+                }
+                store.PutLong(firstAt + place, value)
+                const most = chance.Below(&dice, bufferSize)
+                match end.Take(buffersAt, most, chance.Below(&dice, 2) == 0) {
+                    Ok(got): {
+                        expect(got.Size <= most, "more comes than there is room for")
+                        heard += 1
+                    }
+                    Err(error): { discard error }
+                }
+                match end.Put(piece(buffersAt, chance.Below(&dice, 20000)), chance.Below(&dice, 3)) {
+                    Ok(done): { expect(done <= 20000, "more goes than there is") }
+                    Err(error): { discard error }
+                }
+                discard end.CanRead() || end.CanWrite(most)
+                discard end.Waiting()
+                if chance.Below(&dice, 50) == 0 {
+                    match end.Read(buffersAt, 100, call.Ticks() + 1000) {
+                        Ok(got): { discard got }
+                        Err(error): { discard error }
+                    }
+                }
+            }
+            work.First.Close()
+            work.Second.Close()
+        }
+    }
+    say("pair: nonsense is harmless, heard ", heard)
+}
+
 extern c fn begin(rounds usize) never as _start {
     discard give(sharedAt, sharedPages)
     discard give(buffersAt, people * bufferSize / page)
@@ -452,6 +504,7 @@ extern c fn begin(rounds usize) never as _start {
         Rights = call.Read | call.Write Private = true
     }), "stacks")
     testSmall()
+    testNonsense(rounds)
     testStreams(rounds)
     testPrograms(rounds)
     call.Say("pair: all right\n")

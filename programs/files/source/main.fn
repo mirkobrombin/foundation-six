@@ -27,6 +27,7 @@ const withAnchor usize = 1
 const withChanges usize = 2
 // The notes that this program leaves for itself.
 const late usize = 1
+const sweep usize = 2
 const page usize = 4096
 
 const mostShared usize = 64 << 20
@@ -48,6 +49,8 @@ const wholeAt usize = 9 << 40
 const mostKept usize = 64
 const chunk usize = 1 << 20
 const listRoom usize = 65536
+// No gate has this mark.
+const transitMark usize = 1 << 63
 
 // A file that lies in memory as a whole, so that programs can show it at addresses of theirs.
 @layout(c)
@@ -86,6 +89,22 @@ struct Server {
     // The timer until changes are written, and whether it runs.
     timer usize
     isWaiting bool
+    // The client that holds the files in parcels.
+    transit usize
+    // How many places for parcels were ever used, how many of those are free again, and the first of them.
+    parcels usize
+    freeParcels usize
+    freeParcel usize
+    parts usize
+    freePart usize
+    // The timer that looks for parcels that nobody can get, and whether it runs.
+    sweeper usize
+    isSweeping bool
+    // The same for places to meet, and for those who came there.
+    meets usize
+    unusedMeet usize
+    callers usize
+    freeCaller usize
 }
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
@@ -125,6 +144,7 @@ fn why(problem files.Problem) usize {
 
 methods Server {
     fn look(&self, &disk store.Store, number usize) Result<files.Node, files.Problem> {
+        if (number & isMeet) != 0 return .Err(.Wrong)
         const root = self.volume.Root
         tree.Look(&disk, &self.volume, if number == paths.Root { root } else { number })
     }
@@ -182,14 +202,21 @@ methods Server {
         const wished = how >> 7 & 7
         if (wished & rights) != wished return paths.Denied
         if (wished & tree.ToWrite) != 0 {
-            if kind == .Folder return paths.Wrong
-            const allowed = if kind == .File { self.allows(client) } else { paths.Done }
+            // Without a hold it is only a question whether names may change there.
+            if kind == .Folder && (how & paths.Hold) != 0 return paths.Wrong
+            const allowed = if kind == .File || kind == .Folder { self.allows(client) } else { paths.Done }
             if allowed != paths.Done return allowed
         }
-        if bytes.Size != 0 && kind == .File && (rights & tree.ToRead) == 0 return paths.Denied
+        if bytes.Size != 0 && (how & paths.All) == 0 && kind == .File && (rights & tree.ToRead) == 0 return paths.Denied
         if wished != 0 { rights = wished }
         var read usize = 0
-        if bytes.Size != 0 && (kind == .File || kind == .Link) {
+        if (how & paths.All) != 0 {
+            if bytes.Size < paths.MoreSize || bytes.At % 8 != 0 return paths.Wrong
+            const more = tree.FurtherOf(&disk, &self.volume, node) else error {
+                return why(error)
+            }
+            putMore(from + bytes.At, tree.IdentityOf(self.volume), more)
+        } else if bytes.Size != 0 && (kind == .File || kind == .Link) {
             const got = tree.Read(&disk, &self.volume, node, 0, from + bytes.At, bytes.Size) else error {
                 return why(error)
             }
@@ -485,7 +512,8 @@ methods Server {
             return
         }
         const found = self.find(mark)
-        const isTaken = found != 0 && (what == paths.Watch || what == paths.Share)
+        const isTaken = found != 0 && (what == paths.Watch || what == paths.Share ||
+            what == paths.Pack || what == paths.Meet || what == paths.Reach)
         if attached != call.None && !isTaken { discard call.Drop(attached) }
         if found == 0 {
             message.Words[0] = paths.Unknown
@@ -517,6 +545,12 @@ methods Server {
             24: self.unwatch(mark, message.Words[1])
             25: self.share(&disk, client, from, attached, &message)
             27: self.further(&disk, client, &message)
+            28: self.tellSelf(client, &message)
+            29: self.pack(&disk, client, attached, &message)
+            30: self.unpack(&disk, client, &message)
+            31: self.meet(&disk, client, from, attached, &message)
+            32: self.reach(&disk, client, from, attached, &message)
+            33: self.accept(client, from, &message)
             26: self.open(&disk, client, from, &message)
             _: self.alter(&disk, client, from, what, &message)
         }
@@ -683,9 +717,24 @@ fn start(given usize) void {
         freeHold = 0
         timer = must(call.NewTimer(must(call.NewGate(door, none), "a gate"), late), "a timer")
         isWaiting = false
+        transit = 0
+        parcels = 0
+        freeParcels = 0
+        freeParcel = 0
+        parts = 0
+        freePart = 0
+        sweeper = must(call.NewTimer(must(call.NewGate(door, none), "a gate"), sweep), "a timer")
+        isSweeping = false
+        meets = 0
+        unusedMeet = 0
+        callers = 0
+        freeCaller = 0
     }
     discard give(tableAt, tableSize)
     discard give(holdsAt, holdsSize)
+    beginParcels()
+    beginMeets()
+    server.transit = server.enter(transitMark)
     var message = call.Empty()
     var isAnswer = false
     while true {
@@ -709,6 +758,7 @@ fn start(given usize) void {
                 Noted: {
                     // Every client can leave a note here. The worst is that changes are written early.
                     if (message.Words[0] & late) != 0 && server.isWaiting { discard server.save(&disk) }
+                    if (message.Words[0] & sweep) != 0 { server.sweepParcels(&disk) }
                 }
                 _: { call.Leave() }
             }

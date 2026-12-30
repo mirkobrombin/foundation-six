@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.change
+
+import std.atomic
+import six.call
+import six.chance
+import six.files
+import six.house
+import six.pairs
+import six.paths
+import six.store
+
+// Programs that find each other at sockets and names, and hand each other files.
+
+const bellAt usize = 7 << 40
+const endsAt usize = 8 << 40
+const endRoom usize = 1 << 24
+const talkerStacks usize = 9 << 40
+const pairRoom usize = 65536
+const talkers usize = 3
+
+// One end that this program made or accepted, at a place of its own.
+fn endAt(index usize, memory usize, token usize, side usize, how usize) pairs.End {
+    const form pairs.Form = if (how & paths.Borders) != 0 { .Messages } else { .Stream }
+    const end = pairs.Open(memory, call.None, token, side, form, endsAt + index * endRoom) else {
+        panic("an end cannot be opened")
+    }
+    end
+}
+
+fn newEnd(index usize, how usize) pairs.End {
+    const memory = must(pairs.NewPair(pairRoom), "a pair")
+    endAt(index, memory, must(pairs.NewToken(memory, pairs.First), "a token"), pairs.First, how)
+}
+
+fn whoOf(outcome Result<paths.Who, usize>) usize {
+    match outcome {
+        Ok(who): {
+            discard who
+            paths.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn guestOf(outcome Result<paths.Guest, usize>) usize {
+    match outcome {
+        Ok(guest): {
+            discard guest
+            paths.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn partOf(outcome Result<paths.Part, usize>) usize {
+    match outcome {
+        Ok(part): {
+            if part.Handle != call.None { discard call.Drop(part.Handle) }
+            paths.Done
+        }
+        Err(answer): answer
+    }
+}
+
+fn accepted(tree paths.Tree, meet usize) paths.Guest {
+    const guest = tree.Accept(meet, paths.Place { At = 3000 Size = 128 }) else error {
+        say("change: answer ", error)
+        panic("nobody is accepted")
+    }
+    guest
+}
+
+fn selfOf(tree paths.Tree) paths.Who {
+    const who = tree.Self() else error {
+        say("change: answer ", error)
+        panic("a program does not know who it is")
+    }
+    who
+}
+
+fn sameWho(one paths.Who, other paths.Who) bool {
+    one.Program == other.Program && one.User == other.User && one.Group == other.Group
+}
+
+fn bell(index usize) *atomic.Atomic<u32> {
+    // SAFETY: bounds: the page is shown before anybody asks, and has room for each number.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(bellAt + index * 64) }
+}
+
+fn rang(index usize) usize {
+    // SAFETY: the page stays.
+    unsafe { return usize.From((*bell(index)).Swap(0, .SequentiallyConsistent)) }
+}
+
+fn sleepFor(milliseconds usize) void { call.Sleep(call.Ticks() + milliseconds * house.Pace()) }
+
+fn sendByte(end pairs.End, value usize, key usize) void {
+    var byte = value
+    // SAFETY: the number lives as long as the call.
+    unsafe {
+        match end.Write(store.Piece {
+            From = pointerAddress(addressOf(byte))
+            Size = 1
+        }, key, 0) {
+            Ok(size): { expect(size == 1, "a byte is not written") }
+            Err(error): {
+                discard error
+                panic("a byte cannot be written")
+            }
+        }
+    }
+}
+
+fn hearByte(end pairs.End, wanted usize) usize {
+    var byte usize = 0
+    // SAFETY: the number lives as long as the call.
+    unsafe {
+        const got = end.Read(pointerAddress(addressOf(byte)), 8, call.Ticks() + 10000 * house.Pace()) else error {
+            discard error
+            panic("no byte comes")
+        }
+        expect(got.Size == 1 && byte == wanted, "another byte comes")
+        return got.Key
+    }
+}
+
+fn testMeeting(all paths.Tree, persons [4]paths.Tree, ring usize) void {
+    const root = paths.Root
+    const owner = persons[0]
+    const stranger = persons[3]
+    const nowhere = paths.NoPlace()
+    const file = need(all.Create(root, pathOf(all, pathAt, "/door"), aboutFor(0xc1ed, ownerUser, ownerGroup), nowhere,
+        0), "a socket")
+    discard need(all.Create(root, pathOf(all, pathAt, "/plain"), aboutFor(0x81ff, ownerUser, ownerGroup), nowhere, 0),
+        "a file")
+    const spare = must(pairs.NewPair(pairRoom), "a pair")
+    var isLate = false
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), 0, spare, 0, &isLate)), paths.Denied, "no right")
+    wants(howIs(all.Change(file, files.NewMode, plain(0x1ff), 0, 0)), paths.Done, "a mode")
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), 0, spare, 0, &isLate)), paths.Nobody, "nobody there")
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/none"), 0, spare, 0, &isLate)), paths.Missing,
+        "no such file")
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/plain"), 0, spare, 0, &isLate)), paths.Wrong, "no socket")
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), 0, ring, 0, &isLate)), paths.Wrong, "no pair")
+    wants(resultOf(stranger.Meet(root, pathOf(stranger, 0, "/door"), 0, 2, ring, 0)), paths.Denied, "not the owner")
+    wants(resultOf(owner.Meet(root, pathOf(owner, 0, "/plain"), 0, 2, ring, 0)), paths.Wrong, "listening at a file")
+    const meet = need(owner.Meet(root, pathOf(owner, 0, "/door"), 0, 2, ring, 0), "listening")
+    wants(resultOf(owner.Meet(root, pathOf(owner, 0, "/door"), 0, 2, ring, 0)), paths.Exists, "listening twice")
+    wants(guestOf(owner.Accept(meet, nowhere)), paths.Nothing, "somebody came")
+    wants(guestOf(stranger.Accept(meet, nowhere)), paths.Missing, "a stranger accepts")
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), paths.Borders, spare, 0, &isLate)), paths.Other,
+        "another form")
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), 0, spare, meet, &isLate)), paths.Denied,
+        "the name of somebody else")
+    expect(rang(0) == 0, "the bell rings too early")
+    // Two find room, the third one is told so, or waits.
+    var ends [3]pairs.End = [newEnd(0, 0), newEnd(1, 0), newEnd(2, 0)]
+    for index in none..3 {
+        const path = pathOf(stranger, 0, "/door")
+        if index == 2 {
+            wants(whoOf(stranger.Reach(root, path, paths.NoWait, ends[index].Memory, 0, &isLate)), paths.Full,
+                "a full place")
+        }
+        const who = stranger.Reach(root, path, 0, ends[index].Memory, 0, &isLate) else error {
+            say("change: answer ", error)
+            panic("nobody is reached")
+        }
+        expect(sameWho(who, selfOf(owner)), "somebody else listens")
+        expect(isLate == (index == 2), "a turn is another one")
+        sendByte(ends[index], 65 + index, 0)
+    }
+    expect(rang(0) == paths.Called, "the bell does not ring")
+    expect(!ends[2].AwaitTurn(call.Ticks() + 20 * house.Pace()), "a turn comes too early")
+    for index in none..3 {
+        const guest = accepted(owner, meet)
+        expect(sameWho(guest.Who, selfOf(stranger)) && guest.NameSize == 0, "somebody else came")
+        const other = endAt(8 + index, guest.Pair, guest.Token, pairs.Second, 0)
+        discard hearByte(other, 65 + index)
+        sendByte(other, 97 + index, 0)
+        discard hearByte(ends[index], 97 + index)
+        if index == 0 { expect(ends[2].AwaitTurn(call.Ticks() + 10000 * house.Pace()), "no turn comes") }
+        ends[index].Close()
+        match other.Take(bellAt + 2048, 8, false) {
+            Ok(got): {
+                discard got
+                panic("something comes after the end")
+            }
+            Err(error): { expect(error == .Ended, "an end is not heard") }
+        }
+        other.Close()
+    }
+    wants(guestOf(owner.Accept(meet, nowhere)), paths.Nothing, "somebody else came")
+    // Who still waits when nobody listens any more hears that, and the place is free again.
+    const last = newEnd(0, 0)
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), 0, last.Memory, 0, &isLate)), paths.Done,
+        "the last one")
+    wants(howIs(owner.LetGo(meet)), paths.Done, "not listening any more")
+    expect(last.IsAlone(), "nobody says that nobody listens")
+    last.Close()
+    wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "/door"), 0, spare, 0, &isLate)), paths.Nobody, "nobody there")
+    wants(guestOf(owner.Accept(meet, nowhere)), paths.Missing, "an old number")
+    // The socket goes with its name, and whoever listens there does so until the end.
+    const again = need(owner.Meet(root, pathOf(owner, 0, "/door"), 0, 2, ring, 0), "listening again")
+    expect(again != meet, "a number is there twice")
+    wants(resultOf(all.Remove(root, pathOf(all, pathAt, "/door"), 0)), paths.Done, "removing the socket")
+    discard need(all.Create(root, pathOf(all, pathAt, "/door"), aboutFor(0xc1ff, ownerUser, ownerGroup), nowhere, 0),
+        "")
+    const newer = need(owner.Meet(root, pathOf(owner, 0, "/door"), 0, 2, ring, 0), "listening at a new socket")
+    wants(howIs(owner.LetGo(again)), paths.Done, "the old one")
+    wants(howIs(owner.LetGo(newer)), paths.Done, "the new one")
+    discard call.Drop(spare)
+}
+
+// Names that are no files, messages, and names that the other side hears.
+fn testNameless(persons [4]paths.Tree, ring usize) void {
+    const root = paths.Root
+    const owner = persons[0]
+    const stranger = persons[3]
+    const how = paths.Nameless | paths.Borders
+    const meet = need(owner.Meet(root, pathOf(owner, 0, "log/here"), how, 9, ring, 0), "a name")
+    wants(resultOf(stranger.Meet(root, pathOf(stranger, 0, "log/here"), how, 9, ring, 0)), paths.Exists,
+        "the same name")
+    const mine = need(stranger.Meet(root, pathOf(stranger, 0, "me"), how, 9, ring, 64), "another name")
+    discard rang(0)
+    var isLate = false
+    var senders [3]pairs.End = [newEnd(0, how), newEnd(1, how), newEnd(2, how)]
+    var heard [3]pairs.End = senders
+    for index in none..3 {
+        const name = if index == 1 { mine } else { 0 }
+        wants(whoOf(stranger.Reach(root, pathOf(stranger, 0, "log/here"), how, senders[index].Memory, name, &isLate)),
+            paths.Done, "reaching a name")
+        const guest = accepted(owner, meet)
+        const wanted usize = if index == 1 { 2 } else { 0 }
+        const text = store.Piece {
+            From = owner.Memory + 3000
+            Size = 2
+        }
+        expect(guest.NameSize == wanted, "the other side has another name")
+        expect(wanted == 0 || text.Byte(0) == 109 && text.Byte(1) == 101, "the name is another one")
+        heard[index] = endAt(8 + index, guest.Pair, guest.Token, pairs.Second, how)
+    }
+    // Messages of several senders come in the order in which they were sent, also from who is gone already.
+    const order [6]usize = [2, 0, 1, 1, 2, 0]
+    for at in none..6 { sendByte(senders[order[at]], 48 + at, 0) }
+    for index in none..3 { senders[index].Close() }
+    for at in none..6 {
+        var best = none
+        var first usize = 0
+        for index in none..3 {
+            match heard[index].Take(bellAt + 2048, 8, true) {
+                Ok(got): {
+                    if first == 0 || got.Sent < first {
+                        first = got.Sent
+                        best = index
+                    }
+                }
+                Err(error): { expect(error == .Ended, "a message is missing") }
+            }
+        }
+        expect(best == order[at], "messages come in another order")
+        discard hearByte(heard[best], 48 + at)
+    }
+    for index in none..3 { heard[index].Close() }
+    // A program that is gone listens nowhere.
+    wants(howIs(stranger.LetGo(mine)), paths.Done, "a name goes")
+    wants(howIs(owner.LetGo(meet)), paths.Done, "a name goes")
+}
+
+fn fileIn(number usize, rights usize, word usize) paths.Part {
+    paths.Part {
+        Words = [word, 2, 3, 4]
+        File = number
+        Rights = rights
+        Handle = call.None
+    }
+}
+
+fn testParcels(all paths.Tree, persons [4]paths.Tree) void {
+    const root = paths.Root
+    const owner = persons[0]
+    const stranger = persons[3]
+    const nowhere = paths.NoPlace()
+    const file = need(all.Create(root, pathOf(all, pathAt, "/given"), aboutFor(0x8180, ownerUser, ownerGroup), nowhere,
+        0), "a file")
+    const bytes = paths.Place {
+        At = 1024
+        Size = 100
+    }
+    discard heldAs(owner, "/given", paths.ToRead | paths.ToWrite)
+    wants(resultOf(owner.Write(file, 0, bytes)), paths.Done, "writing")
+    const memory = must(pairs.NewPair(pairRoom), "a pair")
+    const copy = must(call.Copy(memory, call.All), "a copy")
+    const one = endAt(0, memory, must(pairs.NewToken(memory, pairs.First), "a token"), pairs.First, 0)
+    const other = endAt(1, copy, must(pairs.NewToken(memory, pairs.Second), "a token"), pairs.Second, 0)
+    const key = need(owner.NewParcel(memory), "a parcel")
+    wants(howIs(owner.Pack(key, fileIn(file, paths.ToRead, 77))), paths.Done, "a file in a parcel")
+    wants(howIs(stranger.Pack(key, fileIn(file, paths.ToRead, 1))), paths.Denied, "a file that is not held")
+    const gift = must(call.NewMemory(3), "memory")
+    wants(howIs(owner.Pack(key, paths.Part {
+        Words = [5, 6, 7, 8]
+        File = paths.Root
+        Rights = 0
+        Handle = gift
+    })), paths.Done, "a handle in a parcel")
+    discard call.Drop(gift)
+    sendByte(one, 88, key)
+    // The file stays, though nobody has it but the parcel.
+    wants(howIs(owner.LetGo(file)), paths.Done, "letting go")
+    wants(resultOf(all.Remove(root, pathOf(all, pathAt, "/given"), 0)), paths.Done, "removing the file")
+    var left usize = 0
+    const came = hearByte(other, 88)
+    expect(came == key, "another key comes")
+    wants(partOf(stranger.Unpack(key + 4096, &left)), paths.Missing, "a guessed key")
+    const first = stranger.Unpack(came, &left) else error {
+        say("change: answer ", error)
+        panic("a parcel cannot be opened")
+    }
+    expect(left == 1 && first.File == file && first.Words[0] == 77 && first.Words[3] == 4, "a part is another one")
+    expect(first.Rights == paths.ToRead && first.Handle == call.None, "a part has other rights")
+    const second = stranger.Unpack(came, &left) else error {
+        say("change: answer ", error)
+        panic("a parcel is not whole")
+    }
+    expect(left == 0 && second.File == paths.Root && second.Words[1] == 6, "a second part is another one")
+    expect(must(call.Look(second.Handle), "to look") == 3, "a handle is another one")
+    discard call.Drop(second.Handle)
+    wants(partOf(stranger.Unpack(came, &left)), paths.Missing, "a parcel is there twice")
+    wants(resultOf(stranger.Read(file, 0, 1024, 100)), paths.Done, "reading what was given")
+    wants(resultOf(stranger.Write(file, 0, bytes)), paths.Denied, "writing what was given for reading")
+    // Rights only become fewer.
+    const more = need(stranger.NewParcel(memory), "another parcel")
+    wants(howIs(stranger.Pack(more, fileIn(file, paths.ToWrite, 0))), paths.Denied, "more than one has")
+    wants(howIs(stranger.Pack(more, fileIn(file, paths.ToRead, 0))), paths.Done, "as much as one has")
+    wants(howIs(stranger.LetGo(file)), paths.Done, "letting go")
+    // Nobody can fill the service, and what nobody can get any more goes away by itself.
+    var made usize = 1
+    while resultOf(stranger.NewParcel(memory)) == paths.Done { made += 1 }
+    expect(made == 512, "a user has another number of parcels")
+    wants(resultOf(owner.NewParcel(memory)), paths.Done, "a parcel of somebody else")
+    one.Close()
+    sleepFor(1500)
+    wants(partOf(stranger.Unpack(more + 4096, &left)), paths.Missing, "a guessed key")
+    wants(howIs(stranger.Pack(more, fileIn(paths.Root, 0, 0))), paths.Done, "a parcel goes too early")
+    other.Close()
+    sleepFor(2500)
+    wants(partOf(stranger.Unpack(more, &left)), paths.Missing, "a parcel stays")
+    const last = newEnd(0, 0)
+    wants(resultOf(stranger.NewParcel(last.Memory)), paths.Done, "a parcel after the others")
+    discard call.Drop(must(pairs.NewToken(last.Memory, pairs.Second), "a token"))
+    last.Close()
+}
+
+@layout(c)
+struct Crowd {
+    Trees [4]paths.Tree
+    Rounds usize
+    Good atomic.Atomic<usize>
+    Broken atomic.Atomic<usize>
+    Ended atomic.Atomic<u32>
+}
+
+export c var crowd Crowd as six_change_crowd = Crowd {}
+
+// Connects again and again, writes a number and hears it back.
+extern c fn talk(index usize) never as six_change_talk {
+    // SAFETY: what is read here was written before the thread began, and the rest is atomic.
+    unsafe {
+        const tree = crowd.Trees[index]
+        for round in none..crowd.Rounds {
+            const end = newEnd(16 + index, 0)
+            var isLate = false
+            var isGood = false
+            const answer = whoOf(tree.Reach(paths.Root, pathOf(tree, 0, "/crowd"), 0, end.Memory, 0, &isLate))
+            if answer == paths.Done {
+                var number = round * 8 + index
+                const at = bellAt + 1024 + index * 64
+                store.PutLong(at, number)
+                const date = call.Ticks() + 30000 * house.Pace()
+                match end.Write(store.Piece {
+                    From = at
+                    Size = 8
+                }, 0, date) {
+                    Ok(size): { isGood = size == 8 }
+                    Err(error): { expect(error == .Broken, "a number is not written in time") }
+                }
+                if isGood {
+                    match end.Read(at, 8, date) {
+                        Ok(got): {
+                            const heard = store.Piece {
+                                From = at
+                                Size = 8
+                            }
+                            expect(got.Size == 8 && heard.Long(0) == number + 1, "another number comes back")
+                        }
+                        Err(error): {
+                            expect(error == .Ended, "a number does not come back in time")
+                            isGood = false
+                        }
+                    }
+                }
+            } else {
+                expect(answer == paths.Nobody || answer == paths.Lost, "a socket gives another answer")
+                sleepFor(1)
+            }
+            end.Close()
+            discard if isGood { crowd.Good.Add(1, .Relaxed) } else { crowd.Broken.Add(1, .Relaxed) }
+        }
+        discard crowd.Ended.Add(1, .Release)
+        discard (*bell(1)).Add(4, .SequentiallyConsistent)
+        discard call.Wake(*bell(1), 1)
+    }
+    call.LeaveThread()
+}
+
+// One program listens for many, also when the service of files fails in between.
+fn testCrowd(all paths.Tree, persons [4]paths.Tree, ring usize, rounds usize, mayFail bool) void {
+    const root = paths.Root
+    const owner = persons[0]
+    var isMade = false
+    while !isMade {
+        const made = resultOf(all.Create(root, pathOf(all, pathAt, "/crowd"), aboutFor(0xc1ff, ownerUser, ownerGroup),
+            paths.NoPlace(), 0))
+        isMade = (made == paths.Done || made == paths.Exists) && howIs(all.KeepAll()) == paths.Done
+        expect(isMade || mayFail, "no socket for many")
+    }
+    // SAFETY: the threads begin afterwards.
+    unsafe {
+        crowd.Trees = [persons[1], persons[2], persons[3], all]
+        crowd.Rounds = rounds
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = call.None Offset = 0 From = talkerStacks End = talkerStacks + talkers * 65536
+            Rights = call.Read | call.Write Private = true
+        }), "stacks")
+        for index in none..talkers {
+            discard must(call.Start(talk, talkerStacks + (index + 1) * 65536, index), "a thread")
+        }
+        var times usize = 0
+        var meet usize = 0
+        while usize.From(crowd.Ended.Load(.Acquire)) != talkers {
+            const seen = (*bell(1)).Load(.SequentiallyConsistent)
+            if meet == 0 || (seen & 2) != 0 {
+                discard (*bell(1)).Swap(0, .SequentiallyConsistent)
+                if meet != 0 { discard howIs(owner.LetGo(meet)) }
+                meet = 0
+                match owner.Meet(root, pathOf(owner, 0, "/crowd"), 0, 2, ring, 64) {
+                    Ok(number): {
+                        meet = number
+                        times += 1
+                    }
+                    Err(answer): {
+                        expect(mayFail && (answer == paths.Lost || answer == paths.Exists), "nobody can listen")
+                    }
+                }
+                continue
+            }
+            discard (*bell(1)).CompareExchange(seen, 0, .SequentiallyConsistent)
+            const answer = owner.Accept(meet, paths.NoPlace())
+            match answer {
+                Ok(guest): { serve(guest) }
+                Err(error): {
+                    if error == paths.Nothing {
+                        if (*bell(1)).Load(.SequentiallyConsistent) == 0 {
+                            match call.Wait(*bell(1), 0, call.Ticks() + 5000 * house.Pace()) {
+                                Ok(value): { discard value }
+                                Err(refusal): {
+                                    say("change: talkers ended ", usize.From(crowd.Ended.Load(.Acquire)))
+                                    say("change: right ", crowd.Good.Load(.Acquire))
+                                    say("change: broken ", crowd.Broken.Load(.Acquire))
+                                    say("change: bell ", usize.From((*bell(1)).Load(.SequentiallyConsistent)))
+                                    expect(refusal != .Late, "nobody comes for a long time")
+                                }
+                            }
+                        }
+                    } else {
+                        expect(mayFail, "a crowd cannot be accepted")
+                        discard (*bell(1)).CompareExchange(0, 2, .SequentiallyConsistent)
+                    }
+                }
+            }
+        }
+        discard howIs(owner.LetGo(meet))
+        call.Say("change: connections right ")
+        call.SayNumber(crowd.Good.Load(.Acquire))
+        call.Say(", broken ")
+        call.SayNumber(crowd.Broken.Load(.Acquire))
+        say(", listened anew ", times - 1)
+        expect(crowd.Good.Load(.Acquire) != 0 && (mayFail || crowd.Broken.Load(.Acquire) == 0), "connections broke")
+    }
+}
+
+// Gives a number back, one larger.
+fn serve(guest paths.Guest) void {
+    const end = endAt(15, guest.Pair, guest.Token, pairs.Second, 0)
+    const at = bellAt + 2048
+    match end.Read(at, 8, 0) {
+        Ok(got): {
+            expect(got.Size == 8, "a number comes in parts")
+            const piece = store.Piece {
+                From = at
+                Size = 8
+            }
+            store.PutLong(at, piece.Long(0) + 1)
+            match end.Write(piece, 0, 0) {
+                Ok(size): { expect(size == 8, "a number goes in parts") }
+                Err(error): { expect(error == .Broken, "a number does not go") }
+            }
+        }
+        Err(error): { expect(error == .Ended, "a connection ends in another way") }
+    }
+    end.Close()
+}
+
+// The further facts with the first ones, and the question who may change the names of a folder.
+fn testQuestions(all paths.Tree, persons [4]paths.Tree) void {
+    const root = paths.Root
+    const file = need(all.Create(root, pathOf(all, pathAt, "/facts"), plain(0x81a4), paths.NoPlace(), 0), "a file")
+    const path = pathOf(all, pathAt, "/facts")
+    const about = opened(all.Get(root, path.At, path.Size, paths.All, 4096, paths.MoreSize), "facts")
+    const more = all.MoreAt(4096)
+    const same = all.Further(file) else error {
+        say("change: answer ", error)
+        panic("nothing further")
+    }
+    expect(about.Number == file && more.Disk == same.Disk && more.UseSeconds == same.UseSeconds, "facts are others")
+    expect(more.ChangeSeconds == same.ChangeSeconds && more.BirthNanoseconds == same.BirthNanoseconds,
+        "facts are others")
+    wants(answerOf(all.Get(root, path.At, path.Size, paths.All, 4096, 8)), paths.Wrong, "no room for facts")
+    discard need(all.Create(root, pathOf(all, pathAt, "/asked"), aboutFor(0x41e8, ownerUser, ownerGroup),
+        paths.NoPlace(), 0), "a folder")
+    // The owner may, and so may the user 0. The group may only read.
+    for index in none..4 {
+        const tree = persons[index]
+        const at = pathOf(tree, 0, "/asked")
+        const wanted = if index == 0 { paths.Done } else { paths.Denied }
+        wants(answerOf(tree.Get(root, at.At, at.Size, paths.ToWrite, 0, 0)), wanted, "changing names")
+        const reads = if index == 3 { paths.Denied } else { paths.Done }
+        wants(answerOf(tree.Get(root, at.At, at.Size, paths.ToRead, 0, 0)), reads, "reading names")
+    }
+    const at = pathOf(all, pathAt, "/asked")
+    wants(answerOf(all.Get(root, at.At, at.Size, paths.ToWrite, 0, 0)), paths.Done, "the user 0 changes names")
+    wants(answerOf(all.Open(root, at, paths.ToWrite | paths.Hold, plain(0), paths.NoPlace())), paths.Wrong,
+        "a folder is open for writing")
+}
+
+// A user asks for whatever comes by chance. The service answers each time and goes on.
+fn testNonsense(all paths.Tree, tree paths.Tree, ring usize, count usize) void {
+    var dice usize = 21
+    var good usize = 0
+    const first usize = 1
+    const names = ["/", "/door", "/crowd", "/plain", "here", "/nonsense/a", ""]
+    const spare = must(pairs.NewPair(pairRoom), "a pair")
+    discard need(all.Create(paths.Root, pathOf(all, pathAt, "/nonsense"), plain(0x41ff), paths.NoPlace(), 0),
+        "a folder")
+    var known [8]usize = [0; 8]
+    for round in none..count {
+        const name = pathOf(tree, chance.Below(&dice, 4) * 512, names[chance.Below(&dice, 7)])
+        var message = call.Empty()
+        message.Words[0] = chance.Below(&dice, 36)
+        for index in first..8 {
+            message.Words[index] = match chance.Below(&dice, 8) {
+                0: name.Word()
+                1: known[chance.Below(&dice, 8)]
+                2: chance.Below(&dice, 1 << 60) * 16 + chance.Below(&dice, 16)
+                3: chance.Below(&dice, 1 << 13)
+                4: isMeetBit | chance.Below(&dice, 8)
+                _: chance.Below(&dice, 8)
+            }
+        }
+        const kind = chance.Below(&dice, 4)
+        if kind == 1 { call.Attach(&message, spare, call.All) }
+        if kind == 2 { call.Attach(&message, ring, call.Read | call.Write) }
+        match call.Call(tree.Gate, &message) {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                say("change: request ", round)
+                panic("the service does not answer")
+            }
+        }
+        const handle = call.Attached(&message)
+        if handle != call.None { discard call.Drop(handle) }
+        if message.Words[0] == paths.Done {
+            good += 1
+            known[chance.Below(&dice, 8)] = message.Words[1]
+        }
+    }
+    discard call.Drop(spare)
+    say("change: nonsense is harmless, done of it ", good)
+}
+
+const isMeetBit usize = 1 << 62
+
+fn testMeetings(all paths.Tree, rounds usize, mayFail bool) void {
+    const persons = [personOf(all, 0, ownerUser, strangerGroup, ownerGroup), personOf(all, 1, 1001, ownerGroup, 0),
+        personOf(all, 2, 1002, strangerGroup, ownerGroup), personOf(all, 3, strangerUser, strangerGroup, 0)]
+    const ring = must(call.NewMemory(1), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = ring Offset = 0 From = bellAt End = bellAt + page Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    discard rang(0)
+    if !mayFail {
+        testQuestions(all, persons)
+        call.Say("change: facts and questions are right\n")
+        testMeeting(all, persons, ring)
+        call.Say("change: sockets are right\n")
+        testNameless(persons, ring)
+        call.Say("change: names without files are right\n")
+        testParcels(all, persons)
+        call.Say("change: parcels are right\n")
+    }
+    testCrowd(all, persons, ring, rounds, mayFail)
+    if !mayFail { testNonsense(all, persons[3], ring, rounds * 100) }
+}

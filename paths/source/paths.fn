@@ -43,6 +43,12 @@ const Unwatch usize = 24
 const Share usize = 25
 const Open usize = 26
 const Further usize = 27
+const Self usize = 28
+const Pack usize = 29
+const Unpack usize = 30
+const Meet usize = 31
+const Reach usize = 32
+const Accept usize = 33
 
 /// What an answer says, in its first number.
 const Done usize = 0
@@ -65,6 +71,12 @@ const Fixed usize = 9
 /// The user of this program may not do that with this file or folder. Any other user than 0 also has to hold a file
 /// before its number is good for something, except for `Root`.
 const Denied usize = 10
+/// Nobody listens at this socket.
+const Nobody usize = 11
+/// Whoever listens there wants bytes in the other form.
+const Other usize = 12
+/// Nobody came yet.
+const Nothing usize = 13
 
 /// Look at a link itself, not at what it leads to.
 const Stay usize = 1
@@ -85,12 +97,28 @@ const Empty usize = 64
 const ToRun usize = 128
 const ToWrite usize = 256
 const ToRead usize = 512
+/// Not the first bytes, but what `Further` tells, as `MoreSize` bytes that `MoreAt` reads.
+const All usize = 1024
+const MoreSize usize = 64
 /// Not a time that is given, but this moment, for `Change` and `SetTimes`.
 const Now usize = 32
 
 // For `Share`: a person is named, and no changes are allowed.
 const Named usize = 1
 const OnlyRead usize = 2
+
+/// For `Meet` and `Reach`: the name is no path but only exists as long as somebody listens there, bytes go in messages,
+/// somebody else is named, which only the user 0 can, and a full place gives `Full` at once.
+const Nameless usize = 1
+const Borders usize = 2
+const Speaks usize = 4
+const NoWait usize = 8
+/// The bits in the word of whoever listens: somebody came, and the program with the files failed, so the place to meet
+/// is gone.
+const Called usize = 1
+const WentAway usize = 2
+// Among the rights of a part of a parcel.
+const HasFile usize = 16
 /// The most groups of a person besides the first one.
 const MostGroups usize = 32
 /// How many letters `CreateUnused` puts behind a name.
@@ -119,6 +147,28 @@ fn PlaceOf(word usize) Place {
 /// The second number for a file in the list of `ShareFor`, from some of `ToRun`, `ToWrite` and `ToRead`.
 fn Right(bits usize) usize { bits >> 7 & 7 }
 
+fn moreFrom(words [8]usize) More {
+    const low usize = 0xffffffff
+    More {
+        Disk = words[1]
+        UseSeconds = words[2]
+        UseNanoseconds = words[5] >> 32
+        ChangeSeconds = words[3]
+        ChangeNanoseconds = words[5] & low
+        BirthSeconds = words[4]
+        BirthNanoseconds = words[6]
+    }
+}
+
+fn whoFrom(words [8]usize) Who {
+    const low usize = 0xffffffff
+    Who {
+        Program = words[2]
+        User = words[1] >> 32
+        Group = words[1] & low
+    }
+}
+
 /// No bytes.
 fn NoPlace() Place {
     Place {
@@ -136,6 +186,7 @@ methods Place {
 fn MarkOf(size usize) usize { (size + 4095) / 4096 * 4096 }
 
 /// Files that this program can read, with the memory that both sides share.
+@layout(c)
 struct Tree {
     Gate usize
     Memory usize
@@ -152,6 +203,34 @@ struct Person {
     Group usize
     /// Where other groups lie in the shared memory, at most `MostGroups`, each a number of four bytes.
     Groups Place
+}
+
+/// Who a program is for others.
+struct Who {
+    /// Unique among all programs since the machine started.
+    Program usize
+    User usize
+    Group usize
+}
+
+/// Something in a parcel.
+struct Part {
+    /// Whatever the other side needs to know.
+    Words [4]usize
+    /// The number of a file that the program holds, or `Root` for none, and some of `ToRun`, `ToWrite` and `ToRead`.
+    File usize
+    Rights usize
+    /// A handle, or `call.None`.
+    Handle usize
+}
+
+/// Somebody who connected. The pair and the token are for the second end of `pairs.Open`.
+struct Guest {
+    Who Who
+    Pair usize
+    Token usize
+    /// How long the name of the other side is, which can be more than there was room for.
+    NameSize usize
 }
 
 /// What few programs ask about a file.
@@ -298,8 +377,8 @@ methods Tree {
         .Ok(aboutFrom(message.Words))
     }
 
-    /// Opens a file by its path in one message. `how` has some of the bits `Stay`, `Hold`, `Make` with what `about` says
-    /// about a new file, `Fresh`, and `Empty`. The first bytes are read like with `Get`. A link to a missing file
+    /// Opens a file by its path in one message. `how` has some of the bits `Stay`, `Hold`, `Make` with what `about`
+    /// says about a new file, `Fresh`, and `Empty`. The first bytes are read like with `Get`. A link to a missing file
     /// makes the file that it names.
     fn Open(self, folder usize, path Place, how usize, about files.About, into Place) Result<About, usize> {
         var message = call.Empty()
@@ -354,8 +433,8 @@ methods Tree {
     /// A whole file as memory that can be read, run, and passed on, with zeros behind its last byte. Every
     /// program that asks gets the same memory. `size` becomes the size of the file. An empty file has none.
     ///
-    /// The memory has one page more, at `MarkOf`. Its first four bytes are 0 as long as the memory is what the file has,
-    /// and become 1 before the file changes. Who copies bytes and finds 0 there afterwards has them as they were.
+    /// The memory has one page more, at `MarkOf`. Its first four bytes are 0 as long as the memory is what the file
+    /// has, and become 1 before the file changes. Who copies bytes and finds 0 there afterwards has them as they were.
     fn Whole(self, number usize, &size usize) Result<usize, usize> {
         var message = call.Empty()
         const answer = self.request([Whole, number, 0, 0, 0, 0, 0, 0], &message)
@@ -435,7 +514,9 @@ methods Tree {
         message.Words = [Watch, number, bits, 0, 0, 0, 0, 0]
         call.Attach(&message, gate, 0)
         const answer = ask(self.Gate, &message)
-        if answer == Unknown return if join(self.Gate, self.shared, self.Size, true) { .Err(Lost) } else { .Err(Broken) }
+        if answer == Unknown {
+            return if join(self.Gate, self.shared, self.Size, true) { .Err(Lost) } else { .Err(Broken) }
+        }
         if answer != Done return .Err(answer)
         .Ok(message.Words[1])
     }
@@ -522,15 +603,133 @@ methods Tree {
         var message = call.Empty()
         const answer = self.request([Further, number, 0, 0, 0, 0, 0, 0], &message)
         if answer != Done return .Err(answer)
-        const low usize = 0xffffffff
-        .Ok(More {
-            Disk = message.Words[1]
-            UseSeconds = message.Words[2]
-            UseNanoseconds = message.Words[5] >> 32
-            ChangeSeconds = message.Words[3]
-            ChangeNanoseconds = message.Words[5] & low
-            BirthSeconds = message.Words[4]
-            BirthNanoseconds = message.Words[6]
+        .Ok(moreFrom(message.Words))
+    }
+
+    /// The answer of `Get` or `Open` with `All`, from the place in the shared memory that was named there.
+    fn MoreAt(self, at usize) More {
+        var words [8]usize = [0; 8]
+        for index in none..8 { words[index] = self.long(at + index * 8) }
+        moreFrom(words)
+    }
+
+    /// Who this program is for others: its number, which no other program ever has, its user and its group.
+    fn Self(self) Result<Who, usize> {
+        var message = call.Empty()
+        const answer = self.request([Self, 0, 0, 0, 0, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        .Ok(Who {
+            Program = message.Words[1]
+            User = message.Words[2]
+            Group = message.Words[3]
+        })
+    }
+
+    // For messages with a handle, which stays here.
+    fn askWith(self, words [8]usize, handle usize, rights usize, &message call.Message) usize {
+        while true {
+            message = call.Empty()
+            message.Words = words
+            if handle != call.None { call.Attach(&message, handle, rights) }
+            const answer = ask(self.Gate, &message)
+            if answer != Unknown return answer
+            if !join(self.Gate, self.shared, self.Size, true) return Broken
+        }
+        Broken
+    }
+
+    /// Begins a parcel for whoever has the other end of a pair, and gives its key. It takes parts with `Pack`, goes
+    /// away when the tokens of both ends of the pair are gone, and is lost when the program with the files fails.
+    fn NewParcel(self, pair usize) Result<usize, usize> {
+        var message = call.Empty()
+        const answer = self.askWith([Pack, 0, 0, 0, 0, 0, 0, 0], pair, call.Read, &message)
+        if answer != Done return .Err(answer)
+        .Ok(message.Words[1])
+    }
+
+    /// Puts something into a parcel. Whoever unpacks it holds the file with these rights, or has the handle with those
+    /// that this program has. Both stay here as well.
+    fn Pack(self, key usize, part Part) Result<void, usize> {
+        const hasFile usize = if part.File == Root { 0 } else { HasFile }
+        var message = call.Empty()
+        const answer = self.askWith([Pack, key, part.Words[0], part.Words[1], part.Words[2], part.Words[3], part.File,
+            Right(part.Rights) | hasFile], part.Handle, call.All, &message)
+        if answer == Done { .Ok } else { .Err(answer) }
+    }
+
+    /// Takes the next part out of a parcel, and says how many are left. With the last one the parcel is gone.
+    fn Unpack(self, key usize, &left usize) Result<Part, usize> {
+        var message = call.Empty()
+        const answer = self.request([Unpack, key, 0, 0, 0, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        left = message.Words[1]
+        const hasFile = (message.Words[7] & HasFile) != 0
+        .Ok(Part {
+            Words = [message.Words[2], message.Words[3], message.Words[4], message.Words[5]]
+            File = if hasFile { message.Words[6] } else { Root }
+            Rights = (message.Words[7] & 7) << 7
+            Handle = call.Attached(&message)
+        })
+    }
+
+    /// Throws a parcel away.
+    fn DropParcel(self, key usize) void { discard self.tell([Unpack, key, 1, 0, 0, 0, 0, 0]) }
+
+    /// Listens at a file of the kind Socket, which has to belong to the user of this program, or at a name with
+    /// `Nameless`. `how` can also have `Borders`. So many can wait until they are accepted. When somebody comes, the
+    /// word at a place in the memory gets the bit `Called`, and whoever waits for it wakes. Clear the bit first and
+    /// call `Accept` until it gives `Nothing`, then wait. The page of the word has to be in use.
+    ///
+    /// The answer is a number that is held like a file, also by other programs. When all let it go, the place is free.
+    fn Meet(self, folder usize, path Place, how usize, limit usize, memory usize, offset usize) Result<usize, usize> {
+        var message = call.Empty()
+        const answer = self.askWith([Meet, folder, path.Word(), how, limit, offset, 0, 0], memory,
+            call.Read | call.Write, &message)
+        if answer != Done return .Err(answer)
+        .Ok(message.Words[1])
+    }
+
+    /// Connects to whoever listens at a socket, with the memory of a pair, of which this program has the first end. It
+    /// can write at once. `mine` is a number from `Meet` that the other side shall hear the name of, or 0. When
+    /// `isLate` becomes true, others were first, and `AwaitTurn` waits for them. Gives who listens.
+    fn Reach(self, folder usize, path Place, how usize, pair usize, mine usize, &isLate bool) Result<Who, usize> {
+        self.reachAs([Reach, folder, path.Word(), how, mine, 0, 0, 0], pair, &isLate)
+    }
+
+    /// The same for somebody else, which only the user 0 can say.
+    fn ReachFor(self, folder usize, path Place, how usize, pair usize, mine usize, who Who,
+        &isLate bool) Result<Who, usize> {
+        self.reachAs([Reach, folder, path.Word(), how | Speaks, mine, who.User << 32 | who.Group, who.Program, 0], pair,
+            &isLate)
+    }
+
+    fn reachAs(self, words [8]usize, pair usize, &isLate bool) Result<Who, usize> {
+        var message = call.Empty()
+        const answer = self.askWith(words, pair, call.Read | call.Write | call.Give, &message)
+        if answer != Done return .Err(answer)
+        isLate = message.Words[3] != 0
+        .Ok(whoFrom(message.Words))
+    }
+
+    /// Takes the next one who came to a place where this program listens, or gives `Nothing`. The name of the other
+    /// side goes to a place in the shared memory, if it has one.
+    fn Accept(self, meet usize, name Place) Result<Guest, usize> {
+        var message = call.Empty()
+        const answer = self.request([Accept, meet, name.Word(), 0, 0, 0, 0, 0], &message)
+        if answer != Done return .Err(answer)
+        const memory = call.Attached(&message)
+        const who = whoFrom(message.Words)
+        const size = message.Words[5]
+        var left usize = 0
+        const part = self.Unpack(message.Words[3], &left) else error {
+            discard call.Drop(memory)
+            return .Err(error)
+        }
+        .Ok(Guest {
+            Who = who
+            Pair = memory
+            Token = part.Handle
+            NameSize = size
         })
     }
 

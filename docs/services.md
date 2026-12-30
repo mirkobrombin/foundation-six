@@ -105,6 +105,17 @@ keeps what was allowed at that moment, whatever others change. `ShareFor` can al
 The users stand in the memory that `sinit` keeps, so they stay the same when `files` fails. Without that memory the
 gates of other users end with it.
 
+Programs of the machine talk with each other through `pairs`: memory that both share, with a ring of bytes for each
+direction, either as a stream or in messages. Nobody stands between them, and both sides hear when the other one is
+gone. `files` brings them together. A program listens with `Meet` at a file of the kind Socket that belongs to its
+user, or at a name that exists only as long as somebody listens there. Another one connects with `Reach`, if the
+rights of the socket allow it to write there, and `Accept` gives the first one the pair and says which program and
+which user it is. When `files` fails, pairs go on, and those who listen are told to do so again.
+
+A program can give open files and handles to the other side of a pair. It puts them into a parcel with `Pack` and
+writes the key of the parcel along with some bytes. The other side opens it with `Unpack`, and may do with a file at
+most what the first one could. A parcel that nobody can open any more goes away.
+
 A program reaches the network in one of two ways, both in `talks`. `Net` is for one thread that looks after many
 connections itself, and never waits. `Sockets` is for programs with threads: each request waits until it is done or a
 date comes, and any number of threads can wait at the same time. When `inet` fails, sockets answer `Lost`, and those
