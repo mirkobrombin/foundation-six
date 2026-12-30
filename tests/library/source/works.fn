@@ -84,11 +84,11 @@ fn onNames(kind u64, path String, other String, &chance dice) String {
         6: {
             // The first folder is on another disk than the test in one of the systems.
             if text.StartsWith(path, "/") || text.StartsWith(other, "/") return "left out"
-            f"${renameNew(path, other)}"
+            f"${settled(renameNew(path, other), other)}"
         }
         7: {
             if text.StartsWith(path, "/") || text.StartsWith(other, "/") return "left out"
-            f"${renameOver(path, other)}"
+            f"${settled(renameOver(path, other), other)}"
         }
         8: f"${copyFile(path, other)}"
         9: f"${removeFile(path)}"
@@ -231,15 +231,38 @@ fn inRoot(root u64, path String, other String, &chance dice) String {
         }
         6: f"6 ${rootRemoveFile(root, path)}"
         7: f"7 ${rootRemoveFolder(root, path)}"
-        8: f"8 ${rootRename(root, path, other)}"
+        8: f"8 ${settledIn(root, rootRename(root, path, other), other)}"
         9: f"9 ${rights} ${rootRights(root, path, rights)}"
         10: f"10 ${rootTime(root, path, chance.next(1000000))}"
         _: {
             const from = "a"
             const to = "b"
-            f"11 ${rootWrite(root, path, 0, rights)} ${rootRename(root, from, to)}"
+            f"11 ${rootWrite(root, path, 0, rights)} ${settledIn(root, rootRename(root, from, to), to)}"
         }
     }
+}
+
+// Some disks for Linux give a folder that moves a new time, SIX does not. So it gets a fixed one.
+fn settled(status i32, path String) i32 {
+    var kind u32 = 0
+    if status != 0 || kindNamed(path, &kind) != 0 || kind != 2 return status
+    // A root takes only plain paths, so the folder is named by where it really is.
+    var above = ""
+    var whole = ""
+    if wholePath(".", &above) != 0 || wholePath(path, &whole) != 0 return status
+    const start u64 = text.ByteLen(above) + 1
+    const plain = text.Slice(whole, start, text.ByteLen(whole)) else { return status }
+    var here u64 = 0
+    if rootOpen(".", &here) == 0 {
+        discard rootTime(here, plain, 7)
+        discard rootClose(&here)
+    }
+    status
+}
+
+fn settledIn(root u64, status i32, path String) i32 {
+    if status == 0 { discard rootTime(root, path, 7) }
+    status
 }
 
 fn onOpened(path String, &chance dice) String {
@@ -309,7 +332,10 @@ fn onReaders(kind u64, path String, &chance dice) String {
             sum += text.ByteLen(name)
         }
         const closed = folderClose(handle)
+        // The first folder of each system holds other names, and a link may lead there.
+        var whole = ""
         if text.StartsWith(path, "/") || text.StartsWith(path, "..") || path == "d/.." return f"folder ${closed}"
+        if wholePath(path, &whole) != 0 || whole == "/" return f"folder ${closed}"
         return f"folder ${count} ${sum} ${closed}"
     }
     if text.StartsWith(path, "/") || path == ".." || path == "d/.." return "left out"
@@ -352,7 +378,10 @@ fn showFolder(folder String) void {
         var kind u32 = 9
         const known = kindNamed(path, &kind)
         var size u64 = 0
-        const measured = if kind == 2 { 0 } else { sizeOfName(path, &size) }
+        // How large a folder is depends on the disk.
+        var leadsToFolder = false
+        discard isFolder(path, &leadsToFolder)
+        const measured = if leadsToFolder { 0 } else { sizeOfName(path, &size) }
         var target = ""
         const isLink = linkText(path, 10000, &target)
         var held u64 = 0
