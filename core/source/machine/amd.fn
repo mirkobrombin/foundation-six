@@ -187,6 +187,10 @@ fn tellAmd(guest *Virtual, state *virtual.State) void {
                 Word = word & 0xffff | spreadRights(word >> 16 & 0xffff)
             }
         }
+        // After some instructions only this place says how much the guest may.
+        const stack = (*state).Segments[2].Word
+        const level = blockWord(guest, 0x4c8) >> 24 & 3
+        (*state).Segments[2].Word = without(stack, 0x600000) | level << 21
         (*state).TableLimit = blockWord(guest, 0x460) >> 32
         (*state).TableBase = blockWord(guest, 0x468)
         (*state).VectorLimit = blockWord(guest, 0x480) >> 32
@@ -251,7 +255,10 @@ fn runAmd(guest *Virtual, state *virtual.State, wants usize) Stopped {
         const all usize = 0
         if why == ~all return broken(state, why & 0xffff)
         const heldUp = blockWord(guest, heldUpAt)
-        const isHeld = (heldUp >> 31 & 1) != 0
+        // The guest does an instruction again whose interrupt or fault was held up.
+        const kind = heldUp >> 8 & 7
+        const isDoneAgain = kind == 4 || (kind == 3 && ((heldUp & 255) == 3 || (heldUp & 255) == 4))
+        const isHeld = (heldUp >> 31 & 1) != 0 && !isDoneAgain
         (*state).Event = if isHeld { heldUp & 0x80000fff } else { 0 }
         (*state).EventCode = heldUp >> 32
         if isHeld && (heldUp >> 8 & 7) == 2 { shadow = without(shadow, 8) }
