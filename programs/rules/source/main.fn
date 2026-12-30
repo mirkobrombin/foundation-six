@@ -238,7 +238,8 @@ fn checkEmptying(memory usize) void {
     const full = must(call.Look(purse), "to look at a purse")
     discard must(call.Forget(call.None, place + 10 * page, place + 590 * page), "to forget")
     expect(read(place + 20 * page) == 21, "forgetting changed shared memory")
-    discard must(call.Forget(call.None, place + 20 * page, place + 21 * page), "to forget one page")
+    // Reading one page shows those around it as well.
+    discard must(call.Forget(call.None, place + 16 * page, place + 32 * page), "to forget a few pages")
     discard must(call.Erase(memory, 0, 580), "to make memory empty")
     expect(must(call.Look(purse), "to look at a purse") + page * 560 <= full, "empty memory still costs")
     for at in none..580 { expect(read(place + at * page) == 0, "empty memory is not empty") }
@@ -511,6 +512,43 @@ extern c fn nudging(count usize) never as six_rules_nudging {
         }
     }
     call.LeaveThread()
+}
+
+// A place for the addresses of requests for another system lies in memory that is shown to be shared, and
+// the program has it. The page stays with the thread that named it, also when nothing else leads there.
+fn checkNotes() void {
+    var memory = must(call.NewMemory(1), "memory")
+    // The entry has to lie among the addresses that ask the core.
+    const entry usize = 4 * page
+    discard must(show(memory, place, 1, call.Read | call.Write, false), "to show memory")
+    write(place, 0)
+    expect(why(call.SetNote(place, entry)) == 2, "an entry outside became good")
+    hide(place, 1)
+    discard must(call.Drop(memory), "to drop memory")
+    discard must(call.Translate(call.None, page, 1 << 46, entry, 0), "to translate")
+    memory = must(call.NewMemory(1), "memory")
+    discard must(show(memory, place, 1, call.Read | call.Write, false), "to show memory")
+    expect(why(call.SetNote(place, entry)) == 2, "a page that nobody used became a note")
+    write(place, 0)
+    expect(why(call.SetNote(place + 4, entry)) == 2, "a note stands across two words")
+    discard must(call.SetNote(place, entry), "a note")
+    discard must(call.SetNote(place + 8, entry), "another note")
+    hide(place, 1)
+    expect(why(call.SetNote(place, entry)) == 2, "memory that is gone became a note")
+    discard must(show(memory, place, 1, call.Read, false), "to show memory")
+    expect(why(call.SetNote(place, entry)) == 2, "memory only to be read became a note")
+    hide(place, 1)
+    discard must(show(memory, place, 1, call.Read | call.Write, true), "to show memory")
+    write(place, 0)
+    expect(why(call.SetNote(place, entry)) == 2, "memory of its own became a note")
+    hide(place, 1)
+    discard must(show(memory, place, 1, call.Read | call.Write, false), "to show memory")
+    write(place, 0)
+    discard must(call.SetNote(place, entry), "a note")
+    hide(place, 1)
+    discard must(call.Drop(memory), "to drop memory")
+    discard must(call.SetNote(0, 0), "to end a note")
+    call.Say("rules: a note lies in memory that is shared\n")
 }
 
 // Waits for many numbers at once, of which another thread changes one at a time.
@@ -801,6 +839,7 @@ extern c fn start() never as _start {
     checkMessages()
     checkDebts()
     checkSeveral()
+    checkNotes()
     checkEnds()
     checkLoans()
     checkReturn()

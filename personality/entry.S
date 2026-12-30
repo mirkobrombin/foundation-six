@@ -6,17 +6,21 @@
 #define USER_STACK 8
 #define PART_STACK 16
 #define TLS 24
+#define NOTE_AT 32
 #define FRAME 128
-#define RESUME 64
+#define RESUME 72
 // What is only used after the alert has been looked at.
-#define SPARE 72
+#define SPARE 80
 #define PART_ROOM 0x1f000
 // The old registers, those of 128, 256, and 512 bits.
 #define VECTORS 0xe7
 
 .section .text.entry, "ax"
-.global six_linux_entry, six_linux_return, six_linux_continue, six_linux_enter, six_linux_switch
+.global six_linux_entry, six_linux_short_entry, six_linux_return, six_linux_continue, six_linux_enter, six_linux_switch
 .balign 64
+six_linux_short_entry:
+    mov %gs:NOTE_AT, %rcx
+    mov (%rcx), %rcx
 six_linux_entry:
     mov %rsp, %gs:USER_STACK
     mov %gs:PART_STACK, %rsp

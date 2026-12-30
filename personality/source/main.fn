@@ -41,6 +41,8 @@ struct Area {
     UserStack usize
     PartStack usize
     Tls usize
+    // Where it learns the address that a request of the program returns to.
+    NoteAt usize
     Tid usize
     // The address of a number that becomes 0 when the thread ends.
     ClearTid usize
@@ -75,6 +77,7 @@ const frameSize usize = 128
 const mostHeld usize = 8
 
 extern c fn entry() never as six_linux_entry
+extern c fn shortEntry() never as six_linux_short_entry
 extern c fn alertEntry() never as six_linux_alert
 extern c fn continueAt(area usize) never as six_linux_continue
 extern c fn abandon(registers usize) never as six_linux_abandon
@@ -242,6 +245,7 @@ fn makeArea(slot usize) bool {
         (*made).Self = areaAt(slot)
         (*made).PartStack = areaAt(slot)
         (*made).Slot = slot
+        (*made).NoteAt = session.DeskFrom + session.DeskNotes + slot * 8
         (*made).ResumeAt = pointerAddress(addressOf((*made).Resume))
         (*made).Resume.Cs = 0x23
         (*made).Resume.Ss = 0x1b
@@ -259,6 +263,17 @@ fn takeRequests(program usize) bool {
     }
 }
 
+// Lets the requests of this thread come here the short way. The desk it uses has to be the one that it keeps.
+fn takeNote() void {
+    // SAFETY: the area is that of this thread.
+    unsafe {
+        const at = (*area()).NoteAt
+        setWord(at, 0)
+        // Without it they come the long way.
+        discard call.SetNote(at, address(shortEntry))
+    }
+}
+
 extern c fn start(number usize) never as _start {
     discard number
     if !makeArea(0) { panic("no memory for the first thread") }
@@ -273,6 +288,7 @@ extern c fn start(number usize) never as _start {
         threads.Count.Store(1, .Relaxed)
         (*area()).Tid = word(session.DeskFrom + session.DeskPid)
         beginClocks()
+        takeNote()
         switchStack(areaAt(0), first, 0)
     }
 }

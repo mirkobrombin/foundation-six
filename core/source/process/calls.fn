@@ -63,6 +63,7 @@ const askEmpty usize = 52
 const askLookUse usize = 53
 const askSetHomes usize = 54
 const askLookHomes usize = 55
+const askSetNote usize = 56
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -233,6 +234,7 @@ fn manage(thread *Thread, asked usize) usize {
             askLookUse: lookUse(thread, at, first, second)
             askSetHomes: setHomes(thread, at)
             askLookHomes: lookHomes(thread, at, first, second)
+            askSetNote: setNote(thread, first, second)
             _: refused(Wrong)
         }
     }
@@ -636,6 +638,53 @@ fn translate(
         if program == asker { machine.SetEntry(entry, from, end - from) }
     }
     0
+}
+
+// Requests of this thread for another system return the short way from now on: the processor then loses the
+// address in a register, so the core writes it to a place that the thread names. That lies in memory which
+// others may see as well, since the page of a private one can be exchanged. Address 0 ends this.
+fn setNote(thread *Thread, address usize, entry usize) usize {
+    // SAFETY: the thread runs here. The lock keeps the page where it is until the thread counts as its user.
+    unsafe {
+        const program = (*thread).Program
+        dropNote(thread)
+        machine.SetNote(0, 0)
+        if address == 0 return 0
+        if address % 8 != 0 || entry == 0 || isForeign(program, entry) || !pay(program, memory.FrameSize) {
+            return refused(Wrong)
+        }
+        var note usize = 0
+        const never = memory.Paid | memory.Borrowed | memory.Uncounted
+        memory.Take(addressOf((*program).Lock))
+        match memory.FindEntry((*program).Root, address, memory.Write) {
+            Some(shown): {
+                if (shown & never) == 0 {
+                    memory.ShareFrame(memory.FrameOf(shown))
+                    note = memory.Reach(memory.FrameOf(shown)) + address % memory.FrameSize
+                }
+            }
+            None: {}
+        }
+        memory.Drop(addressOf((*program).Lock))
+        if note == 0 {
+            refund(program, memory.FrameSize)
+            return refused(Wrong)
+        }
+        (*thread).Note = note
+        (*thread).NoteEntry = entry
+        machine.SetNote(note, entry)
+    }
+    0
+}
+
+fn dropNote(thread *Thread) void {
+    // SAFETY: this processor alone has the thread, which is a user of the frame.
+    unsafe {
+        if (*thread).Note == 0 return
+        memory.DropFrame((*thread).Note / memory.FrameSize * memory.FrameSize - memory.Direct())
+        (*thread).Note = 0
+        refund((*thread).Program, memory.FrameSize)
+    }
 }
 
 fn setCeiling(asker *Program, at usize, priority usize) usize {

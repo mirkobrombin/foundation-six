@@ -13,7 +13,9 @@
 #define ENTRY 32
 #define OWN_FROM 40
 #define OWN_END 48
-#define TASK_STACK 60
+#define NOTE 56
+#define SHORT_ENTRY 64
+#define TASK_STACK 76
 
 .section .note.six, "a", @note
     .long 4, 4, 18
@@ -224,8 +226,18 @@ leave:
     iretq
 
 // The request is for another system, so the program answers it itself. Its own part finds all registers
-// as they were. The short way back would lose the address in %rcx.
+// as they were. The short way back loses the address in %rcx, so a thread that wants it has a place in its
+// memory where that goes.
 foreign:
+    mov %gs:NOTE, %rsp
+    test %rsp, %rsp
+    jz 1f
+    mov %rcx, (%rsp)
+    mov %gs:SHORT_ENTRY, %rcx
+    mov %gs:SAVED, %rsp
+    swapgs
+    sysretq
+1:  mov %gs:FRAME_END, %rsp
     push $0x1b
     push %gs:SAVED
     push %r11
