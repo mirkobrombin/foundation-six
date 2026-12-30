@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import six.house
+
+// What `foundation.resiliency` asks for: how long to wait before the next try, and bulkheads. A bulkhead lets some
+// tasks in at a time, a few more wait in a row, and all others hear at once that it is full.
+
+extern c fn isFinite(value f64) bool as foundation_runtime_resiliency_finite
+
+// How asking for a place ended.
+const isIn i32 = 0
+const isFull i32 = 1
+const wasStopped i32 = 2
+const isUnknown i32 = 3
+
+struct waiter {
+    next usize
+    operation *void
+}
+
+struct bulkhead {
+    next usize
+    // The row of those who wait.
+    first usize
+    last usize
+    // How many use it, how many are in, and how many wait.
+    owners usize
+    inside usize
+    waiting usize
+    mostInside usize
+    mostWaiting usize
+}
+
+@layout(c)
+struct Bulkheads {
+    Lock atomic.Atomic<u32>
+    First usize
+    Count usize
+    Waiters usize
+}
+
+export c var bulkheads Bulkheads as six_library_bulkheads = Bulkheads {}
+
+fn bulkheadAt(at usize) *bulkhead {
+    // SAFETY: the callers name a bulkhead of the list.
+    unsafe { return pointerFromAddress<*bulkhead>(at) }
+}
+
+fn waiterAt(at usize) *waiter {
+    // SAFETY: the callers name somebody who waits.
+    unsafe { return pointerFromAddress<*waiter>(at) }
+}
+
+fn dropAt(at usize) void {
+    // SAFETY: ownership: nobody else knows the block any more.
+    unsafe { dropBlock(pointerFromAddress<*void>(at)) }
+}
+
+// Whether a number names a bulkhead. The caller has the lock.
+fn isBulkhead(handle usize) bool {
+    // SAFETY: the lock keeps the list as it is.
+    unsafe {
+        var at = bulkheads.First
+        while at != 0 {
+            if at == handle return true
+            at = (*bulkheadAt(at)).next
+        }
+    }
+    false
+}
+
+extern c fn waitBeforeTry(
+    first i64,
+    most i64,
+    factor f64,
+    jitter f64,
+    attempt usize,
+    result *i64
+) i32 as foundation_runtime_resiliency_retry_delay {
+    const isRight = first >= 0 && most >= first && isFinite(factor) && factor >= 1.0 && isFinite(jitter) &&
+        jitter >= 0.0 && jitter <= 1.0
+    if !isRight return 1
+    var wait = fractionOf(first)
+    const longest = fractionOf(most)
+    var turn usize = 0
+    while turn < attempt && wait < longest && factor > 1.0 {
+        wait = if wait > longest / factor { longest } else { wait * factor }
+        // Nothing grows out of nothing.
+        if wait == 0.0 { break }
+        turn += 1
+    }
+    if wait > longest { wait = longest }
+    if jitter > 0.0 && wait > 0.0 { wait += wait * jitter * chance(attempt) }
+    // SAFETY: the caller has a place for the answer.
+    unsafe { *result = signedOf(wait) }
+    0
+}
+
+fn fractionOf(value i64) f64 {
+    const whole = usize.From(value) else error {
+        discard error
+        0
+    }
+    fractional(whole)
+}
+
+// The whole part of a number that is not below zero, or the largest number when that is too large.
+fn signedOf(value f64) i64 {
+    const largest i64 = 9223372036854775807
+    if value >= 9223372036854775807.0 return largest
+    const found = i64.From(wholeOf(value)) else error {
+        discard error
+        largest
+    }
+    found
+}
+
+// A number from 0 to less than 1 that is another one each time. It only keeps callers apart.
+fn chance(attempt usize) f64 {
+    var bits = house.Elapsed() ^ (attempt & 0xffffffff) << 32
+    for turn in 0..3 {
+        discard turn
+        bits = (bits & 0xffffffff) * 0x9e3779b1 ^ (bits >> 32) * 0x85ebca77 ^ bits >> 29
+    }
+    fractional(bits >> 32) / 4294967296.0
+}
+
+extern c fn openBulkhead(mostInside usize, mostWaiting usize) usize as foundation_runtime_bulkhead_open {
+    if mostInside == 0 return 0
+    const at = newBlock(sizeOf<bulkhead>())
+    // SAFETY: ownership: the bulkhead is new, and the lock guards the list.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        *bulkheadAt(at) = bulkhead {
+            next = bulkheads.First
+            first = 0
+            last = 0
+            owners = 1
+            inside = 0
+            waiting = 0
+            mostInside = mostInside
+            mostWaiting = mostWaiting
+        }
+        bulkheads.First = at
+        bulkheads.Count += 1
+        house.Unlock(bulkheads.Lock)
+    }
+    at
+}
+
+extern c fn shareBulkhead(handle usize) void as foundation_runtime_bulkhead_retain {
+    // SAFETY: the lock guards the list and all bulkheads in it.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        if !isBulkhead(handle) { panic("invalid bulkhead retain") }
+        (*bulkheadAt(handle)).owners += 1
+        house.Unlock(bulkheads.Lock)
+    }
+}
+
+extern c fn dropBulkhead(handle usize) void as foundation_runtime_bulkhead_release {
+    if handle == 0 return
+    // SAFETY: the lock guards the list and all bulkheads in it.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        if !isBulkhead(handle) { panic("invalid bulkhead release") }
+        const one = bulkheadAt(handle)
+        (*one).owners -= 1
+        const isLast = (*one).owners == 0
+        if isLast {
+            if (*one).inside != 0 || (*one).waiting != 0 { panic("cannot destroy active bulkhead") }
+            if bulkheads.First == handle { bulkheads.First = (*one).next } else {
+                var other = bulkheads.First
+                while (*bulkheadAt(other)).next != handle { other = (*bulkheadAt(other)).next }
+                (*bulkheadAt(other)).next = (*one).next
+            }
+            bulkheads.Count -= 1
+        }
+        house.Unlock(bulkheads.Lock)
+        if isLast { dropAt(handle) }
+    }
+}
+
+extern c fn enterBulkhead(handle usize, operation *void) void as foundation_runtime_bulkhead_acquire {
+    const place = newBlock(sizeOf<waiter>())
+    var isWaiting = false
+    var status = isIn
+    // SAFETY: the lock guards the list and all bulkheads in it. The operation is finished once, by whoever takes it
+    // out of the row.
+    unsafe {
+        *waiterAt(place) = waiter { next = 0 operation = operation }
+        house.Lock(bulkheads.Lock)
+        if !isBulkhead(handle) { status = isUnknown } else {
+            const one = bulkheadAt(handle)
+            if (*one).inside < (*one).mostInside { (*one).inside += 1 } else if (*one).waiting >= (*one).mostWaiting {
+                status = isFull
+            } else {
+                if (*one).last == 0 { (*one).first = place } else { (*waiterAt((*one).last)).next = place }
+                (*one).last = place
+                (*one).waiting += 1
+                bulkheads.Waiters += 1
+                isWaiting = true
+            }
+        }
+        house.Unlock(bulkheads.Lock)
+        if isWaiting return
+        dropAt(place)
+        finishOperation(operation, status)
+    }
+}
+
+// Takes somebody out of the row. The one before is 0 for the first. The caller has the lock.
+fn leaveRow(one *bulkhead, before usize, place usize) void {
+    // SAFETY: the lock guards the row.
+    unsafe {
+        const next = (*waiterAt(place)).next
+        if before == 0 { (*one).first = next } else { (*waiterAt(before)).next = next }
+        if (*one).last == place { (*one).last = before }
+        (*one).waiting -= 1
+        bulkheads.Waiters -= 1
+    }
+}
+
+extern c fn stopWaiting(operation *void) void as foundation_runtime_bulkhead_cancel {
+    var found usize = 0
+    // SAFETY: the lock guards the list and all bulkheads in it.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        var at = bulkheads.First
+        while at != 0 && found == 0 {
+            const one = bulkheadAt(at)
+            var before usize = 0
+            var place = (*one).first
+            while place != 0 && found == 0 {
+                if pointerAddress((*waiterAt(place)).operation) == pointerAddress(operation) {
+                    found = place
+                    leaveRow(one, before, place)
+                } else {
+                    before = place
+                    place = (*waiterAt(place)).next
+                }
+            }
+            at = (*one).next
+        }
+        house.Unlock(bulkheads.Lock)
+        // Somebody just got a place and finishes the operation in another thread.
+        if found == 0 return
+        dropAt(found)
+        finishOperation(operation, wasStopped)
+    }
+}
+
+extern c fn leaveBulkhead(handle usize) void as foundation_runtime_bulkhead_permit_release {
+    // SAFETY: the lock guards the list and all bulkheads in it.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        if !isBulkhead(handle) || (*bulkheadAt(handle)).inside == 0 { panic("invalid bulkhead permit release") }
+        const one = bulkheadAt(handle)
+        // The place goes to the first who waits.
+        const next = (*one).first
+        if next == 0 { (*one).inside -= 1 } else { leaveRow(one, 0, next) }
+        house.Unlock(bulkheads.Lock)
+        if next == 0 return
+        const operation = (*waiterAt(next)).operation
+        dropAt(next)
+        finishOperation(operation, isIn)
+    }
+}
+
+extern c fn countBulkheads() usize as foundation_runtime_bulkhead_live_handles {
+    // SAFETY: the lock guards the numbers.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        const count = bulkheads.Count
+        house.Unlock(bulkheads.Lock)
+        return count
+    }
+}
+
+extern c fn countWaiters() usize as foundation_runtime_bulkhead_live_waiters {
+    // SAFETY: the lock guards the numbers.
+    unsafe {
+        house.Lock(bulkheads.Lock)
+        const count = bulkheads.Waiters
+        house.Unlock(bulkheads.Lock)
+        return count
+    }
+}
