@@ -37,6 +37,9 @@ struct Own {
     // How many blocks of memory it took and did not give back. A block can go back in another thread, so this can be
     // below zero.
     Live isize
+    // Nobody waits for its end, so it goes to rest by itself.
+    IsLoose bool
+    Bench Bench
 }
 
 @layout(c)
@@ -76,8 +79,16 @@ extern c fn beginThread(place usize) never as six_runtime_begin_thread {
         while true {
             const work = (*mine).Work
             (*mine).Result = pointerAddress(work(pointerFromAddress<*void>((*mine).Data)))
-            (*mine).State.Store(isResting, .Release)
-            discard call.Wake((*mine).State, everybody)
+            dropThreadKeeps(mine)
+            if (*mine).IsLoose {
+                take(addressOf(crew.Lock))
+                (*mine).State.Store(isResting, .Release)
+                rest((*mine).Number)
+                drop(addressOf(crew.Lock))
+            } else {
+                (*mine).State.Store(isResting, .Release)
+                discard call.Wake((*mine).State, everybody)
+            }
             while (*mine).State.Load(.Acquire) == isResting { discard call.Wait((*mine).State, isResting, 0) }
         }
     }
@@ -96,8 +107,28 @@ fn newStack() usize {
     }
 }
 
+// Lets a thread wait for other work. The caller has the lock.
+fn rest(number usize) void {
+    // SAFETY: the lock guards the crew. The thread waits near the end of its stack, so what lies far below is not
+    // used any more.
+    unsafe {
+        if crew.RestedCount >= mostRested {
+            const end = stacksAt + number * stackRoom
+            discard call.Forget(call.None, end - stackRoom + guardRoom, end - restRoom)
+        }
+        (*ownAt(number)).Next = crew.Rested
+        crew.Rested = number
+        crew.RestedCount += 1
+    }
+}
+
 // Starts a function in a thread of its own. Gives the number of the thread, or 0.
-fn startThread(work extern c fn(*void) *void, data usize) usize {
+fn startThread(work extern c fn(*void) *void, data usize) usize { beginWork(work, data, false) }
+
+// The same for a function whose end nobody waits for.
+fn startLoose(work extern c fn(*void) *void, data usize) bool { beginWork(work, data, true) != 0 }
+
+fn beginWork(work extern c fn(*void) *void, data usize, isLoose bool) usize {
     // SAFETY: the lock guards the crew, and a thread that rests belongs to whoever takes it.
     unsafe {
         take(addressOf(crew.Lock))
@@ -110,6 +141,7 @@ fn startThread(work extern c fn(*void) *void, data usize) usize {
             drop(addressOf(crew.Lock))
             (*other).Work = work
             (*other).Data = data
+            (*other).IsLoose = isLoose
             (*other).State.Store(isWorking, .Release)
             discard call.Wake((*other).State, 1)
             return rested
@@ -123,6 +155,7 @@ fn startThread(work extern c fn(*void) *void, data usize) usize {
         (*other).Number = number
         (*other).Work = work
         (*other).Data = data
+        (*other).IsLoose = isLoose
         (*other).State.Store(isWorking, .Release)
         const isStarted = isDone(call.Start(beginThread, pointerAddress(other), pointerAddress(other)))
         if !isStarted {
@@ -155,14 +188,7 @@ fn joinThread(number usize) usize {
         while (*other).State.Load(.Acquire) == isWorking { discard call.Wait((*other).State, isWorking, 0) }
         const result = (*other).Result
         take(addressOf(crew.Lock))
-        // The thread waits near the end of its stack, so what lies far below is not used any more.
-        if crew.RestedCount >= mostRested {
-            const end = stacksAt + number * stackRoom
-            discard call.Forget(call.None, end - stackRoom + guardRoom, end - restRoom)
-        }
-        (*other).Next = crew.Rested
-        crew.Rested = number
-        crew.RestedCount += 1
+        rest(number)
         drop(addressOf(crew.Lock))
         return result
     }

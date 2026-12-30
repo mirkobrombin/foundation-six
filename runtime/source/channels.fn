@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.house
+
+// Channels between tasks, in one thread or in several, and the choice between channels with a date. Values that
+// nobody took yet lie in a ring that grows up to the size that the program asked for.
+
+const channelPending u32 = 0
+const channelReady u32 = 1
+const channelClosed u32 = 2
+const channelCancelled u32 = 3
+const channelTimeout u32 = 4
+// Something happened to one of the channels of a choice, so it looks again.
+const channelLook u32 = 5
+
+const chooseSend u32 = 1
+
+@layout(c)
+struct Lane {
+    Lock atomic.Atomic<u32>
+    Senders usize
+    Receivers usize
+    // The size of a value, and how many can lie here.
+    Size usize
+    Most usize
+    Drop *void
+    Ring usize
+    Room usize
+    From usize
+    Count usize
+    Sending Line
+    Receiving Line
+    // The choices that wait for this channel, the oldest one first.
+    FirstChoice usize
+    LastChoice usize
+}
+
+// One of the channels of a choice, as the compiler gives it.
+@layout(c)
+struct Case {
+    Channel usize
+    Value usize
+    Kind u32
+}
+
+@layout(c)
+struct Choice {
+    Case Case
+    Wait usize
+    Next usize
+    Before usize
+    IsListed bool
+}
+
+// A task that waits for one of several channels, or for a date. Its choices follow in memory. Those with a date
+// make a tree in which nobody has an earlier date than the one above.
+@layout(c)
+struct Wait {
+    Task *Errand
+    Count usize
+    Date usize
+    // Whether somebody has decided how it ends.
+    IsTaken atomic.Atomic<u32>
+    IsDated bool
+    Below usize
+    Next usize
+    Before usize
+}
+
+// A date from here on never comes. The compiler gives the largest number for a choice without one.
+const noDate usize = 1 << 62
+
+fn channelAt(at usize) *Lane {
+    if at == 0 { panic("a channel is closed on this side") }
+    // SAFETY: whoever has an end of a channel keeps it.
+    unsafe { return pointerFromAddress<*Lane>(at) }
+}
+
+fn waitAt(at usize) *Wait {
+    // SAFETY: the callers name a wait that is there.
+    unsafe { return pointerFromAddress<*Wait>(at) }
+}
+
+fn choiceAt(at usize) *Choice {
+    // SAFETY: the callers name a choice that is there.
+    unsafe { return pointerFromAddress<*Choice>(at) }
+}
+
+fn choiceOf(wait usize, index usize) *Choice { choiceAt(wait + sizeOf<Wait>() + index * sizeOf<Choice>()) }
+
+// Dates.
+
+fn joinDates(left usize, right usize) usize {
+    if left == 0 return right
+    if right == 0 return left
+    // SAFETY: ownership: only the thread of these waits comes here.
+    unsafe {
+        const isLeft = (*waitAt(left)).Date <= (*waitAt(right)).Date
+        const top = if isLeft { left } else { right }
+        const under = if isLeft { right } else { left }
+        const below = (*waitAt(top)).Below
+        (*waitAt(under)).Next = below
+        (*waitAt(under)).Before = top
+        if below != 0 { (*waitAt(below)).Before = under }
+        (*waitAt(top)).Below = under
+        return top
+    }
+}
+
+// Makes one tree of all that follow each other.
+fn joinAll(first usize) usize {
+    // SAFETY: ownership: only the thread of these waits comes here.
+    unsafe {
+        var pairs usize = 0
+        var at = first
+        while at != 0 {
+            const second = (*waitAt(at)).Next
+            var rest usize = 0
+            if second != 0 {
+                rest = (*waitAt(second)).Next
+                (*waitAt(second)).Next = 0
+            }
+            (*waitAt(at)).Next = 0
+            const pair = joinDates(at, second)
+            (*waitAt(pair)).Next = pairs
+            pairs = pair
+            at = rest
+        }
+        var top usize = 0
+        while pairs != 0 {
+            const next = (*waitAt(pairs)).Next
+            (*waitAt(pairs)).Next = 0
+            top = joinDates(top, pairs)
+            pairs = next
+        }
+        if top != 0 { (*waitAt(top)).Before = 0 }
+        return top
+    }
+}
+
+fn addDate(me *Own, at usize) void {
+    // SAFETY: a thread changes its own bench.
+    unsafe {
+        (*waitAt(at)).IsDated = true
+        (*me).Bench.Dates = joinDates((*me).Bench.Dates, at)
+    }
+}
+
+fn takeDate(me *Own, at usize) void {
+    // SAFETY: a thread changes its own bench.
+    unsafe {
+        const wait = waitAt(at)
+        const below = joinAll((*wait).Below)
+        const before = (*wait).Before
+        const next = (*wait).Next
+        (*wait).IsDated = false
+        (*wait).Below = 0
+        (*wait).Next = 0
+        (*wait).Before = 0
+        if (*me).Bench.Dates == at {
+            (*me).Bench.Dates = below
+            return
+        }
+        if (*waitAt(before)).Below == at { (*waitAt(before)).Below = next } else { (*waitAt(before)).Next = next }
+        if next != 0 { (*waitAt(next)).Before = before }
+        (*me).Bench.Dates = joinDates((*me).Bench.Dates, below)
+    }
+}
+
+fn nearestDate(me *Own) usize {
+    // SAFETY: a thread reads its own bench.
+    unsafe {
+        const first = (*me).Bench.Dates
+        return if first == 0 { noDate } else { (*waitAt(first)).Date }
+    }
+}
+
+// Lets the tasks go on whose date has passed.
+fn endWaits(me *Own) void {
+    // SAFETY: a thread changes its own bench.
+    unsafe {
+        if (*me).Bench.Dates == 0 return
+        const now = house.Elapsed()
+        while nearestDate(me) <= now {
+            const at = (*me).Bench.Dates
+            takeDate(me, at)
+            if isMine(waitAt(at)) { wake((*waitAt(at)).Task, channelTimeout) }
+        }
+    }
+}
+
+// Decides that the caller ends a wait, unless somebody else has.
+fn isMine(wait *Wait) bool {
+    // SAFETY: lifetime: a wait stays as long as its choices are listed or its thread has it.
+    unsafe { return (*wait).IsTaken.CompareExchange(0, 1, .AcquireRelease) == 0 }
+}
+
+// Values.
+
+fn moveValue(channel *Lane, from usize, to usize) void {
+    // SAFETY: bounds: the compiler gives places with room for a value.
+    unsafe { if (*channel).Size != 0 { bytes.Copy(from, to, (*channel).Size) } }
+}
+
+fn putValue(channel *Lane, from usize) void {
+    // SAFETY: the caller has the lock.
+    unsafe {
+        const size = (*channel).Size
+        if (*channel).Count == (*channel).Room {
+            var room usize = if (*channel).Room == 0 { 4 } else { (*channel).Room * 2 }
+            if size == 0 || room > (*channel).Most { room = (*channel).Most }
+            if size != 0 {
+                const ring = needed(room * size)
+                // The older values come first in the new ring.
+                const ahead = (*channel).Room - (*channel).From
+                bytes.Copy((*channel).Ring + (*channel).From * size, ring, ahead * size)
+                bytes.Copy((*channel).Ring, ring + ahead * size, (*channel).From * size)
+                giveBack((*channel).Ring)
+                (*channel).Ring = ring
+            }
+            (*channel).From = 0
+            (*channel).Room = room
+        }
+        var place = (*channel).From + (*channel).Count
+        if place >= (*channel).Room { place -= (*channel).Room }
+        moveValue(channel, from, (*channel).Ring + place * size)
+        (*channel).Count += 1
+    }
+    tellChoices(channel)
+}
+
+// Lets every choice that waits for this channel look again.
+fn tellChoices(channel *Lane) void {
+    // SAFETY: the caller has the lock.
+    unsafe {
+        var at = (*channel).FirstChoice
+        while at != 0 {
+            const next = (*choiceAt(at)).Next
+            const wait = waitAt((*choiceAt(at)).Wait)
+            if isMine(wait) { wake((*wait).Task, channelLook) }
+            at = next
+        }
+    }
+}
+
+// Gives a value straight to a choice that waits for one, or takes one from it.
+fn meetChoice(channel *Lane, kind u32, value usize) bool {
+    // SAFETY: the caller has the lock, and a choice that is listed stays.
+    unsafe {
+        var at = (*channel).FirstChoice
+        while at != 0 {
+            const from = (*choiceAt(at)).Wait
+            const wait = waitAt(from)
+            for index in none..(*wait).Count {
+                const case = addressOf((*choiceOf(from, index)).Case)
+                if (*case).Channel != pointerAddress(channel) || (*case).Kind != kind continue
+                if !isMine(wait) break
+                if kind == chooseSend { moveValue(channel, (*case).Value, value) } else { moveValue(channel, value, (*case).Value) }
+                wake((*wait).Task, channelReady | small(index + 1 << 8))
+                return true
+            }
+            at = (*choiceAt(at)).Next
+        }
+    }
+    false
+}
+
+fn trySend(channel *Lane, value usize) u32 {
+    // SAFETY: the caller has the lock.
+    unsafe {
+        if (*channel).Receivers == 0 return channelClosed
+        const receiver = takeFirst(addressOf((*channel).Receiving))
+        if receiver != 0 {
+            moveValue(channel, value, (*taskAt(receiver)).Place)
+            wake(taskAt(receiver), channelReady)
+            return channelReady
+        }
+        if meetChoice(channel, receives, value) return channelReady
+        if (*channel).Count >= (*channel).Most return channelPending
+        putValue(channel, value)
+        return channelReady
+    }
+}
+
+fn tryReceive(channel *Lane, value usize) u32 {
+    // SAFETY: the caller has the lock.
+    unsafe {
+        if (*channel).Count != 0 {
+            moveValue(channel, (*channel).Ring + (*channel).From * (*channel).Size, value)
+            (*channel).From += 1
+            if (*channel).From == (*channel).Room { (*channel).From = 0 }
+            (*channel).Count -= 1
+            const sender = takeFirst(addressOf((*channel).Sending))
+            if sender != 0 {
+                putValue(channel, (*taskAt(sender)).Place)
+                wake(taskAt(sender), channelReady)
+            }
+            tellChoices(channel)
+            return channelReady
+        }
+        const sender = takeFirst(addressOf((*channel).Sending))
+        if sender != 0 {
+            moveValue(channel, (*taskAt(sender)).Place, value)
+            wake(taskAt(sender), channelReady)
+            return channelReady
+        }
+        if meetChoice(channel, chooseSend, value) return channelReady
+        return if (*channel).Senders == 0 { channelClosed } else { channelPending }
+    }
+}
+
+// Channels.
+
+extern c fn openChannel(size usize, most usize, drops *void, sender *usize, receiver *usize) void as fdn_channel_open {
+    const at = needed(sizeOf<Lane>())
+    // SAFETY: initialization: the block is new and has room for a channel.
+    unsafe {
+        bytes.Clear(at, sizeOf<Lane>())
+        const channel = channelAt(at)
+        (*channel).Senders = 1
+        (*channel).Receivers = 1
+        (*channel).Size = size
+        (*channel).Most = most
+        (*channel).Drop = drops
+        *sender = at
+        *receiver = at
+    }
+}
+
+extern c fn copySender(at usize) usize as fdn_channel_clone_sender {
+    const channel = channelAt(at)
+    // SAFETY: the lock guards the counts.
+    unsafe {
+        take(addressOf((*channel).Lock))
+        (*channel).Senders += 1
+        drop(addressOf((*channel).Lock))
+    }
+    at
+}
+
+extern c fn copyReceiver(at usize) usize as fdn_channel_clone_receiver {
+    const channel = channelAt(at)
+    // SAFETY: the lock guards the counts.
+    unsafe {
+        take(addressOf((*channel).Lock))
+        (*channel).Receivers += 1
+        drop(addressOf((*channel).Lock))
+    }
+    at
+}
+
+fn closeLine(line *Line) void {
+    while true {
+        const item = takeFirst(line)
+        if item == 0 return
+        wake(taskAt(item), channelClosed)
+    }
+}
+
+fn dropEnd(end *usize, isSender bool) void {
+    // SAFETY: ownership: the end is given up, and the one who gives the last one up owns the channel.
+    unsafe {
+        if isNull(end) || *end == 0 return
+        const at = *end
+        *end = 0
+        const channel = channelAt(at)
+        var values usize = 0
+        var from usize = 0
+        var count usize = 0
+        const room = (*channel).Room
+        const size = (*channel).Size
+        const drops = (*channel).Drop
+        take(addressOf((*channel).Lock))
+        if isSender {
+            (*channel).Senders -= 1
+            if (*channel).Senders == 0 {
+                closeLine(addressOf((*channel).Receiving))
+                tellChoices(channel)
+            }
+        } else {
+            (*channel).Receivers -= 1
+            if (*channel).Receivers == 0 {
+                // Nobody will take these any more. They are dropped without the lock, since that runs other code.
+                values = (*channel).Ring
+                from = (*channel).From
+                count = (*channel).Count
+                (*channel).Ring = 0
+                (*channel).Room = 0
+                (*channel).From = 0
+                (*channel).Count = 0
+                closeLine(addressOf((*channel).Sending))
+                tellChoices(channel)
+            }
+        }
+        const isLast = (*channel).Senders == 0 && (*channel).Receivers == 0
+        drop(addressOf((*channel).Lock))
+        if isLast { giveBack(at) }
+        if !isNull(drops) {
+            var held = drops
+            const dropOne = *pointerCast<*const extern c fn(*void) void>(addressOf(held))
+            for index in none..count {
+                dropOne(pointerFromAddress<*void>(values + (from + index) % room * size))
+            }
+        }
+        giveBack(values)
+    }
+}
+
+extern c fn dropSender(end *usize) void as fdn_channel_drop_sender { dropEnd(end, true) }
+extern c fn dropReceiver(end *usize) void as fdn_channel_drop_receiver { dropEnd(end, false) }
+
+fn pollChannel(at usize, value usize, kind u32) u32 {
+    const channel = channelAt(at)
+    const current = currentTask()
+    if current == 0 { panic("only a task can wait for a channel") }
+    const woken = takeWoken(at, kind)
+    if woken != 0 return woken
+    // SAFETY: the lock guards the channel, and the task runs in this thread.
+    unsafe {
+        if (*taskAt(current)).IsCancelled return channelCancelled
+        take(addressOf((*channel).Lock))
+        const status = if kind == sends { trySend(channel, value) } else { tryReceive(channel, value) }
+        if status == channelPending {
+            const item = park(at, value, kind)
+            addLast(if kind == sends { addressOf((*channel).Sending) } else { addressOf((*channel).Receiving) }, item)
+            tellChoices(channel)
+        }
+        drop(addressOf((*channel).Lock))
+        return status
+    }
+}
+
+extern c fn pollSend(at usize, value usize) u32 as fdn_channel_poll_send { pollChannel(at, value, sends) }
+extern c fn pollReceive(at usize, value usize) u32 as fdn_channel_poll_receive { pollChannel(at, value, receives) }
+
+// Ends the wait of a cancelled task, unless another thread is about to end it.
+fn cancelChannel(item *Errand) void {
+    // SAFETY: the task belongs to this thread, and the lock guards the lines.
+    unsafe {
+        const at = (*item).Subject
+        const channel = channelAt(at)
+        take(addressOf((*channel).Lock))
+        const line = if (*item).Kind == sends { addressOf((*channel).Sending) } else { addressOf((*channel).Receiving) }
+        // Whoever takes a task out of its line leaves it without neighbours.
+        const isListed = (*line).First == atTask(item) || (*item).Before != 0
+        if isListed { takeOut(line, item) }
+        drop(addressOf((*channel).Lock))
+        if isListed { wake(item, channelCancelled) }
+    }
+}
+
+// Choices.
+
+fn cancelSelect(item *Errand) void {
+    // SAFETY: a task that waits for a choice has the place of its wait.
+    unsafe { if isMine(waitAt((*item).Place)) { wake(item, channelCancelled) } }
+}
+
+fn listChoice(at usize) void {
+    // SAFETY: the caller has the lock of the channel.
+    unsafe {
+        const choice = choiceAt(at)
+        const channel = channelAt((*choice).Case.Channel)
+        const last = (*channel).LastChoice
+        (*choice).IsListed = true
+        (*choice).Before = last
+        if last == 0 { (*channel).FirstChoice = at } else { (*choiceAt(last)).Next = at }
+        (*channel).LastChoice = at
+    }
+}
+
+fn unlistChoice(choice *Choice) void {
+    // SAFETY: the lock guards the list of the channel.
+    unsafe {
+        if !(*choice).IsListed return
+        const channel = channelAt((*choice).Case.Channel)
+        take(addressOf((*channel).Lock))
+        const next = (*choice).Next
+        const before = (*choice).Before
+        if before == 0 { (*channel).FirstChoice = next } else { (*choiceAt(before)).Next = next }
+        if next == 0 { (*channel).LastChoice = before } else { (*choiceAt(next)).Before = before }
+        drop(addressOf((*channel).Lock))
+    }
+}
+
+// Ends a wait that somebody has decided.
+fn dropWait(at usize) void {
+    // SAFETY: ownership: the wait belongs to the task that runs.
+    unsafe {
+        for index in none..(*waitAt(at)).Count { unlistChoice(choiceOf(at, index)) }
+        if (*waitAt(at)).IsDated { takeDate(mine(), at) }
+    }
+    giveBack(at)
+}
+
+// The channels of a choice by their addresses, each one once. Everybody locks them in this order.
+fn sortChannels(cases *const Case, count usize, into *usize) usize {
+    var found usize = 0
+    // SAFETY: bounds: the list has room for all of them.
+    unsafe {
+        for index in none..count {
+            const channel = (*(cases + index)).Channel
+            var place = found
+            while place != 0 && *(into + place - 1) > channel { place -= 1 }
+            if place != 0 && *(into + place - 1) == channel continue
+            var last = found
+            while last > place {
+                *(into + last) = *(into + last - 1)
+                last -= 1
+            }
+            *(into + place) = channel
+            found += 1
+        }
+    }
+    found
+}
+
+fn unlockChannels(list *const usize, count usize) void {
+    // SAFETY: the caller has the locks of these channels.
+    unsafe { for index in none..count { drop(addressOf((*channelAt(*(list + index))).Lock)) } }
+}
+
+const fewChannels usize = 16
+
+extern c fn pollSelect(
+    subject usize,
+    cases *const Case,
+    count usize,
+    date usize,
+    selected *usize
+) u32 as fdn_channel_poll_select {
+    const current = currentTask()
+    if current == 0 { panic("only a task can choose between channels") }
+    // SAFETY: ownership: the task runs in this thread, and the compiler gives the cases and their places.
+    unsafe {
+        const item = taskAt(current)
+        const place = (*item).Place
+        const woken = takeWoken(subject, selects)
+        if woken != 0 {
+            dropWait(place)
+            if woken != channelLook {
+                if woken >> 8 != 0 { *selected = numberFrom(woken >> 8) - 1 }
+                return woken & 255
+            }
+        }
+        if (*item).IsCancelled return channelCancelled
+        var few [16]usize = [none; 16]
+        const isMany = count > fewChannels
+        const more = if isMany { needed(count * 8) } else { 0 }
+        const list = if isMany { pointerFromAddress<*usize>(more) } else { addressOf(few[0]) }
+        const channels = sortChannels(cases, count, list)
+        for index in none..channels { take(addressOf((*channelAt(*(list + index))).Lock)) }
+        const status = chooseLocked(item, subject, cases, count, date, woken != 0, selected)
+        unlockChannels(list, channels)
+        if isMany { giveBack(more) }
+        return status
+    }
+}
+
+// The caller has the locks of all the channels.
+fn chooseLocked(
+    item *Errand,
+    subject usize,
+    cases *const Case,
+    count usize,
+    date usize,
+    hasWaited bool,
+    selected *usize
+) u32 {
+    // SAFETY: ownership: the task runs in this thread, and the compiler gives the cases and their places.
+    unsafe {
+        for index in none..count {
+            const case = cases + index
+            const channel = channelAt((*case).Channel)
+            const status = if (*case).Kind == chooseSend {
+                trySend(channel, (*case).Value)
+            } else { tryReceive(channel, (*case).Value) }
+            if status != channelPending {
+                *selected = index
+                return status
+            }
+        }
+        // A date that has passed waits for one turn too, so that a loop without a delay leaves others their time.
+        if hasWaited && house.Elapsed() >= date return channelTimeout
+        const size = sizeOf<Wait>() + count * sizeOf<Choice>()
+        const at = needed(size)
+        bytes.Clear(at, size)
+        const wait = waitAt(at)
+        (*wait).Task = item
+        (*wait).Count = count
+        (*wait).Date = date
+        discard park(subject, at, selects)
+        for index in none..count {
+            const choice = choiceOf(at, index)
+            (*choice).Case = *(cases + index)
+            (*choice).Wait = at
+            var isKnown = false
+            for before in none..index { if (*(cases + before)).Channel == (*choice).Case.Channel { isKnown = true } }
+            if !isKnown { listChoice(pointerAddress(choice)) }
+        }
+        if date < noDate { addDate(mine(), at) }
+    }
+    channelPending
+}

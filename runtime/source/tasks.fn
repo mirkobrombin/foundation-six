@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+import six.house
+
+// Tasks: functions that give their thread back while they wait for something. A task stays with the thread that
+// began it. Another thread that has what a task waits for puts the task into a list of that thread and rings.
+
+const isDoneTask i32 = 1
+
+// What a task can wait for, apart from another task.
+const sends u32 = 1
+const receives u32 = 2
+const selects u32 = 3
+const blocks u32 = 4
+const operates u32 = 5
+
+// After so many turns without rest, a thread looks for dates that passed and for tasks that others woke.
+const mostTurns usize = 64
+
+@layout(c)
+struct Line {
+    First usize
+    Last usize
+}
+
+@layout(c)
+struct Errand {
+    // Its neighbours among those that can go on, or among those that wait for the same channel.
+    Next usize
+    Before usize
+    // Who waits for this one, and for which one this one waits.
+    Waiter usize
+    Awaited usize
+    // The group that it belongs to, and the next one there.
+    Group usize
+    InGroup usize
+    // What it waits for, with a place that depends on that, and what came out.
+    Subject usize
+    Place usize
+    Kind u32
+    Status u32
+    Thread *Own
+    Frame *void
+    Step extern c fn(*void, bool) i32
+    Give extern c fn(*void, *void) void
+    Leave extern c fn(*void) void
+    Keeps Keeps
+    IsCancelled bool
+    IsParked bool
+    IsWoken bool
+    IsListed bool
+    IsDone bool
+    // It is on its way to a thread of a pool.
+    IsSent bool
+}
+
+// The tasks of one thread.
+@layout(c)
+struct Bench {
+    Ready Line
+    // Those that other threads woke, the last one first.
+    Woken atomic.Atomic<usize>
+    // 0 when nobody rang, 1 when somebody did, and 2 while the thread sleeps.
+    Bell atomic.Atomic<u32>
+    Current usize
+    Turns usize
+    // The waits that end at a date, the nearest one first.
+    Dates usize
+    // The function that runs now was asked to stop.
+    IsCancelled bool
+    // The number that says so for work of a pool or a blocking function, or 0.
+    Asked usize
+    // The task of a pool that runs here, or 0.
+    Sent usize
+    Keeps Keeps
+    // The values of tasks for code that runs in no task.
+    RootKeeps Keeps
+}
+
+fn taskAt(at usize) *Errand {
+    // SAFETY: the callers name a task that is there, or do not use the result.
+    unsafe { return pointerFromAddress<*Errand>(at) }
+}
+
+fn atTask(item *Errand) usize {
+    // SAFETY: only the address is used.
+    unsafe { return pointerAddress(item) }
+}
+
+fn addLast(line *Line, item *Errand) void {
+    // SAFETY: ownership: the caller owns the line, and the task is in no other one.
+    unsafe {
+        const last = (*line).Last
+        (*item).Next = 0
+        (*item).Before = last
+        if last == 0 { (*line).First = atTask(item) } else { (*taskAt(last)).Next = atTask(item) }
+        (*line).Last = atTask(item)
+    }
+}
+
+fn takeOut(line *Line, item *Errand) void {
+    // SAFETY: ownership: the caller owns the line, and the task is in it.
+    unsafe {
+        const next = (*item).Next
+        const before = (*item).Before
+        if before == 0 { (*line).First = next } else { (*taskAt(before)).Next = next }
+        if next == 0 { (*line).Last = before } else { (*taskAt(next)).Before = before }
+        (*item).Next = 0
+        (*item).Before = 0
+    }
+}
+
+// The first task of a line, or 0.
+fn takeFirst(line *Line) usize {
+    // SAFETY: ownership: the caller owns the line.
+    unsafe {
+        const first = (*line).First
+        if first != 0 { takeOut(line, taskAt(first)) }
+        return first
+    }
+}
+
+fn makeReady(me *Own, item *Errand) void {
+    // SAFETY: ownership: the task belongs to the thread that asks.
+    unsafe {
+        if (*item).IsListed || (*item).IsDone { panic("a task cannot go on twice") }
+        (*item).IsListed = true
+        addLast(addressOf((*me).Bench.Ready), item)
+    }
+}
+
+// The task that runs now, or 0.
+fn currentTask() usize {
+    // SAFETY: a thread reads its own bench.
+    unsafe { return (*mine()).Bench.Current }
+}
+
+// Lets the task that runs wait for something. It goes on once `wake` is called for it.
+fn park(subject usize, place usize, kind u32) *Errand {
+    // SAFETY: ownership: the task runs in this thread.
+    unsafe {
+        const item = taskAt(currentTask())
+        if (*item).Awaited != 0 || (*item).IsParked || (*item).IsWoken { panic("a task cannot wait for two things") }
+        (*item).Subject = subject
+        (*item).Place = place
+        (*item).Kind = kind
+        (*item).IsParked = true
+        return item
+    }
+}
+
+// What came out of the last wait of the task that runs, or 0 when it did not wait.
+fn takeWoken(subject usize, kind u32) u32 {
+    // SAFETY: ownership: the task runs in this thread.
+    unsafe {
+        const item = taskAt(currentTask())
+        if !(*item).IsWoken return 0
+        if (*item).Subject != subject || (*item).Kind != kind { panic("a task woke for something else") }
+        (*item).IsWoken = false
+        return (*item).Status
+    }
+}
+
+fn wakeHere(me *Own, item *Errand) void {
+    // SAFETY: ownership: the task belongs to the thread that asks.
+    unsafe {
+        if !(*item).IsParked { panic("a task woke that did not wait") }
+        (*item).IsParked = false
+        (*item).IsWoken = true
+        makeReady(me, item)
+    }
+}
+
+// Lets a task go on that waits. Whoever calls this made sure that nobody else does. The task may be gone right
+// after it.
+fn wake(item *Errand, status u32) void {
+    // SAFETY: ownership: a task that waits belongs to the one who may wake it, and the bench of a thread stays.
+    unsafe {
+        (*item).Status = status
+        const thread = (*item).Thread
+        const me = mine()
+        if pointerAddress(thread) == pointerAddress(me) {
+            wakeHere(me, item)
+            return
+        }
+        var first = (*thread).Bench.Woken.Load(.Relaxed)
+        while true {
+            (*item).Next = first
+            const seen = (*thread).Bench.Woken.CompareExchange(first, atTask(item), .Release)
+            if seen == first break
+            first = seen
+        }
+        ring(thread)
+    }
+}
+
+fn ring(thread *Own) void {
+    // SAFETY: lifetime: the bench of a thread stays as long as the program.
+    unsafe {
+        if (*thread).Bench.Bell.Swap(1, .AcquireRelease) == 2 { discard call.Wake((*thread).Bench.Bell, 1) }
+    }
+}
+
+// Takes what other threads woke, and the waits whose date has passed. True when a task can go on.
+fn look(me *Own) bool {
+    // SAFETY: ownership: a thread looks at its own bench.
+    unsafe {
+        var woken = (*me).Bench.Woken.Swap(0, .Acquire)
+        var turned usize = 0
+        while woken != 0 {
+            const next = (*taskAt(woken)).Next
+            (*taskAt(woken)).Next = turned
+            turned = woken
+            woken = next
+        }
+        while turned != 0 {
+            const next = (*taskAt(turned)).Next
+            wakeHere(me, taskAt(turned))
+            turned = next
+        }
+        endWaits(me)
+        return (*me).Bench.Ready.First != 0
+    }
+}
+
+// Whether the work that this thread does for others was cancelled.
+fn wasAsked(me *Own) bool {
+    // SAFETY: lifetime: whoever gave the number takes it back before it goes.
+    unsafe {
+        const asked = (*me).Bench.Asked
+        return asked != 0 && (*pointerFromAddress<*const atomic.Atomic<u32>>(asked)).Load(.Acquire) != 0
+    }
+}
+
+fn hearPool(me *Own) void {
+    // SAFETY: ownership: a thread looks at its own bench.
+    unsafe {
+        const sent = (*me).Bench.Sent
+        if sent != 0 && !(*taskAt(sent)).IsCancelled && wasAsked(me) { cancelTask(taskAt(sent)) }
+    }
+}
+
+// The next task that can go on. The thread sleeps as long as there is none.
+fn nextTask(me *Own) *Errand {
+    // SAFETY: ownership: a thread looks at its own bench.
+    unsafe {
+        (*me).Bench.Turns += 1
+        if (*me).Bench.Turns >= mostTurns {
+            (*me).Bench.Turns = 0
+            discard look(me)
+        }
+        while (*me).Bench.Ready.First == 0 {
+            discard (*me).Bench.Bell.Swap(0, .AcquireRelease)
+            hearPool(me)
+            if look(me) break
+            if (*me).Bench.Bell.CompareExchange(0, 2, .AcquireRelease) != 0 continue
+            const date = nearestDate(me)
+            const until = if date >= noDate { none } else { ticksAt(date) }
+            if pauseOn(addressOf((*me).Bench.Bell), 2, until) {
+                // An order is for the program to hear, and it does not end the wait of a task.
+                discard call.Wait((*me).Bench.Bell, 2, until)
+            }
+        }
+        const item = taskAt(takeFirst(addressOf((*me).Bench.Ready)))
+        (*item).IsListed = false
+        return item
+    }
+}
+
+fn runOne(me *Own) void {
+    const item = nextTask(me)
+    // SAFETY: ownership: the task belongs to this thread, and nobody drops it while it runs.
+    unsafe {
+        const before = (*me).Bench.Current
+        (*me).Bench.Current = atTask(item)
+        const step = (*item).Step
+        const isDone = step((*item).Frame, (*item).IsCancelled) == isDoneTask
+        if isDone { closeKeeps(addressOf((*item).Keeps)) }
+        (*me).Bench.Current = before
+        if !isDone {
+            if (*item).Awaited == 0 && !(*item).IsParked && !(*item).IsListed { makeReady(me, item) }
+            return
+        }
+        if (*item).Awaited != 0 { panic("a task ended while it waited") }
+        (*item).IsDone = true
+        const waiter = (*item).Waiter
+        if waiter != 0 {
+            (*item).Waiter = 0
+            (*taskAt(waiter)).Awaited = 0
+            makeReady(me, taskAt(waiter))
+        }
+    }
+}
+
+fn runUntilDone(item *Errand) void {
+    const me = mine()
+    // SAFETY: ownership: the caller owns the task.
+    unsafe {
+        while !(*item).IsDone {
+            hearPool(me)
+            runOne(me)
+        }
+    }
+}
+
+// Gives the place of a task back, and puts its result somewhere unless nobody wants it.
+fn endTask(item *Errand, result *void, isWanted bool) void {
+    // SAFETY: ownership: the task is done, and its owner gives it up.
+    unsafe {
+        if !(*item).IsDone || (*item).Waiter != 0 || (*item).Group != 0 { panic("a task is still needed") }
+        if isWanted {
+            const give = (*item).Give
+            give((*item).Frame, result)
+        }
+        const letGo = (*item).Leave
+        letGo((*item).Frame)
+        giveBack(atTask(item))
+    }
+}
+
+// Asks a task to stop, together with the one that it waits for.
+fn cancelTask(first *Errand) void {
+    // SAFETY: ownership: the tasks belong to this thread.
+    unsafe {
+        var at = atTask(first)
+        while at != 0 && !(*taskAt(at)).IsCancelled {
+            const item = taskAt(at)
+            (*item).IsCancelled = true
+            if (*item).IsParked {
+                if (*item).Kind == selects {
+                    cancelSelect(item)
+                } else if (*item).Kind == blocks {
+                    cancelBlocking(item)
+                } else if (*item).Kind == operates {
+                    cancelOperation(item)
+                } else {
+                    cancelChannel(item)
+                }
+            }
+            at = (*item).Awaited
+        }
+    }
+}
+
+extern c fn newTask(
+    frame *void,
+    step extern c fn(*void, bool) i32,
+    give extern c fn(*void, *void) void,
+    leaves extern c fn(*void) void
+) *void as fdn_task_spawn {
+    const at = needed(sizeOf<Errand>())
+    const me = mine()
+    // SAFETY: initialization: the block is new and has room for a task.
+    unsafe {
+        *taskAt(at) = Errand {
+            Next = 0 Before = 0 Waiter = 0 Awaited = 0 Group = 0 InGroup = 0 Subject = 0 Place = 0 Kind = 0 Status = 0
+            Thread = me Frame = frame Step = step Give = give Leave = leaves Keeps = noKeeps()
+            IsCancelled = false IsParked = false IsWoken = false IsListed = false IsDone = false IsSent = false
+        }
+        makeReady(me, taskAt(at))
+        return pointerFromAddress<*void>(at)
+    }
+}
+
+fn takeHandle(handle *usize) *Errand {
+    // SAFETY: the compiler gives the place of a handle.
+    unsafe {
+        if isNull(handle) || *handle == 0 { panic("a task was already waited for") }
+        return taskAt(*handle)
+    }
+}
+
+// Lets the task that runs wait for another one. True when that one is done.
+fn awaitTask(handle *usize, result *void, isWanted bool) bool {
+    const item = takeHandle(handle)
+    const at = currentTask()
+    // SAFETY: ownership: both tasks belong to this thread.
+    unsafe {
+        if at == 0 { panic("only a task can wait for a task") }
+        if at == *handle { panic("a task cannot wait for itself") }
+        if (*item).IsDone {
+            *handle = 0
+            endTask(item, result, isWanted)
+            return true
+        }
+        const me = taskAt(at)
+        if (*me).Awaited != 0 || (*me).IsParked || (*item).Waiter != 0 { panic("somebody waits for this task already") }
+        if (*me).IsCancelled { cancelTask(item) }
+        (*me).Awaited = *handle
+        (*item).Waiter = at
+    }
+    false
+}
+
+extern c fn pollTask(handle *usize, result *void) bool as fdn_task_poll_wait { awaitTask(handle, result, true) }
+
+extern c fn waitTask(handle *usize, result *void) void as fdn_task_wait {
+    const item = takeHandle(handle)
+    // SAFETY: ownership: the handle gives the task up.
+    unsafe {
+        *handle = 0
+        if (*item).Waiter != 0 { panic("somebody waits for this task already") }
+        const at = currentTask()
+        if at != 0 && (*taskAt(at)).IsCancelled { cancelTask(item) }
+        runUntilDone(item)
+        endTask(item, result, true)
+    }
+}
+
+extern c fn dropTask(handle *usize) void as fdn_task_drop {
+    // SAFETY: ownership: the handle gives the task up.
+    unsafe {
+        if isNull(handle) || *handle == 0 return
+        const item = taskAt(*handle)
+        *handle = 0
+        if (*item).Waiter != 0 { panic("somebody waits for this task already") }
+        cancelTask(item)
+        runUntilDone(item)
+        endTask(item, pointerFromAddress<*void>(0), false)
+    }
+}
+
+extern c fn enterCancelled(asked bool) bool as fdn_task_cancellation_enter {
+    const me = mine()
+    // SAFETY: a thread changes its own bench.
+    unsafe {
+        const before = (*me).Bench.IsCancelled
+        (*me).Bench.IsCancelled = before || asked
+        return before
+    }
+}
+
+extern c fn leaveCancelled(before bool) void as fdn_task_cancellation_leave {
+    // SAFETY: a thread changes its own bench.
+    unsafe { (*mine()).Bench.IsCancelled = before }
+}
+
+// Whether the function that runs now was asked to stop.
+extern c fn isCancelledNow() bool as fdn_task_cancellation_current {
+    const me = mine()
+    // SAFETY: a thread reads its own bench.
+    unsafe { return (*me).Bench.IsCancelled || wasAsked(me) }
+}
+
+// The clock that never goes back, in nanoseconds.
+extern c fn elapsed() usize as fdn_monotonic_nanoseconds { house.Elapsed() }
+
+// Waits between two tries of the same work, each time twice as long, up to about a second.
+extern c fn retryWait(tries u32) void as fdn_retry_wait {
+    const steps = numberFrom(if tries > 10 { 10 } else { tries })
+    sleepUntil(house.Elapsed() + (one << steps) * 1000000)
+}
+
+// Whether somebody asked to stop, for code that has a handle. Everybody who has it counts.
+@layout(c)
+struct Stop {
+    References atomic.Atomic<usize>
+    IsAsked atomic.Atomic<u32>
+}
+
+fn stopAt(handle usize) *Stop {
+    if handle == 0 { panic("a cancellation is closed") }
+    // SAFETY: the caller has a count in it, so it stays.
+    unsafe { return pointerFromAddress<*Stop>(handle) }
+}
+
+extern c fn openStop() usize as foundation_runtime_cancellation_open {
+    const at = needed(sizeOf<Stop>())
+    // SAFETY: initialization: the block is new and has room for it.
+    unsafe {
+        (*stopAt(at)).References.Store(1, .Relaxed)
+        (*stopAt(at)).IsAsked.Store(0, .Relaxed)
+    }
+    at
+}
+
+extern c fn keepStop(handle usize) usize as foundation_runtime_cancellation_retain {
+    // SAFETY: the caller has a count in it.
+    unsafe { discard (*stopAt(handle)).References.Add(1, .Relaxed) }
+    handle
+}
+
+extern c fn askStop(handle usize) void as foundation_runtime_cancellation_request {
+    // SAFETY: the caller has a count in it.
+    unsafe { (*stopAt(handle)).IsAsked.Store(1, .Release) }
+}
+
+extern c fn isStopAsked(handle usize) bool as foundation_runtime_cancellation_requested {
+    // SAFETY: the caller has a count in it.
+    unsafe { return (*stopAt(handle)).IsAsked.Load(.Acquire) != 0 || isCancelledNow() }
+}
+
+extern c fn dropStop(handle usize) void as foundation_runtime_cancellation_release {
+    if handle == 0 return
+    // SAFETY: ownership: the last one who had a count gives the block back.
+    unsafe { if (*stopAt(handle)).References.Subtract(1, .AcquireRelease) == 1 { giveBack(handle) } }
+}

@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.call
+
+// What a task can wait for outside of the program: an operation that somebody finishes, in whichever thread, and
+// a function that holds its thread, which therefore gets another one.
+
+const isFinished u32 = 1
+const isStopped u32 = 2
+
+@layout(c)
+struct Operation {
+    Task *Errand
+    Context *void
+    // Stops the operation. It still has to be finished then.
+    Stop *void
+    Status i32
+    State atomic.Atomic<u32>
+}
+
+fn operationAt(at usize) *Operation {
+    // SAFETY: the callers name an operation that is there.
+    unsafe { return pointerFromAddress<*Operation>(at) }
+}
+
+// Stops an operation unless it is finished or was stopped before.
+fn stopOperation(operation *Operation) void {
+    // SAFETY: ownership: the task that waits keeps the operation, and it belongs to this thread.
+    unsafe {
+        if (*operation).State.Or(isStopped, .AcquireRelease) != 0 || isNull((*operation).Stop) return
+        var stops = (*operation).Stop
+        const function = *pointerCast<*const extern c fn(*void) void>(addressOf(stops))
+        function((*operation).Context)
+    }
+}
+
+fn cancelOperation(item *Errand) void {
+    // SAFETY: a task that waits for an operation has its address.
+    unsafe { stopOperation(operationAt((*item).Subject)) }
+}
+
+// Begins an operation for the task that runs, or takes what came out of it. True when it is finished.
+extern c fn pollOperation(
+    slot *usize,
+    context *void,
+    start extern c fn(*void, *void) void,
+    stop *void,
+    status *i32
+) bool as fdn_reactor_poll {
+    // SAFETY: ownership: the task that runs has the slot and the context.
+    unsafe {
+        const item = currentTask()
+        if item == 0 { panic("only a task can wait for an operation") }
+        if *slot != 0 {
+            const at = *slot
+            if takeWoken(at, operates) == 0 { panic("an operation is not finished") }
+            *status = (*operationAt(at)).Status
+            *slot = 0
+            giveBack(at)
+            return true
+        }
+        const at = needed(sizeOf<Operation>())
+        const operation = operationAt(at)
+        (*operation).Task = park(at, 0, operates)
+        (*operation).Context = context
+        (*operation).Stop = stop
+        (*operation).Status = 0
+        (*operation).State.Store(0, .Relaxed)
+        *slot = at
+        start(context, pointerFromAddress<*void>(at))
+        if (*taskAt(item)).IsCancelled { stopOperation(operation) }
+    }
+    false
+}
+
+// Finishes an operation. Any thread may call this, once for each operation.
+extern c fn finishOperation(operation *Operation, status i32) void as fdn_reactor_complete {
+    // SAFETY: ownership: the operation stays until its task goes on, which happens after `wake` only.
+    unsafe {
+        (*operation).Status = status
+        const item = (*operation).Task
+        const before = (*operation).State.Or(isFinished, .AcquireRelease)
+        if (before & isFinished) != 0 {
+            panic("an operation was finished twice")
+        }
+        wake(item, 1)
+    }
+}
+
+// Functions that hold their thread. They run in threads of their own, up to this many at once.
+const mostHeld usize = 256
+
+@layout(c)
+struct Holding {
+    Next usize
+    Task *Errand
+    Context *void
+    Work extern c fn(*void) void
+    IsCancelled atomic.Atomic<u32>
+}
+
+@layout(c)
+struct Hall {
+    Lock atomic.Atomic<u32>
+    First usize
+    Last usize
+    // How many threads look at the list.
+    Threads usize
+}
+
+export c var hall Hall as six_runtime_hall = Hall {}
+
+fn holdingAt(at usize) *Holding {
+    // SAFETY: the callers name work that is there.
+    unsafe { return pointerFromAddress<*Holding>(at) }
+}
+
+extern c fn serveHall(data *void) *void as six_runtime_serve_hall {
+    const me = mine()
+    // SAFETY: the lock guards the list, and work stays until its task goes on.
+    unsafe {
+        take(addressOf(hall.Lock))
+        while hall.First != 0 {
+            const holding = holdingAt(hall.First)
+            hall.First = (*holding).Next
+            if hall.First == 0 { hall.Last = 0 }
+            drop(addressOf(hall.Lock))
+            const item = (*holding).Task
+            const work = (*holding).Work
+            (*me).Bench.Asked = pointerAddress(addressOf((*holding).IsCancelled))
+            work((*holding).Context)
+            (*me).Bench.Asked = 0
+            wake(item, 1)
+            take(addressOf(hall.Lock))
+        }
+        hall.Threads -= 1
+        drop(addressOf(hall.Lock))
+    }
+    data
+}
+
+fn cancelBlocking(item *Errand) void {
+    // SAFETY: a task that waits for such work has its address.
+    unsafe { (*holdingAt((*item).Subject)).IsCancelled.Store(1, .Release) }
+}
+
+// Runs a function in another thread for the task that runs. True when it is done.
+extern c fn pollHolding(slot *usize, context *void, work extern c fn(*void) void) bool as fdn_blocking_poll {
+    // SAFETY: ownership: the task that runs has the slot and the context, and the lock guards the list.
+    unsafe {
+        const item = currentTask()
+        if item == 0 { panic("only a task can wait for a function that holds its thread") }
+        if *slot != 0 {
+            const at = *slot
+            if takeWoken(at, blocks) == 0 { panic("a function is not done") }
+            *slot = 0
+            giveBack(at)
+            return true
+        }
+        const at = needed(sizeOf<Holding>())
+        const holding = holdingAt(at)
+        (*holding).Next = 0
+        (*holding).Task = park(at, 0, blocks)
+        (*holding).Context = context
+        (*holding).Work = work
+        (*holding).IsCancelled.Store(if (*taskAt(item)).IsCancelled { 1 } else { 0 }, .Relaxed)
+        *slot = at
+        take(addressOf(hall.Lock))
+        if hall.Last == 0 { hall.First = at } else { (*holdingAt(hall.Last)).Next = at }
+        hall.Last = at
+        const isMore = hall.Threads < mostHeld
+        if isMore { hall.Threads += 1 }
+        drop(addressOf(hall.Lock))
+        if isMore && !startLoose(serveHall, 0) {
+            take(addressOf(hall.Lock))
+            hall.Threads -= 1
+            const isAlone = hall.Threads == 0
+            drop(addressOf(hall.Lock))
+            if isAlone { panic("no thread is left for a function that holds its thread") }
+        }
+    }
+    false
+}

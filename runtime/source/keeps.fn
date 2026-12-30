@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import six.bytes
+
+// Values that belong to one thread or to one task. The compiler finds each by the address of the function that makes
+// its first value.
+
+@layout(c)
+struct Keeps {
+    // The values, the last one that was made first.
+    First usize
+    // The places of all of them by their keys, how many there is room for, and how many there are.
+    Places usize
+    Room usize
+    Count usize
+    IsClosed bool
+}
+
+@layout(c)
+struct Belonging {
+    Next usize
+    Key usize
+    Values *void
+    Invoke *void
+    Drop *void
+    // How often it is lent, or -1 when somebody may change it.
+    Lent isize
+    IsMade bool
+}
+
+const isNew usize = 0
+const isBeingMade usize = 1
+const isOver usize = 2
+
+fn noKeeps() Keeps { Keeps { First = 0 Places = 0 Room = 0 Count = 0 IsClosed = false } }
+
+fn belongingAt(at usize) *Belonging {
+    // SAFETY: a handle is the address of such a value.
+    unsafe { return pointerFromAddress<*Belonging>(at) }
+}
+
+fn keepsOf(ofTask bool) *Keeps {
+    const me = mine()
+    // SAFETY: a thread uses its own bench and the task that it runs.
+    unsafe {
+        if !ofTask return addressOf((*me).Bench.Keeps)
+        const item = (*me).Bench.Current
+        return if item == 0 { addressOf((*me).Bench.RootKeeps) } else { addressOf((*taskAt(item)).Keeps) }
+    }
+}
+
+// The place for a key: where its value is, or where it would come.
+fn keyPlace(places usize, room usize, key usize) usize {
+    var index = key >> 4 ^ key >> 12
+    while true {
+        const place = places + (index & room - 1) * 8
+        const found = load(place)
+        // SAFETY: lifetime: what is listed is there.
+        unsafe { if found == 0 || (*belongingAt(found)).Key == key return place }
+        index += 1
+    }
+    0
+}
+
+fn growKeeps(keeps *Keeps) void {
+    // SAFETY: ownership: only the thread that has these values comes here.
+    unsafe {
+        const room usize = if (*keeps).Room == 0 { 16 } else { (*keeps).Room * 2 }
+        const places = needed(room * 8)
+        bytes.Clear(places, room * 8)
+        for index in none..(*keeps).Room {
+            const found = load((*keeps).Places + index * 8)
+            if found != 0 { store(keyPlace(places, room, (*belongingAt(found)).Key), found) }
+        }
+        giveBack((*keeps).Places)
+        (*keeps).Places = places
+        (*keeps).Room = room
+    }
+}
+
+// Finds a value. Gives 0 when it must be made, 1 while it is being made, and 2 when it is too late for it.
+extern c fn findBelonging(key usize, ofTask bool) usize as fdn_local_find {
+    const keeps = keepsOf(ofTask)
+    // SAFETY: ownership: only the thread that has these values comes here.
+    unsafe {
+        if (*keeps).IsClosed return isOver
+        if ((*keeps).Count + 1) * 2 > (*keeps).Room { growKeeps(keeps) }
+        const place = keyPlace((*keeps).Places, (*keeps).Room, key)
+        const found = load(place)
+        if found != 0 return if (*belongingAt(found)).IsMade { found } else { isBeingMade }
+        const at = needed(sizeOf<Belonging>())
+        bytes.Clear(at, sizeOf<Belonging>())
+        (*belongingAt(at)).Key = key
+        store(place, at)
+        (*keeps).Count += 1
+    }
+    isNew
+}
+
+extern c fn installBelonging(
+    key usize,
+    ofTask bool,
+    values *void,
+    invoke *void,
+    drops *void
+) usize as fdn_local_install {
+    const keeps = keepsOf(ofTask)
+    // SAFETY: ownership: only the thread that has these values comes here.
+    unsafe {
+        if (*keeps).IsClosed { panic("a value of a thread or a task came after its end") }
+        const at = load(keyPlace((*keeps).Places, (*keeps).Room, key))
+        if at == 0 || (*belongingAt(at)).IsMade { panic("a value of a thread or a task was made twice") }
+        const made = belongingAt(at)
+        (*made).Values = values
+        (*made).Invoke = invoke
+        (*made).Drop = drops
+        (*made).IsMade = true
+        (*made).Next = (*keeps).First
+        (*keeps).First = at
+        return at
+    }
+}
+
+extern c fn valuesOfBelonging(handle usize) *void as fdn_local_environment {
+    // SAFETY: the handle came from here.
+    unsafe { return (*belongingAt(handle)).Values }
+}
+
+extern c fn functionOfBelonging(handle usize) *void as fdn_local_invoke {
+    // SAFETY: the handle came from here.
+    unsafe { return (*belongingAt(handle)).Invoke }
+}
+
+extern c fn lendBelonging(handle usize, forChange bool) bool as foundation_runtime_local_enter {
+    // SAFETY: the handle came from here.
+    unsafe {
+        const made = belongingAt(handle)
+        if (*made).Lent < 0 || forChange && (*made).Lent != 0 return false
+        (*made).Lent = if forChange { -1 } else { (*made).Lent + 1 }
+    }
+    true
+}
+
+extern c fn returnBelonging(handle usize, forChange bool) void as foundation_runtime_local_leave {
+    // SAFETY: the handle came from here.
+    unsafe {
+        const made = belongingAt(handle)
+        (*made).Lent = if forChange { 0 } else { (*made).Lent - 1 }
+    }
+}
+
+// Drops the values, the last one first. None can be made from now on.
+fn closeKeeps(keeps *Keeps) void {
+    // SAFETY: ownership: only the thread that has these values comes here.
+    unsafe {
+        (*keeps).IsClosed = true
+        while (*keeps).First != 0 {
+            const at = (*keeps).First
+            const made = belongingAt(at)
+            if (*made).Lent != 0 { panic("a value of a thread or a task is still lent at its end") }
+            (*keeps).First = (*made).Next
+            dropValues((*made).Drop, (*made).Values)
+            giveBack(at)
+        }
+        giveBack((*keeps).Places)
+        (*keeps).Places = 0
+        (*keeps).Room = 0
+        (*keeps).Count = 0
+    }
+}
+
+fn closeThreadKeeps(me *Own) void {
+    // SAFETY: a thread closes its own.
+    unsafe {
+        closeKeeps(addressOf((*me).Bench.RootKeeps))
+        closeKeeps(addressOf((*me).Bench.Keeps))
+    }
+}
+
+// The same at the end of some work, before the thread rests and begins other work.
+fn dropThreadKeeps(me *Own) void {
+    closeThreadKeeps(me)
+    // SAFETY: a thread changes its own.
+    unsafe {
+        (*me).Bench.RootKeeps.IsClosed = false
+        (*me).Bench.Keeps.IsClosed = false
+    }
+}
+
+extern c fn leaveThreadKeeps() void as fdn_local_thread_exit { closeThreadKeeps(mine()) }

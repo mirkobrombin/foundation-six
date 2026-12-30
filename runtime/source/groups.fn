@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+
+// Groups of tasks whose owner waits for all of them, and pools whose tasks run in several threads.
+
+@layout(c)
+struct Group {
+    First usize
+    Last usize
+    IsClosed bool
+}
+
+fn groupAt(handle usize) *Group {
+    if handle == 0 { panic("a group of tasks is closed") }
+    // SAFETY: the owner of the group gives its handle.
+    unsafe { return pointerFromAddress<*Group>(handle) }
+}
+
+extern c fn openGroup() usize as foundation_runtime_supervisor_open {
+    const at = needed(sizeOf<Group>())
+    // SAFETY: initialization: the block is new and has room for a group.
+    unsafe { *groupAt(at) = Group { First = 0 Last = 0 IsClosed = false } }
+    at
+}
+
+extern c fn adopt(handle usize, item *Errand) void as foundation_runtime_supervisor_adopt {
+    const group = groupAt(handle)
+    // SAFETY: ownership: the group takes the task over.
+    unsafe {
+        if (*group).IsClosed { panic("a group of tasks is closed") }
+        if isNull(item) || (*item).Group != 0 || (*item).Waiter != 0 { panic("a task belongs to somebody else") }
+        (*item).Group = handle
+        if (*group).Last == 0 { (*group).First = atTask(item) } else { (*taskAt((*group).Last)).InGroup = atTask(item) }
+        (*group).Last = atTask(item)
+    }
+}
+
+fn cancelGroup(group *Group) void {
+    // SAFETY: ownership: the tasks belong to the group.
+    unsafe {
+        var at = (*group).First
+        while at != 0 {
+            cancelTask(taskAt(at))
+            at = (*taskAt(at)).InGroup
+        }
+    }
+}
+
+// Takes the first task out of its group. Gives 0 when there is none.
+fn leaveGroup(group *Group) usize {
+    // SAFETY: ownership: the tasks belong to the group.
+    unsafe {
+        const first = (*group).First
+        if first == 0 return 0
+        (*group).First = (*taskAt(first)).InGroup
+        if (*group).First == 0 { (*group).Last = 0 }
+        (*taskAt(first)).InGroup = 0
+        (*taskAt(first)).Group = 0
+        return first
+    }
+}
+
+fn joinGroup(handle usize, isCancelled bool) void {
+    const group = groupAt(handle)
+    // SAFETY: ownership: the tasks belong to the group.
+    unsafe {
+        if (*group).IsClosed return
+        (*group).IsClosed = true
+        if isCancelled { cancelGroup(group) }
+        while (*group).First != 0 {
+            runUntilDone(taskAt((*group).First))
+            endTask(taskAt(leaveGroup(group)), pointerFromAddress<*void>(0), false)
+        }
+    }
+}
+
+extern c fn waitGroup(handle usize) void as foundation_runtime_supervisor_wait { joinGroup(handle, false) }
+extern c fn stopGroup(handle usize) void as foundation_runtime_supervisor_cancel { joinGroup(handle, true) }
+
+extern c fn dropGroup(handle usize) void as foundation_runtime_supervisor_release {
+    // SAFETY: the owner of the group gives its handle.
+    unsafe { if !(*groupAt(handle)).IsClosed || (*groupAt(handle)).First != 0 { panic("a group still has tasks") } }
+    giveBack(handle)
+}
+
+// A task that waits for a whole group and gives it back.
+@layout(c)
+struct Joining {
+    Group usize
+    Current usize
+    IsCancelled bool
+}
+
+extern c fn stepJoining(frame *void, isCancelled bool) i32 as six_runtime_step_joining {
+    // SAFETY: ownership: the frame belongs to the task that runs.
+    unsafe {
+        const joining = pointerCast<*Joining>(frame)
+        const group = groupAt((*joining).Group)
+        if isCancelled && !(*joining).IsCancelled {
+            (*joining).IsCancelled = true
+            if (*joining).Current != 0 { cancelTask(taskAt((*joining).Current)) }
+            cancelGroup(group)
+        }
+        while true {
+            if (*joining).Current == 0 { (*joining).Current = leaveGroup(group) }
+            if (*joining).Current == 0 {
+                dropGroup((*joining).Group)
+                return isDoneTask
+            }
+            if !awaitTask(addressOf((*joining).Current), pointerFromAddress<*void>(0), false) return 0
+        }
+    }
+    0
+}
+
+extern c fn giveNothing(frame *void, result *void) void as six_runtime_give_nothing {
+    discard frame
+    discard result
+}
+
+extern c fn dropFrame(frame *void) void as six_runtime_drop_frame {
+    // SAFETY: ownership: the task that had the frame is done.
+    unsafe { release(frame) }
+}
+
+fn joinInTask(handle usize, isCancelled bool) *void {
+    const group = groupAt(handle)
+    const at = needed(sizeOf<Joining>())
+    // SAFETY: initialization: the block is new and has room for it.
+    unsafe {
+        if !(*group).IsClosed {
+            (*group).IsClosed = true
+            if isCancelled { cancelGroup(group) }
+        }
+        *pointerFromAddress<*Joining>(at) = Joining { Group = handle Current = 0 IsCancelled = isCancelled }
+        return newTask(pointerFromAddress<*void>(at), stepJoining, giveNothing, dropFrame)
+    }
+}
+
+extern c fn waitGroupInTask(handle usize) *void as foundation_runtime_supervisor_wait_task { joinInTask(handle, false) }
+extern c fn stopGroupInTask(handle usize) *void as foundation_runtime_supervisor_cancel_task { joinInTask(handle, true) }
+
+// The threads of a pool begin when there is work for them, and leave when there is none.
+@layout(c)
+struct Pool {
+    Lock atomic.Atomic<u32>
+    // How many threads work for it. It changes under the lock, and the owner waits until it is 0.
+    Threads atomic.Atomic<u32>
+    // The work that nobody took yet.
+    First usize
+    Last usize
+    // All work that is not done.
+    All usize
+    MostThreads usize
+    IsClosed bool
+}
+
+@layout(c)
+struct Work {
+    Next usize
+    // Its neighbours among all work.
+    After usize
+    Before usize
+    Task usize
+    Pool usize
+    // The thread that does it, or 0.
+    Thread usize
+    IsCancelled atomic.Atomic<u32>
+}
+
+fn poolAt(handle usize) *Pool {
+    if handle == 0 { panic("a pool is closed") }
+    // SAFETY: the owner of the pool gives its handle.
+    unsafe { return pointerFromAddress<*Pool>(handle) }
+}
+
+fn workAt(at usize) *Work {
+    // SAFETY: the callers name work that is there.
+    unsafe { return pointerFromAddress<*Work>(at) }
+}
+
+extern c fn openPool(threads usize) usize as foundation_runtime_pool_open {
+    if threads == 0 { panic("a pool needs a thread") }
+    const at = needed(sizeOf<Pool>())
+    // SAFETY: initialization: the block is new and has room for a pool.
+    unsafe {
+        bytes.Clear(at, sizeOf<Pool>())
+        (*poolAt(at)).MostThreads = threads
+    }
+    at
+}
+
+// Work for a pool until there is none.
+extern c fn servePool(data *void) *void as six_runtime_serve_pool {
+    // SAFETY: lifetime: a pool stays as long as it has work, and the lock guards its lists.
+    unsafe {
+        const pool = pointerCast<*Pool>(data)
+        const me = mine()
+        take(addressOf((*pool).Lock))
+        while (*pool).First != 0 {
+            const at = (*pool).First
+            const work = workAt(at)
+            (*pool).First = (*work).Next
+            if (*pool).First == 0 { (*pool).Last = 0 }
+            (*work).Thread = pointerAddress(me)
+            drop(addressOf((*pool).Lock))
+            const item = taskAt((*work).Task)
+            (*item).IsSent = false
+            (*item).Thread = me
+            (*me).Bench.Asked = pointerAddress(addressOf((*work).IsCancelled))
+            (*me).Bench.Sent = atTask(item)
+            makeReady(me, item)
+            runUntilDone(item)
+            (*me).Bench.Sent = 0
+            (*me).Bench.Asked = 0
+            endTask(item, pointerFromAddress<*void>(0), false)
+            take(addressOf((*pool).Lock))
+            if (*work).Before == 0 { (*pool).All = (*work).After } else { (*workAt((*work).Before)).After = (*work).After }
+            if (*work).After != 0 { (*workAt((*work).After)).Before = (*work).Before }
+            giveBack(at)
+        }
+        leavePool(pool)
+        drop(addressOf((*pool).Lock))
+        return pointerFromAddress<*void>(0)
+    }
+}
+
+// One thread less works for the pool. It has the lock.
+fn leavePool(pool *Pool) void {
+    // SAFETY: lifetime: the owner takes the lock once more before it gives the pool back.
+    unsafe { if (*pool).Threads.Subtract(1, .Relaxed) == 1 { discard call.Wake((*pool).Threads, everybody) } }
+}
+
+extern c fn sendTask(handle usize, item *Errand) void as foundation_runtime_pool_submit {
+    const pool = poolAt(handle)
+    const at = needed(sizeOf<Work>())
+    const me = mine()
+    // SAFETY: ownership: the task leaves this thread before another one can see it.
+    unsafe {
+        if isNull(item) || !(*item).IsListed || (*item).Waiter != 0 || (*item).Group != 0 {
+            panic("a pool can only take a task that did not begin")
+        }
+        takeOut(addressOf((*me).Bench.Ready), item)
+        (*item).IsListed = false
+        (*item).IsSent = true
+        bytes.Clear(at, sizeOf<Work>())
+        (*workAt(at)).Task = atTask(item)
+        (*workAt(at)).Pool = handle
+        take(addressOf((*pool).Lock))
+        if (*pool).IsClosed { panic("a pool is closed") }
+        if (*pool).Last == 0 { (*pool).First = at } else { (*workAt((*pool).Last)).Next = at }
+        (*pool).Last = at
+        (*workAt(at)).After = (*pool).All
+        if (*pool).All != 0 { (*workAt((*pool).All)).Before = at }
+        (*pool).All = at
+        const isMore = numberFrom((*pool).Threads.Load(.Relaxed)) < (*pool).MostThreads
+        if isMore { discard (*pool).Threads.Add(1, .Relaxed) }
+        drop(addressOf((*pool).Lock))
+        if isMore && !startLoose(servePool, handle) {
+            take(addressOf((*pool).Lock))
+            leavePool(pool)
+            const isAlone = (*pool).Threads.Load(.Relaxed) == 0
+            drop(addressOf((*pool).Lock))
+            if isAlone { panic("a pool cannot start a thread") }
+        }
+    }
+}
+
+fn joinPool(handle usize, isCancelled bool) void {
+    const pool = poolAt(handle)
+    // SAFETY: lifetime: work and its threads stay as long as they are listed under the lock.
+    unsafe {
+        take(addressOf((*pool).Lock))
+        (*pool).IsClosed = true
+        if isCancelled {
+            var at = (*pool).All
+            while at != 0 {
+                (*workAt(at)).IsCancelled.Store(1, .Release)
+                if (*workAt(at)).Thread != 0 { ring(pointerFromAddress<*Own>((*workAt(at)).Thread)) }
+                at = (*workAt(at)).After
+            }
+        }
+        drop(addressOf((*pool).Lock))
+        // Threads leave when there is no work, so without threads all of it is done.
+        while true {
+            take(addressOf((*pool).Lock))
+            const threads = (*pool).Threads.Load(.Relaxed)
+            drop(addressOf((*pool).Lock))
+            if threads == 0 return
+            discard call.Wait((*pool).Threads, threads, 0)
+        }
+    }
+}
+
+extern c fn waitPool(handle usize) void as foundation_runtime_pool_wait { joinPool(handle, false) }
+extern c fn stopPool(handle usize) void as foundation_runtime_pool_cancel { joinPool(handle, true) }
+
+extern c fn dropPool(handle usize) void as foundation_runtime_pool_release {
+    // SAFETY: the owner of the pool gives its handle.
+    unsafe { if !(*poolAt(handle)).IsClosed || (*poolAt(handle)).All != 0 { panic("a pool still has work") } }
+    giveBack(handle)
+}
