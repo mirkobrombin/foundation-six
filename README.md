@@ -21,7 +21,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `pci`, `virtio`, `queue` | Finding devices and talking to those of a virtual machine |
 | `drives` | What the drivers of disks share: their clients, the requests of these, and what happens when a driver fails |
 | `container` | What makes Linux itself a program that lends SIX one of its drivers: settings and one module |
-| `desktop`, `wayland`, `lines`, `glass` | Windows, menus, pointer and keyboard after the protocols of Wayland, and how programs and the screen reach them |
+| `desktop`, `wayland`, `lines`, `glass`, `window` | Windows, menus, pointer, keyboard, and clipboard after the protocols of Wayland, how programs and the screen reach them, and the window of a program written for SIX |
 | `virtual`, `chips` | Virtual machines: what the kernel and a program share about a processor of a guest, and the chips around it |
 | `ring`, `flow` | Passing numbers and bytes between programs through shared memory |
 | `pairs` | Two programs that talk both ways through shared memory, as a stream or in messages, and hand each other files |

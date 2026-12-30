@@ -65,6 +65,7 @@ One line for each service, in the order in which they start. A line that begins 
   - `file:NAME`: a file of `system`, as memory that can be read.
   - `keep:PAGES`: memory of so many pages, all zeros at first, that stays when the service fails and starts again.
   - `word:TEXT`: a word for a program with the runtime, after its name.
+  - `release`: the name of the signed release, as such a word.
 
   A `+` behind a thing lets the program pass it on.
 
@@ -198,9 +199,9 @@ events and points back. A picture is copied when the program commits it, so that
 memory later changes nothing on the screen, and only what changed is drawn again. It draws with the processor.
 
 It knows `wl_compositor`, `wl_subcompositor`, `wl_shm` with 32 bits for each pixel, `wl_seat` with pointer and keyboard,
-`wl_output`, `xdg_wm_base` 5 with windows and menus, `wp_viewporter`, `wp_cursor_shape_manager_v1` with one shape, and
-`xdg_decoration`, where it leaves the borders to the program. There is one screen, and no clipboard, no touch, and no
-picture from a graphics card.
+`wl_output`, `xdg_wm_base` 5 with windows and menus, `wl_data_device_manager` 3 for the clipboard and for dragging things
+from one window to another, `wp_viewporter`, `wp_cursor_shape_manager_v1` with one shape, and `xdg_decoration`, where it
+leaves the borders to the program. There is one screen, and no touch, and no picture from a graphics card.
 
 The second word of the compositor names the keymap, a file in the text format of XKB. Programs get it as memory that they
 can only read. `desktop/keys/us.xkb` is a US keyboard. Without a keymap programs get only the numbers of the keys.
@@ -218,7 +219,23 @@ step the screen that was drawn in parts has to be the same as one that is drawn 
     tests/compositor/disk.sh DISK
     tests/compositor/watch.py panes.cpio DISK
 
-In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile. Programs for Linux can have windows too, see
+In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile.
+
+The package `window` is for a program with the runtime that has one window. `Open` waits for the desktop, `Show` takes a
+picture from the memory of the program, and `Next` gives what happens: keys, the pointer, another size, the wish to
+close. The program draws its borders itself.
+
+`about` is such a program. It shows the release that `sinit` checked, which it gets with the thing `release`.
+`tests/about` compares it on the screen with the same drawing on Linux, while the pointer moves it, presses its button,
+and gives the keys to another place:
+
+    tests/compositor/build.sh
+    tests/about/build.sh DRAWING
+    RELEASE=NAME system/make.sh about.cpio KEYS system/about.services
+    tests/compositor/disk.sh DISK font.ttf
+    tests/about/watch.py about.cpio DISK font.ttf NAME
+
+Programs for Linux can have windows too, see
 [linux.md](linux.md).
 
 ## Input

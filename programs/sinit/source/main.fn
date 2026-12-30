@@ -82,6 +82,8 @@ struct System {
     Gate usize
     // Memory with the time of day.
     Clock usize
+    // The name of the signed release.
+    Release store.Piece
 }
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
@@ -200,7 +202,7 @@ methods System {
             if thing.Size == 0 { break }
             if one.ThingCount == mostThings { panic("a service needs too many things") }
             one.Things[one.ThingCount] = thing
-            if startsWith(thing, "word:") && !one.IsNative { panic("only a program with a block gets words") }
+            if isWord(thing) && !one.IsNative { panic("only a program with a block gets words") }
             one.ThingCount += 1
             if startsWith(thing, "keep:") {
                 if one.Memory != call.None { panic("a service keeps two memories") }
@@ -305,7 +307,9 @@ methods System {
         writer.AddWord(one.Program)
         for at in none..one.ThingCount {
             const thing = one.Things[at]
-            if startsWith(thing, "word:") { writer.AddWord(thing.Part(5, thing.Size - 5)) }
+            if isText(thing, "release") { writer.AddWord(self.Release) } else if isWord(thing) {
+                writer.AddWord(thing.Part(5, thing.Size - 5))
+            }
         }
         writer.SetFolderText(paths.Root, "/")
         const purseThere = valueOr(call.GiveTo(program, from, call.Control | call.Give), call.None)
@@ -313,7 +317,7 @@ methods System {
         writer.AddThing("purse", purseThere)
         for at in none..one.ThingCount {
             const thing = one.Things[at]
-            if startsWith(thing, "word:") { continue }
+            if isWord(thing) { continue }
             const number = self.hand(system, program, thing, one)
             isGood = isGood && number != call.None
             writer.AddThingNamed(nameOf(thing), number)
@@ -483,8 +487,17 @@ fn handFile(program usize, file archive.Bytes, rights usize) usize {
     number
 }
 
-// The archive with the system, if the right key signed it.
-fn checked(all archive.Bytes) archive.Bytes {
+// Whether a program gets a word and no handle: one from the list, or the name of the release.
+fn isWord(thing store.Piece) bool { startsWith(thing, "word:") || isText(thing, "release") }
+
+// The archive with the system and the name of its release.
+struct signed {
+    system archive.Bytes
+    name store.Piece
+}
+
+// What the right key signed.
+fn checked(all archive.Bytes) signed {
     const system = archive.Find(all, "system")
     const found = release.Check(pieceOf(archive.Find(all, "release.json")),
         pieceOf(archive.Find(all, "release.sig")), pieceOf(archive.Find(all, "release.key")),
@@ -501,7 +514,7 @@ fn checked(all archive.Bytes) archive.Bytes {
     call.Say("sinit: release ")
     sayPiece(found.Name)
     call.Say(" is signed\n")
-    system
+    signed { system = system name = found.Name }
 }
 
 export c var here System as six_sinit_here = System {}
@@ -511,9 +524,11 @@ extern c fn begin(size usize) never as _start {
     discard must(call.Map(call.None, call.Stretch {
         Memory = bundle Offset = 0 From = bundleAt End = end Rights = call.Read Private = false
     }), "to see the archive")
-    const system = checked(archive.Bytes { From = bundleAt Size = size })
+    const found = checked(archive.Bytes { From = bundleAt Size = size })
+    const system = found.system
     // SAFETY: this program has one thread.
     unsafe {
+        here.Release = found.name
         here.News = must(call.NewDoor(), "a door")
         here.Gate = must(call.NewGate(here.News, 1), "a gate")
         here.Clock = clockPage()

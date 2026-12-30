@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import six.call
+import six.window
+
+// Shows which system this is, in a window on the desktop.
+//
+//   about SOCKET FONT RELEASE
+
+const leftButton usize = 272
+const escape usize = 1
+const patience usize = 10000
+
+fn main(args [String]) i32 {
+    if len(args) < 3 return 2
+    const cardRead = readCard(args[1], args[2]) else {
+        print("about: no font")
+        return 1
+    }
+    var card = cardRead
+    const opened = window.Open(args[0], window.Wish {
+        Title = "About this system" Width = wide Height = high Margin = margin IsFixed = true IsRedFirst = true
+    }, call.Ticks() + patience * call.TicksPerMillisecond()) else {
+        print("about: no desktop")
+        return 1
+    }
+    var pane = $opened
+    // The desktop says when the window has the keys.
+    card.isActive = false
+    var x isize = 0
+    var y isize = 0
+    var isPressed = false
+    var isNew = true
+    var picture = card.draw()
+    print(f"about: shows ${args[2]}")
+    while true {
+        if isNew {
+            // SAFETY: bounds: the picture has the size of the window with its margin.
+            unsafe { isNew = !pane.Show(pointerAddress(addressOf(picture.Pixels[0]))) }
+        }
+        const wasOn = card.isOnClose
+        const wasActive = card.isActive
+        match pane.Next(0) {
+            Point(place): {
+                x = place.X
+                y = place.Y
+                card.isOnClose = isClose(x, y)
+            }
+            Left: { card.isOnClose = false }
+            Button(press): {
+                if press.Code == leftButton {
+                    if press.IsDown && isTitle(x, y) { pane.Move() }
+                    // It counts when the button goes up where it went down.
+                    if !press.IsDown && isPressed && card.isOnClose { break }
+                    isPressed = press.IsDown && card.isOnClose
+                }
+            }
+            Key(press): { if press.Code == escape && press.IsDown { break } }
+            Active(value): { card.isActive = value }
+            Resized: { isNew = true }
+            Room: { isNew = true }
+            Late: {}
+            Close: { break }
+            Over: {
+                print("about: the desktop is gone")
+                return 1
+            }
+        }
+        if card.isOnClose != wasOn || card.isActive != wasActive {
+            picture = card.draw()
+            isNew = true
+        }
+    }
+    pane.Close()
+    print("about: ok")
+    0
+}

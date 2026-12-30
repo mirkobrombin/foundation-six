@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.window
+
+import std.array
+import std.text
+import six.call
+import six.lines
+import six.pairs
+import six.store
+import six.wayland
+
+// The one window of a program with the runtime, on the desktop of SIX. The program draws into memory of its own and shows
+// that as a picture, and it hears what happens to the window. Borders, shadow, and title are its own work too.
+//
+// The program needs the thing `change:files`, for the way to the socket of the desktop.
+
+extern c fn reach(folder i32, name *const u8, size usize, pair usize) isize as six_reach
+
+const none usize = 0
+const page usize = store.PageSize
+// The runtime uses the addresses below. The pictures of two sizes take turns.
+const lineAt usize = 33 << 40
+const picturesAt usize = 34 << 40
+const picturesStep usize = 1 << 36
+/// No picture has more points than this in one direction.
+const Most usize = 16384
+
+const display usize = 1
+const registry usize = 2
+const firstFree usize = 3
+const here i32 = -100
+
+/// What happened.
+enum News {
+    /// The window has another size, `Width` and `Height`. `Show` follows with a picture of that size.
+    Resized
+    /// There is room for the next picture again, after `Show` found none.
+    Room
+    /// The pointer is at a place, counted from the corner of the window. It can lie outside while a button is held.
+    Point(Place)
+    /// The pointer left the window.
+    Left
+    /// A button of the pointer went down or up, or a key, with its number of the input layer of Linux.
+    Button(Press)
+    Key(Press)
+    /// The window got the keys, or lost them.
+    Active(bool)
+    /// Somebody wants the window to close.
+    Close
+    /// The date came.
+    Late
+    /// The desktop is gone, and the window with it.
+    Over
+}
+
+struct Place {
+    X isize
+    Y isize
+}
+
+struct Press {
+    Code usize
+    IsDown bool
+}
+
+/// What a window begins with.
+struct Wish {
+    Title String
+    Width usize
+    Height usize
+    /// How many points a picture has around the window, on each side, for its shadow.
+    Margin usize = 0
+    /// Whether the window can have another size.
+    IsFixed bool = false
+    /// Whether the lowest byte of a point is its red and not its blue. The highest one says how much it covers.
+    IsRedFirst bool = false
+}
+
+struct picture {
+    id usize = 0
+    from usize = 0
+    isFree bool = true
+}
+
+struct Window {
+    /// The size of the window in points, without the margin.
+    Width usize
+    Height usize
+    line lines.Line
+    wish Wish
+    out wayland.Events = wayland.Events {}
+    heard array.Array<u8> = array.New<u8>()
+    news array.Array<News> = array.New<News>()
+    // The numbers of objects that are free again, and the first one that was never used.
+    free array.Array<usize> = array.New<usize>()
+    next usize = firstFree
+    // The objects of the desktop, 0 for one that it does not have.
+    globals [4]usize = [0; 4]
+    call usize = 0
+    surface usize = 0
+    general usize = 0
+    level usize = 0
+    pointer usize = 0
+    keyboard usize = 0
+    pool usize = 0
+    pictures [2]picture = [picture {}; 2]
+    turn usize = 0
+    room usize = 0
+    // The size that the desktop told last. It counts with the next number of `xdg_surface`.
+    toldWidth usize = 0
+    toldHeight usize = 0
+    isTold bool = false
+    isWaiting bool = false
+    // The number of the last press, for `Move`.
+    serial usize = 0
+    isOver bool = false
+}
+
+const atCompositor usize = 0
+const atShm usize = 1
+const atSeat usize = 2
+const atShell usize = 3
+
+fn kindOf(at usize) usize {
+    if at == atCompositor { wayland.Compositor } else if at == atShm { wayland.Shm } else if at == atSeat { wayland.Seat } else {
+        wayland.XdgWmBase
+    }
+}
+
+fn versionOf(at usize) usize { if at == atCompositor { 4 } else if at == atSeat { 5 } else { 1 } }
+
+fn connect(path String) Option<lines.Line> {
+    var name = array.New<u8>()
+    for at in none..usize.From(text.ByteLen(path)) {
+        const letter = text.ByteAt(path, u64.From(at)) else { return .None }
+        const small = u8.From(letter) else { return .None }
+        name.Push(small)
+    }
+    if len(name) == 0 return .None
+    const pair = pairs.NewPair(lines.Room) else error {
+        discard error
+        return .None
+    }
+    const token = pairs.NewToken(pair, pairs.First) else error {
+        discard error
+        discard call.Drop(pair)
+        return .None
+    }
+    // SAFETY: bounds: the name has its size.
+    unsafe {
+        if reach(here, addressOf(name[0]), len(name), pair) < 0 {
+            discard call.Drop(token)
+            discard call.Drop(pair)
+            return .None
+        }
+    }
+    lines.New(pair, token, pairs.First, lineAt)
+}
+
+/// Opens the window on the desktop with a socket. `Show` follows with the first picture. Until a date in ticks it waits for a
+/// desktop that is still on its way, and gives nothing when none came.
+fn Open(path String, $wish Wish, until usize) Option<Window> {
+    var line = connect(path)
+    while !line.IsSome() {
+        if call.Ticks() >= until return .None
+        call.Sleep(call.Ticks() + 10 * call.TicksPerMillisecond())
+        line = connect(path)
+    }
+    const found = $line else { return .None }
+    var window = Window { Width = wish.Width Height = wish.Height line = $found wish = $wish }
+    if window.begin(until) { .Some($window) } else { .None }
+}
+
+methods Window {
+    fn made(&self) usize {
+        if len(self.free) != 0 return self.free.Remove(len(self.free) - 1)
+        self.next += 1
+        self.next - 1
+    }
+
+    fn ask(&self, object usize, code usize, words [usize]) void {
+        self.out.Begin(object, code)
+        for at in none..len(words) { self.out.Word(words[at]) }
+        self.out.End()
+    }
+
+    fn send(&self, handles array.Array<usize>) void {
+        const bytes = self.out.Take()
+        if len(bytes) != 0 { self.line.Send(bytes, handles) }
+    }
+
+    fn begin(&self, until usize) bool {
+        self.ask(display, wayland.DisplayGetRegistry, [registry])
+        self.call = self.made()
+        self.ask(display, wayland.DisplaySync, [self.call])
+        while self.call != 0 {
+            if !self.wait(until) return false
+        }
+        for at in none..4 { if self.globals[at] == 0 return false }
+        self.surface = self.made()
+        self.ask(self.globals[atCompositor], wayland.CompositorCreateSurface, [self.surface])
+        self.general = self.made()
+        self.ask(self.globals[atShell], wayland.XdgWmBaseGetXdgSurface, [self.general, self.surface])
+        self.level = self.made()
+        self.ask(self.general, wayland.XdgSurfaceGetToplevel, [self.level])
+        self.out.Begin(self.level, wayland.XdgToplevelSetTitle)
+        self.out.Text(text.Copy(self.wish.Title))
+        self.out.End()
+        if self.wish.IsFixed {
+            self.ask(self.level, wayland.XdgToplevelSetMinSize, [self.Width, self.Height])
+            self.ask(self.level, wayland.XdgToplevelSetMaxSize, [self.Width, self.Height])
+        }
+        self.ask(self.surface, wayland.SurfaceCommit, [])
+        while !self.isTold {
+            if !self.wait(until) return false
+        }
+        // The first size is not news.
+        self.news.Clear()
+        self.pictures[0].id != 0 || self.fit()
+    }
+
+    // Makes the pictures for the size of the window. The old ones go.
+    fn fit(&self) bool {
+        const across = self.Width + 2 * self.wish.Margin
+        const down = self.Height + 2 * self.wish.Margin
+        if across == 0 || down == 0 || across > Most || down > Most return false
+        const one = (across * down * 4 + page - 1) / page * page
+        const memory = call.NewMemory(2 * one / page) else error {
+            discard error
+            return false
+        }
+        const isAnew = self.pool != 0
+        if isAnew {
+            for at in none..2 { self.ask(self.pictures[at].id, wayland.BufferDestroy, []) }
+            self.ask(self.pool, wayland.ShmPoolDestroy, [])
+        }
+        const old = picturesAt + self.turn * picturesStep
+        if isAnew { self.turn = 1 - self.turn }
+        const from = picturesAt + self.turn * picturesStep
+        const shown = call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = from End = from + 2 * one Rights = call.Read | call.Write Private = false
+        })
+        match shown {
+            Ok(value): { discard value }
+            Err(error): {
+                discard error
+                discard call.Drop(memory)
+                return false
+            }
+        }
+        if isAnew { discard call.TakeAway(call.None, old, old + self.room) }
+        self.room = 2 * one
+        self.pool = self.made()
+        self.ask(self.globals[atShm], wayland.ShmCreatePool, [self.pool, 2 * one])
+        for at in none..2 {
+            self.pictures[at] = picture { id = self.made() from = from + at * one }
+            self.ask(self.pool, wayland.ShmPoolCreateBuffer, [self.pictures[at].id, at * one, across, down, across * 4, 0])
+        }
+        var handles = array.New<usize>()
+        handles.Push(memory)
+        self.send(handles)
+        discard call.Drop(memory)
+        true
+    }
+
+    /// Shows a picture that begins at an address, line after line, with the margin around the window. It can change
+    /// afterwards. Gives false when there is no room at the moment, and `Room` tells when it is worth another try.
+    fn Show(&self, from usize) bool {
+        if self.isOver return true
+        var at usize = 0
+        while at < 2 && !self.pictures[at].isFree { at += 1 }
+        self.isWaiting = at == 2
+        if at == 2 return false
+        const across = self.Width + 2 * self.wish.Margin
+        const down = self.Height + 2 * self.wish.Margin
+        // SAFETY: bounds: the caller has a picture of this size, and so has the pool.
+        unsafe {
+            if self.wish.IsRedFirst { turned(from, self.pictures[at].from, across * down) } else {
+                const points = store.Piece { From = from Size = across * down * 4 }
+                points.CopyTo(self.pictures[at].from)
+            }
+        }
+        self.pictures[at].isFree = false
+        const margin = self.wish.Margin
+        self.ask(self.general, wayland.XdgSurfaceSetWindowGeometry, [margin, margin, self.Width, self.Height])
+        self.ask(self.surface, wayland.SurfaceAttach, [self.pictures[at].id, 0, 0])
+        self.ask(self.surface, wayland.SurfaceDamageBuffer, [none, 0, across, down])
+        // Presses on the shadow go to what lies below.
+        const region = self.made()
+        self.ask(self.globals[atCompositor], wayland.CompositorCreateRegion, [region])
+        self.ask(region, wayland.RegionAdd, [margin, margin, self.Width, self.Height])
+        self.ask(self.surface, wayland.SurfaceSetInputRegion, [region])
+        self.ask(region, wayland.RegionDestroy, [])
+        self.ask(self.surface, wayland.SurfaceCommit, [])
+        self.send(array.New<usize>())
+        true
+    }
+
+    /// Lets the window go along with the pointer, as long as the button is held that was just pressed.
+    fn Move(&self) void {
+        if self.isOver return
+        self.ask(self.level, wayland.XdgToplevelMove, [self.globals[atSeat], self.serial])
+        self.send(array.New<usize>())
+    }
+
+    /// Waits for the next thing that happens, until a date in ticks, or for ever when that is 0.
+    fn Next(&self, until usize) News {
+        while len(self.news) == 0 {
+            if self.isOver return .Over
+            if !self.wait(until) && !self.isOver && len(self.news) == 0 return .Late
+        }
+        self.news.Remove(0)
+    }
+
+    /// Takes the window away. What was sent before still arrives.
+    fn Close(&self) void {
+        if !self.isOver {
+            self.ask(self.level, wayland.XdgToplevelDestroy, [])
+            self.ask(self.general, wayland.XdgSurfaceDestroy, [])
+            self.ask(self.surface, wayland.SurfaceDestroy, [])
+            self.send(array.New<usize>())
+        }
+        self.isOver = true
+        self.line.Close()
+    }
+
+    // Waits for bytes and reads them. Gives false after the date, or when the desktop is gone.
+    fn wait(&self, until usize) bool {
+        if self.isOver return false
+        self.send(array.New<usize>())
+        const word = self.line.Await()
+        if !self.line.IsBusy() && self.line.State() == .Open {
+            // SAFETY: the number lives as long as the call.
+            unsafe { discard call.WaitAny(pointerAddress(addressOf(word)), 1, until) }
+        }
+        self.line.Rest()
+        self.line.Go()
+        var gifts = array.New<lines.Gift>()
+        const more = self.line.Take(&gifts)
+        // The keymap is the only one, and the keys have their numbers.
+        for at in none..len(gifts) { discard call.Drop(gifts[at].Handle) }
+        for at in none..len(more) { self.heard.Push(more[at]) }
+        var at usize = 0
+        while true {
+            const head = wayland.Peek(self.heard, at) else { break }
+            if head.Size == 0 {
+                self.isOver = true
+                return false
+            }
+            self.hear(head, at)
+            at += head.Size
+        }
+        var rest = array.New<u8>()
+        for left in at..len(self.heard) { rest.Push(self.heard[left]) }
+        self.heard = $rest
+        if self.line.State() == .Over { self.isOver = true }
+        self.send(array.New<usize>())
+        !self.isOver && (until == 0 || call.Ticks() < until)
+    }
+
+    fn word(self, at usize, index usize) usize {
+        const from = at + 8 + index * 4
+        if from + 4 > len(self.heard) return 0
+        var value usize = 0
+        for part in none..4 { value = value | usize.From(self.heard[from + part]) << part * 8 }
+        value
+    }
+
+    // A place in 256 parts of a point, that counts from the corner of the picture.
+    fn sideOf(self, at usize, index usize) isize {
+        const value = self.word(at, index)
+        const whole = isize.From(value >> 8) else { return 0 }
+        const margin = isize.From(self.wish.Margin) else { return 0 }
+        if value >> 31 == 0 { whole - margin } else { whole - (1 << 24) - margin }
+    }
+
+    fn hear(&self, head wayland.Head, at usize) void {
+        const object = head.Object
+        const code = head.Code
+        if object == display {
+            if code == wayland.OnDisplayError { self.isOver = true }
+            if code == wayland.OnDisplayDeleteId { self.free.Push(self.word(at, 0)) }
+        } else if object == registry && code == wayland.OnRegistryGlobal {
+            self.meet(at)
+        } else if object == self.call && code == wayland.OnCallbackDone {
+            self.call = 0
+        } else if object == self.globals[atShell] && code == wayland.OnXdgWmBasePing {
+            self.ask(object, wayland.XdgWmBasePong, [self.word(at, 0)])
+        } else if object == self.globals[atSeat] && code == wayland.OnSeatCapabilities {
+            self.meetDevices(self.word(at, 0))
+        } else if object == self.level && code == wayland.OnXdgToplevelConfigure {
+            self.toldWidth = self.word(at, 0)
+            self.toldHeight = self.word(at, 1)
+        } else if object == self.level && code == wayland.OnXdgToplevelClose {
+            self.news.Push(.Close)
+        } else if object == self.general && code == wayland.OnXdgSurfaceConfigure {
+            self.ask(self.general, wayland.XdgSurfaceAckConfigure, [self.word(at, 0)])
+            self.isTold = true
+            self.take()
+        } else if object == self.pointer {
+            self.hearPointer(code, at)
+        } else if object == self.keyboard {
+            if code == wayland.OnKeyboardEnter { self.news.Push(.Active(true)) }
+            if code == wayland.OnKeyboardLeave { self.news.Push(.Active(false)) }
+            if code == wayland.OnKeyboardKey {
+                self.news.Push(.Key(Press { Code = self.word(at, 2) IsDown = self.word(at, 3) == 1 }))
+            }
+        } else if code == wayland.OnBufferRelease {
+            for place in none..2 {
+                if self.pictures[place].id != object continue
+                self.pictures[place].isFree = true
+                if self.isWaiting { self.news.Push(.Room) }
+                self.isWaiting = false
+            }
+        }
+    }
+
+    fn hearPointer(&self, code usize, at usize) void {
+        if code == wayland.OnPointerEnter { self.news.Push(.Point(Place { X = self.sideOf(at, 2) Y = self.sideOf(at, 3) })) }
+        if code == wayland.OnPointerMotion { self.news.Push(.Point(Place { X = self.sideOf(at, 1) Y = self.sideOf(at, 2) })) }
+        if code == wayland.OnPointerLeave { self.news.Push(.Left) }
+        if code == wayland.OnPointerButton {
+            self.serial = self.word(at, 0)
+            self.news.Push(.Button(Press { Code = self.word(at, 2) IsDown = self.word(at, 3) == 1 }))
+        }
+    }
+
+    // Takes the size that the desktop told, if the window has none that is the same.
+    fn take(&self) void {
+        if self.wish.IsFixed || self.toldWidth == 0 || self.toldHeight == 0 return
+        if self.toldWidth == self.Width && self.toldHeight == self.Height return
+        self.Width = least(self.toldWidth, Most - 2 * self.wish.Margin)
+        self.Height = least(self.toldHeight, Most - 2 * self.wish.Margin)
+        if self.fit() { self.news.Push(.Resized) } else { self.isOver = true }
+    }
+
+    // Binds an object that the desktop offers, if it is one of those that a window needs.
+    fn meet(&self, at usize) void {
+        const size = self.word(at, 1)
+        for place in none..4 {
+            if self.globals[place] != 0 || !self.isText(at + 16, size, wayland.NameOf(kindOf(place))) continue
+            const offered = self.word(at, 2 + (size + 3) / 4)
+            self.globals[place] = self.made()
+            self.out.Begin(registry, wayland.RegistryBind)
+            self.out.Word(self.word(at, 0))
+            self.out.Text(wayland.NameOf(kindOf(place)))
+            self.out.Word(least(offered, versionOf(place)))
+            self.out.Word(self.globals[place])
+            self.out.End()
+        }
+    }
+
+    // Whether the bytes of a text, with a zero behind, are the expected ones.
+    fn isText(self, from usize, size usize, expected String) bool {
+        if size != usize.From(text.ByteLen(expected)) + 1 || from + size > len(self.heard) return false
+        for at in none..size - 1 {
+            const letter = text.ByteAt(expected, u64.From(at)) else { return false }
+            if usize.From(self.heard[from + at]) != usize.From(letter) return false
+        }
+        true
+    }
+
+    fn meetDevices(&self, kinds usize) void {
+        if (kinds & 1) != 0 && self.pointer == 0 {
+            self.pointer = self.made()
+            self.ask(self.globals[atSeat], wayland.SeatGetPointer, [self.pointer])
+        }
+        if (kinds & 2) != 0 && self.keyboard == 0 {
+            self.keyboard = self.made()
+            self.ask(self.globals[atSeat], wayland.SeatGetKeyboard, [self.keyboard])
+        }
+        if (kinds & 1) == 0 && self.pointer != 0 {
+            self.ask(self.pointer, wayland.PointerRelease, [])
+            self.pointer = 0
+            self.news.Push(.Left)
+        }
+        if (kinds & 2) == 0 && self.keyboard != 0 {
+            self.ask(self.keyboard, wayland.KeyboardRelease, [])
+            self.keyboard = 0
+            self.news.Push(.Active(false))
+        }
+    }
+}
+
+fn least(one usize, two usize) usize { if one < two { one } else { two } }
+
+// Copies points and exchanges their red and blue.
+fn turned(from usize, into usize, count usize) void {
+    for at in none..count {
+        // SAFETY: bounds: the caller says how many points both have.
+        unsafe {
+            const point = *pointerFromAddress<*const u32>(from + at * 4)
+            *pointerFromAddress<*u32>(into + at * 4) = point & 0xff00ff00 | (point & 0xff) << 16 | point >> 16 & 0xff
+        }
+    }
+}
