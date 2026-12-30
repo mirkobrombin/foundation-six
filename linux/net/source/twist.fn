@@ -20,6 +20,7 @@ const places usize = 4096
 const placeSize usize = 2048
 const streamSize usize = 65536
 const most usize = 32
+const fullSum usize = 65535
 
 struct Talker {
     // Which connection it is in the stack, plus one, or 0.
@@ -65,6 +66,12 @@ struct World {
     sent usize
     lost usize
     scratch usize
+    // The card finishes sums, cuts large packets, and hands in what comes in pieces.
+    isLarge bool
+    large usize
+    cut usize
+    cuts usize
+    pieces usize
     // How many microseconds a packet of full size takes on the line, in 1024ths.
     slow usize
     busyUntil [2]usize
@@ -127,6 +134,11 @@ fn spoil(&dice usize, piece store.Piece) void {
     putBig(inner.From + place, sumOf(outer, inner))
 }
 
+// Whether it is a packet of TCP with a head of the usual size.
+fn isStream(piece store.Piece) bool {
+    piece.Size >= 54 && piece.Byte(12) == 8 && piece.Byte(13) == 0 && piece.Byte(14) == 69 && piece.Byte(23) == 6
+}
+
 methods World {
     fn chance(&self, of usize) bool { of != 0 && chance.Below(&self.dice, 1000) < of }
 
@@ -182,10 +194,83 @@ methods World {
 
     fn sendAll(&self, &stack inet.Stack, to usize) void {
         while true {
-            const size = stack.Fill(self.scratch, self.now)
-            if size == 0 { break }
-            self.throwPacket(self.scratch, size, to)
+            const out = stack.Fill(self.scratch, if self.isLarge { self.large } else { none }, self.now)
+            if out.Size == 0 { break }
+            const from = if out.IsLarge { self.large } else { self.scratch }
+            self.throwOpen(from, out.Size, if out.Cut == 0 { none } else { out.Heads }, out.Cut, to)
         }
+    }
+
+    // What a card does with a packet of TCP: cuts it when it is large, and finishes the sums.
+    fn throwOpen(&self, from usize, size usize, heads usize, cut usize, to usize) void {
+        const whole = store.Piece {
+            From = from
+            Size = size
+        }
+        if !self.isLarge || !isStream(whole) {
+            self.throwPacket(from, size, to)
+            return
+        }
+        const inner = whole.Part(34, size - 34)
+        const outer = fullSum - sumOf(6 + inner.Size, whole.Part(26, 8))
+        const open = inner.Byte(16) << 8 | inner.Byte(17)
+        if open != outer || sumOf(none, whole.Part(14, 20)) != 0 { fail("a sum is not open", open, outer, size) }
+        if cut == 0 {
+            putBig(inner.From + 16, sumOf(none, inner))
+            self.throwPacket(from, size, to)
+            return
+        }
+        const place = inner.Byte(4) << 24 | inner.Byte(5) << 16 | inner.Byte(6) << 8 | inner.Byte(7)
+        if heads != 34 + (inner.Byte(12) >> 4) * 4 || size <= heads + cut { fail("a cut is wrong", heads, cut, size) }
+        self.cuts += 1
+        var done = heads
+        while done < size {
+            const left = size - done
+            const part = if left < cut { left } else { cut }
+            whole.Part(0, heads).CopyTo(self.cut)
+            whole.Part(done, part).CopyTo(self.cut + heads)
+            putBig(self.cut + 16, heads - 14 + part)
+            putBig(self.cut + 24, 0)
+            putBig(self.cut + 24, sumOf(none, store.Piece {
+                From = self.cut + 14
+                Size = 20
+            }))
+            const now = place + done - heads
+            putBig(self.cut + 38, now >> 16 & 65535)
+            putBig(self.cut + 40, now & 65535)
+            // Only the last one may say that the stream ends.
+            if left > part { store.PutByte(self.cut + 47, inner.Byte(13) & 246) }
+            const one = store.Piece {
+                From = self.cut + 34
+                Size = heads - 34 + part
+            }
+            putBig(self.cut + 50, 0)
+            putBig(self.cut + 50, sumOf(fullSum - sumOf(6 + one.Size, whole.Part(26, 8)), one))
+            self.throwPacket(self.cut, heads + part, to)
+            done += part
+        }
+    }
+
+    // Hands in a packet, sometimes in several pieces with its sum already looked at.
+    fn handIn(&self, piece store.Piece, &stack inet.Stack) usize {
+        if !self.isLarge || !isStream(piece) return stack.Take(piece, self.scratch, self.now)
+        const size = (piece.Byte(16) << 8 | piece.Byte(17)) + 14
+        const heads usize = (piece.Byte(46) >> 4) * 4 + 34
+        if size > piece.Size || size < 54 || heads > size return stack.Take(piece, self.scratch, self.now)
+        const inner = piece.Part(34, size - 34)
+        const isRight = sumOf(fullSum - sumOf(6 + inner.Size, piece.Part(26, 8)), inner) == 0
+        if !isRight return stack.Take(piece, self.scratch, self.now)
+        var done = heads + chance.Below(&self.dice, size - heads + 1)
+        if done == size return stack.TakeFirst(piece, true, false, self.scratch, self.now)
+        const answer = stack.TakeFirst(piece.Part(0, done), true, true, self.scratch, self.now)
+        self.pieces += 1
+        while done < piece.Size {
+            const left = piece.Size - done
+            const part = chance.Below(&self.dice, left) + 1
+            stack.TakeMore(piece.Part(done, part), self.now)
+            done += part
+        }
+        answer
     }
 
     fn placeAt(self, which usize) usize { self.air + load(self.order + which * 8) * placeSize }
@@ -213,14 +298,12 @@ methods World {
                 Size = load(at + 8)
             }
             const to = load(at + 16)
-            const answer = if to == 0 { one.Take(piece, self.scratch, self.now) } else {
-                other.Take(piece, self.scratch, self.now)
-            }
+            const answer = if to == 0 { self.handIn(piece, &one) } else { self.handIn(piece, &other) }
             self.flying -= 1
             const free = load(self.order + best * 8)
             keep(self.order + best * 8, load(self.order + self.flying * 8))
             keep(self.order + self.flying * 8, free)
-            if answer != 0 { self.throwPacket(self.scratch, answer, 1 - to) }
+            if answer != 0 { self.throwOpen(self.scratch, answer, none, none, 1 - to) }
         }
     }
 }
@@ -333,12 +416,19 @@ fn twist(seed usize, connections usize, size usize, loss usize, delay usize, jit
         sent = 0
         lost = 0
         scratch = system.Memory(streamSize)
+        isLarge = seed % 2 == 0
+        large = system.Memory(streamSize * 2)
+        cut = system.Memory(streamSize)
+        cuts = 0
+        pieces = 0
         slow = 1024 * 12 / 1500
         busyUntil = [0; 2]
     }
     for index in none..places { keep(world.order + index * 8, index) }
     var here = newStack(ourCard, 0x0a000001, seed)
     var there = newStack(theirCard, 0x0a000002, seed + 5)
+    here.LeavesSums = world.isLarge
+    there.LeavesSums = world.isLarge
     var ours [32]Talker = [noTalker(); 32]
     var theirs [32]Talker = [noTalker(); 32]
     const listener = there.Listen(7) else {
@@ -447,6 +537,10 @@ fn twist(seed usize, connections usize, size usize, loss usize, delay usize, jit
     system.SayNumber(world.sent)
     system.Say(", lost ")
     system.SayNumber(world.lost)
+    system.Say(", cut ")
+    system.SayNumber(world.cuts)
+    system.Say(", in pieces ")
+    system.SayNumber(world.pieces)
     system.Say(", refused ")
     system.SayNumber(here.Refused + there.Refused)
     system.Say(", milliseconds ")

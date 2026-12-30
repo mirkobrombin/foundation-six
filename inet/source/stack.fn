@@ -86,6 +86,26 @@ struct Sight {
     Allowed usize
 }
 
+/// A packet that has to go out.
+struct Outgoing {
+    /// How many bytes it has with all heads, or 0 when there is nothing.
+    Size usize
+    /// It lies in the large place.
+    IsLarge bool
+    /// Its sum only has the addresses, the kind and the size. The card does the rest.
+    IsOpen bool
+    /// How many bytes its heads have, and how many of the stream each packet on the wire gets, or 0 for a whole one.
+    Heads usize
+    Cut usize
+}
+
+const fullSum usize = 0xffff
+
+/// Whether a packet that this stack wrote is one of TCP.
+fn IsStream(packet store.Piece) bool {
+    packet.Size >= cardHead + packetHead + tcpHead && packet.Half(12) == 8 && packet.Byte(23) == 6
+}
+
 struct Stack {
     /// The address of the card as one number.
     Card usize
@@ -121,6 +141,14 @@ struct Stack {
     changedPorts usize
     ports [64]Port
     lease Lease
+    /// The card finishes the sums of TCP.
+    LeavesSums bool
+    // The rest of a segment that comes in several pieces: its connection plus one, the next place, how many bytes are
+    // missing, and whether the end follows.
+    restOf usize
+    restPlace usize
+    restSize usize
+    restHasEnd bool
 }
 
 fn small(at usize) usize {
@@ -173,6 +201,11 @@ fn NewStack(memory usize, connections usize, card usize, carries usize, secret0 
         changedPorts = 0
         ports = [Port { Number = 0 Out = noFlow() Into = noFlow() }; 64]
         lease = noLease()
+        LeavesSums = false
+        restOf = 0
+        restPlace = 0
+        restSize = 0
+        restHasEnd = false
     }
 }
 
@@ -300,6 +333,8 @@ methods Stack {
     }
 
     fn leave(&self, index usize) void {
+        // What still comes of a packet is not for the next one at this place.
+        if self.restOf == index + 1 { self.restOf = 0 }
         // SAFETY: bounds: the lists hold only indexes of the table.
         unsafe {
             const one = self.here(index)
@@ -546,12 +581,27 @@ methods Stack {
     fn wrapSegment(self, at usize, card usize, to usize, size usize) usize {
         const place = at + cardHead + packetHead
         const sum = self.outerSum(self.Address, to, 6, size)
-        store.PutHalf(place + 16, sealed(added(sum, pieceAt(place, size))))
+        const all = if self.LeavesSums { fullSum - sealed(sum) } else { sealed(added(sum, pieceAt(place, size))) }
+        store.PutHalf(place + 16, all)
         self.wrap(at, card, self.Address, to, 6, size)
     }
 
-    /// Writes the next packet that has to go out to a place with `PacketRoom` bytes, and gives its size, or 0.
-    fn Fill(&self, at usize, now usize) usize {
+    /// Writes the next packet that has to go out to a place with `PacketRoom` bytes, or to a large one with 65535 bytes
+    /// behind the head of Ethernet when several become one. Without a large place, 0, all are small.
+    fn Fill(&self, at usize, large usize, now usize) Outgoing {
+        var out = Outgoing {
+            Size = 0
+            IsLarge = false
+            IsOpen = false
+            Heads = 0
+            Cut = 0
+        }
+        const size = self.fillNext(at, large, now, &out)
+        out.Size = size
+        out
+    }
+
+    fn fillNext(&self, at usize, large usize, now usize, &out Outgoing) usize {
         if self.question != 0 {
             const address = self.question + 0
             self.question = 0
@@ -578,22 +628,37 @@ methods Stack {
                         self.settle(index, sight.State)
                     }
                     // The question goes out in place of the packet.
-                    if self.question != 0 return self.Fill(at, now)
+                    if self.question != 0 return self.fillNext(at, large, now, &out)
                     continue
                 }
-                const size = (*one).fill(at + cardHead + packetHead, now)
+                const heads = cardHead + packetHead
+                const size = (*one).fill(at + heads, if large == 0 { none } else { large + heads }, now)
                 self.settle(index, sight.State)
                 if size == 0 { continue }
                 self.Touch(index)
-                return self.wrapSegment(at, card, sight.Peer, size)
+                const cut = (*one).joined
+                const from = if cut == 0 { at } else { large }
+                out.IsLarge = cut != 0
+                out.IsOpen = self.LeavesSums
+                out.Heads = heads + (pieceAt(from, 64).Byte(heads + 12) >> 4) * 4
+                out.Cut = cut
+                return self.wrapSegment(from, card, sight.Peer, size)
             }
         }
         self.fillMessage(at, now)
     }
 
     /// Takes a packet that came. An answer that has to go out at once is written to `reply`, a place with `PacketRoom`
-    /// bytes, or left out when that is 0. Gives the size of the answer, or 0.
+    /// bytes, or left out when that is 0. Gives the size of the answer, or 0. An answer of TCP has an open sum when
+    /// `LeavesSums` is set.
     fn Take(&self, packet store.Piece, reply usize, now usize) usize {
+        self.TakeFirst(packet, false, false, reply, now)
+    }
+
+    /// The same for a packet whose sum the card has looked at, and for the first piece of one whose others `TakeMore`
+    /// brings. All heads lie in the first piece.
+    fn TakeFirst(&self, packet store.Piece, isChecked bool, hasMore bool, reply usize, now usize) usize {
+        self.restOf = 0
         if packet.Size < cardHead return 0
         const to = cardIn(packet, 0)
         if to != self.Card && (to >> 40 & 1) == 0 return 0
@@ -604,7 +669,7 @@ methods Stack {
         const headSize = (head.Byte(0) & 15) * 4
         const size = halfIn(head, 2)
         const isRight = head.Size >= packetHead && head.Byte(0) >> 4 == 4 && headSize >= packetHead &&
-            size >= headSize && size <= head.Size && sealed(added(0, head.Part(0, headSize))) == 0
+            size >= headSize && (size <= head.Size || hasMore) && sealed(added(0, head.Part(0, headSize))) == 0
         if !isRight {
             self.Refused += 1
             return 0
@@ -613,17 +678,41 @@ methods Stack {
         if (halfIn(head, 6) & 0x3fff) != 0 return 0
         const from = wordIn(head, 12)
         const mine = wordIn(head, 16)
-        const inner = head.Part(headSize, size - headSize)
+        const inner = head.Part(headSize, smaller(size, head.Size) - headSize)
+        const missing = size - headSize - inner.Size
+        if hasMore && (!isChecked || head.Byte(9) != 6) return 0
         const what = head.Byte(9)
         if what == 17 {
-            self.takeMessage(from, mine, inner, now)
+            self.takeMessage(from, mine, inner, isChecked, now)
             return 0
         }
         // Nobody can have a connection with everybody.
         if self.Address == 0 || mine != self.Address || (from >> 28) >= 14 || from == 0 return 0
         if what == 1 return self.takeEcho(packet, from, inner, reply, now)
         if what != 6 return 0
-        self.takeSegment(packet, from, inner, reply, now)
+        self.takeSegment(packet, from, inner, isChecked, missing, reply, now)
+    }
+
+    /// The next piece of a packet that `TakeFirst` began.
+    fn TakeMore(&self, piece store.Piece, now usize) void {
+        const found = self.restOf + 0
+        if found == 0 return
+        const size = smaller(piece.Size, self.restSize)
+        self.restSize -= size
+        const isDone = self.restSize == 0
+        // SAFETY: bounds: the number was one of a connection when the packet began.
+        unsafe {
+            const one = self.here(found - 1)
+            const old = (*one).State
+            const count = (*one).into.Count
+            const hadEnded = (*one).HasPeerEnded
+            (*one).takeMore(self.restPlace, piece.Part(0, size), isDone && self.restHasEnd, now)
+            if (*one).into.Count != count || (*one).HasPeerEnded != hadEnded { self.noteChange(found - 1) }
+            self.settle(found - 1, old)
+        }
+        self.restPlace += size
+        if isDone { self.restOf = 0 }
+        self.Touch(found - 1)
     }
 
     fn takeAsk(&self, packet store.Piece, reply usize, now usize) usize {
@@ -687,14 +776,17 @@ methods Stack {
         self.Touch(index)
     }
 
-    fn takeSegment(&self, packet store.Piece, from usize, inner store.Piece, reply usize, now usize) usize {
+    fn takeSegment(&self, packet store.Piece, from usize, inner store.Piece, isChecked bool, missing usize, reply usize,
+        now usize) usize {
         const headSize = (inner.Byte(12) >> 4) * 4
         const isWhole = inner.Size >= tcpHead && headSize >= tcpHead && headSize <= inner.Size
-        if !isWhole || sealed(added(self.outerSum(from, self.Address, 6, inner.Size), inner)) != 0 {
+        const isRight = isWhole && (isChecked ||
+            sealed(added(self.outerSum(from, self.Address, 6, inner.Size), inner)) == 0)
+        if !isRight {
             self.Refused += 1
             return 0
         }
-        const segment = segmentIn(inner, headSize)
+        const segment = segmentIn(inner, headSize, missing != 0)
         const peerPort = halfIn(inner, 0)
         const port = halfIn(inner, 2)
         const found = self.find(from, peerPort, port)
@@ -716,6 +808,12 @@ methods Stack {
                         self.noteChange(index)
                     }
                     if old != Open && state == Open { self.learnCard(self.wayTo(from), cardIn(packet, 6), now) }
+                    if missing != 0 && !needsReset && state == Open {
+                        self.restOf = index + 1
+                        self.restPlace = nearest(segment.Place, (*one).peerStart, (*one).received) + segment.Data.Size
+                        self.restSize = missing
+                        self.restHasEnd = (segment.Flags & finish) != 0
+                    }
                     self.settle(index, old)
                     self.Touch(index)
                     return if needsReset { self.refuse(packet, from, inner, segment, reply) } else { none }
@@ -1056,8 +1154,9 @@ fn earlier(one usize, other usize) usize {
     if one == 0 || other != 0 && other < one { other } else { one }
 }
 
-fn segmentIn(inner store.Piece, headSize usize) Segment {
+fn segmentIn(inner store.Piece, headSize usize, hasMore bool) Segment {
     var segment = Segment {
+        HasMore = hasMore
         Flags = inner.Byte(13) & 63
         Place = wordIn(inner, 4)
         Known = wordIn(inner, 8)

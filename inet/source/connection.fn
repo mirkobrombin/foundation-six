@@ -52,6 +52,8 @@ const mostTries usize = 12
 const mostAsks usize = 6
 const mostRanges usize = 32
 const tcpHead usize = 20
+// How many bytes of a stream fit into a large packet with all heads.
+const mostJoined usize = 65535 - 20 - 60 - 32
 
 // A stretch of places that was sent at once. The parts of a connection lie in a ring, one behind the other.
 @layout(c)
@@ -72,6 +74,8 @@ struct Range {
 // What the head of a segment says.
 struct Segment {
     Flags usize
+    // More bytes of it follow in other pieces.
+    HasMore bool
     // Only the 32 bits of the wire.
     Place usize
     Known usize
@@ -123,6 +127,8 @@ struct Connection {
     most usize
     endAt usize
     isEager bool
+    // How many bytes each segment of the last large packet gets, or 0 when it was a small one.
+    joined usize
     // The parts on the way: where the ring lies, its size, and the first and the next one, counted from the beginning.
     parts usize
     partCount usize
@@ -216,6 +222,7 @@ fn newConnection(out flow.Flow, into flow.Flow, parts usize, partCount usize) Co
         most = 536
         endAt = 0
         isEager = false
+        joined = 0
         parts = parts
         partCount = partCount
         firstPart = 0
@@ -659,6 +666,7 @@ methods Connection {
     // The largest segment that this side takes. Its head has twenty bytes, without the options.
     fn ownMost(self) usize { 1460 }
 
+    // Writes one segment from a stretch of places.
     fn sendPart(&self, part Part, at usize, now usize) usize {
         var flags usize = if self.State == Asking { 0 } else { acknowledge }
         if (part.Flags & isFirst) != 0 { flags = flags | synchronize }
@@ -674,8 +682,9 @@ methods Connection {
     }
 
     // The next segment that has to go out now, written to a place with room for it, or 0. Options of the head take
-    // from the bytes that fit.
-    fn fill(&self, at usize, now usize) usize {
+    // from the bytes that fit. In a large place, if there is one, several segments become one.
+    fn fill(&self, at usize, large usize, now usize) usize {
+        self.joined = 0
         if self.State == Free || self.State == Posted || self.State == Over return 0
         if self.State == Resting {
             if !self.wantsAnswer return 0
@@ -697,7 +706,7 @@ methods Connection {
             self.lostCount = 0
         }
         if self.State == Open {
-            const size = self.fillNew(at, now)
+            const size = self.fillNew(at, large, now)
             if size != 0 return size
         }
         if self.wantsProbe {
@@ -723,52 +732,72 @@ methods Connection {
         0
     }
 
-    fn fillNew(&self, at usize, now usize) usize {
-        if self.nextPart - self.firstPart == self.partCount return 0
+    // How many bytes the next new segment gets, with 1 above the lowest 32 bits when the end goes along, or nothing if
+    // it has to wait.
+    fn nextNew(&self, most usize, now usize) Option<usize> {
+        if self.nextPart - self.firstPart == self.partCount return .None
         const end = self.given()
         const isEnding = self.endAt != 0 && self.next <= self.endAt
         const left = if end > self.next { end - self.next } else { 0 }
-        if left == 0 && !isEnding return 0
+        if left == 0 && !isEnding return .None
+        const byWindow = if self.allowed > self.next { self.allowed - self.next } else { 0 }
+        const byFlight = if self.flightMost > self.flight { self.flightMost - self.flight } else { 0 }
+        // A probe may go beyond what may be on the way.
+        if !self.wantsProbe && byFlight < self.most && self.flight != 0 return .None
+        const size = smaller(smaller(left, byWindow), most)
+        const isAll = size == left
+        // A small packet waits until the one before it arrived, unless there is a reason to hurry.
+        const canGo = size == most || isAll && (isEnding || self.isEager || self.known == self.next) ||
+            size != 0 && size * 2 >= self.largestWindow
+        if !canGo || size == 0 && !(isEnding && isAll) {
+            if !isAll && self.known == self.next && self.resendDate == 0 { self.resendDate = now + self.patience() }
+            return .None
+        }
+        .Some(if isEnding && isAll { size | 1 << 32 } else { size })
+    }
+
+    fn fillNew(&self, at usize, large usize, now usize) usize {
         // After a pause the way may have changed (RFC 5681).
         if self.known == self.next && self.lastSent != 0 && now - self.lastSent > self.wait {
             self.flightMost = smaller(self.flightMost, self.most * 10)
         }
-        const byWindow = if self.allowed > self.next { self.allowed - self.next } else { 0 }
-        const byFlight = if self.flightMost > self.flight { self.flightMost - self.flight } else { 0 }
-        // A probe may go beyond what may be on the way.
-        const isFree = self.wantsProbe
-        if !isFree && byFlight < self.most && self.flight != 0 return 0
         const extra usize = (if self.hasStamps { 12 } else { 0 }) +
             (if self.rangeCount != 0 && self.hasRanges { smaller(self.rangeCount, 3) * 8 + 4 } else { 0 })
         const most = self.most - extra
-        const size = smaller(smaller(left, byWindow), most)
-        const isAll = size == left
-        if size == 0 && !(isEnding && isAll) {
-            if left != 0 && self.known == self.next && self.resendDate == 0 { self.resendDate = now + self.patience() }
-            return 0
+        const first = self.next
+        var total usize = 0
+        var flags usize = 0
+        var count usize = 0
+        while total + most <= mostJoined {
+            const found = self.nextNew(most, now) else { break }
+            const isEnd = found >> 32 != 0
+            const size = found & low
+            const part = Part {
+                From = self.next
+                Size = size + (if isEnd { 1 } else { 0 })
+                Time = now
+                Flags = if isEnd { isLast } else { 0 }
+            }
+            self.setPart(self.nextPart, part)
+            self.nextPart += 1
+            self.next += part.Size
+            self.flight += part.Size
+            self.wantsProbe = false
+            total += part.Size
+            flags = part.Flags
+            count += 1
+            if size != most || large == 0 || isEnd { break }
         }
-        // A small packet waits until the one before it arrived, unless there is a reason to hurry.
-        const canGo = size == most || isAll && (isEnding || self.isEager || self.known == self.next) ||
-            size * 2 >= self.largestWindow
-        if !canGo {
-            if !isAll && self.known == self.next && self.resendDate == 0 { self.resendDate = now + self.patience() }
-            return 0
-        }
-        const isEnd = isEnding && isAll
-        const part = Part {
-            From = self.next
-            Size = size + (if isEnd { 1 } else { 0 })
-            Time = now
-            Flags = if isEnd { isLast } else { 0 }
-        }
-        self.setPart(self.nextPart, part)
-        self.nextPart += 1
-        self.next += part.Size
+        if count == 0 return 0
         if self.next > self.furthest { self.furthest = self.next }
-        self.flight += part.Size
-        self.wantsProbe = false
-        if self.resendDate == 0 || self.nextPart - self.firstPart == 1 { self.setResend(now) }
-        self.sendPart(part, at, now)
+        if self.resendDate == 0 || self.nextPart - self.firstPart == count { self.setResend(now) }
+        if count > 1 { self.joined = most }
+        self.sendPart(Part {
+            From = first
+            Size = total
+            Time = now
+            Flags = flags
+        }, if count > 1 { large } else { at }, now)
     }
 
     // The beginning of this side.
@@ -875,16 +904,27 @@ methods Connection {
         }
         self.takeKnown(segment, place, known, now)
         if self.State == Resting || self.State == Over return false
-        if isFine { self.takeData(place, data, (segment.Flags & finish) != 0, now) }
-        // Both ends are over, and the other side knows it.
-        if self.HasPeerEnded && self.endAt != 0 && self.known > self.endAt {
+        if isFine { self.takeData(place, data, (segment.Flags & finish) != 0 && !segment.HasMore, now) }
+        self.checkRest(now)
+        false
+    }
+
+    // The next piece of a segment whose head came before.
+    fn takeMore(&self, place usize, data store.Piece, hasEnd bool, now usize) void {
+        if self.State != Open || place > self.received + self.room() return
+        self.takeData(place, data, hasEnd, now)
+        self.checkRest(now)
+    }
+
+    // When both ends are over and the other side knows it, only late packets can come.
+    fn checkRest(&self, now usize) void {
+        if self.State != Resting && self.HasPeerEnded && self.endAt != 0 && self.known > self.endAt {
             self.State = Resting
             self.restDate = now + restTime
             self.resendDate = 0
             self.orderDate = 0
             self.answerDate = 0
         }
-        false
     }
 
     fn takeKnown(&self, segment Segment, place usize, known usize, now usize) void {

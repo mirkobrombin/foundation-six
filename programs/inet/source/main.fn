@@ -32,6 +32,8 @@ const goesOn usize = 8
 const cardMark usize = 1 << 40
 
 const places usize = 512
+const largePlaces usize = 16
+const listPages usize = 2
 const linkAt usize = 1 << 40
 const listAt usize = linkAt + (16 << 20)
 const ownAt usize = listAt + (1 << 20)
@@ -167,6 +169,9 @@ struct Server {
     cardCount usize
     link links.Link
     spare Option<links.Packet>
+    largeSpare Option<links.Packet>
+    // The last packet that came has more pieces.
+    isInside bool
     stack inet.Stack
     clients [64]Client
     // One more than the highest client.
@@ -193,10 +198,39 @@ methods Server {
     fn send(&self, size usize) void {
         if size == 0 return
         match self.spare {
-            Some(packet): { self.link.Send(packet, size) }
+            Some(packet): {
+                const isOpen = self.stack.LeavesSums && inet.IsStream(store.Piece {
+                    From = packet.From
+                    Size = size
+                })
+                if isOpen { self.link.SendOpen(packet, size, 0, 0) } else { self.link.Send(packet, size) }
+            }
             None: {}
         }
         self.spare = .None
+    }
+
+    // The same for a packet that the card cuts, if it can.
+    fn largeRoom(&self) usize {
+        if (self.link.Abilities & links.CanCut) == 0 return 0
+        match self.largeSpare {
+            Some(packet): packet.From
+            None: {
+                self.largeSpare = self.link.LargePlace()
+                match self.largeSpare {
+                    Some(packet): packet.From
+                    None: none
+                }
+            }
+        }
+    }
+
+    fn sendLarge(&self, out inet.Outgoing) void {
+        match self.largeSpare {
+            Some(packet): { self.link.SendOpen(packet, out.Size, out.Heads, out.Cut) }
+            None: {}
+        }
+        self.largeSpare = .None
     }
 
     fn findClient(self, mark usize) usize {
@@ -516,27 +550,36 @@ methods Server {
         var time = now()
         self.stack.Tick(time)
         // Answers go out between the packets that come, so that both ways stay in motion.
+        var isMore = self.isInside
         for turn in 0..64 {
             discard turn
             const packet = self.link.Receive() else { break }
             isNews = true
-            const reply = self.room()
-            const size = self.stack.Take(store.Piece {
+            const piece = store.Piece {
                 From = packet.From
                 Size = packet.Size
-            }, reply, time)
-            self.send(size)
+            }
+            if isMore {
+                self.stack.TakeMore(piece, time)
+            } else {
+                const reply = self.room()
+                const size = self.stack.TakeFirst(piece, packet.IsChecked, packet.More != 0, reply, time)
+                self.send(size)
+            }
+            isMore = packet.More != 0
             self.link.Return(packet)
         }
+        self.isInside = isMore
         self.tellClients()
         time = now()
         while true {
             const at = self.room()
             if at == 0 { break }
-            const size = self.stack.Fill(at, time)
-            if size == 0 { break }
+            const large = self.largeRoom()
+            const out = self.stack.Fill(at, large, time)
+            if out.Size == 0 { break }
             isNews = true
-            self.send(size)
+            if out.IsLarge { self.sendLarge(out) } else { self.send(out.Size) }
         }
         self.tellClients()
         self.link.Wake()
@@ -574,7 +617,10 @@ methods Server {
     fn openCard(&self) void {
         self.cardCount += 1
         self.spare = .None
+        self.largeSpare = .None
+        self.isInside = false
         self.link = openLink(self.cardCount, false)
+        self.stack.LeavesSums = (self.link.Abilities & links.CanSum) != 0
     }
 
     fn run(&self) never {
@@ -612,17 +658,18 @@ methods Server {
 
 // The memory for packets is shared again with each program that has the card.
 fn openLink(count usize, isFirst bool) links.Link {
-    const pages = links.PagesFor(places)
+    const pages = links.PagesFor(places, largePlaces)
     if isFirst {
-        discard give(listAt, 1)
-        setWord(listAt + places * 8 - 8, 0)
+        discard give(listAt, listPages)
+        setWord(listAt, 0)
+        setWord(listAt + page, 0)
     } else {
         discard call.TakeAway(call.None, linkAt, linkAt + pages * page)
     }
     const memory = give(linkAt, pages)
     // The card has the only gate, so this door hears when it is gone.
     const bell = must(call.NewGate(door, cardMark + count), "a gate")
-    const link = links.Open(cardGate, bell, memory, linkAt, places, listAt) else {
+    const link = links.Open(cardGate, bell, memory, linkAt, places, largePlaces, listAt) else {
         panic("the card does not answer")
     }
     discard call.Drop(bell)
@@ -643,6 +690,7 @@ extern c fn begin(number usize) never as _start {
     const size = (inet.SizeFor(connections) + page - 1) / page
     discard give(stackAt, size)
     var stack = inet.NewStack(stackAt, connections, turnedCard(link.Address), link.Carries, random(), random(), now())
+    stack.LeavesSums = (link.Abilities & links.CanSum) != 0
     const address = number & 0xffffffff
     if address == 0 {
         stack.AskForAddress(now())
@@ -661,6 +709,8 @@ extern c fn begin(number usize) never as _start {
         cardCount = 0
         link = link
         spare = .None
+        largeSpare = .None
+        isInside = false
         stack = stack
         clients = [noClient(); 64]
         clientCount = 0
