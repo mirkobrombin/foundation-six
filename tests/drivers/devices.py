@@ -37,15 +37,17 @@ DISKS = {
 
 def total(numbers):
     """The sum that the program bulk tells: each page has a hash of its place and its numbers."""
-    hashes = numpy.arange(len(numbers), dtype=numpy.uint64)
+    low, hashes = numpy.uint64(0xFFFFFFFF), numpy.arange(len(numbers), dtype=numpy.uint64)
     for column in range(numbers.shape[1]):
-        hashes = (hashes ^ numbers[:, column]) * numpy.uint64(1099511628211)
+        for half in (numbers[:, column] & low, numbers[:, column] >> numpy.uint64(32)):
+            hashes = (hashes ^ half) * numpy.uint64(0x9E3779B1) & low
+            hashes ^= hashes >> numpy.uint64(15)
     return int(numpy.add.reduce(hashes))
 
 
 def wanted(pages):
     """What the program bulk writes."""
-    mixed = numpy.arange(1, pages * PAGE // 8 + 1, dtype=numpy.uint64) * numpy.uint64(0x9E3779B97F4A7C15)
+    mixed = numpy.arange(1, pages * PAGE // 8 + 1, dtype=numpy.uint64) * numpy.uint64(0x9E3779B1)
     return (mixed ^ mixed >> numpy.uint64(29)).reshape(pages, PAGE // 8)
 
 

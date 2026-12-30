@@ -101,6 +101,26 @@ For those a second container comes later: Linux for x86 in a virtual machine wit
 | the functions of Linux written again around each driver | has to follow every version too, and each driver needs others |
 | drivers in the core | one mistake in a driver would end the system |
 
+## The drivers that a PC with Sinty OS uses today
+
+Sinty OS has 1030 drivers as modules and 335 more parts inside its Linux 7.3.11. 150 of them are drivers for PCI
+devices. `tests/drivers/matrix.py` compares them with what this Linux can be built with.
+
+| Group | Can be chosen | What it needs besides |
+| --- | --- | --- |
+| Disks: `nvme`, `ahci` and two more for ATA | 4 of 4 | nothing for `nvme`. `ahci` needs interrupts of the older kind (MSI) on many PCs |
+| Network with a cable: Intel, Realtek, Broadcom, Marvell and others | 22 of 23 | nothing for cards with MSI-X |
+| Wi-Fi: Intel, Realtek, MediaTek, Atheros, Broadcom | 42 of 42 | firmware files, the part that joins a network, and MSI for `rtw88`, `rtw89`, `rtlwifi`, `ath9k`, `ath10k` |
+| USB controllers | 4 of 5 | a service that speaks USB with the others |
+| Sound: `snd_hda_intel` | 1 of 1 | MSI, and a service for sound |
+| Sound of newer laptops: SOF, AMD ACP | 0 of 23 | tables of the firmware, so the container in a virtual machine |
+| Graphics: `amdgpu`, `nouveau`, `radeon`, `xe` and `bochs` | 5 of 9 | registers as memory, so the container in a virtual machine. `i915` cannot even be chosen |
+| Everything else: thermal sensors, I2C, Thunderbolt, crypto | 16 of 43 | mostly tables of the firmware |
+
+The other drivers belong to devices behind these (USB, HID, I2C) or to the board (`platform/x86`, ACPI).
+
+*Can be chosen* only means that the settings of Linux allow it. The next part says what has run.
+
 ## What works
 
 Nothing yet.
