@@ -34,8 +34,8 @@ SECTIONS {
     . = ALIGN(4096);
     six_end = .;
 
-    .symtab 0 : { *(.symtab) }
-    .strtab 0 : { *(.strtab) }
+    /* The names of the functions are a tenth of the file and nobody loads them. Without this line they come back. */
+    /DISCARD/ : { *(.symtab) *(.strtab) }
     .shstrtab 0 : { *(.shstrtab) }
     /DISCARD/ : { *(.debug_* .comment .eh_frame .eh_frame.* .note.*) }
 }
