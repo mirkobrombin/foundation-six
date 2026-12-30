@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Many processes at a few sockets, of which some end at any moment. Says only what is the same each time. */
+/* Many processes at a few sockets, of which some end at any moment. Says only what is the same each time. The last line
+   says whether all is right, and so does the code at the end. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +18,7 @@
 #include <unistd.h>
 
 struct note { int from, count; unsigned sum; char fill[200]; };
+static int bad;
 static unsigned sum(const struct note *n, int size) {
     unsigned s = n->from * 31 + n->count;
     for (int i = 0; i < size; i++) s = s * 33 + (unsigned char)n->fill[i];
@@ -60,8 +62,10 @@ static void letters(int type, int people, int each, int killed) {
     }
     if (killed) for (int k = 0; k < people; k++) kill(who[k], SIGKILL);
     for (int k = 0; k < people; k++) waitpid(who[k], 0, 0);
-    printf("type %d, %d writers: %s, wrong %d\n", type, people, killed ? "some killed" : all == each * people ? "all came" : "some are lost", wrong);
-    if (!killed && all != each * people) printf("  %d of %d\n", all, each * people);
+    const char *kind = type == SOCK_SEQPACKET ? "messages of a connection" : "messages";
+    if (killed) printf("%d writers of %s, killed one by one: %d damaged or out of order\n", people, kind, wrong);
+    else printf("%d writers of %s: %d of %d came, %d damaged or out of order\n", people, kind, all, each * people, wrong);
+    bad += wrong + (!killed && all != each * people);
     fflush(stdout);
     close(p[1]); close(end[0]); close(end[1]);
 }
@@ -108,7 +112,8 @@ static void echoes(int people, int each) {
         }
         while (waitpid(-1, &how, WNOHANG) > 0) { done++; wrong += how != 0; if (how) printf("  a caller ended with %x\n", how); }
     }
-    printf("%d callers, %d calls: wrong %d\n", people, calls, wrong);
+    printf("%d callers: %d of %d calls answered, %d wrong\n", people, calls, people * each, wrong);
+    bad += wrong + (calls != people * each);
     fflush(stdout);
     close(s);
     close(e);
@@ -133,7 +138,10 @@ static void threads(void) {
         all += r;
     }
     for (int k = 0; k < 4; k++) pthread_join(t[k], 0);
-    printf("threads: %ld %ld %ld %ld\n", count[0], count[1], count[2], count[3]);
+    int whole = 0;
+    for (int k = 0; k < 4; k++) whole += count[k] == 2000 * 64;
+    printf("4 threads at one socket: all bytes came from %d of them\n", whole);
+    bad += whole != 4;
     close(two[0]);
     close(two[1]);
 }
@@ -144,29 +152,30 @@ static void hands(void) {
     close(before);
     for (int i = 0; i < 300; i++) {
         int q[2], back = -1;
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, p) || pipe(q)) { printf("no room at %d\n", i); return; }
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, p) || pipe(q)) { printf("no room at %d\n", i); bad++; return; }
         char room[CMSG_SPACE(4)] = {0}, b;
         struct iovec v = {"x", 1};
         struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = room, .msg_controllen = sizeof room};
         struct cmsghdr *c = CMSG_FIRSTHDR(&m);
         c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(4);
         memcpy(CMSG_DATA(c), &q[1], 4);
-        if (sendmsg(p[0], &m, 0) != 1) { printf("not sent at %d\n", i); return; }
+        if (sendmsg(p[0], &m, 0) != 1) { printf("not sent at %d\n", i); bad++; return; }
         close(q[1]);
         if (i % 2) {
             v.iov_base = &b;
-            if (recvmsg(p[1], &m, 0) != 1) printf("not received\n");
+            if (recvmsg(p[1], &m, 0) != 1) { printf("not received\n"); bad++; }
             memcpy(&back, CMSG_DATA(c), 4);
-            if (write(back, "y", 1) != 1 || read(q[0], &b, 1) != 1) printf("wrong pipe\n");
+            if (write(back, "y", 1) != 1 || read(q[0], &b, 1) != 1) { printf("wrong pipe\n"); bad++; }
             close(back);
         }
         close(p[0]);
         close(p[1]);
-        if (read(q[0], &b, 1) != 0) printf("the pipe did not end\n");
+        if (read(q[0], &b, 1) != 0) { printf("the pipe did not end\n"); bad++; }
         close(q[0]);
     }
     int after = open("/", O_RDONLY);
-    printf("hands: %d\n", after - before);
+    printf("300 files handed over: %d left open\n", after - before);
+    bad += after != before;
     close(after);
 }
 
@@ -178,6 +187,6 @@ int main(void) {
     echoes(8, 60);
     threads();
     hands();
-    printf("done\n");
-    return 0;
+    printf(bad ? "crowd: WRONG\n" : "crowd: all right\n");
+    return bad != 0;
 }
