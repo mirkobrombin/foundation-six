@@ -6,18 +6,31 @@ import std.text
 import std.time
 
 // The service for the network may fail at any time. Its connections are gone then, which every task that waits has to
-// hear soon, and whoever listens goes on doing so.
+// hear at once and not only when the next service is there, and whoever listens goes on doing so.
 
 struct Seen {
     Whole u64
     Broken u64
     Late u64
+    // When a connection was lost, or 0, and the longest time from there until somebody answered again.
+    Fell u64
+    Longest u64
 
     fn Add(&self, error net.Error) void {
         match error {
             Timeout: { self.Late += 1 }
             _: { self.Broken += 1 }
         }
+        if self.Fell == 0 { self.Fell = time.MonotonicNow().Nanoseconds() }
+    }
+}
+
+methods Seen {
+    fn Answered(&self) void {
+        if self.Fell == 0 return
+        const passed = time.MonotonicNow().Nanoseconds() - self.Fell
+        self.Fell = 0
+        if passed > self.Longest { self.Longest = passed }
     }
 }
 
@@ -106,7 +119,7 @@ fn survive() void {
     const goal = waiting.Port
     const made = waiting.Control() else error { panic(why(error)) }
     var control = made
-    var seen = Seen { Whole = 0 Broken = 0 Late = 0 }
+    var seen = Seen { Whole = 0 Broken = 0 Late = 0 Fell = 0 Longest = 0 }
     const serving = spawn serve($waiting)
     const began = time.MonotonicNow().Nanoseconds()
     var turn u64 = 0
@@ -114,7 +127,10 @@ fn survive() void {
         turn += 1
         const calling = spawn net.ConnectUntil("127.0.0.1", goal, soon(10000))
         match $calling.wait() {
-            Ok(connection): askOnce($connection, turn, &seen)
+            Ok(connection): {
+                seen.Answered()
+                askOnce($connection, turn, &seen)
+            }
             Err(error): seen.Add(error)
         }
     }
@@ -122,5 +138,7 @@ fn survive() void {
     discard control
     print(f"answered ${$serving.wait()} of ${turn}")
     print(f"whole ${seen.Whole}, broken ${seen.Broken}, late ${seen.Late}")
+    // The service rests for some seconds after it failed often. Who hears only of the next one sees no pause.
+    print(f"heard ${seen.Longest / 1000000} ms before the next one")
     live()
 }

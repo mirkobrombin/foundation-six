@@ -84,8 +84,10 @@ struct Home {
 /// How many bytes of its own a client needs.
 fn OwnSize(places usize) usize { page + places * kept }
 
-fn askOnce(gate usize, &message call.Message) usize {
-    match call.Call(gate, &message) {
+// With patience it waits for the next one when nobody serves the internet just now.
+fn askOnce(gate usize, &message call.Message, isPatient bool) usize {
+    const outcome = if isPatient { call.Call(gate, &message) } else { call.CallNow(gate, &message) }
+    match outcome {
         Ok(value): {
             discard value
             message.Words[0]
@@ -139,40 +141,54 @@ methods Net {
 
     /// Begins anew, with a new bell, after the other side did. All connections are gone.
     fn Again(&self, bell usize) bool {
+        self.forget()
+        self.bell = bell
+        const bit = self.reach(bell) else { return false }
+        self.bit = bit
+        true
+    }
+
+    // Makes everything as it is before the other side knows this program. Nobody else uses the memory just now.
+    fn forget(&self) void {
         store.Clear(self.Ground, linesAt + self.Places * lineSize)
         self.toServe = RingIn(self.Ground, ToServe, true)
         self.toLook = RingIn(self.Ground, ToLook, false)
-        self.bell = bell
         self.freeCount = 0
         for place in none..self.Places {
             self.setOwnWord(page + place * kept + usedAt, 1)
             self.setFree(place)
         }
+    }
+
+    // Shares the memory with the next one at the other side, and waits for it. Gives the bit that wakes it.
+    fn reach(self, bell usize) Option<usize> {
         while true {
             var message = call.Empty()
             message.Words[0] = Join
             message.Words[1] = self.Places
             message.Words[2] = self.Size
             call.Attach(&message, self.shared, call.Read | call.Write)
-            const answer = askOnce(self.Gate, &message)
+            const answer = askOnce(self.Gate, &message, true)
             if answer == Done { break }
             // The other side may have failed just now, and the next one answers.
-            if answer != Unknown return false
+            if answer != Unknown return .None
             match call.Note(self.Gate, 0) {
                 Ok(value): { discard value }
                 Err(error): {
                     discard error
-                    return false
+                    return .None
                 }
             }
         }
         var message = call.Empty()
         message.Words[0] = Bell
         call.Hand(&message, bell, 0)
-        const answer = askOnce(self.Gate, &message)
-        self.bit = message.Words[1]
-        answer == Done && self.bit < 64
+        // Only the one that knows the memory can take the bell.
+        const answer = askOnce(self.Gate, &message, false)
+        if answer == Done && message.Words[1] < 64 { .Some(message.Words[1]) } else { .None }
     }
+
+    fn isUsed(self, place usize) bool { self.ownWord(page + place * kept + usedAt) != 0 }
 
     fn setUsed(&self, place usize) void { self.setOwnWord(page + place * kept + usedAt, 1) }
 
@@ -197,7 +213,7 @@ methods Net {
     fn Ask(self, what usize, first usize, second usize, one address.Address) Result<[8]usize, usize> {
         var message = call.Empty()
         message.Words = [what, first, second, one.High, one.Low, 0, 0, 0]
-        const answer = askOnce(self.Gate, &message)
+        const answer = askOnce(self.Gate, &message, false)
         if answer == Done { .Ok(message.Words) } else { .Err(answer) }
     }
 

@@ -73,9 +73,10 @@ compare library "$seed" "$count"
 # The service for the network fails every 300 milliseconds. All that wait hear of it, and the port stays open.
 inet="inet  frail 128  300   1000 file:inet door+ gate:net+"
 start chatter survive
-sed -n '/^BEGIN$/,/^END$/p' "$work/output" | grep -a '^answered\|^whole\|^left\|panic'
+sed -n '/^BEGIN$/,/^END$/p' "$work/output" | grep -a '^answered\|^whole\|^heard\|^left\|panic'
+heard=$(sed -n 's/^heard \([0-9]*\) ms.*/\1/p' "$work/output")
 falls=$(grep -ac 'inet ended' "$work/output" || true)
-if [ "$falls" -gt 10 ] && grep -aq 'whole [1-9][0-9]*, broken [1-9][0-9]*, late 0$' "$work/output" &&
+if [ "$falls" -gt 10 ] && [ "${heard:-0}" -gt 2000 ] && grep -aq 'whole [1-9][0-9]*, broken [1-9][0-9]*, late 0$' "$work/output" &&
     grep -aq 'left: 0 0 0 0 0$' "$work/output"; then
     echo "chatter: ok, the network failed $falls times"
 else

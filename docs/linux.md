@@ -35,7 +35,7 @@ What differs from Linux:
 - A socket that lies in its own queue stays until the system ends.
 - There are no urgent bytes (`MSG_OOB`), and no sockets of other families.
 
-`tests/drivers/same.sh sockets` and `same.sh crowd` run the same program on Linux and on SIX and compare what it says.
+`tests/drivers/same.sh sockets` and `same.sh crowd` run the same program on Linux and on SIX and compare what it says and its exit code.
 
 ## Other requests
 

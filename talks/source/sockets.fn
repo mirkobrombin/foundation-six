@@ -13,6 +13,9 @@ import six.store
 // Nobody has a thread of its own for the door. One of those that wait looks after it for all: it wakes the others when
 // something happened to their places, and hands the door to one of them when it goes on. A program with one thread so
 // waits only once for each answer.
+//
+// When the service fails, everybody who waits for a connection hears it at once. The next service may take a while, so
+// one more thread, which begins with the first failure, waits for that one.
 
 /// Why a request did not work.
 enum Trouble {
@@ -89,9 +92,25 @@ struct heart {
     News atomic.Atomic<u32>
     Hears atomic.Atomic<u32>
     IsGone usize
+    // How far this program is with the service: `ready`, `away`, or `listening`.
+    Stage atomic.Atomic<u32>
+    // How often a service became ready again after a failure.
+    Returns atomic.Atomic<u32>
+    // The mark of the bell that the service has.
+    Bell usize
+    // The thread that begins with the next service, and where its stack is.
+    HasMender bool
+    Stack usize
     Net Net
 }
 
+const ready u32 = 0
+// The service failed, and the next one does not know this program yet.
+const away u32 = 1
+// The next one is there, and listeners go on before anybody calls.
+const listening u32 = 2
+
+const menderStack usize = 16 * page
 const mostTries usize = 200
 const listenersAt usize = 1024
 const listenerSize usize = 512
@@ -100,6 +119,7 @@ const bellMark usize = 1 << 32
 const ringMark usize = 1
 const late usize = 2
 const nudge usize = 4
+const noService usize = MostPlaces + 1
 
 /// The network as all threads of a program see it. It can be copied.
 struct Sockets {
@@ -108,7 +128,7 @@ struct Sockets {
 
 /// How many bytes of its own a program needs for this.
 fn SocketsSize(places usize) usize {
-    (placesAt + places * placeSize + page - 1) / page * page + OwnSize(places)
+    (placesAt + places * placeSize + page - 1) / page * page + menderStack + OwnSize(places)
 }
 
 fn wordOf(at usize) *atomic.Atomic<u32> {
@@ -126,7 +146,8 @@ fn BeginSockets(gate usize, memory usize, ground usize, places usize, size usize
     const ringer = numberOf(call.NewGate(door, ringMark))
     const timer = numberOf(call.NewTimer(ringer, late))
     if door == call.None || ringer == call.None || timer == call.None return .None
-    const rest = mine + (placesAt + places * placeSize + page - 1) / page * page
+    const stack = mine + (placesAt + places * placeSize + page - 1) / page * page
+    const rest = stack + menderStack
     if !IsFit(places, size) return .None
     // SAFETY: the memory belongs to this from now on, and no other thread knows it yet.
     unsafe {
@@ -134,6 +155,7 @@ fn BeginSockets(gate usize, memory usize, ground usize, places usize, size usize
         (*all).Door = door
         (*all).Ringer = ringer
         (*all).Timer = timer
+        (*all).Stack = stack
         // The service may fail while it hears of this program for the first time.
         for turn in none..mostTries {
             const bell = numberOf(call.NewGate(door, bellMark + turn))
@@ -141,7 +163,7 @@ fn BeginSockets(gate usize, memory usize, ground usize, places usize, size usize
             match Begin(gate, bell, memory, ground, places, size, rest) {
                 Some(net): {
                     (*all).Net = net
-                    (*all).Deaths.Store(asSmall(turn), .SequentiallyConsistent)
+                    (*all).Bell = turn
                     return .Some(Sockets { At = mine })
                 }
                 None: { pause(turn) }
@@ -153,6 +175,8 @@ fn BeginSockets(gate usize, memory usize, ground usize, places usize, size usize
 
 // Between two tries to reach a service that fails: none at first, since the next one is mostly there already.
 fn pause(turn usize) void { if turn > 8 { call.Sleep(house.TicksAt(house.Elapsed() + (10 << 20))) } }
+
+extern c fn mend(at usize) never as six_talks_mend { Sockets { At = at }.mendAll() }
 
 fn numberOf(outcome Result<usize, call.Refusal>) usize {
     match outcome {
@@ -303,16 +327,16 @@ methods Sockets {
                     match heard {
                         Ok(value): { discard value }
                         Err(error): {
-                            const now = bellMark + usize.From(self.deaths())
+                            const now = bellMark + (*all).Bell
                             if error == .Lost && message.Words[0] == now { isNews = true }
                             if error != .Lost && error != .Noted && error != .Alerted { (*all).IsGone = 1 }
                         }
                     }
                     (*all).Net.Rise()
                     if isNews {
-                        self.beginAnew()
+                        self.fall()
                         self.unlock(gate)
-                        self.listenAgain()
+                        self.callMender()
                         return
                     }
                     discard self.collect(true)
@@ -375,40 +399,141 @@ methods Sockets {
         }
     }
 
-    // The service failed, and everything with it. The next one comes at once. The caller has the lock and looks after
-    // the door.
-    fn beginAnew(self) void {
-        // SAFETY: the memory lives as long as the program.
+    // The service failed, and everything with it. Those who wait for what is lost hear of it now, and the mender begins
+    // with the next service. The caller has the lock and looks after the door.
+    fn fall(self) void {
+        // SAFETY: the memory lives as long as the program, and the lock guards the places.
         unsafe {
             const all = self.all()
             for place in none..(*all).Net.Places {
+                // The number of a free place still tells why its last socket is gone.
+                if !(*all).Net.isUsed(place) { continue }
                 const turn = self.turnOf(place)
                 volatileWrite(pointerFromAddress<*usize>(self.placeAt(place, lostAt)), turn)
                 self.setTurn(place, turn + 1)
             }
-            var isRight = false
-            for turn in none..mostTries {
-                discard (*all).Deaths.Add(1, .SequentiallyConsistent)
-                const bell = numberOf(call.NewGate((*all).Door, bellMark + usize.From(self.deaths())))
-                if bell == call.None { break }
-                isRight = (*all).Net.Again(bell)
-                if isRight { break }
-                // It failed once more just now.
-                pause(turn)
-            }
-            if !isRight { (*all).IsGone = 1 }
-            // Threads that ask for a place just now still have it, and look themselves how that went.
-            (*all).Net.freeCount = 0
-            for place in none..(*all).Net.Places {
-                (*all).Net.setUsed(place)
-                if self.load(self.placeAt(place, askedAt)) == 0 {
-                    (*all).Net.setFree(place)
-                    self.giveBack(place)
+            (*all).Stage.Store(away, .SequentiallyConsistent)
+            discard (*all).Deaths.Add(1, .SequentiallyConsistent)
+            for place in none..(*all).Net.Places { self.ring(self.placeAt(place, eventAt), true) }
+        }
+    }
+
+    // Lets the mender know of a failure. It begins with the first one.
+    fn callMender(self) void {
+        // SAFETY: only the thread at the door comes here, and the stack belongs to the mender alone.
+        unsafe {
+            const all = self.all()
+            if !(*all).HasMender {
+                (*all).HasMender = true
+                match call.Start(mend, (*all).Stack + menderStack, self.At) {
+                    Ok(value): { discard value }
+                    Err(error): {
+                        discard error
+                        self.giveUp()
+                    }
                 }
             }
-            for place in none..(*all).Net.Places { self.ring(self.placeAt(place, eventAt), true) }
-            discard call.Wake((*all).Deaths, 1 << 30)
+            discard call.Wake((*all).Deaths, 1)
         }
+    }
+
+    // The network does not come back.
+    fn giveUp(self) void {
+        // SAFETY: the memory lives as long as the program.
+        unsafe {
+            (*self.all()).IsGone = 1
+            self.ring(pointerAddress(addressOf((*self.all()).Returns)), false)
+            for place in none..(*self.all()).Net.Places { self.ring(self.placeAt(place, eventAt), false) }
+            for index in none..MostListeners {
+                self.ring(pointerAddress(addressOf((*self.listenerOf(index)).Event)), false)
+            }
+        }
+    }
+
+    // Shares the memory with the next service, once. Gives false when that one failed as well, or there is none.
+    fn beginAnew(self, deaths u32) bool {
+        // SAFETY: the memory lives as long as the program.
+        unsafe {
+            const all = self.all()
+            house.Lock((*all).Lock)
+            (*all).Net.forget()
+            (*all).Bell += 1
+            const mark = (*all).Bell
+            const net = (*all).Net
+            house.Unlock((*all).Lock)
+            const bell = numberOf(call.NewGate((*all).Door, bellMark + mark))
+            if bell == call.None return false
+            // Nobody has the lock while this waits.
+            const found = net.reach(bell)
+            const bit = found else {
+                discard call.Drop(bell)
+                return false
+            }
+            house.Lock((*all).Lock)
+            const isMine = self.deaths() == deaths
+            if isMine {
+                (*all).Net.bell = bell
+                (*all).Net.bit = bit
+                // Threads that ask for a place just now still have it, and look themselves how that went.
+                (*all).Net.freeCount = 0
+                for place in none..(*all).Net.Places {
+                    (*all).Net.setUsed(place)
+                    if self.load(self.placeAt(place, askedAt)) == 0 {
+                        (*all).Net.setFree(place)
+                        self.giveBack(place)
+                    }
+                }
+                (*all).Stage.Store(listening, .SequentiallyConsistent)
+            }
+            house.Unlock((*all).Lock)
+            return isMine
+        }
+    }
+
+    // Begins with the next service after each failure, and lets listeners go on there before anybody calls.
+    fn mendAll(self) never {
+        // SAFETY: the memory lives as long as the program.
+        unsafe {
+            const all = self.all()
+            var done = self.deaths()
+            if (*all).Stage.Load(.SequentiallyConsistent) == away { done -= 1 }
+            var turn usize = 0
+            while true {
+                const deaths = self.deaths()
+                if deaths == done {
+                    discard call.Wait((*all).Deaths, done, 0)
+                    continue
+                }
+                if !self.beginAnew(deaths) {
+                    turn += 1
+                    if turn == mostTries {
+                        self.giveUp()
+                        call.LeaveThread()
+                    }
+                    pause(turn)
+                    continue
+                }
+                turn = 0
+                done = deaths
+                self.listenAgain()
+                house.Lock((*all).Lock)
+                if self.deaths() == deaths { (*all).Stage.Store(ready, .SequentiallyConsistent) }
+                house.Unlock((*all).Lock)
+                // Whoever sleeps at the door sleeps for the last service, and has to say so to this one.
+                self.ring(pointerAddress(addressOf((*all).Returns)), false)
+            }
+        }
+        call.LeaveThread()
+    }
+
+    fn stage(self) u32 {
+        // SAFETY: the memory lives as long as the program.
+        unsafe { return (*self.all()).Stage.Load(.SequentiallyConsistent) }
+    }
+
+    fn returns(self) u32 {
+        // SAFETY: the memory lives as long as the program.
+        unsafe { return (*self.all()).Returns.Load(.SequentiallyConsistent) }
     }
 
     // Asks the service to let others call the port of a listener. The caller has the lock of the listener.
@@ -417,37 +542,35 @@ methods Sockets {
         unsafe {
             const all = self.all()
             const one = self.listenerOf(index)
-            // With the lock it is certain which service answered.
-            house.Lock((*all).Lock)
-            var outcome = (*all).Net.Listen((*one).Mine)
-            match outcome {
-                Ok(number): {
-                    // The next service gets the same port.
-                    if (*one).Mine.Port == 0 {
-                        match (*all).Net.PortOf(number) {
-                            Ok(port): { (*one).Mine.Port = port }
-                            Err(answer): { outcome = .Err(answer) }
-                        }
+            const before = self.deaths()
+            (*one).Deaths = before
+            (*one).Number = call.None
+            var answer = Unknown
+            if self.stage() != away {
+                match (*all).Net.Listen((*one).Mine) {
+                    Ok(number): {
+                        (*one).Number = number
+                        answer = Done
                     }
-                }
-                Err(answer): { discard answer }
-            }
-            (*one).Deaths = self.deaths()
-            house.Unlock((*all).Lock)
-            match outcome {
-                Ok(number): {
-                    (*one).Number = number
-                    return Done
-                }
-                Err(answer): {
-                    (*one).Number = call.None
-                    return answer
+                    Err(why): { answer = why }
                 }
             }
+            // The next service gets the same port.
+            if answer == Done && (*one).Mine.Port == 0 {
+                match (*all).Net.PortOf((*one).Number) {
+                    Ok(port): { (*one).Mine.Port = port }
+                    Err(why): { answer = why }
+                }
+            }
+            // A service that failed since then took the listener with it, and the next one has to hear of it.
+            if self.deaths() != before { answer = Unknown }
+            if answer == Unknown { (*one).Deaths = before - 1 }
+            if answer != Done { (*one).Number = call.None }
+            return answer
         }
     }
 
-    // Those who listened go on listening at the new service. The caller looks after the door.
+    // Those who listened go on listening at the new service.
     fn listenAgain(self) void {
         // SAFETY: the memory lives as long as the program.
         unsafe {
@@ -461,7 +584,7 @@ methods Sockets {
                     if answer == Done { self.postAll(index) } else if answer != Unknown { (*one).IsUsed = 0 }
                 }
                 house.Unlock((*one).Lock)
-                self.ring(pointerAddress(addressOf((*one).Event)), true)
+                self.ring(pointerAddress(addressOf((*one).Event)), false)
             }
         }
     }
@@ -471,12 +594,18 @@ methods Sockets {
         unsafe { (*wordOf(self.placeAt(place, askedAt))).Store(value, .SequentiallyConsistent) }
     }
 
-    // A free place with a new number, which waits for a listener or for none. It counts as asked for.
+    // A free place with a new number, which waits for a listener or for none. It counts as asked for. Gives `MostPlaces`
+    // when there is none, and `noService` while there is no service, or only one for listeners.
     fn takeNew(self, poster usize) usize {
         // SAFETY: the memory lives as long as the program.
         unsafe {
             const all = self.all()
             house.Lock((*all).Lock)
+            const stage = self.stage()
+            if stage == away || stage == listening && poster == 0 {
+                house.Unlock((*all).Lock)
+                return noService
+            }
             discard self.collect(false)
             const place = (*all).Net.nextFree()
             if place != MostPlaces {
@@ -526,6 +655,7 @@ methods Sockets {
     fn openOnce(self, what usize, first usize, one address.Address, poster usize) Result<usize, usize> {
         const place = self.takeNew(poster)
         if place == MostPlaces return .Err(Full)
+        if place == noService return .Err(Unknown)
         const socket = self.socketOf(place)
         // SAFETY: the memory lives as long as the program.
         unsafe {
@@ -552,7 +682,7 @@ methods Sockets {
     // The same, and when the service fails just then, once more with the next one.
     fn open(self, what usize, first usize, one address.Address, date usize) Result<usize, Trouble> {
         while true {
-            const before = self.deaths()
+            const before = self.returns()
             match self.openOnce(what, first, one, 0) {
                 Ok(socket): { return .Ok(socket) }
                 Err(answer): { if answer != Unknown return .Err(troubleOf(answer)) }
@@ -562,10 +692,10 @@ methods Sockets {
         .Err(.Lost)
     }
 
-    // Waits until the service was begun anew once more than before.
+    // Waits until a service became ready once more than before.
     fn waitAnew(self, before u32, date usize) bool {
         // SAFETY: the memory lives as long as the program.
-        unsafe { return self.wait(pointerAddress(addressOf((*self.all()).Deaths)), before, date) }
+        unsafe { return self.wait(pointerAddress(addressOf((*self.all()).Returns)), before, date) }
     }
 
     fn whyLate(self) Trouble {
@@ -578,7 +708,7 @@ methods Sockets {
         // SAFETY: the memory lives as long as the program.
         unsafe {
             house.Lock((*self.all()).Lock)
-            const gate = (*self.all()).Net.Bell()
+            const gate = if self.stage() == away { call.None } else { (*self.all()).Net.Bell() }
             const bit = (*self.all()).Net.mark()
             house.Unlock((*self.all()).Lock)
             if gate != call.None { discard call.Note(gate, bit) }
@@ -589,7 +719,7 @@ methods Sockets {
         // SAFETY: the memory lives as long as the program.
         unsafe {
             house.Lock((*self.all()).Lock)
-            (*self.all()).Net.tellOther(place)
+            if self.stage() != away { (*self.all()).Net.tellOther(place) }
             house.Unlock((*self.all()).Lock)
         }
         self.wakeService()
@@ -673,7 +803,7 @@ methods Sockets {
         var wanted = if most > mostPosted { mostPosted } else { most }
         if wanted == 0 { wanted = 1 }
         while true {
-            const before = self.deaths()
+            const before = self.returns()
             match self.listenOnce(mine, wanted) {
                 Ok(number): { return .Ok(number) }
                 Err(answer): { if answer != Unknown return .Err(troubleOf(answer)) }
