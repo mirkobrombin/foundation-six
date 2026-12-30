@@ -139,6 +139,126 @@ fn openAndVisit(&disk store.Store, &state Damage, work usize, isDeep bool) bool 
     true
 }
 
+// Changes a volume by chance. The image itself stays as it is, so what leaves the memory is lost, which is one more
+// kind of damage.
+extern c fn writeNowhere(owner usize, first usize, count usize,
+    places usize) usize as six_tool_write_nowhere {
+    discard owner
+    discard first
+    discard places
+    count
+}
+
+extern c fn keepNowhere(owner usize) usize as six_tool_keep_nowhere {
+    discard owner
+    1
+}
+
+const damagedRoom usize = 10 << 20
+
+fn someFile(&disk store.Store, &volume tree.Volume, &now usize, isFolder bool) usize {
+    var here = volume.Root
+    for depth in none..random(&now, 5) {
+        discard depth
+        const folder = tree.Look(&disk, &volume, here) else { return here }
+        if files.KindOf(folder.Mode) != .Folder return here
+        var place usize = 0
+        for skipped in none..random(&now, 40) + 1 {
+            discard skipped
+            const entry = tree.Next(&disk, &volume, folder, &place) else { break }
+            const node = tree.Look(&disk, &volume, entry.Number) else { continue }
+            if isFolder && files.KindOf(node.Mode) != .Folder { continue }
+            here = entry.Number
+        }
+    }
+    here
+}
+
+fn tryChanges(&disk store.Store, &volume tree.Volume, state Damage, memory usize, &now usize) usize {
+    if !disk.Allow(writeNowhere, keepNowhere) return 0
+    const size = volume.ChangeSize()
+    if size > damagedRoom return 0
+    match tree.Allow(&disk, &volume, memory, 1000) {
+        Ok: {}
+        Err(error): {
+            discard error
+            return 0
+        }
+    }
+    var done usize = 0
+    for turn in none..60 {
+        volume.SetTime(1000 + turn, turn)
+        const folder = someFile(&disk, &volume, &now, true)
+        const other = someFile(&disk, &volume, &now, true)
+        const file = someFile(&disk, &volume, &now, false)
+        const about = files.About {
+            Mode = if random(&now, 4) == 0 { 0x41ed } else { 0x81a4 }
+            User = 0
+            Group = 0
+            Device = 0
+        }
+        const name = makeName(state.Room, random(&now, 900), false)
+        const newName = makeName(state.Room + 1024, random(&now, 900), false)
+        var isDone = false
+        var place usize = 0
+        const kind = random(&now, 12)
+        if kind == 9 {
+            // Take away a name that is there.
+            const node = tree.Look(&disk, &volume, folder) else { continue }
+            const entry = tree.Next(&disk, &volume, node, &place) else { continue }
+            const kept = store.Piece {
+                From = state.Room
+                Size = entry.Name.Size
+            }
+            entry.Name.CopyTo(state.Room)
+            isDone = isAnswer(tree.Remove(&disk, &volume, folder, kept, random(&now, 3) == 0, random(&now, 4) == 0))
+        } else {
+            isDone = match kind {
+                0: isAnswer(tree.Create(&disk, &volume, folder, name, about, store.NoPiece()))
+                1: isAnswer(tree.Write(&disk, &volume, file, random(&now, 8 << 20), state.Buffer, random(&now, 200000)))
+                2: isGood(tree.Cut(&disk, &volume, file, random(&now, 2 << 20)))
+                3: isAnswer(tree.Rename(&disk, &volume, folder, name, other, newName, .Exchange, false))
+                4: isGood(tree.Link(&disk, &volume, file, folder, name))
+                5: isGood(tree.SetAttribute(&disk, &volume, file, 1, name, store.Piece {
+                    From = state.Buffer
+                    Size = random(&now, 3000)
+                }, .Replace, random(&now, 3) == 0))
+                6: isGood(tree.SaveFile(&disk, &volume, file))
+                7: isGood(tree.Save(&disk, &volume))
+                8: isGood(tree.Cut(&disk, &volume, file, 0))
+                10: isAnswer(tree.Write(&disk, &volume, file, random(&now, 9000), state.Buffer, random(&now, 9000)))
+                _: isGood(tree.Drop(&disk, &volume, file))
+            }
+        }
+        if isDone { done += 1 }
+    }
+    discard isGood(tree.Close(&disk, &volume))
+    done
+}
+
+fn isAnswer(outcome Result<usize, files.Problem>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn isGood(outcome Result<void, files.Problem>) bool {
+    match outcome {
+        Ok: true
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
 // Makes the sums of F2FS right again, so that a changed checkpoint is believed.
 fn sumAgain(image store.Piece) void {
     if image.Word(1024) != 0xf2f52010 return
@@ -199,14 +319,26 @@ fn change(&now usize, state Damage, undo usize, &undone usize) void {
     }
 }
 
-// tool damage IMAGE FIRST COUNT
+fn openAndChange(&disk store.Store, state Damage, work usize, memory usize, &now usize) usize {
+    const opened = tree.Open(&disk, work) else error {
+        discard error
+        return 0
+    }
+    var volume = opened
+    tryChanges(&disk, &volume, state, memory, &now)
+}
+
+// tool damage IMAGE FIRST COUNT, and with a word more it also changes the volume
 fn damageImage() void {
     const image = wholeFile(argument(2))
     const first = number(argument(3))
     const rounds = number(argument(4))
     const pages = image.Size / 4096
     const work = system.Memory(tree.WorkSize)
-    const cache = system.Memory(4 << 20)
+    const cache = system.Memory(8 << 20)
+    const isChanging = argument(5).Size != 0
+    const memory = system.Memory(damagedRoom)
+    var changes usize = 0
     // The pages that a walk needs. The image is copied, so that marks can stand behind it.
     const whole = system.Memory(pages * 4096 + pages)
     image.CopyTo(whole)
@@ -226,8 +358,10 @@ fn damageImage() void {
     }
     // SAFETY: nothing else runs, and the reader needs only the size.
     unsafe { damage.Size = state.Size }
-    var seen = store.Cached(readSeen, whole, state.Size, cache, 4 << 20)
+    var seen = store.Cached(readSeen, whole, state.Size, cache, 8 << 20)
     if !openAndVisit(&seen, &state, work, false) { panic("the image cannot be opened") }
+    var chance usize = 0x7f4a7c15
+    if isChanging { changes = openAndChange(&seen, state, work, memory, &chance) }
     for page in none..pages {
         const mark = store.Piece {
             From = state.Seen + page
@@ -261,7 +395,12 @@ fn damageImage() void {
         })
         const start = system.Clock()
         // Every second round reads through a small cache.
-        if round % 2 == 0 {
+        if isChanging {
+            var disk = store.Cached(readSeen, whole, state.Size, cache, 8 << 20)
+            const count = openAndChange(&disk, state, work, memory, &now)
+            changes += count
+            if count != 0 { opened += 1 }
+        } else if round % 2 == 0 {
             var disk = store.Whole(whole, state.Size)
             if openAndVisit(&disk, &state, work, true) { opened += 1 }
         } else {
@@ -289,6 +428,8 @@ fn damageImage() void {
     system.SayNumber(state.Refused)
     system.Say(", read ")
     system.SayNumber(state.Read)
+    system.Say(", changes ")
+    system.SayNumber(changes)
     system.Say(", longest ")
     system.SayNumber(longest / 1000000)
     system.Say(" ms\nEND\n")
