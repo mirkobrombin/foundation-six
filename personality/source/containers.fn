@@ -25,12 +25,15 @@ const lineKinds usize = 5
 const messageLines usize = 2
 // One request shows at most so many pages.
 const mostShownPages usize = 512
-// The own request of the desk: which counter goes up when there is work.
+// The own requests of the desk: which counter goes up when there is work, and which one for interrupts of the older kind.
 const deskSetBell usize = 0x5301
+const deskSetOlder usize = 0x5302
 
 /// Where the registers of the device lie in this process, and which bytes of each window do not.
 @layout(c)
 struct Windows {
+    // One more than the gate for the desk, or 0.
+    Gate usize
     Known usize
     Size [6]usize
     HiddenFrom [6]usize
@@ -76,7 +79,7 @@ fn numberFor(kind usize, flags usize, mode usize, identity usize, handle usize) 
     take(filesLock())
     const at = number(0, Open {
         Kind = kind Users = 1 Size = 0 Mode = mode Identity = identity Flags = flagBoth | flags & flagNoWait
-        Position = 0 Shared = 0 At = 0 End = handle + 1 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0
+        Position = 0 Shared = 0 At = 0 End = handle + 1 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
     }, (flags & flagClose) != 0)
     drop(filesLock())
     if failed(at) { discard call.Drop(handle) }
@@ -109,8 +112,9 @@ fn controlContainer(open *Open, what usize, value usize) usize {
         const gate = gateOf(open)
         if gate == call.None return fail(session.NoDevice)
         if kind == isDesk {
-            if what != deskSetBell return fail(session.NotTerminal)
-            return giveCounter(openCage(), cage.SetBell, 0, value)
+            if what == deskSetBell return giveCounter(gateOfCage(), cage.SetBell, 0, value)
+            if what == deskSetOlder return giveCounter(gateOfCage(), cage.SetOlder, 0, value)
+            return fail(session.NotTerminal)
         }
         if what < vfioFirst return fail(session.NotTerminal)
         return match kind {
@@ -121,16 +125,18 @@ fn controlContainer(open *Open, what usize, value usize) usize {
     }
 }
 
-// Any opening that has the gate to `cage`, for the desk itself has only its memory.
-fn openCage() usize {
-    // SAFETY: bounds: an index is below the most.
+// The desk itself has only its memory, so the gate to `cage` comes from the service, once.
+fn gateOfCage() usize {
+    // SAFETY: the number is written as a whole. Two threads at the same time would only keep a second gate.
     unsafe {
-        for index in none..files.End {
-            const open = addressOf(files.All[index])
-            if (*open).Users != 0 && isOfContainer((*open).Kind) && (*open).Kind != isDesk return gateOf(open)
-        }
+        const known = volatileRead(addressOf(windows.Gate))
+        if known != 0 return known - 1
+        var message = call.Empty()
+        message.Words[0] = session.AskCage
+        const gate = if ask(&message) == 0 { call.Attached(&message) } else { call.None }
+        if gate != call.None { volatileWrite(addressOf(windows.Gate), gate + 1) }
+        return gate
     }
-    call.None
 }
 
 fn controlMemory(gate usize, what usize, at usize) usize {

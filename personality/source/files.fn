@@ -51,6 +51,10 @@ struct Open {
     ChildOwner usize
     // How often a file was read without being shown.
     Copies usize
+    // Who hears of news with a signal (the lower half, as a number with a sign), and with which one. These numbers are
+    // kept as Linux keeps them, also for files that never tell anybody, such as counters. Pipes, terminals and sockets
+    // do not send such signals yet.
+    Teller usize
 }
 
 @layout(c)
@@ -80,6 +84,7 @@ const flagTruncate usize = 0x200
 const flagAppend usize = 0x400
 const flagNoTerminal usize = 0x100
 const flagNoWait usize = 0x800
+const flagAsync usize = 0x2000
 const flagDirectory usize = 0x10000
 const flagNoFollow usize = 0x20000
 const flagClose usize = 0x80000
@@ -381,7 +386,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     const at = number(found.Kept, Open {
         Kind = opened Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
         Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose) Position = 0 Shared = 0 At = 0
-        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0
+        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
     }, (flags & flagClose) != 0)
     drop(filesLock())
     if failed(at) {
@@ -1115,9 +1120,23 @@ fn control(number usize, what usize, value usize) usize {
             }
             3: { return flagsOf(open) & ~flagClose }
             4: {
-                setFlags(open, value & (flagAppend | flagNoWait))
+                setFlags(open, value & (flagAppend | flagNoWait | flagAsync))
                 return 0
             }
+            8: {
+                (*open).Teller = (*open).Teller >> 32 << 32 | value & 0xffffffff
+                return 0
+            }
+            9: {
+                const owner = (*open).Teller & 0xffffffff
+                return if owner >> 31 != 0 { owner | 0xffffffff << 32 } else { owner }
+            }
+            10: {
+                if value > 64 return fail(session.Invalid)
+                (*open).Teller = (*open).Teller & 0xffffffff | value << 32
+                return 0
+            }
+            11: { return (*open).Teller >> 32 }
             5: { return lockBytes(open, 0, false, value) }
             6: { return lockBytes(open, 1, false, value) }
             7: { return lockBytes(open, 2, false, value) }
