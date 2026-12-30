@@ -12,6 +12,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `core` | The kernel. `start.S` holds the entry and exit, everything else is Foundation |
 | `call` | The system calls, for programs written for SIX |
 | `programs` | Programs: `sinit` starts the services, `disk` and `net` are drivers, `files`, `inet` and `linux` are services. `first`, `ask`, `many`, `rules`, `stray` and `device` test the kernel |
+| `library` | What `std.fs`, `std.io` and `std.time` of Foundation need from the system, for programs written for SIX |
 | `personality` | The Linux system calls. It is mapped into each Linux process and answers most calls there |
 | `session` | What `personality` and the service `linux` share: processes, open files, terminals |
 | `archive`, `load` | Reading cpio archives and ELF files |

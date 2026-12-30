@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.text
+
+// One thing by chance, and what it answered.
+fn one(turn u64, &chance dice) void {
+    const kind = chance.next(46)
+    const path = pathFor(&chance)
+    const other = pathFor(&chance)
+    var answer = ""
+    if kind < 16 { answer = onNames(kind, path, other, &chance) } else if kind < 26 {
+        answer = onTexts(kind, path, other, &chance)
+    } else if kind < 34 { answer = onRoot(path, other, &chance) } else if kind < 42 {
+        answer = onOpened(path, &chance)
+    } else { answer = onReaders(kind, path, &chance) }
+    print(f"${turn} ${kind} [${short(path)}] [${short(other)}] ${answer}${chain(path)}${chain(other)}")
+}
+
+// One path makes some 2000 folders in each other. No function for trees goes that deep: they answer TooLarge below 128
+// folders. So the chain is measured and removed at once, and every later look at the whole tree sees everything.
+fn chain(path String) String {
+    if !text.StartsWith(path, "d/d/d/") return ""
+    var here = text.Copy("d/d")
+    var deep u64 = 0
+    while true {
+        var kind u32 = 9
+        if kindNamed(here, &kind) != 0 || kind != 2 { break }
+        deep += 1
+        here = here + "/d"
+    }
+    if deep == 0 return ""
+    var handle u64 = 0
+    const known = treeKnown("d", 100000, 100000, &handle)
+    if known == 0 { discard treeClose(&handle) }
+    var gone u64 = 0
+    while gone < deep {
+        const last = text.Slice(here, 0, text.ByteLen(here) - 2 * (gone + 1)) else { break }
+        const status = removeFolder(last)
+        if status != 0 return f" chain ${deep} ${known} ${gone} ${status}"
+        gone += 1
+    }
+    f" chain ${deep} ${known} ${gone}"
+}
+
+fn onNames(kind u64, path String, other String, &chance dice) String {
+    match kind {
+        0: {
+            var size u64 = 0
+            const status = sizeOfName(path, &size)
+            // The size of a folder is a matter of the disk.
+            var folder = false
+            discard isFolder(path, &folder)
+            if folder { f"${status} folder" } else { f"${status} ${size}" }
+        }
+        1: {
+            var folder = false
+            const status = isFolder(path, &folder)
+            f"${status} ${folder}"
+        }
+        2: {
+            var there = false
+            const status = existsNamed(path, &there)
+            f"${status} ${there}"
+        }
+        3: {
+            var what u32 = 0
+            const status = kindNamed(path, &what)
+            f"${status} ${what}"
+        }
+        4: {
+            var found = "before"
+            const status = linkText(path, limitFor(&chance), &found)
+            f"${status} ${short(found)}"
+        }
+        5: {
+            var found = "before"
+            const status = wholePath(path, &found)
+            // Where the folder of the test lies is not the same.
+            var here = ""
+            discard wholePath(".", &here)
+            f"${status} ${text.StartsWith(found, here)} ${if text.StartsWith(found, here) { len(found) - len(here) } else { 0 }}"
+        }
+        6: {
+            // The first folder is on another disk than the test in one of the systems.
+            if text.StartsWith(path, "/") || text.StartsWith(other, "/") return "left out"
+            f"${renameNew(path, other)}"
+        }
+        7: {
+            if text.StartsWith(path, "/") || text.StartsWith(other, "/") return "left out"
+            f"${renameOver(path, other)}"
+        }
+        8: f"${copyFile(path, other)}"
+        9: f"${removeFile(path)}"
+        10: f"${removeFolder(path)}"
+        11: {
+            if path == ".." || text.StartsWith(path, "/") || path == "d/.." return "left out"
+            const most = chance.next(12)
+            const depth = chance.next(5)
+            // Which files are gone when there are too many depends on their order.
+            f"${removeTree(path, if most < 2 { most } else { 10000 }, if depth < 2 { depth } else { 128 })}"
+        }
+        12: {
+            var runs = false
+            const status = isRunnable(path, &runs)
+            f"${status} ${runs}"
+        }
+        13: f"${setRunnable(path, chance.next(2) == 0)}"
+        14: f"${makeTree(path)}"
+        _: {
+            if path == ".." || text.StartsWith(path, "/") || path == "d/.." return "left out"
+            f"${privateFolder(path)}"
+        }
+    }
+}
+
+fn onTexts(kind u64, path String, other String, &chance dice) String {
+    var found = "before"
+    match kind {
+        16: {
+            const status = readLimited(path, limitFor(&chance), &found)
+            f"${status} ${short(found)}"
+        }
+        17: {
+            const status = readPrivate(path, limitFor(&chance), &found)
+            f"${status} ${short(found)}"
+        }
+        18: {
+            const status = readNow(path, limitFor(&chance), &found)
+            f"${status} ${short(found)}"
+        }
+        19: {
+            var handle u64 = 0
+            const status = readBytes(path, limitFor(&chance), &handle)
+            takeBytes(status, handle)
+        }
+        20: f"${writePrivate(path, valueFor(&chance), limitFor(&chance))}"
+        21: f"${deletePrivate(path)}"
+        22: {
+            const value = valueFor(&chance)
+            const isFile = other == "a" || other == "d/a"
+            const to = text.Copy(if isFile { other } else { path })
+            f"${to} ${writeText(to, value, limitFor(&chance))}"
+        }
+        23: f"${writeText(path, valueFor(&chance), 1000000)}"
+        24: {
+            const isFolderWanted = chance.next(2) == 0
+            const begins = match chance.next(5) {
+                0: ""
+                1: "x/y"
+                2: "è"
+                _: "temporary"
+            }
+            const status = if isFolderWanted { newFolder(path, begins, &found) } else { newFile(path, begins, &found) }
+            if status != 0 return f"${status}"
+            const gone = if isFolderWanted { removeFolder(found) } else { removeFile(found) }
+            var rights = text.StartsWith(found, path)
+            f"${status} ${len(found)} ${rights} ${gone}"
+        }
+        _: {
+            var time u64 = 0
+            const status = modified(path, &time)
+            // Times of this moment are not the same twice.
+            const now = secondsNow()
+            f"${status} ${if time < 2000000 { time } else if time <= now + 1 && time + 100000 > now { 1 } else { 2 }}"
+        }
+    }
+}
+
+fn onRoot(path String, other String, &chance dice) String {
+    var root u64 = 0
+    const from = match chance.next(12) {
+        0: "a"
+        1: "l"
+        2: ""
+        3: "d/e"
+        _: "d"
+    }
+    const opened = rootOpen(from, &root)
+    if opened != 0 return f"root ${from} ${opened} ${root}"
+    const status = inRoot(root, path, other, &chance)
+    var handle u64 = 0
+    const file = rootFile(root, path, u32Of(chance.next(6)), &handle)
+    if handle != 0 {
+        discard fileClose(&handle)
+    }
+    const closed = rootClose(&root)
+    f"root ${from} ${status} ${file} ${closed} ${root}"
+}
+
+fn u32Of(value u64) u32 {
+    match value {
+        0: 0
+        1: 1
+        2: 2
+        3: 3
+        4: 4
+        5: 5
+        6: 448
+        7: 420
+        8: 511
+        9: 512
+        10: 256
+        _: 493
+    }
+}
+
+fn inRoot(root u64, path String, other String, &chance dice) String {
+    const kind = chance.next(12)
+    const rights = u32Of(chance.next(7) + 5)
+    match kind {
+        0: f"0 ${rootFolder(root, path)}"
+        1: f"1 ${rights} ${rootOneFolder(root, path, rights)}"
+        2: {
+            var value = bytesFrom(valueFor(&chance))
+            const status = rootWrite(root, path, value, rights)
+            bytesClose(&value)
+            f"2 ${rights} ${status}"
+        }
+        3: {
+            var value = bytesFrom(valueFor(&chance))
+            const status = rootCache(root, path, value)
+            bytesClose(&value)
+            f"3 ${status}"
+        }
+        4: f"4 ${rootLink(root, path, other, false)}"
+        5: {
+            const name = "l"
+            const to = if chance.next(2) == 0 { "e" } else { "../a" }
+            f"5 ${rootLink(root, name, to, true)}"
+        }
+        6: f"6 ${rootRemoveFile(root, path)}"
+        7: f"7 ${rootRemoveFolder(root, path)}"
+        8: f"8 ${rootRename(root, path, other)}"
+        9: f"9 ${rights} ${rootRights(root, path, rights)}"
+        10: f"10 ${rootTime(root, path, chance.next(1000000))}"
+        _: {
+            const from = "a"
+            const to = "b"
+            f"11 ${rootWrite(root, path, 0, rights)} ${rootRename(root, from, to)}"
+        }
+    }
+}
+
+fn onOpened(path String, &chance dice) String {
+    var handle u64 = 0
+    const mode = u32Of(chance.next(6))
+    const status = fileOpen(path, mode, &handle)
+    if status != 0 return f"file ${mode} ${status} ${handle}"
+    var said = f"file ${mode}"
+    var turn u64 = 0
+    while turn < 6 {
+        turn += 1
+        const step = match chance.next(6) {
+            0: {
+                var got u64 = 0
+                const outcome = fileRead(handle, limitFor(&chance), &got)
+                "read " + takeBytes(outcome, got)
+            }
+            1: {
+                var value = bytesFrom(valueFor(&chance))
+                const outcome = fileWrite(handle, value)
+                bytesClose(&value)
+                f"write ${outcome}"
+            }
+            2: f"seek ${fileSeek(handle, chance.next(9000))}"
+            3: f"cut ${fileResize(handle, chance.next(20000))}"
+            4: {
+                var size u64 = 0
+                const outcome = fileSize(handle, &size)
+                f"size ${outcome} ${size}"
+            }
+            _: f"sync ${fileSync(handle)}"
+        }
+        said = said + "; " + step
+    }
+    f"${said}; ${fileClose(&handle)} ${handle}"
+}
+
+fn onReaders(kind u64, path String, &chance dice) String {
+    var handle u64 = 0
+    if kind == 42 || kind == 43 {
+        const status = linesOpen(path, &handle)
+        if status != 0 return f"lines ${status} ${handle}"
+        var said = "lines"
+        var turn u64 = 0
+        while turn < 8 {
+            var line = "before"
+            const outcome = linesNext(handle, limitFor(&chance), &line)
+            said = f"${said}; ${outcome} ${short(line)}"
+            turn += 1
+        }
+        return f"${said}; ${linesClose(handle)}"
+    }
+    if kind == 44 {
+        const status = folderOpen(path, &handle)
+        if status != 0 return f"folder ${status} ${handle}"
+        // Each system has its own order.
+        var count u64 = 0
+        var sum u64 = 0
+        while count < 2000 {
+            var name = "before"
+            const outcome = folderNext(handle, &name)
+            if outcome != 1 {
+                if outcome != 0 || name != "" { sum += 1000000 }
+                break
+            }
+            count += 1
+            sum += text.ByteLen(name)
+        }
+        const closed = folderClose(handle)
+        if text.StartsWith(path, "/") || text.StartsWith(path, "..") || path == "d/.." return f"folder ${closed}"
+        return f"folder ${count} ${sum} ${closed}"
+    }
+    if text.StartsWith(path, "/") || path == ".." || path == "d/.." return "left out"
+    const status = treeOpen(path, chance.next(3) * 5000, chance.next(4) * 300, &handle)
+    if status != 0 return f"tree ${status} ${handle}"
+    var got u64 = 0
+    const read = treeRead(handle, "d/a", limitFor(&chance), &got)
+    const first = takeBytes(read, got)
+    var second u64 = 0
+    const other = treeRead(handle, "l", limitFor(&chance), &second)
+    const taken = takeBytes(other, second)
+    var target = "before"
+    var toFolder = false
+    const link = treeLink(handle, if chance.next(2) == 0 { "d/l" } else { "l" }, limitFor(&chance), &target, &toFolder)
+    f"tree ${first}; ${taken}; ${link} ${short(target)} ${toFolder}; ${treeClose(&handle)} ${handle}"
+}
+
+// The first name in a folder that comes behind another one, or an empty text.
+fn nextName(folder String, last String) String {
+    var handle u64 = 0
+    if folderOpen(folder, &handle) != 0 return ""
+    var found = ""
+    while true {
+        var name = ""
+        if folderNext(handle, &name) != 1 { break }
+        const isLater = text.Compare(name, last) > 0
+        if isLater && (len(found) == 0 || text.Compare(name, found) < 0) { found = name }
+    }
+    discard folderClose(handle)
+    found
+}
+
+// Shows a folder with everything in it, each time from its name alone.
+fn showFolder(folder String) void {
+    var last = ""
+    while true {
+        const name = nextName(folder, last)
+        if len(name) == 0 return
+        const path = folder + "/" + name
+        var kind u32 = 9
+        const known = kindNamed(path, &kind)
+        var size u64 = 0
+        const measured = if kind == 2 { 0 } else { sizeOfName(path, &size) }
+        var target = ""
+        const isLink = linkText(path, 10000, &target)
+        var held u64 = 0
+        // Only a file is read here, never what a link leads to.
+        const status = if isLink == 0 || kind == 2 { 0 } else { readBytes(path, 1000000, &held) }
+        const inside = takeBytes(status, held)
+        print(f"= ${short(path)} ${known} ${kind} ${measured} ${size} ${isLink} ${short(target)} ${inside}")
+        if isLink != 0 && kind == 2 { showFolder(path) }
+        last = name
+    }
+}
+
+// Everything in the folder of the test.
+fn show() void {
+    showFolder(".")
+    var handle u64 = 0
+    const status = treeKnown(".", 100000, 100000, &handle)
+    print(f"tree ${status}")
+    if status != 0 return
+    const now = secondsNow()
+    while true {
+        var path = ""
+        var kind u32 = 0
+        var runs = false
+        var size u64 = 0
+        var rights u32 = 0
+        var time u64 = 0
+        if treeNext(handle, &path, &kind, &runs, &size, &rights, &time) != 1 { break }
+        var identity = ""
+        const known = treeIdentity(handle, &identity)
+        const when u64 = if time < 2000000 { time } else if time <= now + 1 && time + 100000 > now { 1 } else { 2 }
+        // The rights of a link mean nothing.
+        const shown u32 = if kind == 3 { 0 } else { rights }
+        print(f"- ${short(path)} ${kind} ${runs} ${size} ${shown} ${when} ${known} ${len(identity) > 20}")
+    }
+    discard treeClose(&handle)
+}

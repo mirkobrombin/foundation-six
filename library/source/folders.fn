@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+
+// The names in a folder, one after the other, and taking a whole folder away.
+
+// The runtime writes each name behind a head: the number of the file, a number that means nothing here, the size of
+// all in 2 bytes, and the kind.
+const entryHead usize = 19
+const sizeAt usize = 16
+const listRoom usize = 32768
+
+@layout(c)
+struct listing {
+    File i32
+    IsOver bool
+    At usize
+    End usize
+}
+
+const listingHead usize = 32
+
+fn newListing(file i32) usize {
+    const at = newBlock(listingHead + listRoom)
+    // SAFETY: initialization: the block is new and has room for the head.
+    unsafe { *pointerFromAddress<*listing>(at) = listing { File = file IsOver = false At = 0 End = 0 } }
+    at
+}
+
+// The next name, except `.` and `..`. Without one the size is 0, and `why` says whether that is the end.
+fn nextName(handle usize, &why usize) name {
+    const nothing = name { from = 0 size = 0 }
+    why = 0
+    // SAFETY: bounds: the runtime fills whole entries into the room behind the head, each with its size.
+    unsafe {
+        const found = pointerFromAddress<*listing>(handle)
+        while true {
+            if (*found).At == (*found).End {
+                if (*found).IsOver return nothing
+                const answer = systemList((*found).File, roomAt(handle + listingHead), listRoom)
+                why = whyOf(answer)
+                if why != 0 return nothing
+                (*found).At = 0
+                (*found).End = valueOf(answer)
+                (*found).IsOver = answer == 0
+                if (*found).IsOver return nothing
+            }
+            const at = handle + listingHead + (*found).At
+            const whole = byteAt(at + sizeAt) + byteAt(at + sizeAt + 1) * 256
+            (*found).At += whole
+            var size usize = 0
+            while byteAt(at + entryHead + size) != 0 { size += 1 }
+            const one = name { from = at + entryHead size = size }
+            if !isDots(one) return one
+        }
+    }
+    nothing
+}
+
+extern c fn openFolder(path *const bare.TextValue, &handle usize) i32 as foundation_runtime_fs_open_directory {
+    handle = 0
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    var why usize = 0
+    const file = openAt(atHere, found, onlyFolder, 0, &why)
+    if why != 0 return statusOf(why)
+    handle = newListing(file)
+    good
+}
+
+extern c fn nextInFolder(handle usize, result *bare.TextValue) i32 as foundation_runtime_fs_next_directory {
+    if handle == 0 return 3
+    emptyText(result)
+    var why usize = 0
+    const found = nextName(handle, &why)
+    if why != 0 return 3
+    if found.size == 0 return 0
+    if !isText(found.from, found.size) return 2
+    giveCopy(result, found)
+    1
+}
+
+extern c fn closeFolder(handle usize) i32 as foundation_runtime_fs_close_directory {
+    if handle == 0 return good
+    // SAFETY: ownership: the handle is given up here.
+    unsafe {
+        const why = close((*pointerFromAddress<*const listing>(handle)).File)
+        giveBack(handle)
+        return if why == 0 { good } else { sayBroken }
+    }
+}
+
+// All names of an open folder, each with a zero behind it. Names that go away meanwhile disturb nothing.
+fn allNames(file i32, &why usize) writer {
+    var names = newWriter(1024)
+    var zero usize = 0
+    const list = newListing(file)
+    while true {
+        const found = nextName(list, &why)
+        if found.size == 0 { break }
+        names.add(found)
+        // SAFETY: the zero lives as long as the call.
+        unsafe { names.add(name { from = pointerAddress(addressOf(zero)) size = 1 }) }
+    }
+    giveBack(list)
+    names
+}
+
+// The name at a place among such names.
+fn nameAt(names writer, at usize) name {
+    var size usize = 0
+    while byteAt(names.block + at + size) != 0 { size += 1 }
+    name { from = names.block + at size = size }
+}
+
+struct bounds {
+    left usize
+    depth usize
+}
+
+methods bounds {
+    // Counts one more file. False when there are too many, or it lies too deep.
+    fn count(&self, depth usize) bool {
+        if depth > self.depth || self.left == 0 return false
+        self.left -= 1
+        true
+    }
+}
+
+// Takes away what is in an open folder.
+fn emptyFolder(file i32, depth usize, &limits bounds) i32 {
+    var why usize = 0
+    const names = allNames(file, &why)
+    var status = linkStatus(why)
+    var at usize = 0
+    while status == good && at < names.size {
+        const one = nameAt(names, at)
+        at += one.size + 1
+        status = if limits.count(depth + 1) { removeAny(file, one, depth + 1, &limits) } else { sayLarge }
+    }
+    giveBack(names.block)
+    status
+}
+
+// Takes a file away, or a folder with all that is in it. No link is followed.
+fn removeAny(folder i32, path name, depth usize, &limits bounds) i32 {
+    var why usize = 0
+    const facts = lookAt(folder, path, true, &why)
+    if why != 0 return linkStatus(why)
+    if facts.kind() != folderKind return linkStatus(remove(folder, path, false))
+    const file = openAt(folder, path, onlyFolder | noLink, 0, &why)
+    if why != 0 return linkStatus(why)
+    const status = emptyFolder(file, depth, &limits)
+    why = close(file)
+    if status != good return status
+    if why == 0 { why = remove(folder, path, true) }
+    linkStatus(why)
+}
+
+// Whether a part of a path is `.` or `..`.
+fn hasDots(path name) bool {
+    var start usize = 0
+    for at in none..path.size + 1 {
+        if at != path.size && byteAt(path.from + at) != 47 { continue }
+        if at != start && isDots(part(path, start, at - start)) return true
+        start = at + 1
+    }
+    false
+}
+
+extern c fn removeTree(
+    path *const bare.TextValue,
+    most usize,
+    depth usize
+) i32 as foundation_runtime_fs_remove_tree {
+    const found = nameOf(path)
+    if !isPath(found) || hasDots(found) return sayWrong
+    if most == 0 || depth == 0 || depth > 128 return sayLarge
+    const clean = withoutSlashes(found)
+    if clean.size == 1 && byteAt(clean.from) == 47 return sayWrong
+    var limits = bounds { left = most depth = depth }
+    if !limits.count(1) return sayLarge
+    removeAny(atHere, clean, 1, &limits)
+}

@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+
+// Work below one folder, which no path leaves: each part of a path is opened in the one before, and no link is
+// followed.
+
+@layout(c)
+struct root {
+    File i32
+}
+
+// The folder in which the last part of a path lies.
+struct place {
+    folder i32
+    last name
+    // The folder was opened for this path.
+    isOurs bool
+}
+
+methods place {
+    fn leave(self) void { if self.isOurs { discard close(self.folder) } }
+}
+
+// Opens a folder below another one. With `makes` the missing parts are made.
+fn folderBelow(from i32, path name, makes bool, &status i32) i32 {
+    var folder = from
+    var start usize = 0
+    status = good
+    for at in none..path.size + 1 {
+        if at != path.size && byteAt(path.from + at) != 47 { continue }
+        const one = part(path, start, at - start)
+        var why usize = 0
+        if makes {
+            why = makeFolder(folder, one, 0x1ed)
+            if why == exists { why = 0 }
+        }
+        if why == 0 {
+            const facts = lookAt(folder, one, true, &why)
+            if why == 0 && facts.kind() != folderKind { why = invalid }
+        }
+        const next = if why == 0 { openAt(folder, one, onlyFolder | noLink, 0, &why) } else { -1 }
+        if folder != from { discard close(folder) }
+        if why != 0 {
+            status = linkStatus(why)
+            return -1
+        }
+        folder = next
+        start = at + 1
+    }
+    folder
+}
+
+fn parentOf(from i32, path name, makes bool, &status i32) place {
+    var found = place {
+        folder = from
+        last = path
+        isOurs = false
+    }
+    if !isBelow(path) {
+        status = sayWrong
+        return found
+    }
+    status = good
+    const behind = behindSlash(path)
+    if behind == 0 return found
+    found.folder = folderBelow(from, part(path, 0, behind - 1), makes, &status)
+    found.last = part(path, behind, path.size - behind)
+    found.isOurs = true
+    found
+}
+
+fn rootFile(handle usize) i32 {
+    // SAFETY: a handle is the address of a root, which the program keeps for the call.
+    unsafe { return (*pointerFromAddress<*const root>(handle)).File }
+}
+
+extern c fn openRoot(path *const bare.TextValue, &handle usize) i32 as foundation_runtime_fs_root_open {
+    handle = 0
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    const status = makePrivateFolders(found)
+    if status != good return status
+    var why usize = 0
+    const file = openAt(atHere, found, onlyFolder | noLink, 0, &why)
+    if why != 0 return linkStatus(why)
+    const at = newBlock(sizeOf<root>())
+    // SAFETY: initialization: the block is new and has room for the root.
+    unsafe { *pointerFromAddress<*root>(at) = root { File = file } }
+    handle = at
+    good
+}
+
+extern c fn makeBelow(handle usize, path *const bare.TextValue) i32 as foundation_runtime_fs_root_create_directory {
+    const found = nameOf(path)
+    if handle == 0 || !isBelow(found) return sayWrong
+    var status i32 = 0
+    const folder = folderBelow(rootFile(handle), found, true, &status)
+    if status != good return status
+    const why = setRights(folder, ownFile(), 0x1ed)
+    discard close(folder)
+    statusOf(why)
+}
+
+extern c fn makeOneBelow(
+    handle usize,
+    path *const bare.TextValue,
+    rights u32
+) i32 as foundation_runtime_fs_root_create_directory_entry {
+    const wanted = usize.From(rights)
+    if handle == 0 || wanted > 0x1ff return sayWrong
+    var status i32 = 0
+    const found = parentOf(rootFile(handle), nameOf(path), false, &status)
+    if status != good return status
+    var why = makeFolder(found.folder, found.last, wanted)
+    if why == 0 {
+        const file = openAt(found.folder, found.last, onlyFolder | noLink, 0, &why)
+        if why == 0 {
+            why = setRights(file, ownFile(), wanted)
+            discard close(file)
+        }
+        if why != 0 { discard remove(found.folder, found.last, true) }
+    }
+    found.leave()
+    statusOf(why)
+}
+
+fn writeBelow(handle usize, path *const bare.TextValue, value usize, rights usize, isSafe bool) i32 {
+    if handle == 0 return sayBroken
+    if rights > 0x1ff || value == 0 return sayWrong
+    var status i32 = 0
+    const found = parentOf(rootFile(handle), nameOf(path), true, &status)
+    if status != good return status
+    var why usize = 0
+    const facts = lookAt(found.folder, found.last, true, &why)
+    if why == missing { why = 0 } else if why == 0 && facts.kind() != fileKind { why = invalid }
+    if why == 0 {
+        why = writeInPlace(found.folder, found.last, bytesOf(value), manner {
+            rights = 0x180
+            kept = .Some(rights)
+            isSafe = isSafe
+        })
+    }
+    if why == 0 && isSafe { why = whyOf(systemKeep(found.folder)) }
+    found.leave()
+    statusOf(why)
+}
+
+extern c fn writeSafeBelow(
+    handle usize,
+    path *const bare.TextValue,
+    value usize,
+    rights u32
+) i32 as foundation_runtime_fs_root_write_file { writeBelow(handle, path, value, usize.From(rights), true) }
+
+extern c fn writeQuickBelow(
+    handle usize,
+    path *const bare.TextValue,
+    value usize
+) i32 as foundation_runtime_fs_root_write_cache_file { writeBelow(handle, path, value, 0x180, false) }
+
+extern c fn makeLinkBelow(
+    handle usize,
+    path *const bare.TextValue,
+    target *const bare.TextValue,
+    toFolder bool
+) i32 as foundation_runtime_fs_root_create_symbolic_link {
+    // Only some systems tell links to folders from others.
+    discard toFolder
+    if handle == 0 return sayBroken
+    const to = nameOf(target)
+    if !isPath(to) return sayWrong
+    var status i32 = 0
+    const found = parentOf(rootFile(handle), nameOf(path), false, &status)
+    if status != good return status
+    const why = makeLink(found.folder, found.last, to)
+    found.leave()
+    statusOf(why)
+}
+
+fn removeBelow(handle usize, path *const bare.TextValue, ofFolder bool) i32 {
+    if handle == 0 return sayBroken
+    var status i32 = 0
+    const found = parentOf(rootFile(handle), nameOf(path), false, &status)
+    if status != good return status
+    var why usize = 0
+    const facts = lookAt(found.folder, found.last, true, &why)
+    if why == 0 {
+        why = if (facts.kind() == folderKind) == ofFolder { remove(found.folder, found.last, ofFolder) } else {
+            invalid
+        }
+    }
+    found.leave()
+    statusOf(why)
+}
+
+extern c fn removeFileBelow(handle usize, path *const bare.TextValue) i32 as foundation_runtime_fs_root_remove_file {
+    removeBelow(handle, path, false)
+}
+
+extern c fn removeFolderBelow(
+    handle usize,
+    path *const bare.TextValue
+) i32 as foundation_runtime_fs_root_remove_empty_directory { removeBelow(handle, path, true) }
+
+extern c fn renameBelow(
+    handle usize,
+    source *const bare.TextValue,
+    target *const bare.TextValue
+) i32 as foundation_runtime_fs_root_rename {
+    if handle == 0 || !isBelow(nameOf(source)) || !isBelow(nameOf(target)) return sayWrong
+    var status i32 = 0
+    const from = parentOf(rootFile(handle), nameOf(source), false, &status)
+    if status != good return status
+    const to = parentOf(rootFile(handle), nameOf(target), false, &status)
+    if status == good {
+        var why usize = 0
+        const facts = lookAt(from.folder, from.last, true, &why)
+        if why != 0 { status = statusOf(why) } else if facts.kind() == linkKind { status = sayWrong } else {
+            why = rename(from.folder, from.last, to.folder, to.last, stops)
+            status = if why == invalid || why == unsupported { sayUnsupported } else { statusOf(why) }
+        }
+        to.leave()
+    }
+    from.leave()
+    status
+}
+
+// Opens a file or a folder below the root, to change what is known about it.
+fn openForFacts(handle usize, path *const bare.TextValue, &status i32) i32 {
+    const found = parentOf(rootFile(handle), nameOf(path), false, &status)
+    if status != good return -1
+    var why usize = 0
+    var file i32 = -1
+    const facts = lookAt(found.folder, found.last, true, &why)
+    if why == 0 && facts.kind() != fileKind && facts.kind() != folderKind { why = invalid }
+    if why == 0 { file = openAt(found.folder, found.last, noLink, 0, &why) }
+    found.leave()
+    status = linkStatus(why)
+    file
+}
+
+extern c fn setRightsBelow(
+    handle usize,
+    path *const bare.TextValue,
+    rights u32
+) i32 as foundation_runtime_fs_root_set_permissions {
+    if handle == 0 return sayBroken
+    const wanted = usize.From(rights)
+    if wanted > 0x1ff return sayWrong
+    var status i32 = 0
+    const file = openForFacts(handle, path, &status)
+    if status != good return status
+    const why = setRights(file, ownFile(), wanted)
+    discard close(file)
+    statusOf(why)
+}
+
+extern c fn setTimeBelow(
+    handle usize,
+    path *const bare.TextValue,
+    seconds usize
+) i32 as foundation_runtime_fs_root_set_modified {
+    if handle == 0 return sayBroken
+    if seconds >> 63 != 0 return sayWrong
+    var status i32 = 0
+    const file = openForFacts(handle, path, &status)
+    if status != good return status
+    const times = Times { Seconds = seconds Nanoseconds = 0 UseSeconds = 0 UseNanoseconds = 0 }
+    // SAFETY: the times live as long as the call.
+    unsafe {
+        const why = whyOf(systemSetTimes(file, letters(0), 0, false, small(1), addressOf(times)))
+        discard close(file)
+        return statusOf(why)
+    }
+}
+
+extern c fn closeRoot(&handle usize) i32 as foundation_runtime_fs_root_close {
+    const at = handle + 0
+    handle = 0
+    if at == 0 return good
+    const why = close(rootFile(at))
+    giveBack(at)
+    statusOf(why)
+}

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+
+// Whole files, and files line after line.
+
+const largestHint usize = 16777216
+
+// All bytes of an open file, up to a limit. The caller gets the block with them.
+struct content {
+    Block usize
+    Size usize
+    Room usize
+    Why usize
+    IsLarge bool
+}
+
+fn readWhole(file i32, hint usize, limit usize) content {
+    // One byte more than there should be, so that one read also finds the end.
+    const first = if hint == 0 { page } else { hint + 1 }
+    var got = content {
+        Block = newBlock(first)
+        Size = 0
+        Room = first
+        Why = 0
+        IsLarge = false
+    }
+    while true {
+        if got.Size == got.Room {
+            got.Room = got.Room * 2
+            got.Block = largerBlock(got.Block, got.Size, got.Room)
+        }
+        var why usize = 0
+        const wanted = got.Room - got.Size
+        const part = read(file, got.Block + got.Size, wanted, &why)
+        got.Why = why
+        got.Size += part
+        got.IsLarge = got.Size > limit
+        if part == 0 || got.IsLarge { break }
+    }
+    if got.Why != 0 || got.IsLarge {
+        giveBack(got.Block)
+        got.Block = 0
+        got.Size = 0
+    }
+    got
+}
+
+fn hintFor(size usize, limit usize) usize {
+    if size > limit { 0 } else if size < largestHint { size } else { largestHint }
+}
+
+fn readText(path *const bare.TextValue, limit usize, result *bare.TextValue, isPrivate bool) i32 {
+    emptyText(result)
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    var why usize = 0
+    const file = openAt(atHere, found, if isPrivate { noLink } else { toRead }, 0, &why)
+    if why != 0 return if isPrivate { linkStatus(why) } else { statusOf(why) }
+    const facts = lookOpen(file, &why)
+    if isPrivate && (why != 0 || facts.kind() != fileKind) {
+        discard close(file)
+        return sayWrong
+    }
+    const size = if why == 0 && facts.kind() == fileKind { facts.Size } else { 0 }
+    const got = readWhole(file, hintFor(size, limit), limit)
+    why = close(file)
+    if got.IsLarge return sayLarge
+    if got.Why != 0 || why != 0 {
+        giveBack(got.Block)
+        return sayBroken
+    }
+    if !isText(got.Block, got.Size) {
+        giveBack(got.Block)
+        return sayNoText
+    }
+    giveText(result, got.Block, got.Size)
+    good
+}
+
+extern c fn textOf(
+    path *const bare.TextValue,
+    limit usize,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_read_text_limited {
+    readText(path, limit, result, false)
+}
+
+extern c fn textOfNow(
+    path *const bare.TextValue,
+    limit usize,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_read_text_sync_limited {
+    readText(path, limit, result, false)
+}
+
+extern c fn textOfPrivate(
+    path *const bare.TextValue,
+    limit usize,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_read_private_text_limited {
+    readText(path, limit, result, true)
+}
+
+// Reads a file with a size that is known into a sequence. A file that has more is too large.
+fn readSequence(file i32, size usize, &result usize) i32 {
+    const made = newSequence(size)
+    var done usize = 0
+    var why usize = 0
+    // SAFETY: bounds: the sequence has room for the size, and one more byte goes to a number.
+    unsafe {
+        while done < size {
+            const part = read(file, (*made).Data + done, size - done, &why)
+            if part == 0 { break }
+            done += part
+        }
+        var more usize = 0
+        if why == 0 && done == size {
+            const part = read(file, pointerAddress(addressOf(more)), 1, &why)
+            if part != 0 {
+                giveBack(pointerAddress(made))
+                return sayLarge
+            }
+        }
+        if why != 0 {
+            giveBack(pointerAddress(made))
+            return statusOf(why)
+        }
+        (*made).Length = done
+    }
+    result = pointerAddress(made)
+    good
+}
+
+extern c fn bytesOfFile(
+    path *const bare.TextValue,
+    limit usize,
+    &result usize
+) i32 as foundation_runtime_fs_read_bytes_sync_limited {
+    result = 0
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    var why usize = 0
+    const file = openAt(atHere, found, noLink, 0, &why)
+    if why != 0 return linkStatus(why)
+    const facts = lookOpen(file, &why)
+    var status = statusOf(why)
+    if why == 0 {
+        status = if facts.kind() == folderKind { sayFolder } else if facts.kind() != fileKind { sayWrong } else {
+            if facts.Size > limit { sayLarge } else { good }
+        }
+    }
+    var made usize = 0
+    if status == good { status = readSequence(file, facts.Size, &made) }
+    discard close(file)
+    if status == good { result = made }
+    status
+}
+
+// A file that is read in pieces, line after line.
+@layout(c)
+struct lines {
+    File i32
+    IsOver bool
+    At usize
+    End usize
+}
+
+const linesHead usize = 32
+const linesRoom usize = 16384
+
+fn newLines(file i32) *lines { linesIn(newBlock(linesHead + linesRoom), file) }
+
+fn linesIn(at usize, file i32) *lines {
+    // SAFETY: initialization: the callers have the memory for the head and the bytes behind it.
+    unsafe {
+        const made = pointerFromAddress<*lines>(at)
+        *made = lines { File = file IsOver = false At = 0 End = 0 }
+        return made
+    }
+}
+
+// Gets more bytes when all were given. Gives how many there are, and 0 at the end.
+fn fill(reader *lines, &why usize) usize {
+    // SAFETY: ownership: one thread uses the reader at a time.
+    unsafe {
+        why = 0
+        if (*reader).At == (*reader).End {
+            (*reader).At = 0
+            (*reader).End = 0
+            const got = read((*reader).File, pointerAddress(reader) + linesHead, linesRoom, &why)
+            (*reader).End = got
+        }
+        return (*reader).End - (*reader).At
+    }
+}
+
+const lineOver usize = 0
+const lineGood usize = 1
+const lineFailed usize = 2
+const lineLong usize = 3
+
+// The next line without its end. The caller gets the writer with it.
+fn nextLine(reader *lines, limit usize, &line writer) usize {
+    var isLong = false
+    var isAny = false
+    while true {
+        var why usize = 0
+        const held = fill(reader, &why)
+        if why != 0 return lineFailed
+        if held == 0 { break }
+        isAny = true
+        // SAFETY: bounds: the bytes lie behind the head of the reader.
+        unsafe {
+            const from = pointerAddress(reader) + linesHead + (*reader).At
+            var size usize = 0
+            while size < held && byteAt(from + size) != 10 { size += 1 }
+            const isEnd = size < held
+            (*reader).At += if isEnd { size + 1 } else { size }
+            isLong = isLong || line.size + size > limit
+            if !isLong { line.add(name { from = from size = size }) }
+            if isEnd { break }
+        }
+    }
+    if isLong return lineLong
+    if !isAny return lineOver
+    if line.size != 0 && byteAt(line.block + line.size - 1) == 13 { line.size -= 1 }
+    lineGood
+}
+
+extern c fn openLines(path *const bare.TextValue, &handle usize) i32 as foundation_runtime_fs_open_lines {
+    handle = 0
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    var why usize = 0
+    const file = openAt(atHere, found, toRead, 0, &why)
+    if why != 0 return statusOf(why)
+    handle = pointerAddress(newLines(file))
+    good
+}
+
+fn linesAt(handle usize) *lines {
+    // SAFETY: a handle is the address of a reader, or 0.
+    unsafe { return pointerFromAddress<*lines>(handle) }
+}
+
+extern c fn lineAfter(
+    handle usize,
+    limit usize,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_next_line_limited {
+    if handle == 0 return sayBroken
+    emptyText(result)
+    var line = newWriter(256)
+    const outcome = nextLine(linesAt(handle), limit, &line)
+    if outcome == lineGood && isText(line.block, line.size) {
+        giveText(result, line.block, line.size)
+        return 1
+    }
+    giveBack(line.block)
+    match outcome {
+        0: 0
+        1: 3
+        2: sayBroken
+        _: 5
+    }
+}
+
+extern c fn closeLines(handle usize) i32 as foundation_runtime_fs_close {
+    if handle == 0 return good
+    // SAFETY: ownership: the handle is given up here.
+    unsafe {
+        const why = close((*linesAt(handle)).File)
+        giveBack(handle)
+        return if why == 0 { good } else { sayBroken }
+    }
+}

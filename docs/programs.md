@@ -62,3 +62,13 @@ Some names mean open files or devices and not files on the disk:
 | `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` | the device |
 
 A device file on the disk opens the device with its number.
+
+## The standard library
+
+`std.fs`, `std.io` and `std.time` of Foundation call functions of the runtime. For SIX these functions are in the package
+`library`, written in Foundation. They give the same answers as on Linux, also for names that are wrong, too long, or
+lead in a circle. Watching files for changes and `std.net` are not there yet.
+
+`tests/library/build.sh` builds a program that does the same random operations on both systems, and
+`tests/library/run.sh KEYS SEED COUNT` runs it on Linux and in a virtual machine, and compares every answer and the
+files that are there at the end.

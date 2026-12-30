@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+
+// Files that a program keeps open.
+
+@layout(c)
+struct opened {
+    File i32
+    CanRead bool
+    CanWrite bool
+}
+
+// The numbers with which the package says how to open a file.
+fn flagsFor(mode u32) Option<usize> {
+    match mode {
+        1: .Some(toRead | noLink)
+        2: .Some(toWrite | makes | noLink)
+        3: .Some(toWrite | makes | empties | noLink)
+        4: .Some(toWrite | makes | onlyNew | noLink)
+        _: .None
+    }
+}
+
+fn openPlain(folder i32, path name, mode u32, &handle usize) i32 {
+    const flags = flagsFor(mode) else { return sayWrong }
+    var why usize = 0
+    const file = openAt(folder, path, flags, 0x1a4, &why)
+    if why != 0 return linkStatus(why)
+    const facts = lookOpen(file, &why)
+    if why != 0 || facts.kind() != fileKind {
+        discard close(file)
+        return if why != 0 { statusOf(why) } else if facts.kind() == folderKind { sayFolder } else { sayWrong }
+    }
+    const at = newBlock(sizeOf<opened>())
+    const reads = (flags & toWrite) == 0
+    // SAFETY: initialization: the block is new and has room for it.
+    unsafe { *pointerFromAddress<*opened>(at) = opened { File = file CanRead = reads CanWrite = !reads } }
+    handle = at
+    good
+}
+
+extern c fn openFile(path *const bare.TextValue, mode u32, &handle usize) i32 as foundation_runtime_fs_file_open {
+    handle = 0
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    openPlain(atHere, found, mode, &handle)
+}
+
+extern c fn openFileBelow(
+    handle usize,
+    path *const bare.TextValue,
+    mode u32,
+    &result usize
+) i32 as foundation_runtime_fs_root_file_open {
+    result = 0
+    if handle == 0 return sayWrong
+    match flagsFor(mode) {
+        Some(flags): { discard flags }
+        None: { return sayWrong }
+    }
+    var status i32 = 0
+    const found = parentOf(rootFile(handle), nameOf(path), false, &status)
+    if status != good return status
+    status = openPlain(found.folder, found.last, mode, &result)
+    found.leave()
+    status
+}
+
+fn openedAt(handle usize) opened {
+    // SAFETY: a handle is the address of an open file, which the program keeps for the call.
+    unsafe { return *pointerFromAddress<*const opened>(handle) }
+}
+
+// A program can ask for as much as it wants. The room is no larger than what the file still has.
+const readStep usize = 1 << 20
+
+extern c fn readFile(handle usize, limit usize, &result usize) i32 as foundation_runtime_fs_file_read {
+    result = 0
+    if handle == 0 return sayBroken
+    const open = openedAt(handle)
+    if !open.CanRead return sayDenied
+    if limit == 0 return sayLarge
+    var why usize = 0
+    var room = limit
+    if room > readStep {
+        const facts = lookOpen(open.File, &why)
+        if why != 0 return statusOf(why)
+        const position = systemSeek(open.File, 0, 1)
+        why = whyOf(position)
+        if why != 0 return statusOf(why)
+        const left = if facts.Size > valueOf(position) { facts.Size - valueOf(position) } else { 0 }
+        if left < room { room = if left < readStep { readStep } else { left } }
+    }
+    const made = newSequence(room)
+    // SAFETY: bounds: the sequence has the room.
+    unsafe {
+        const size = read(open.File, (*made).Data, room, &why)
+        if why != 0 || size == 0 {
+            giveBack(pointerAddress(made))
+            return statusOf(why)
+        }
+        (*made).Length = size
+    }
+    result = pointerAddress(made)
+    good
+}
+
+extern c fn writeFile(handle usize, value usize) i32 as foundation_runtime_fs_file_write {
+    if handle == 0 || value == 0 return sayBroken
+    const open = openedAt(handle)
+    if !open.CanWrite return sayDenied
+    const what = bytesOf(value)
+    statusOf(writeAll(open.File, what.from, what.size))
+}
+
+extern c fn seekFile(handle usize, place usize) i32 as foundation_runtime_fs_file_seek {
+    if handle == 0 return sayBroken
+    const distance = isize.From(place) else error {
+        discard error
+        return sayLarge
+    }
+    statusOf(whyOf(systemSeek(openedAt(handle).File, distance, 0)))
+}
+
+extern c fn resizeFile(handle usize, size usize) i32 as foundation_runtime_fs_file_resize {
+    if handle == 0 return sayBroken
+    const open = openedAt(handle)
+    if !open.CanWrite return sayDenied
+    if size >> 63 != 0 return sayLarge
+    statusOf(whyOf(systemSetSize(open.File, size)))
+}
+
+extern c fn sizeOfOpened(handle usize, &size usize) i32 as foundation_runtime_fs_file_size {
+    size = 0
+    if handle == 0 return sayBroken
+    var why usize = 0
+    const facts = lookOpen(openedAt(handle).File, &why)
+    if why == 0 { size = facts.Size }
+    statusOf(why)
+}
+
+extern c fn keepOpened(handle usize) i32 as foundation_runtime_fs_file_sync {
+    if handle == 0 return sayBroken
+    const open = openedAt(handle)
+    if !open.CanWrite return sayDenied
+    statusOf(whyOf(systemKeep(open.File)))
+}
+
+extern c fn closeFile(&handle usize) i32 as foundation_runtime_fs_file_close {
+    const at = handle + 0
+    handle = 0
+    if at == 0 return good
+    const why = close(openedAt(at).File)
+    giveBack(at)
+    statusOf(why)
+}

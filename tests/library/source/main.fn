@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.text
+
+// The same program on two systems must say the same. It does many things by chance with a few names, and says what
+// each answered. Its input are the lines of the function `givenLines`.
+//   library SEED COUNT, in an empty folder
+
+struct dice {
+    state u64
+}
+
+methods dice {
+    fn next(&self, below u64) u64 {
+        // A generator that both systems count alike.
+        self.state = (self.state % 0x7fffffff) * 48271 % 0x7fffffff
+        self.state / 7 % below
+    }
+}
+
+fn numberIn(word String) u64 {
+    var number u64 = 0
+    var at u64 = 0
+    while at < text.ByteLen(word) {
+        const digit = text.ByteAt(word, at) else { break }
+        number = number * 10 + digit - 48
+        at += 1
+    }
+    number
+}
+
+fn longText(letter String, count usize) String {
+    var whole = text.Copy(letter)
+    while len(whole) < count { whole = whole + whole }
+    whole
+}
+
+fn pathFor(&chance dice) String {
+    const kind = chance.next(100)
+    if kind < 60 {
+        return match chance.next(12) {
+            0: "a"
+            1: "b"
+            2: "c"
+            3: "d"
+            4: "d/a"
+            5: "d/b"
+            6: "d/e"
+            7: "d/e/a"
+            8: "d/e/f/g"
+            9: "l"
+            10: "d/l"
+            _: "l/a"
+        }
+    }
+    match chance.next(26) {
+        0: ""
+        1: "a/"
+        2: "d/"
+        3: "/"
+        4: "."
+        5: ".."
+        6: "d/.."
+        7: "d/../a"
+        8: "d//a"
+        9: "./a"
+        10: "a\\b"
+        11: "a\0b"
+        12: longText("n", 300)
+        13: "è"
+        14: "d/è"
+        15: "missing/a"
+        16: "a/b"
+        17: "d/e/"
+        18: "l/"
+        19: longText("d/", 5000)
+        20: longText("d/./", 3000) + "a"
+        21: "new/one/two"
+        22: "new//one/"
+        23: "//"
+        24: "d/."
+        _: "x y"
+    }
+}
+
+fn valueFor(&chance dice) String {
+    match chance.next(9) {
+        0: ""
+        1: "one line"
+        2: "first\nsecond\r\n\nlast"
+        3: "è à\n"
+        4: longText("0123456789\n", 5000)
+        5: longText("x", 70000)
+        6: longText("long line without end ", 20000)
+        7: "\r\n"
+        _: "a"
+    }
+}
+
+// A short word for a long text.
+fn short(value String) String {
+    if len(value) < 60 {
+        return text.Replace(text.Replace(text.Replace(value, "\n", "$"), "\r", "%"), "\0", "@")
+    }
+    var sum u64 = 7
+    var from u64 = 0
+    while from < text.ByteLen(value) {
+        const byte = text.ByteAt(value, from) else { break }
+        sum = (sum * 31 + byte) % 1000003
+        from += 1
+    }
+    f"${len(value)}:${sum}"
+}
+
+fn limitFor(&chance dice) u64 {
+    match chance.next(6) {
+        0: 0
+        1: 5
+        2: 100
+        3: 5005
+        _: 1000000
+    }
+}
+
+fn takeBytes(status i32, handle u64) String {
+    if status != 0 || handle == 0 return f"${status}"
+    var held = handle
+    var found = ""
+    const outcome = bytesToText(held, &found)
+    var length u64 = 0
+    discard bytesLength(held, &length)
+    bytesClose(&held)
+    f"${status} ${outcome} ${length} ${short(found)}"
+}
+
+fn main(words [String]) i32 {
+    var chance = dice { state = 7 }
+    var count u64 = 300
+    if len(words) > 0 { chance.state = numberIn(words[0]) + 1 }
+    if len(words) > 1 { count = numberIn(words[1]) }
+    prepare(givenLines())
+    streams()
+    times(&chance)
+    var turn u64 = 0
+    while turn < count {
+        one(turn, &chance)
+        if turn % 40 == 39 { show() }
+        turn += 1
+    }
+    show()
+    print("END")
+    0
+}

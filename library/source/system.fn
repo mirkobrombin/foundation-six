@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import six.call
+
+// What the packages std.fs, std.io and std.time of the language call, for programs of this system. It stands on the
+// runtime, whose functions answer with the number of an error below zero, as Linux counts them. The answers of the
+// functions here are those that the packages know.
+
+extern c fn systemOpen(folder i32, name *const u8, size usize, flags u32, rights u32) isize as six_open
+extern c fn systemRead(file i32, into *u8, size usize) isize as six_read
+extern c fn systemWrite(file i32, from *const u8, size usize) isize as six_write
+extern c fn systemClose(file i32) isize as six_close
+extern c fn systemSeek(file i32, distance isize, way i32) isize as six_seek
+extern c fn systemFacts(file i32, into *Facts) isize as six_facts
+extern c fn systemFactsOf(folder i32, name *const u8, size usize, stays bool, into *Facts) isize as six_facts_of
+extern c fn systemList(file i32, into *u8, room usize) isize as six_list
+extern c fn systemMake(folder i32, name *const u8, size usize, mode u32, device usize) isize as six_make
+extern c fn systemMakeLink(folder i32, name *const u8, size usize, to *const u8, toSize usize) isize as six_make_link
+extern c fn systemLinkTarget(folder i32, name *const u8, size usize, into *u8, room usize) isize as six_link_target
+extern c fn systemRemove(folder i32, name *const u8, size usize, ofFolder bool) isize as six_remove
+extern c fn systemRename(folder i32, name *const u8, size usize, other i32, newName *const u8, newSize usize,
+    way i32) isize as six_rename
+extern c fn systemChange(folder i32, name *const u8, size usize, stays bool, which u32, mode u32, user u32,
+    group u32) isize as six_change
+extern c fn systemSetTimes(
+    folder i32,
+    name *const u8,
+    size usize,
+    stays bool,
+    which u32,
+    times *const Times
+) isize as six_set_times
+extern c fn systemSetSize(file i32, size usize) isize as six_set_size
+extern c fn systemKeep(file i32) isize as six_keep
+extern c fn systemSettle(folder i32, name *const u8, size usize, into *u8, room usize) isize as six_settle
+extern c fn systemCopyBytes(from i32, at usize, to i32, into usize, size usize) isize as six_copy_bytes
+extern c fn systemRandom(into *u8, size usize) void as six_random
+extern c fn systemFlush() void as six_flush
+
+const none usize = 0
+const page usize = 4096
+// The longest name that the runtime takes.
+const longestName usize = 4096
+
+// Names begin at the folder of the program, unless they begin with a slash.
+const atHere i32 = -100
+
+const toRead usize = 0
+const toWrite usize = 1
+const makes usize = 64
+const onlyNew usize = 128
+const empties usize = 512
+const appends usize = 1024
+const onlyFolder usize = 0x10000
+const noLink usize = 0x20000
+
+const kindBits usize = 0xf000
+const folderKind usize = 0x4000
+const fileKind usize = 0x8000
+const linkKind usize = 0xa000
+
+const notAllowed usize = 1
+const missing usize = 2
+const denied usize = 13
+const exists usize = 17
+const otherDisk usize = 18
+const notFolder usize = 20
+const isFolder usize = 21
+const invalid usize = 22
+const range usize = 34
+const tooLong usize = 36
+const filled usize = 39
+const manyLinks usize = 40
+const unsupported usize = 95
+
+// The answers that the packages know.
+const good i32 = 0
+const sayMissing i32 = 1
+const sayDenied i32 = 2
+const sayWrong i32 = 3
+const sayBroken i32 = 4
+const sayLarge i32 = 5
+const sayNoText i32 = 6
+const sayExists i32 = 7
+const sayNoFolder i32 = 8
+const sayFolder i32 = 9
+const sayUnsupported i32 = 10
+const sayFilled i32 = 11
+const sayOtherDisk i32 = 12
+
+@layout(c)
+struct Moment {
+    Seconds usize
+    Nanoseconds usize
+}
+
+@layout(c)
+struct Times {
+    Seconds usize
+    Nanoseconds usize
+    UseSeconds usize
+    UseNanoseconds usize
+}
+
+// What the runtime says about a file, in the layout that Linux has for it.
+@layout(c)
+struct Facts {
+    Mask u32
+    BlockSize u32
+    Attributes usize
+    Links u32
+    User u32
+    Group u32
+    Mode u32
+    Number usize
+    Size usize
+    Blocks usize
+    AttributesMask usize
+    Read Moment
+    Born Moment
+    Changed Moment
+    Written Moment
+    DeviceMajor u32
+    DeviceMinor u32
+    HomeMajor u32
+    HomeMinor u32
+    Rest [14]usize
+}
+
+fn noFacts() Facts {
+    const zero u32 = 0
+    const moment = Moment { Seconds = 0 Nanoseconds = 0 }
+    Facts {
+        Mask = zero BlockSize = zero Attributes = 0 Links = zero User = zero Group = zero Mode = zero Number = 0
+        Size = 0 Blocks = 0 AttributesMask = 0 Read = moment Born = moment Changed = moment Written = moment
+        DeviceMajor = zero DeviceMinor = zero HomeMajor = zero HomeMinor = zero Rest = [0; 14]
+    }
+}
+
+methods Facts {
+    fn kind(self) usize { usize.From(self.Mode) & kindBits }
+
+    fn rights(self) usize { usize.From(self.Mode) & 0xfff }
+}
+
+// Some letters, wherever they are.
+struct name {
+    from usize
+    size usize
+}
+
+fn small(value usize) u32 {
+    match u32.From(value) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            panic("a number is too large for the system")
+        }
+    }
+}
+
+// The number of the error of an answer, or 0.
+fn whyOf(answer isize) usize {
+    const zero isize = 0
+    if answer >= zero { 0 } else { valueOf(zero - answer) }
+}
+
+// What an answer says when it is no error.
+fn valueOf(answer isize) usize {
+    match usize.From(answer) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn fileOf(answer isize) i32 {
+    match i32.From(answer) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            -1
+        }
+    }
+}
+
+// An error as std.fs knows it.
+fn statusOf(why usize) i32 {
+    match why {
+        0: good
+        1: sayDenied
+        2: sayMissing
+        13: sayDenied
+        17: sayExists
+        18: sayOtherDisk
+        20: sayNoFolder
+        21: sayFolder
+        22: sayWrong
+        36: sayWrong
+        39: sayFilled
+        95: sayUnsupported
+        _: sayBroken
+    }
+}
+
+// The same where a link that may not be followed is a wrong name.
+fn linkStatus(why usize) i32 { if why == manyLinks { sayWrong } else { statusOf(why) } }
+
+fn letters(from usize) *const u8 {
+    // SAFETY: provenance: the callers have the memory, and say how much of it there is.
+    unsafe { return pointerFromAddress<*const u8>(from) }
+}
+
+fn roomAt(from usize) *u8 {
+    // SAFETY: provenance: the callers own the memory, and say how much of it there is.
+    unsafe { return pointerFromAddress<*u8>(from) }
+}
+
+fn openAt(folder i32, path name, flags usize, rights usize, &why usize) i32 {
+    // SAFETY: bounds: a name comes with its size, and the runtime reads no more.
+    unsafe {
+        const answer = systemOpen(folder, letters(path.from), path.size, small(flags), small(rights))
+        why = whyOf(answer)
+        return fileOf(answer)
+    }
+}
+
+fn close(file i32) usize { whyOf(systemClose(file)) }
+
+fn lookAt(folder i32, path name, stays bool, &why usize) Facts {
+    var facts = noFacts()
+    // SAFETY: the facts live as long as the call.
+    unsafe { why = whyOf(systemFactsOf(folder, letters(path.from), path.size, stays, addressOf(facts))) }
+    facts
+}
+
+fn lookOpen(file i32, &why usize) Facts {
+    var facts = noFacts()
+    // SAFETY: the facts live as long as the call.
+    unsafe { why = whyOf(systemFacts(file, addressOf(facts))) }
+    facts
+}
+
+fn read(file i32, into usize, size usize, &why usize) usize {
+    // SAFETY: bounds: the callers own the room and say how large it is.
+    unsafe {
+        const answer = systemRead(file, roomAt(into), size)
+        why = whyOf(answer)
+        return valueOf(answer)
+    }
+}
+
+fn writePart(file i32, from usize, size usize, &why usize) usize {
+    // SAFETY: bounds: the callers have the bytes and say how many there are.
+    unsafe {
+        const answer = systemWrite(file, letters(from), size)
+        why = whyOf(answer)
+        return valueOf(answer)
+    }
+}
+
+// Writes all of it. Gives the number of an error, or 0.
+fn writeAll(file i32, from usize, size usize) usize {
+    var done usize = 0
+    while done < size {
+        var why usize = 0
+        const part = writePart(file, from + done, size - done, &why)
+        if why != 0 return why
+        if part == 0 return 5
+        done += part
+    }
+    0
+}
+
+fn remove(folder i32, path name, ofFolder bool) usize {
+    // SAFETY: bounds: a name comes with its size, and the runtime reads no more.
+    unsafe { return whyOf(systemRemove(folder, letters(path.from), path.size, ofFolder)) }
+}
+
+fn makeFolder(folder i32, path name, rights usize) usize {
+    // SAFETY: bounds: a name comes with its size, and the runtime reads no more.
+    unsafe { return whyOf(systemMake(folder, letters(path.from), path.size, small(folderKind | rights), 0)) }
+}
+
+fn makeLink(folder i32, path name, to name) usize {
+    // SAFETY: bounds: a name comes with its size, and the runtime reads no more.
+    unsafe { return whyOf(systemMakeLink(folder, letters(path.from), path.size, letters(to.from), to.size)) }
+}
+
+const replaces i32 = 0
+const stops i32 = 1
+
+fn rename(folder i32, path name, other i32, newPath name, way i32) usize {
+    // SAFETY: bounds: a name comes with its size, and the runtime reads no more.
+    unsafe { return whyOf(systemRename(folder, letters(path.from), path.size, other, letters(newPath.from), newPath.size, way)) }
+}
+
+// The name of an open file itself.
+fn ownFile() name { name { from = 0 size = 0 } }
+
+// Changes the rights of a file by its name, or of an open one with `ownFile()`.
+fn setRights(folder i32, path name, rights usize) usize {
+    const zero u32 = 0
+    // SAFETY: bounds: a name comes with its size, and the runtime reads no more.
+    unsafe { return whyOf(systemChange(folder, letters(path.from), path.size, path.size == 0, small(1), small(rights), zero, zero)) }
+}

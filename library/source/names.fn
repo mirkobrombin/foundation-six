@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+
+// Files by their names: what they are, new ones, other names, copies, and taking them away.
+
+extern c fn sizeOfFile(path *const bare.TextValue, &size usize) i32 as foundation_runtime_fs_size {
+    size = 0
+    var status i32 = 0
+    const facts = factsOf(path, false, &status)
+    if status == good { size = facts.Size }
+    status
+}
+
+fn factsOf(path *const bare.TextValue, stays bool, &status i32) Facts {
+    const found = nameOf(path)
+    if !isPath(found) {
+        status = sayWrong
+        return noFacts()
+    }
+    var why usize = 0
+    const facts = lookAt(atHere, found, stays, &why)
+    status = if stays { linkStatus(why) } else { statusOf(why) }
+    facts
+}
+
+extern c fn isDirectory(path *const bare.TextValue, &result bool) i32 as foundation_runtime_fs_is_directory {
+    result = false
+    var status i32 = 0
+    const facts = factsOf(path, false, &status)
+    if status == good { result = facts.kind() == folderKind }
+    status
+}
+
+extern c fn modified(path *const bare.TextValue, &result usize) i32 as foundation_runtime_fs_modified {
+    result = 0
+    var status i32 = 0
+    const facts = factsOf(path, false, &status)
+    if status != good return status
+    // A time before 1970 is a very large number here.
+    if facts.Written.Seconds >> 63 != 0 return sayBroken
+    result = facts.Written.Seconds
+    good
+}
+
+extern c fn existsNamed(path *const bare.TextValue, &result bool) i32 as foundation_runtime_fs_exists {
+    result = false
+    var status i32 = 0
+    discard factsOf(path, true, &status)
+    if status == sayMissing || status == sayNoFolder return good
+    if status == good { result = true }
+    status
+}
+
+extern c fn kindNamed(path *const bare.TextValue, &kind u32) i32 as foundation_runtime_fs_kind {
+    kind = 0
+    var status i32 = 0
+    const facts = factsOf(path, true, &status)
+    if status == sayMissing || status == sayNoFolder return good
+    if status == good { kind = small(kindFor(facts.kind())) }
+    status
+}
+
+fn kindFor(kind usize) usize {
+    match kind {
+        0x8000: 1
+        0x4000: 2
+        0xa000: 3
+        _: 4
+    }
+}
+
+// The text of a link in a folder.
+fn readLink(folder i32, path name, limit usize, result *bare.TextValue) i32 {
+    emptyText(result)
+    var why usize = 0
+    const facts = lookAt(folder, path, true, &why)
+    if why != 0 return statusOf(why)
+    if facts.kind() != linkKind return sayWrong
+    // No link has more.
+    const block = newBlock(longestName)
+    var size usize = 0
+    // SAFETY: bounds: the block has the room that is named.
+    unsafe {
+        const answer = systemLinkTarget(folder, letters(path.from), path.size, roomAt(block), longestName)
+        size = valueOf(answer)
+        why = whyOf(answer)
+    }
+    const status = if why != 0 { statusOf(why) } else if size > limit { sayLarge } else {
+        if isText(block, size) { good } else { sayNoText }
+    }
+    if status == good { giveText(result, block, size) } else { giveBack(block) }
+    status
+}
+
+extern c fn linkText(
+    path *const bare.TextValue,
+    limit usize,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_read_link {
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    readLink(atHere, found, limit, result)
+}
+
+extern c fn wholePath(path *const bare.TextValue, result *bare.TextValue) i32 as foundation_runtime_fs_canonicalize {
+    emptyText(result)
+    var status i32 = 0
+    const facts = factsOf(path, true, &status)
+    if status != good return status
+    if facts.kind() == linkKind return sayWrong
+    const found = nameOf(path)
+    const block = newBlock(longestName)
+    // SAFETY: bounds: the block has the room that is named.
+    unsafe {
+        const answer = systemSettle(atHere, letters(found.from), found.size, roomAt(block), longestName)
+        const why = whyOf(answer)
+        if why != 0 {
+            giveBack(block)
+            return linkStatus(why)
+        }
+        giveText(result, block, valueOf(answer))
+    }
+    good
+}
+
+// Makes all folders of a path that are missing. The part before `first` is there.
+fn makeFolders(path name, first usize, rights usize) i32 {
+    for at in first..path.size + 1 {
+        if at != path.size && byteAt(path.from + at) != 47 { continue }
+        if at == 0 || byteAt(path.from + at - 1) == 47 { continue }
+        const one = part(path, 0, at)
+        const why = makeFolder(atHere, one, rights)
+        if why != 0 && why != exists return linkStatus(why)
+        var problem usize = 0
+        const facts = lookAt(atHere, one, false, &problem)
+        if problem != 0 return linkStatus(problem)
+        if facts.kind() != folderKind return sayNoFolder
+    }
+    good
+}
+
+fn withoutSlashes(path name) name {
+    const first usize = if path.size != 0 && byteAt(path.from) == 47 { 1 } else { 0 }
+    var size = path.size
+    while size > first && byteAt(path.from + size - 1) == 47 { size -= 1 }
+    part(path, 0, size)
+}
+
+extern c fn makeTree(path *const bare.TextValue) i32 as foundation_runtime_fs_create_directory_tree {
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    const clean = withoutSlashes(found)
+    const first usize = if byteAt(clean.from) == 47 { 1 } else { 0 }
+    if clean.size == first return good
+    // The deepest folder that is there already.
+    var from = first
+    var at = clean.size
+    while at > first {
+        const isEnd = (at == clean.size || byteAt(clean.from + at) == 47) && byteAt(clean.from + at - 1) != 47
+        if isEnd {
+            var why usize = 0
+            const facts = lookAt(atHere, part(clean, 0, at), false, &why)
+            if why == 0 && facts.kind() == folderKind {
+                from = at + 1
+                break
+            }
+        }
+        at -= 1
+    }
+    if from > clean.size { good } else { makeFolders(clean, from, 0x1ff) }
+}
+
+extern c fn makePrivate(path *const bare.TextValue) i32 as foundation_runtime_fs_create_private_directory {
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    makePrivateFolders(found)
+}
+
+// The last folder is only for its owner afterwards, and so are those that were missing.
+fn makePrivateFolders(path name) i32 {
+    const clean = withoutSlashes(path)
+    const first usize = if byteAt(clean.from) == 47 { 1 } else { 0 }
+    if clean.size == first return sayWrong
+    for at in first..clean.size + 1 {
+        if at != clean.size && byteAt(clean.from + at) != 47 { continue }
+        if at == 0 || byteAt(clean.from + at - 1) == 47 { continue }
+        const one = part(clean, 0, at)
+        const why = makeFolder(atHere, one, 0x1c0)
+        if why != 0 && why != exists return statusOf(why)
+        var problem usize = 0
+        const facts = lookAt(atHere, one, false, &problem)
+        if problem != 0 return statusOf(problem)
+        if facts.kind() != folderKind return sayWrong
+        if why == 0 || at == clean.size {
+            problem = setRights(atHere, one, 0x1c0)
+            if problem != 0 return statusOf(problem)
+        }
+    }
+    good
+}
+
+fn moveName(source *const bare.TextValue, target *const bare.TextValue, way i32) i32 {
+    const from = nameOf(source)
+    const to = nameOf(target)
+    if !isPath(from) || !isPath(to) return sayWrong
+    const why = rename(atHere, from, atHere, to, way)
+    if way == stops && (why == invalid || why == unsupported) { sayUnsupported } else { linkStatus(why) }
+}
+
+extern c fn renameNew(source *const bare.TextValue, target *const bare.TextValue) i32 as foundation_runtime_fs_rename {
+    moveName(source, target, stops)
+}
+
+extern c fn renameOver(
+    source *const bare.TextValue,
+    target *const bare.TextValue
+) i32 as foundation_runtime_fs_replace {
+    moveName(source, target, replaces)
+}
+
+const copySize usize = 1 << 30
+
+// Copies all bytes of one open file to another one, which is empty. The bytes do not come here when both lie on a disk.
+fn copyBytes(from i32, to i32) usize {
+    var done usize = 0
+    while true {
+        const answer = systemCopyBytes(from, done, to, done, copySize)
+        const why = whyOf(answer)
+        if why == invalid && done == 0 { break }
+        if why != 0 return why
+        if answer == 0 return 0
+        done += valueOf(answer)
+    }
+    const room usize = 65536
+    const block = newBlock(room)
+    var why usize = 0
+    while true {
+        const size = read(from, block, room, &why)
+        if size == 0 { break }
+        why = writeAll(to, block, size)
+        if why != 0 { break }
+    }
+    giveBack(block)
+    why
+}
+
+extern c fn copyFile(
+    source *const bare.TextValue,
+    target *const bare.TextValue
+) i32 as foundation_runtime_fs_copy_file {
+    const from = nameOf(source)
+    const to = nameOf(target)
+    if !isPath(from) || !isPath(to) return sayWrong
+    var why usize = 0
+    const input = openAt(atHere, from, noLink, 0, &why)
+    if why != 0 return linkStatus(why)
+    const facts = lookOpen(input, &why)
+    if why != 0 || facts.kind() != fileKind {
+        discard close(input)
+        return if why != 0 { statusOf(why) } else { sayWrong }
+    }
+    const output = openAt(atHere, to, toWrite | makes | onlyNew, facts.rights() & 0x1ff, &why)
+    if why == 0 {
+        why = copyBytes(input, output)
+        const other = close(output)
+        if why == 0 { why = other }
+        if why != 0 { discard remove(atHere, to, false) }
+    }
+    discard close(input)
+    linkStatus(why)
+}
+
+fn removeOne(path *const bare.TextValue, ofFolder bool) i32 {
+    var status i32 = 0
+    const facts = factsOf(path, true, &status)
+    if status != good return status
+    const isFolder = facts.kind() == folderKind
+    if isFolder != ofFolder return if ofFolder { sayNoFolder } else { sayFolder }
+    linkStatus(remove(atHere, nameOf(path), ofFolder))
+}
+
+extern c fn removeFile(path *const bare.TextValue) i32 as foundation_runtime_fs_remove_file {
+    removeOne(path, false)
+}
+
+extern c fn removeFolder(path *const bare.TextValue) i32 as foundation_runtime_fs_remove_empty_directory {
+    removeOne(path, true)
+}
+
+extern c fn removePrivate(path *const bare.TextValue) i32 as foundation_runtime_fs_delete_private_file {
+    var status i32 = 0
+    const facts = factsOf(path, true, &status)
+    if status != good return status
+    if facts.kind() != fileKind return sayWrong
+    statusOf(remove(atHere, nameOf(path), false))
+}
+
+extern c fn isExecutable(path *const bare.TextValue, &result bool) i32 as foundation_runtime_fs_is_executable {
+    result = false
+    var status i32 = 0
+    const facts = factsOf(path, true, &status)
+    if status != good return status
+    if facts.kind() != fileKind return sayWrong
+    result = (facts.rights() & 0x49) != 0
+    good
+}
+
+extern c fn setExecutable(path *const bare.TextValue, executable bool) i32 as foundation_runtime_fs_set_executable {
+    var status i32 = 0
+    const facts = factsOf(path, true, &status)
+    if status != good return status
+    if facts.kind() != fileKind return sayWrong
+    const before = facts.rights()
+    const rights = if executable { before | (before & 0x124) >> 2 } else { before & 0xfb6 }
+    linkStatus(setRights(atHere, nameOf(path), rights))
+}
+
+const tries usize = 100
+
+// Makes a file or a folder that nobody else has, with a name that begins as it is given and ends by chance. The name
+// is in the writer afterwards.
+fn makeUnused(folder i32, &path writer, ofFolder bool, rights usize, &why usize) i32 {
+    const kept = path.size
+    var file i32 = -1
+    for turn in none..tries {
+        discard turn
+        path.size = kept
+        path.addChance(6)
+        if ofFolder { why = makeFolder(folder, path.all(), rights) } else {
+            file = openAt(folder, path.all(), toWrite | makes | onlyNew | noLink, rights, &why)
+        }
+        if why != exists { break }
+    }
+    file
+}
+
+fn makeTemporary(parent *const bare.TextValue, start *const bare.TextValue, ofFolder bool, result *bare.TextValue) i32 {
+    emptyText(result)
+    const folder = nameOf(parent)
+    const first = nameOf(start)
+    if !isPath(folder) || !isPath(first) || hasByte(first, 47) || hasByte(first, 92) return sayWrong
+    var path = newWriter(folder.size + first.size + 16)
+    path.add(folder)
+    if byteAt(folder.from + folder.size - 1) != 47 { path.addText("/") }
+    path.add(first)
+    path.addText("-")
+    var why usize = 0
+    const file = makeUnused(atHere, &path, ofFolder, if ofFolder { 0x1c0 } else { 0x180 }, &why)
+    if why == 0 && !ofFolder { why = close(file) }
+    if why != 0 {
+        giveBack(path.block)
+        return linkStatus(why)
+    }
+    giveText(result, path.block, path.size)
+    good
+}
+
+extern c fn temporaryFolder(
+    parent *const bare.TextValue,
+    start *const bare.TextValue,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_create_temp_directory {
+    makeTemporary(parent, start, true, result)
+}
+
+extern c fn temporaryFile(
+    parent *const bare.TextValue,
+    start *const bare.TextValue,
+    result *bare.TextValue
+) i32 as foundation_runtime_fs_create_temp_file {
+    makeTemporary(parent, start, false, result)
+}
+
+// How a file is written in the place of another one.
+struct manner {
+    // The rights of the new file, as far as the program gives them.
+    rights usize
+    // The new file gets exactly these.
+    kept Option<usize>
+    // The bytes are on the disk before the name leads to them.
+    isSafe bool
+}
+
+// Writes a file next to its place and moves it there, so that others see the old one or the new one, and nothing in
+// between.
+fn writeInPlace(folder i32, path name, value name, how manner) usize {
+    const behind = behindSlash(path)
+    var beside = newWriter(behind + 16)
+    beside.add(part(path, 0, behind))
+    beside.addText(".fn.")
+    var why usize = 0
+    const file = makeUnused(folder, &beside, false, how.rights, &why)
+    if why == 0 {
+        match how.kept {
+            Some(mode): { why = setRights(file, ownFile(), mode) }
+            None: {}
+        }
+        if why == 0 { why = writeAll(file, value.from, value.size) }
+        if why == 0 && how.isSafe { why = whyOf(systemKeep(file)) }
+        const other = close(file)
+        if why == 0 { why = other }
+        if why == 0 { why = rename(folder, beside.all(), folder, path, replaces) }
+        if why != 0 { discard remove(folder, beside.all(), false) }
+    }
+    giveBack(beside.block)
+    why
+}
+
+extern c fn writeText(
+    path *const bare.TextValue,
+    value *const bare.TextValue,
+    limit usize
+) i32 as foundation_runtime_fs_write_text_atomic {
+    const text = nameOf(value)
+    if !isText(text.from, text.size) return sayNoText
+    if text.size > limit return sayLarge
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    var why usize = 0
+    const facts = lookAt(atHere, found, true, &why)
+    if why == missing {
+        why = writeInPlace(atHere, found, text, manner { rights = 0x1b6 kept = .None isSafe = true })
+        return linkStatus(why)
+    }
+    if why != 0 return linkStatus(why)
+    if facts.kind() == folderKind return sayFolder
+    if facts.kind() != fileKind return sayWrong
+    linkStatus(writeInPlace(atHere, found, text, manner {
+        rights = 0x180
+        kept = .Some(facts.rights())
+        isSafe = true
+    }))
+}
+
+extern c fn writePrivate(
+    path *const bare.TextValue,
+    value *const bare.TextValue,
+    limit usize
+) i32 as foundation_runtime_fs_write_private_text_atomic {
+    const text = nameOf(value)
+    if text.size > limit return sayLarge
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    statusOf(writeInPlace(atHere, found, text, manner { rights = 0x180 kept = .Some(0x180) isSafe = true }))
+}

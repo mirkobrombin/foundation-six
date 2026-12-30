@@ -479,7 +479,7 @@ fn Remove(&disk store.Store, &volume Volume, folder usize, name store.Piece, isF
     const node = mayChange(&disk, &volume, where.Number, false) else error {
         return .Err(error)
     }
-    if (files.KindOf(node.Mode) == .Folder) != isFolder return .Err(.Wrong)
+    if (files.KindOf(node.Mode) == .Folder) != isFolder return .Err(if isFolder { .Wrong } else { .Holder })
     if isFolder {
         const isEmpty = isEmptyFolder(&disk, &volume, node) else error {
             return .Err(error)
@@ -632,11 +632,18 @@ fn Rename(&disk store.Store, &volume Volume, from usize, name store.Piece, to us
     const isKnown = isThere(&disk, &volume, goal, newName) else error {
         return .Err(error)
     }
+    if isKnown && meeting == .Stop return .Err(.Exists)
+    if !isKnown && meeting == .Exchange return .Err(.Missing)
+    if isFolder {
+        const isInside = LiesIn(&disk, &volume, to, node.Number) else error {
+            return .Err(error)
+        }
+        if isInside return .Err(.Unfit)
+    }
     if isKnown {
         const there = onDisk(&disk, &volume, goal, newName) else error {
             return .Err(error)
         }
-        if meeting == .Stop return .Err(.Exists)
         // Two names of one file: nothing happens.
         if there.Number == node.Number return .Ok(0)
         const newOther = mayChange(&disk, &volume, there.Number, false) else error {
@@ -645,7 +652,14 @@ fn Rename(&disk store.Store, &volume Volume, from usize, name store.Piece, to us
         other = newOther
         const isOther = files.KindOf(other.Mode) == .Folder
         if meeting != .Exchange {
-            if isOther != isFolder return .Err(if isOther { .Filled } else { .Wrong })
+            if isOther {
+                // A folder that the file lies in has at least that name in it.
+                const isAround = LiesIn(&disk, &volume, from, other.Number) else error {
+                    return .Err(error)
+                }
+                if isAround return .Err(.Filled)
+            }
+            if isOther != isFolder return .Err(if isOther { .Holder } else { .Wrong })
             if isOther {
                 const isEmpty = isEmptyFolder(&disk, &volume, other) else error {
                     return .Err(error)
@@ -653,19 +667,11 @@ fn Rename(&disk store.Store, &volume Volume, from usize, name store.Piece, to us
                 if !isEmpty return .Err(.Filled)
             }
         } else if isOther {
-            const isInside = isBelow(&disk, &volume, from, other.Number) else error {
+            const isInside = LiesIn(&disk, &volume, from, other.Number) else error {
                 return .Err(error)
             }
-            if isInside return .Err(.Wrong)
+            if isInside return .Err(.Unfit)
         }
-    } else if meeting == .Exchange {
-        return .Err(.Missing)
-    }
-    if isFolder {
-        const isInside = isBelow(&disk, &volume, to, node.Number) else error {
-            return .Err(error)
-        }
-        if isInside return .Err(.Wrong)
     }
     match rename(&disk, &volume, node, from, name, to, newName, other, meeting, isUsed) {
         Ok: .Ok(if meeting == .Exchange { none } else { other.Number })
@@ -673,8 +679,8 @@ fn Rename(&disk store.Store, &volume Volume, from usize, name store.Piece, to us
     }
 }
 
-// Whether a folder is another one or lies in it.
-fn isBelow(&disk store.Store, &volume Volume, folder usize, other usize) Result<bool, files.Problem> {
+/// Whether a folder is another one or lies in it.
+fn LiesIn(&disk store.Store, &volume Volume, folder usize, other usize) Result<bool, files.Problem> {
     const up = dots(&volume)
     var here = folder
     var steps usize = 0

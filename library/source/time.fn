@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+import six.house
+
+// Times, dates and lengths of time.
+
+extern c fn systemTime(clock i32) usize as six_time
+
+extern c fn secondsNow() usize as foundation_runtime_time_unix_seconds { house.Seconds(systemTime(0)) }
+
+extern c fn nanosecondsNow() usize as foundation_runtime_time_monotonic_nanoseconds { systemTime(1) }
+
+const daySeconds usize = 86400
+// The first day after the year 9999.
+const lastDay usize = 2932897
+
+fn putPart(at usize, value usize, size usize) void {
+    var rest = value
+    for index in none..size {
+        putByte(at + size - 1 - index, 48 + rest % 10)
+        rest = rest / 10
+    }
+}
+
+extern c fn dateText(seconds usize, result *bare.TextValue) i32 as foundation_runtime_time_format_utc {
+    if seconds / daySeconds >= lastDay return 1
+    const time = seconds % daySeconds
+    // The days are counted from the first of March of the year 0, so that the day which some years have more comes
+    // last.
+    const days = seconds / daySeconds + 719468
+    const era = days / 146097
+    const inEra = days % 146097
+    const years = (inEra - inEra / 1460 + inEra / 36524 - inEra / 146096) / 365
+    const inYear = inEra - (years * 365 + years / 4 - years / 100)
+    const month = (inYear * 5 + 2) / 153
+    const day = inYear - (month * 153 + 2) / 5 + 1
+    const isNext = month >= 10
+    var line = newWriter(20)
+    line.addText("0000-00-00T00:00:00Z")
+    putPart(line.block, era * 400 + years + (if isNext { 1 } else { 0 }), 4)
+    putPart(line.block + 5, if isNext { month - 9 } else { month + 3 }, 2)
+    putPart(line.block + 8, day, 2)
+    putPart(line.block + 11, time / 3600, 2)
+    putPart(line.block + 14, time / 60 % 60, 2)
+    putPart(line.block + 17, time % 60, 2)
+    giveText(result, line.block, 20)
+    0
+}
+
+const durationDone i32 = 0
+const durationEmpty i32 = 1
+const durationWrong i32 = 2
+const durationLarge i32 = 3
+
+// The largest length of time below zero.
+const mostTime usize = 1 << 63
+
+fn digitAt(what name, at usize) Option<usize> {
+    if at >= what.size return .None
+    const letter = byteAt(what.from + at)
+    if letter < 48 || letter > 57 { .None } else { .Some(letter - 48) }
+}
+
+// How many nanoseconds a unit has, or 0 when it is none.
+fn unitOf(what name) usize {
+    const first = if what.size > 0 { byteAt(what.from) } else { 0 }
+    const second = if what.size > 1 { byteAt(what.from + 1) } else { 0 }
+    const third = if what.size > 2 { byteAt(what.from + 2) } else { 0 }
+    match what.size {
+        1: {
+            match first {
+                115: 1000000000
+                109: 60 * 1000000000
+                104: 3600 * 1000000000
+                _: 0
+            }
+        }
+        2: {
+            if second != 115 return 0
+            match first {
+                110: 1
+                117: 1000
+                109: 1000000
+                _: 0
+            }
+        }
+        3: {
+            // Two letters look like the Greek one for a millionth.
+            const isMicro = first == 0xc2 && second == 0xb5 || first == 0xce && second == 0xbc
+            if isMicro && third == 115 { 1000 } else { 0 }
+        }
+        _: 0
+    }
+}
+
+// A number as the machine counts with fractions. Both halves fit exactly, so only the sum is rounded.
+fn fractional(value usize) f64 {
+    const half f64 = 4294967296.0
+    f64.From(small(value >> 32)) * half + f64.From(small(value & 0xffffffff))
+}
+
+// The whole part of a number that is not below zero and below 1 << 63.
+fn wholeOf(value f64) usize {
+    var held = value
+    // SAFETY: the number has the size of a word, whose bits are read.
+    unsafe {
+        const bits = *pointerCast<*const usize>(addressOf(held))
+        const power = bits >> 52 & 0x7ff
+        const digits = bits & ((1 << 52) - 1) | 1 << 52
+        if power < 1023 return 0
+        return if power >= 1075 { digits << (power - 1075) } else { digits >> (1075 - power) }
+    }
+}
+
+// One length with its unit, as in 1.5h. Moves `at` behind it.
+fn partOfTime(what name, &at usize, &result usize) i32 {
+    var whole usize = 0
+    var isAny = false
+    while true {
+        const digit = digitAt(what, at) else { break }
+        if whole > (mostTime - digit) / 10 return durationLarge
+        whole = whole * 10 + digit
+        isAny = true
+        at += 1
+    }
+    var fraction usize = 0
+    var scale f64 = 1.0
+    if at < what.size && byteAt(what.from + at) == 46 {
+        at += 1
+        var isFull = false
+        while true {
+            const digit = digitAt(what, at) else { break }
+            isAny = true
+            at += 1
+            if isFull || fraction > (mostTime - digit) / 10 {
+                // Further digits do not change anything.
+                isFull = true
+                continue
+            }
+            fraction = fraction * 10 + digit
+            scale = scale * 10.0
+        }
+    }
+    if !isAny return durationWrong
+    const start = at + 0
+    while at < what.size && byteAt(what.from + at) != 46 && isNoDigit(what, at) { at += 1 }
+    const unit = unitOf(part(what, start, at - start))
+    if unit == 0 return durationWrong
+    if whole > mostTime / unit return durationLarge
+    result = whole * unit
+    if fraction != 0 {
+        result += wholeOf(fractional(fraction) * (fractional(unit) / scale))
+        if result > mostTime return durationLarge
+    }
+    durationDone
+}
+
+fn isNoDigit(what name, at usize) bool {
+    match digitAt(what, at) {
+        Some(digit): {
+            discard digit
+            false
+        }
+        None: true
+    }
+}
+
+extern c fn parseTime(value *const bare.TextValue, result *usize) i32 as foundation_runtime_time_parse_duration {
+    const what = nameOf(value)
+    if what.size == 0 return durationEmpty
+    const first = byteAt(what.from)
+    const isBelow = first == 45
+    var at usize = if isBelow || first == 43 { 1 } else { 0 }
+    if at == what.size return durationWrong
+    var total usize = 0
+    if at + 1 != what.size || byteAt(what.from + at) != 48 {
+        while at < what.size {
+            if byteAt(what.from + at) != 46 && isNoDigit(what, at) return durationWrong
+            var one usize = 0
+            const status = partOfTime(what, &at, &one)
+            if status != durationDone return status
+            if total > mostTime - one return durationLarge
+            total += one
+        }
+    }
+    if !isBelow && total == mostTime return durationLarge
+    // SAFETY: the caller has the result. Below zero a number is the opposite of its bits and one more.
+    unsafe { *result = if isBelow && total != 0 { ~total + 1 } else { total } }
+    durationDone
+}

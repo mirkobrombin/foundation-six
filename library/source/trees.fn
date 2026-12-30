@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.bare
+import six.bytes
+
+// A folder with all that is below it, as it was at one moment. The files stay open to reading through the folder.
+
+const deepest usize = 128
+
+@layout(c)
+struct entry {
+    // Where its path begins among all paths, and how long it is.
+    From usize
+    Length usize
+    Kind usize
+    Rights usize
+    Size usize
+    Written Moment
+    Changed Moment
+    Device usize
+    Number usize
+}
+
+const entrySize usize = 88
+
+@layout(c)
+struct tree {
+    File i32
+    HasIdentities bool
+    // All paths one after the other, the files, and their order.
+    Paths usize
+    Entries usize
+    Order usize
+    Count usize
+    Next usize
+}
+
+// What grows while the names are collected.
+struct collected {
+    paths writer
+    entries writer
+    count usize
+    most usize
+    longest usize
+}
+
+fn deviceOf(facts Facts) usize {
+    const major = usize.From(facts.HomeMajor)
+    const minor = usize.From(facts.HomeMinor)
+    // The low bits of both stand below, and the rest of each has a place further up.
+    (major & 0xfff) << 8 | minor & 0xff | (minor >> 8) << 20 | (major >> 12) << 44
+}
+
+fn kindNumber(kind usize) usize { kindFor(kind) }
+
+// Adds all names of an open folder and of the folders in it. The path of the folder itself is a part of the paths.
+fn collect(file i32, start usize, size usize, depth usize, &all collected) i32 {
+    if depth > deepest return sayLarge
+    var why usize = 0
+    const names = allNames(file, &why)
+    var status = statusOf(why)
+    var at usize = 0
+    while status == good && at < names.size {
+        const one = nameAt(names, at)
+        at += one.size + 1
+        status = addEntry(file, start, size, one, depth, &all)
+    }
+    giveBack(names.block)
+    status
+}
+
+fn addEntry(file i32, start usize, size usize, one name, depth usize, &all collected) i32 {
+    if !isText(one.from, one.size) return sayNoText
+    const whole = if size == 0 { one.size } else { size + 1 + one.size }
+    if whole > all.longest return sayLarge
+    var why usize = 0
+    const facts = lookAt(file, one, true, &why)
+    if why != 0 return statusOf(why)
+    if all.count == all.most return sayLarge
+    const from = all.paths.size
+    if size != 0 {
+        all.paths.addAgain(start, size)
+        all.paths.addText("/")
+    }
+    all.paths.add(one)
+    const kind = kindNumber(facts.kind())
+    const at = all.entries.take(entrySize)
+    // SAFETY: initialization: the room was taken for one entry.
+    unsafe {
+        *pointerFromAddress<*entry>(at) = entry {
+            From = from
+            Length = whole
+            Kind = kind
+            Rights = facts.rights() & 0x1ff
+            Size = if kind == 1 { facts.Size } else { 0 }
+            Written = facts.Written
+            Changed = facts.Changed
+            Device = deviceOf(facts)
+            Number = facts.Number
+        }
+    }
+    all.count += 1
+    if kind != 2 return good
+    const child = openAt(file, one, onlyFolder | noLink, 0, &why)
+    if why != 0 return linkStatus(why)
+    const status = collect(child, from, whole, depth + 1, &all)
+    why = close(child)
+    if status == good { statusOf(why) } else { status }
+}
+
+fn entryIn(entries usize, index usize) *const entry {
+    // SAFETY: bounds: the callers stay below the count.
+    unsafe { return pointerFromAddress<*const entry>(entries + index * entrySize) }
+}
+
+// Whether the path of one entry comes after the one of another, byte by byte.
+fn isAfter(paths usize, entries usize, one usize, other usize) bool {
+    // SAFETY: bounds: both entries are there, and their paths lie among the paths.
+    unsafe {
+        const left = entryIn(entries, one)
+        const right = entryIn(entries, other)
+        const shared = if (*left).Length < (*right).Length { (*left).Length } else { (*right).Length }
+        for at in none..shared {
+            const first = byteAt(paths + (*left).From + at)
+            const second = byteAt(paths + (*right).From + at)
+            if first != second return first > second
+        }
+        return (*left).Length > (*right).Length
+    }
+}
+
+// The order of the entries by their paths. Pairs of ordered parts are joined until one part is left.
+fn ordered(paths usize, entries usize, count usize) usize {
+    var from = newBlock(count * 8)
+    var to = newBlock(count * 8)
+    for index in none..count { putWord(from + index * 8, index) }
+    var each usize = 1
+    while each < count {
+        var start usize = 0
+        while start < count {
+            const middle = if start + each < count { start + each } else { count }
+            const end = if middle + each < count { middle + each } else { count }
+            var left = start
+            var right = middle
+            for index in start..end {
+                const isRight = right < end && (left == middle ||
+                    isAfter(paths, entries, wordAt(from + left * 8), wordAt(from + right * 8)))
+                putWord(to + index * 8, wordAt(from + (if isRight { right } else { left }) * 8))
+                if isRight { right += 1 } else { left += 1 }
+            }
+            start = end
+        }
+        const other = from
+        from = to
+        to = other
+        each = each * 2
+    }
+    giveBack(to)
+    from
+}
+
+fn openTree(
+    path *const bare.TextValue,
+    most usize,
+    longest usize,
+    hasIdentities bool,
+    &handle usize
+) i32 {
+    handle = 0
+    if most == 0 || longest == 0 return sayLarge
+    const found = nameOf(path)
+    if !isPath(found) return sayWrong
+    var why usize = 0
+    const file = openAt(atHere, found, onlyFolder | noLink, 0, &why)
+    if why != 0 return linkStatus(why)
+    var all = collected {
+        paths = newWriter(4096)
+        entries = newWriter(4096)
+        count = 0
+        most = most
+        longest = longest
+    }
+    const status = collect(file, 0, 0, 0, &all)
+    if status != good {
+        giveBack(all.paths.block)
+        giveBack(all.entries.block)
+        discard close(file)
+        return status
+    }
+    const at = newBlock(sizeOf<tree>())
+    // SAFETY: initialization: the block is new and has room for the tree.
+    unsafe {
+        *pointerFromAddress<*tree>(at) = tree {
+            File = file
+            HasIdentities = hasIdentities
+            Paths = all.paths.block
+            Entries = all.entries.block
+            Order = ordered(all.paths.block, all.entries.block, all.count)
+            Count = all.count
+            Next = 0
+        }
+    }
+    handle = at
+    good
+}
+
+extern c fn openTreePlain(
+    path *const bare.TextValue,
+    most usize,
+    longest usize,
+    &handle usize
+) i32 as foundation_runtime_fs_tree_open { openTree(path, most, longest, false, &handle) }
+
+extern c fn openTreeKnown(
+    path *const bare.TextValue,
+    most usize,
+    longest usize,
+    &handle usize
+) i32 as foundation_runtime_fs_tree_open_identities { openTree(path, most, longest, true, &handle) }
+
+fn treeAt(handle usize) *tree {
+    // SAFETY: a handle is the address of a tree, or 0.
+    unsafe { return pointerFromAddress<*tree>(handle) }
+}
+
+extern c fn nextInTree(
+    handle usize,
+    path *bare.TextValue,
+    &kind u32,
+    &isRunnable bool,
+    &size usize,
+    &rights u32,
+    &written usize
+) i32 as foundation_runtime_fs_tree_next_metadata {
+    if handle == 0 return sayBroken
+    emptyText(path)
+    kind = small(0)
+    isRunnable = false
+    size = 0
+    rights = small(0)
+    written = 0
+    // SAFETY: bounds: the place is compared with the count.
+    unsafe {
+        const all = treeAt(handle)
+        if (*all).Next == (*all).Count return 0
+        const found = entryIn((*all).Entries, wordAt((*all).Order + (*all).Next * 8))
+        (*all).Next += 1
+        giveCopy(path, name { from = (*all).Paths + (*found).From size = (*found).Length })
+        kind = small((*found).Kind)
+        isRunnable = ((*found).Rights & 0x40) != 0
+        size = (*found).Size
+        rights = small((*found).Rights)
+        written = if (*found).Written.Seconds >> 63 == 0 { (*found).Written.Seconds } else { 0 }
+    }
+    1
+}
+
+// What tells whether a file is still the one that was read last: where it is, its size and its times.
+extern c fn identityInTree(handle usize, result *bare.TextValue) bool as foundation_runtime_fs_tree_current_identity {
+    if handle == 0 return false
+    // SAFETY: bounds: the place before the next one is there when the next one is not the first.
+    unsafe {
+        const all = treeAt(handle)
+        if !(*all).HasIdentities || (*all).Next == 0 return false
+        const found = entryIn((*all).Entries, wordAt((*all).Order + ((*all).Next - 1) * 8))
+        if (*found).Kind != 1 return false
+        var stamp = newWriter(128)
+        stamp.addNumber((*found).Device)
+        stamp.addText(":")
+        stamp.addNumber((*found).Number)
+        stamp.addText(":")
+        stamp.addNumber((*found).Size)
+        stamp.addMoment((*found).Written)
+        stamp.addMoment((*found).Changed)
+        giveText(result, stamp.block, stamp.size)
+    }
+    true
+}
+
+methods writer {
+    // A time that lies before 1970 has a sign.
+    fn addMoment(&self, moment Moment) void {
+        self.addText(":")
+        if moment.Seconds >> 63 == 0 { self.addNumber(moment.Seconds) } else {
+            self.addText("-")
+            self.addNumber(~moment.Seconds + 1)
+        }
+        self.addText(":")
+        self.addNumber(moment.Nanoseconds)
+    }
+}
+
+// Opens a file below a folder without following a link. A part of the path that is no folder is an error as well.
+fn openBelow(root i32, path name, &why usize) i32 {
+    var folder = root
+    var start usize = 0
+    for at in none..path.size + 1 {
+        const isEnd = at == path.size
+        if !isEnd && byteAt(path.from + at) != 47 { continue }
+        const flags = if isEnd { noLink } else { noLink | onlyFolder }
+        const next = openAt(folder, part(path, start, at - start), flags, 0, &why)
+        if folder != root { discard close(folder) }
+        if why != 0 return -1
+        folder = next
+        start = at + 1
+    }
+    folder
+}
+
+extern c fn readInTree(
+    handle usize,
+    path *const bare.TextValue,
+    limit usize,
+    &result usize
+) i32 as foundation_runtime_fs_tree_read {
+    result = 0
+    if handle == 0 return sayBroken
+    const found = nameOf(path)
+    if !isBelow(found) return sayWrong
+    var why usize = 0
+    // SAFETY: the program keeps the tree for the call.
+    unsafe {
+        const file = openBelow((*treeAt(handle)).File, found, &why)
+        if why != 0 return linkStatus(why)
+        const facts = lookOpen(file, &why)
+        var made usize = 0
+        const status = if why != 0 { statusOf(why) } else if facts.kind() != fileKind { sayWrong } else {
+            if facts.Size > limit { sayLarge } else { readSequence(file, facts.Size, &made) }
+        }
+        discard close(file)
+        result = made
+        return status
+    }
+}
+
+extern c fn linkInTree(
+    handle usize,
+    path *const bare.TextValue,
+    limit usize,
+    result *bare.TextValue,
+    &isFolder bool
+) i32 as foundation_runtime_fs_tree_read_symbolic_link {
+    if handle == 0 return sayBroken
+    isFolder = false
+    var status i32 = 0
+    // SAFETY: the program keeps the tree for the call.
+    unsafe {
+        const place = parentOf((*treeAt(handle)).File, nameOf(path), false, &status)
+        if status != good return status
+        status = readLink(place.folder, place.last, limit, result)
+        place.leave()
+    }
+    status
+}
+
+extern c fn closeTree(&handle usize) i32 as foundation_runtime_fs_tree_close {
+    const at = handle + 0
+    handle = 0
+    if at == 0 return good
+    // SAFETY: ownership: the handle is given up here.
+    unsafe {
+        const all = treeAt(at)
+        giveBack((*all).Paths)
+        giveBack((*all).Entries)
+        giveBack((*all).Order)
+        discard close((*all).File)
+    }
+    giveBack(at)
+    good
+}

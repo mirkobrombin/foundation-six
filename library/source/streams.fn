@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.library
+
+import std.atomic
+import std.bare
+import six.bytes
+import six.house
+
+// What a program reads from the one that started it, and what it writes there.
+
+@layout(c)
+struct Given {
+    Gate atomic.Atomic<u32>
+    HasReader bool
+    // The reader and the bytes that it holds.
+    Reader [2052]usize
+}
+
+export c var given Given as six_library_given = Given {}
+
+const streamDone i32 = 0
+const streamClosed i32 = 1
+const streamBroken i32 = 2
+const streamNoText i32 = 3
+const streamLarge i32 = 4
+
+const longestLine usize = 1048576
+const streamStep usize = 65536
+
+// What was printed before comes first.
+fn writeStream(file i32, what name) i32 {
+    systemFlush()
+    if writeAll(file, what.from, what.size) == 0 { streamDone } else { streamBroken }
+}
+
+extern c fn writeOutText(value *const bare.TextValue) i32 as foundation_runtime_io_write_stdout_text {
+    writeStream(1, nameOf(value))
+}
+
+extern c fn writeErrorText(value *const bare.TextValue) i32 as foundation_runtime_io_write_stderr_text {
+    writeStream(2, nameOf(value))
+}
+
+extern c fn writeOutBytes(value usize) i32 as foundation_runtime_io_write_stdout_bytes {
+    if value == 0 { streamClosed } else { writeStream(1, bytesOf(value)) }
+}
+
+extern c fn writeErrorBytes(value usize) i32 as foundation_runtime_io_write_stderr_bytes {
+    if value == 0 { streamClosed } else { writeStream(2, bytesOf(value)) }
+}
+
+// The reader for what is given to the program. The caller has the gate.
+fn givenLines() *lines {
+    // SAFETY: the gate guards the reader.
+    unsafe {
+        const at = pointerAddress(addressOf(given.Reader[0]))
+        if !given.HasReader {
+            given.HasReader = true
+            return linesIn(at, 0)
+        }
+        return linesAt(at)
+    }
+}
+
+// How many bytes are there to take. After the end no more are asked for, also from a terminal.
+fn moreGiven(reader *lines, &why usize) usize {
+    // SAFETY: the caller has the gate.
+    unsafe {
+        why = 0
+        if (*reader).At == (*reader).End && (*reader).IsOver return 0
+        const size = fill(reader, &why)
+        if size == 0 && why == 0 { (*reader).IsOver = true }
+        return size
+    }
+}
+
+fn bytesHere(reader *lines) usize {
+    // SAFETY: the caller has the gate.
+    unsafe { return pointerAddress(reader) + linesHead + (*reader).At }
+}
+
+// The next line. Gives an answer of std.io.
+fn takeLine(&line writer, &isOver bool) i32 {
+    const reader = givenLines()
+    while true {
+        var why usize = 0
+        const held = moreGiven(reader, &why)
+        if why != 0 return streamBroken
+        if held == 0 {
+            isOver = line.size == 0
+            return streamDone
+        }
+        const from = bytesHere(reader)
+        const most = if held < longestLine - line.size { held } else { longestLine - line.size }
+        var size usize = 0
+        while size < most && byteAt(from + size) != 10 { size += 1 }
+        line.add(name { from = from size = size })
+        // SAFETY: the caller has the gate.
+        unsafe {
+            if size < held {
+                // One byte more: the end of the line, or the first one that is too many.
+                (*reader).At += size + 1
+                return if byteAt(from + size) == 10 { streamDone } else { streamLarge }
+            }
+            (*reader).At += size
+        }
+    }
+    streamDone
+}
+
+extern c fn readLine(result *bare.TextValue, &isOver bool) i32 as foundation_runtime_io_read_stdin_line {
+    emptyText(result)
+    isOver = false
+    var line = newWriter(256)
+    var status i32 = 0
+    // SAFETY: the gate stays as long as the program.
+    unsafe {
+        house.Lock(given.Gate)
+        status = takeLine(&line, &isOver)
+        house.Unlock(given.Gate)
+    }
+    if status == streamDone {
+        if line.size != 0 && byteAt(line.block + line.size - 1) == 13 { line.size -= 1 }
+        if isText(line.block, line.size) {
+            giveText(result, line.block, line.size)
+            return status
+        }
+        status = streamNoText
+    }
+    giveBack(line.block)
+    status
+}
+
+// Takes up to `limit` bytes. Fewer mean the end, or an error in `why`.
+fn takeBytes(&into writer, limit usize, &why usize) void {
+    // SAFETY: the gate guards the reader.
+    unsafe {
+        house.Lock(given.Gate)
+        const reader = givenLines()
+        why = 0
+        while into.size < limit {
+            const held = moreGiven(reader, &why)
+            if held == 0 { break }
+            const size = if held < limit - into.size { held } else { limit - into.size }
+            into.add(name { from = bytesHere(reader) size = size })
+            (*reader).At += size
+        }
+        house.Unlock(given.Gate)
+    }
+}
+
+extern c fn readGivenBytes(limit usize, &result usize) i32 as foundation_runtime_io_read_stdin_bytes {
+    result = 0
+    var all = newWriter(if limit < streamStep { limit } else { streamStep })
+    var why usize = 0
+    takeBytes(&all, limit, &why)
+    if why == 0 {
+        const made = newSequence(all.size)
+        // SAFETY: bounds: the sequence has room for all bytes.
+        unsafe {
+            bytes.Copy(all.block, (*made).Data, all.size)
+            (*made).Length = all.size
+        }
+        result = pointerAddress(made)
+    }
+    giveBack(all.block)
+    if why == 0 { streamDone } else { streamBroken }
+}
+
+extern c fn readGivenText(limit usize, result *bare.TextValue) i32 as foundation_runtime_io_read_stdin_text {
+    emptyText(result)
+    var all = newWriter(4096)
+    var why usize = 0
+    // One byte above the limit tells that there is too much.
+    takeBytes(&all, if limit == ~none { limit } else { limit + 1 }, &why)
+    const status = if all.size > limit { streamLarge } else if why != 0 { streamBroken } else {
+        if isText(all.block, all.size) { streamDone } else { streamNoText }
+    }
+    if status == streamDone { giveText(result, all.block, all.size) } else { giveBack(all.block) }
+    status
+}

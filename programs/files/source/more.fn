@@ -66,6 +66,13 @@ methods Server {
         const checked = self.check(&disk, client, folder, 0)
         if checked != paths.Done return checked
         var path = given
+        if (how & paths.Make) != 0 && isFolderName(given) {
+            const withDots = if (how & paths.Fresh) != 0 { paths.Exists } else { paths.Holder }
+            const start = self.goalFrom(&disk, folder, given) else error {
+                return why(error)
+            }
+            return if start.Dots != 0 { withDots } else { paths.Holder }
+        }
         var found = files.NoNode()
         var isNew = false
         // A link whose file is missing still says where the new file belongs.
@@ -73,7 +80,8 @@ methods Server {
             const start = self.look(&disk, folder) else error {
                 return why(error)
             }
-            match tree.Walk(&disk, &self.volume, start, path, (how & paths.Stay) != 0) {
+            // A new file never takes the place that a link leads to.
+            match tree.Walk(&disk, &self.volume, start, path, (how & (paths.Stay | paths.Fresh)) != 0) {
                 Ok(node): {
                     if (how & paths.Fresh) != 0 return paths.Exists
                     found = node
@@ -92,6 +100,7 @@ methods Server {
             const goal = self.goalFrom(&disk, folder, path) else error {
                 return why(error)
             }
+            if goal.HasSlash return paths.Holder
             match self.numberOf(&disk, goal) {
                 Ok(number): {
                     if (how & paths.Fresh) != 0 return paths.Exists
@@ -140,6 +149,7 @@ methods Server {
             }
         }
         const kind = files.KindOf(found.Mode)
+        if (how & paths.Make) != 0 && kind == .Folder return paths.Holder
         if (how & paths.Empty) != 0 && kind == .File && found.Size != 0 {
             const allowed = self.allows(client)
             if allowed != paths.Done return allowed
@@ -319,4 +329,11 @@ methods Server {
             }
         }
     }
+}
+
+// Whether the last name of a path can only be one of a folder.
+fn isFolderName(path store.Piece) bool {
+    var start = path.Size
+    while start > 0 && path.Byte(start - 1) != slash { start -= 1 }
+    start == path.Size || dotsIn(path.Part(start, path.Size - start)) != 0
 }

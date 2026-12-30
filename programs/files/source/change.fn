@@ -21,6 +21,18 @@ const slash usize = 47
 struct Goal {
     Folder usize
     Name store.Piece
+    // How many dots the name has when it is `.` or `..`, or 0. For the first folder it is `rootDots`.
+    Dots usize
+    // A slash behind the name says that it is one of a folder.
+    HasSlash bool
+}
+
+// The first folder is the end of each path of slashes only.
+const rootDots usize = 3
+
+fn dotsIn(name store.Piece) usize {
+    if name.Size == 0 || name.Size > 2 || name.Byte(0) != 46 return 0
+    if name.Size == 2 && name.Byte(1) != 46 { 0 } else { name.Size }
 }
 
 methods Server {
@@ -87,13 +99,22 @@ methods Server {
         var start = end
         while start > 0 && path.Byte(start - 1) != slash { start -= 1 }
         const name = path.Part(start, end - start)
-        if name.Size == 0 return .Err(.Wrong)
+        if path.Size == 0 return .Err(.Missing)
+        // There is nothing around the first folder that could hold a name for it.
+        if name.Size == 0 return .Ok(Goal {
+            Folder = paths.Root
+            Name = name
+            Dots = rootDots
+            HasSlash = true
+        })
         const first = self.look(&disk, folder) else error {
             return .Err(error)
         }
         if start == 0 return .Ok(Goal {
             Folder = first.Number
             Name = name
+            Dots = dotsIn(name)
+            HasSlash = end != path.Size
         })
         const above = tree.Walk(&disk, &self.volume, first, path.Part(0, start), false) else error {
             return .Err(error)
@@ -101,6 +122,8 @@ methods Server {
         .Ok(Goal {
             Folder = above.Number
             Name = name
+            Dots = dotsIn(name)
+            HasSlash = end != path.Size
         })
     }
 
@@ -122,6 +145,8 @@ methods Server {
         }
         const about = aboutFrom(&message)
         const how = message.Words[6]
+        const checked = self.allowsNew(&disk, goal, files.KindOf(about.Mode) == .Folder)
+        if checked != paths.Done return checked
         const made = self.make(&disk, goal, about, target, message.Words[7]) else error {
             return why(error)
         }
@@ -183,6 +208,8 @@ methods Server {
         const goal = self.goalOf(&disk, client, message.Words[2], path) else error {
             return why(error)
         }
+        const isNew = self.allowsNew(&disk, goal, false)
+        if isNew != paths.Done return isNew
         const names = self.allowsNames(&disk, goal.Folder)
         if names != paths.Done return names
         const checked = self.allowsLink(&disk, client, self.realNumber(message.Words[1]))
@@ -197,12 +224,20 @@ methods Server {
         const goal = self.goalOf(&disk, client, message.Words[1], path) else error {
             return why(error)
         }
+        const isFolder = (message.Words[3] & paths.Folder) != 0
+        if goal.Dots != 0 return if !isFolder { paths.Holder } else {
+            match goal.Dots {
+                1: paths.Unfit
+                2: paths.Filled
+                _: paths.Busy
+            }
+        }
         const number = self.numberOf(&disk, goal) else error {
             return why(error)
         }
+        if goal.HasSlash && !self.isFolder(&disk, number) return paths.Wrong
         const checked = self.allowsLosing(&disk, goal.Folder, number)
         if checked != paths.Done return checked
-        const isFolder = (message.Words[3] & paths.Folder) != 0
         const isUsed = self.isUsed(number)
         self.begin()
         const gone = tree.Remove(&disk, &self.volume, goal.Folder, goal.Name, isFolder, isUsed) else error {
@@ -224,7 +259,24 @@ methods Server {
         const newGoal = self.goalOf(&disk, client, message.Words[3], newPath) else error {
             return why(error)
         }
+        const isStopped = message.Words[5] == 1
+        if goal.Dots != 0 return paths.Busy
+        if newGoal.Dots != 0 return if isStopped { paths.Exists } else { paths.Busy }
         const isOther = goal.Folder != newGoal.Folder
+        const source = self.numberOf(&disk, goal) else error {
+            return why(error)
+        }
+        if (goal.HasSlash || newGoal.HasSlash) && !self.isFolder(&disk, source) {
+            // What is there already comes before.
+            const there = self.numberOf(&disk, newGoal) else error {
+                return if error == .Missing { paths.Wrong } else { why(error) }
+            }
+            if isStopped return paths.Exists
+            const isAround = tree.LiesIn(&disk, &self.volume, goal.Folder, there) else error {
+                return why(error)
+            }
+            return if isAround { paths.Filled } else { paths.Wrong }
+        }
         const checked = self.allowsMove(&disk, goal, isOther)
         if checked != paths.Done return checked
         const names = self.allowsNames(&disk, newGoal.Folder)
@@ -275,6 +327,24 @@ methods Server {
             return howWent(tree.SetList(&disk, &self.volume, node, space, value, meeting))
         }
         howWent(tree.SetAttribute(&disk, &self.volume, number, space, rest, value, meeting, isGone))
+    }
+
+    fn isFolder(&self, &disk store.Store, number usize) bool {
+        match self.look(&disk, number) {
+            Ok(node): files.KindOf(node.Mode) == .Folder
+            Err(error): {
+                discard error
+                false
+            }
+        }
+    }
+
+    // Whether a name can be the one of something new.
+    fn allowsNew(&self, &disk store.Store, goal Goal, isFolder bool) usize {
+        if goal.Dots != 0 return paths.Exists
+        if goal.Name.Size > 255 return paths.Long
+        if !goal.HasSlash || isFolder return paths.Done
+        if isDone(self.numberOf(&disk, goal)) { paths.Exists } else { paths.Missing }
     }
 
     // Whether a file may get another name. A name in a folder of somebody else could keep an old program alive.
@@ -361,6 +431,19 @@ fn aboutFrom(&message call.Message) files.About {
         User = message.Words[4] >> 32
         Group = message.Words[4] & low
         Device = message.Words[3] & low
+    }
+}
+
+fn isDone(outcome Result<usize, files.Problem>) bool {
+    match outcome {
+        Ok(number): {
+            discard number
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
     }
 }
 
