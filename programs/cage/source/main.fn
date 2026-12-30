@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.cageservice
+
+import std.atomic
+import six.alone
+import six.archive
+import six.blocks
+import six.cage
+import six.call
+import six.house
+import six.load
+import six.store
+import six.tty
+
+// Runs a driver of Linux in a container and serves its device to others, so that nobody can tell it from a driver of
+// SIX. The container is a Linux that runs as a program for Linux. It has the registers of its device and memory of its
+// own, which is all that the device reaches. When it ends, or takes too long, this program ends what is left of it,
+// starts another one, and asks that one for everything that was not answered yet.
+//
+// It begins with a purse, the board, a door, the program for programs of Linux, and an archive with what that one needs.
+// The first number says which device it takes, among all that have interrupts by messages, and from bit 8 on how many
+// megabytes a container may use.
+
+const purse usize = 0
+const board usize = 1
+const door usize = 2
+const linuxFile usize = 3
+const boxFile usize = 4
+const none usize = 0
+const page usize = 4096
+
+const mostWorkers usize = 8
+const mostClients usize = 16
+const mostShared usize = 1 << 18
+const stackSize usize = 65536
+
+// Where this program has its things.
+const linuxAt usize = 1 << 40
+const boxAt usize = 2 << 40
+const clientsAt usize = 3 << 40
+const clientStep usize = 1 << 32
+const guestAt usize = 4 << 40
+const countersAt usize = 5 << 40
+const deskAt usize = countersAt + (1 << 30)
+const stacksAt usize = 6 << 40
+// The memory of a container is smaller than this.
+const mostGuest usize = 1 << 36
+
+// Who comes to the inner door, and what notes say there: one bit for each interrupt, and these.
+const markContainer usize = 1
+const markNotes usize = 2
+const strayed usize = 1 << 32
+const stuck usize = 1 << 33
+const renew usize = 1 << 34
+// The end of a container. The next one has the bit behind this, so that nobody takes the end of the last one for its.
+const ended usize = 1 << 35
+
+// The number that the container knows its device by: the first slot of the first bus.
+const deviceName usize = 8
+// So long, in milliseconds, may one request take, and the start of a container.
+const patience usize = 20000
+const mostFailures usize = 5
+
+@layout(c)
+struct Client {
+    Mark usize
+    IsUsed usize
+    Busy usize
+    Pages usize
+    Memory usize
+}
+
+@layout(c)
+struct Cage {
+    Lock atomic.Atomic<u32>
+    Clients [16]Client
+    // Goes up with each container, before those who wait for one hear of it.
+    Round atomic.Atomic<u32>
+    Inner usize
+    Notes usize
+    ForContainer usize
+    Desk usize
+    // What belongs to the container that runs now.
+    Purse usize
+    Sight usize
+    // One more than a handle, or 0.
+    Lines [32]usize
+    Counters [32]usize
+    HasBell usize
+    // How many pages of its memory were shown, up to the last one.
+    Guest usize
+    Failures usize
+    Megabytes usize
+    BoxSize usize
+    LinuxSize usize
+}
+
+export c var here Cage as six_cage_here = Cage {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("cage: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn isDone(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn lock() void {
+    // SAFETY: the lock is atomic.
+    unsafe { house.Lock(here.Lock) }
+}
+
+fn unlock() void {
+    // SAFETY: the lock is atomic.
+    unsafe { house.Unlock(here.Lock) }
+}
+
+fn word(at usize) *atomic.Atomic<u32> {
+    // SAFETY: the callers name a number of 32 bits that this program sees.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(at) }
+}
+
+fn load32(at usize) usize {
+    // SAFETY: the callers name a number that this program sees.
+    unsafe { return usize.From((*word(at)).Load(.SequentiallyConsistent)) }
+}
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers name a number that this program sees.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn get(at usize) usize {
+    // SAFETY: the callers name a number that this program sees.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn show(memory usize, from usize, pages usize, rights usize) bool {
+    isDone(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page Rights = rights Private = false
+    }))
+}
+
+// Starts a container.
+fn beginContainer() void {
+    // SAFETY: bounds: only the thread for the container comes here, and no worker uses the desk before its state changes.
+    unsafe {
+        here.Purse = must(call.NewPurse(purse, here.Megabytes << 20, 0), "a purse")
+        here.Sight = must(call.NewSight(board, here.Notes, strayed), "a sight")
+        discard must(call.PutBehind(board, here.Sight, device.Number), "to put the device behind its sight")
+        for index in none..128 { device.Entries[index] = if index % 4 == 3 { 1 } else { 0 } }
+        for index in none..device.Lines { setEntry(index, call.None) }
+        sendMessages(true)
+        const program = must(call.NewProgram(here.Purse, "linux"), "a program")
+        const loaded = load.Fill(program, archive.Bytes { From = linuxAt Size = here.LinuxSize }) else error {
+            discard error
+            panic("the program for Linux could not be loaded")
+        }
+        discard must(call.GiveTo(program, here.Purse, call.Control | call.Give), "to give a purse")
+        discard must(call.GiveTo(program, boxFile, call.Read | call.Give), "to give the archive")
+        // Where others have the board it finds only the gate, twice, so it reaches no hardware.
+        discard must(call.GiveTo(program, here.ForContainer, call.All), "to give a gate")
+        discard must(call.GiveTo(program, here.ForContainer, call.All), "to give a gate")
+        discard must(call.Watch(program, here.Notes, endOfRound()), "to watch the container")
+        if !load.Run(loaded, here.BoxSize) { panic("the container could not run") }
+        discard call.Drop(program)
+    }
+}
+
+fn endOfRound() usize {
+    // SAFETY: the number is atomic.
+    unsafe { return ended << (usize.From(here.Round.Load(.SequentiallyConsistent)) & 1) }
+}
+
+// Ends the container, whatever it does, and forgets everything about it. The device reaches no memory any more.
+fn endContainer() void {
+    // SAFETY: bounds: only the thread for the container comes here.
+    unsafe {
+        giveBus(false)
+        sendMessages(false)
+        discard must(call.TakeBack(here.Purse), "to end the container")
+        while must(call.Look(here.Purse), "to look at a purse") != 0 {
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+        }
+        discard call.Drop(here.Purse)
+        for index in none..cage.MostLines { setLine(index, call.None) }
+        setBell(call.None)
+        discard call.Drop(here.Sight)
+        resetDevice()
+        // From here on nobody begins new work, and whoever waits asks again. With the lock no worker leaves something for
+        // the next container that was meant for this one.
+        lock()
+        (*word(deskAt)).Store(cage.Starting, .SequentiallyConsistent)
+        discard here.Round.Add(1, .SequentiallyConsistent)
+        for index in none..cage.MostSlots {
+            const state = word(slotAt(index))
+            (*state).Store(cage.Again, .SequentiallyConsistent)
+            discard call.Wake(*state, 8)
+        }
+        if here.Guest != 0 { discard call.TakeAway(call.None, guestAt, guestAt + here.Guest * page) }
+        here.Guest = 0
+        unlock()
+    }
+}
+
+fn slotAt(index usize) usize {
+    deskAt + cage.SlotsFrom + index * cage.SlotSize
+}
+
+// Leads an interrupt of the device to a counter of the container, or to nobody.
+fn setLine(index usize, counter usize) void {
+    // SAFETY: bounds: the callers name one of the lines, and only the thread for the container comes here.
+    unsafe {
+        const at = countersAt + index * page
+        if here.Lines[index] != 0 {
+            setEntry(index, call.None)
+            discard call.Drop(here.Lines[index] - 1)
+            here.Lines[index] = 0
+            discard call.TakeAway(call.None, at, at + page)
+        }
+        if counter == call.None || index >= device.Lines return
+        if !show(counter, at, 1, call.Read | call.Write) return
+        const bit = one << index
+        const line = must(call.NewLine(board, device.Number, call.Any, 0, here.Notes, bit), "a line")
+        here.Lines[index] = line + 1
+        setEntry(index, line)
+    }
+}
+
+const one usize = 1
+const bellAt usize = countersAt + (1 << 29)
+
+fn setBell(counter usize) void {
+    // SAFETY: the workers use the bell with the lock.
+    unsafe {
+        lock()
+        if here.HasBell != 0 { discard call.TakeAway(call.None, bellAt, bellAt + page) }
+        here.HasBell = if counter != call.None && show(counter, bellAt, 1, call.Read | call.Write) { 1 } else { 0 }
+        unlock()
+    }
+}
+
+// Adds one to a counter of the container and wakes whoever waits for it, as its own part for Linux does.
+fn count(at usize) void {
+    // SAFETY: the counter is shown here.
+    unsafe {
+        const ring = pointerFromAddress<*tty.Ring>(at)
+        discard (*ring).Read.Add(1, .Relaxed)
+        discard (*ring).Written.Add(1, .SequentiallyConsistent)
+        if (*ring).ReadersWait.Load(.SequentiallyConsistent) == 0 return
+        discard (*ring).ForReaders.Add(1, .SequentiallyConsistent)
+        discard call.Wake((*ring).ForReaders, 1 << 20)
+    }
+}
+
+fn ringBell() void {
+    lock()
+    // SAFETY: the lock guards the bell.
+    unsafe { if here.HasBell != 0 { count(bellAt) } }
+    unlock()
+}
+
+// What the container asks. The answer begins with 0 or an error of Linux.
+fn answerContainer(&message call.Message) usize {
+    const wrong usize = 22
+    const attached = call.Attached(&message)
+    const first = message.Words[1]
+    const second = message.Words[2]
+    const third = message.Words[3]
+    // SAFETY: bounds: every number of the container is looked at before.
+    unsafe {
+        match message.Words[0] {
+            cage.Tell: {
+                message.Words[1] = deviceName
+                message.Words[2] = device.Lines
+                message.Words[3] = cage.DeskPages
+                return 0
+            }
+            cage.TellWindow: {
+                if first >= cage.Windows return wrong
+                message.Words[1] = device.Size[first]
+                message.Words[2] = device.HiddenFrom[first]
+                message.Words[3] = device.HiddenEnd[first]
+                return 0
+            }
+            cage.GiveWindow: {
+                if first >= cage.Windows || device.Size[first] == 0 return wrong
+                const from usize = if second == 0 { 0 } else { device.HiddenEnd[first] }
+                const end = if second == 0 { device.HiddenFrom[first] } else { device.Size[first] / page }
+                if from >= end return wrong
+                const at = device.Address[first] + from * page
+                const memory = call.NewDeviceMemory(board, at, end - from, false) else error {
+                    discard error
+                    return 12
+                }
+                call.Hand(&message, memory, call.Read | call.Write)
+                return 0
+            }
+            cage.ReadSettings: {
+                message.Words[1] = readSettings(first, second)
+                return 0
+            }
+            cage.WriteSettings: {
+                writeSettings(first, second, third)
+                return 0
+            }
+            cage.Touch: {
+                message.Words[1] = if first < cage.Windows { touch(first, second, third, false, 0) } else { 0 }
+                return 0
+            }
+            cage.Change: {
+                if first < cage.Windows { discard touch(first, second, third, true, message.Words[4]) }
+                return 0
+            }
+            cage.Show: { return showGuest(attached, first, second, third) }
+            cage.Hide: {
+                if first % page != 0 || second % page != 0 || first > mostGuest || second > mostGuest return wrong
+                var at = first
+                while at < first + second {
+                    const next = if first + second - at > 512 * page { at + 512 * page } else { first + second }
+                    discard call.HideDevices(here.Sight, at, next)
+                    at = next
+                }
+                return 0
+            }
+            cage.SetLine: {
+                if first >= cage.MostLines return wrong
+                setLine(first, attached)
+                return 0
+            }
+            cage.SetBell: {
+                setBell(attached)
+                return 0
+            }
+            cage.GiveDesk: {
+                call.Attach(&message, here.Desk, call.Read | call.Write | call.Give)
+                return 0
+            }
+            cage.Reset: {
+                resetDevice()
+                return 0
+            }
+            _: { return 38 }
+        }
+    }
+}
+
+// Shows memory of the container to its device, and here, where its bytes are copied for clients.
+fn showGuest(memory usize, first usize, pages usize, address usize) usize {
+    if memory == call.None || pages == 0 || pages > 512 || address % page != 0 || address >= mostGuest return 22
+    const end = address + pages * page
+    // SAFETY: only the thread for the container changes what is shown, and the workers use it with the lock.
+    unsafe {
+        const rights = call.Read | call.Write
+        const shown = call.ShowDevices(here.Sight, call.Stretch {
+            Memory = memory Offset = first From = address End = end Rights = rights Private = false
+        }) else error {
+            discard error
+            return 12
+        }
+        if shown != address { panic("without a fence there is no container") }
+        lock()
+        const good = isDone(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = first From = guestAt + address End = guestAt + end Rights = rights Private = false
+        }))
+        if good && end / page > here.Guest { here.Guest = end / page }
+        unlock()
+        return if good { 0 } else { 12 }
+    }
+}
+
+// The thread for the container: its requests, the interrupts of the device, and its end.
+fn watchContainer() never {
+    var message = call.Empty()
+    var owes = false
+    // SAFETY: bounds: a bit names one of the lines.
+    unsafe {
+        while true {
+            const heard = if owes { call.Answer(here.Inner, &message) } else { call.Listen(here.Inner, &message) }
+            owes = false
+            match heard {
+                Ok(mark): {
+                    const attached = call.Attached(&message)
+                    message.Words[0] = if mark == markContainer { answerContainer(&message) } else { 38 }
+                    if attached != call.None { discard call.Drop(attached) }
+                    owes = true
+                }
+                Err(error): {
+                    if error != .Noted continue
+                    const bits = message.Words[0]
+                    for index in none..cage.MostLines {
+                        if (bits >> index & 1) == 0 || here.Lines[index] == 0 continue
+                        // First this, so that what the device says from now on is told once more.
+                        discard call.Arm(here.Lines[index] - 1)
+                        count(countersAt + index * page)
+                    }
+                    if (bits & strayed) != 0 { tellStray() }
+                    const isEnded = (bits & endOfRound()) != 0
+                    if isEnded || (bits & (stuck | renew)) != 0 { beginAgain(isEnded, (bits & renew) != 0) }
+                }
+            }
+        }
+    }
+    call.Leave()
+}
+
+fn tellStray() void {
+    // SAFETY: the sight is that of the container that runs.
+    unsafe {
+        const why = call.LookRefused(here.Sight, true) else error {
+            discard error
+            return
+        }
+        const at = must(call.LookRefused(here.Sight, false), "to look at a sight")
+        call.Say("cage: the device reached for ")
+        call.SayNumber(at)
+        call.Say(", ")
+        call.SayNumber(why)
+        call.Say("\n")
+        discard call.Arm(here.Sight)
+    }
+}
+
+fn beginAgain(isEnded bool, isWanted bool) void {
+    call.Say(if isEnded { "cage: the container ended\n" } else {
+        if isWanted { "cage: another container\n" } else { "cage: the container does not answer\n" }
+    })
+    // SAFETY: only the thread for the container comes here.
+    unsafe {
+        const wasReady = load32(deskAt) == usize.From(cage.Ready)
+        here.Failures = if wasReady || isWanted && !isEnded { 0 } else { here.Failures + 1 }
+        if here.Failures > mostFailures { panic("no container could use the device") }
+        endContainer()
+        beginContainer()
+    }
+}
+
+fn start(number usize) void {
+    // SAFETY: the other threads begin at the end of this.
+    unsafe {
+        findDevice(number & 255)
+        here.Megabytes = number >> 8
+        if here.Megabytes == 0 { here.Megabytes = 256 }
+        here.LinuxSize = must(call.Look(linuxFile), "to look at a file") * page
+        here.BoxSize = must(call.Look(boxFile), "to look at a file") * page
+        if !show(linuxFile, linuxAt, here.LinuxSize / page, call.Read) { panic("a file cannot be seen") }
+        here.Inner = must(call.NewDoor(), "a door")
+        here.ForContainer = must(call.NewGate(here.Inner, markContainer), "a gate")
+        here.Notes = must(call.NewGate(here.Inner, markNotes), "a gate")
+        here.Desk = must(call.NewMemory(cage.DeskPages), "memory")
+        if !show(here.Desk, deskAt, cage.DeskPages, call.Read | call.Write) { panic("the desk cannot be seen") }
+        resetDevice()
+        beginContainer()
+        for index in none..mostWorkers {
+            const from = stacksAt + index * stackSize * 2
+            const memory = must(call.NewMemory(stackSize / page), "memory")
+            if !show(memory, from, stackSize / page, call.Read | call.Write) { panic("a stack cannot be seen") }
+            discard must(call.Start(work, from + stackSize, index), "a thread")
+        }
+    }
+    watchContainer()
+}
+
+extern c fn begin(number usize) never as _start {
+    start(number)
+    call.Leave()
+}

@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.cageservice
+
+import six.cage
+import six.call
+import six.pci
+import six.store
+
+// The device of the container. The container sees settings that look like those of the device. What it may not decide,
+// it finds as it wrote it, and the device keeps what this program wants: where its windows lie, where its interrupts go,
+// and how much power it has.
+
+const windowsAt usize = 8 << 40
+const windowStep usize = 1 << 36
+const settingsWords usize = 1024
+
+const readsMemory usize = 2
+const ownsBus usize = 4
+const withoutPins usize = 0x400
+
+const partExpress usize = 0x10
+const partMessages usize = 0x11
+const partMaker usize = 9
+const makerVirtio usize = 0x1af4
+
+@layout(c)
+struct Device {
+    Bus pci.Bus
+    Number usize
+    // Where the lists of its interrupts lie in the settings, and those for PCI Express, or 0.
+    Messages usize
+    Express usize
+    // How many interrupts it has, in which window, and from which byte on.
+    Lines usize
+    Table usize
+    TableAt usize
+    Size [6]usize
+    Address [6]usize
+    // The pages of a window that only this program reaches.
+    HiddenFrom [6]usize
+    HiddenEnd [6]usize
+    // What the container wrote where it may not decide.
+    Shadow [1024]usize
+    // The list of interrupts as the container wrote it, four numbers for each one.
+    Entries [128]usize
+}
+
+export c var device Device as six_cage_device = Device {}
+
+fn register(at usize) usize {
+    // SAFETY: the callers name a register of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u32>(at))) }
+}
+
+fn setRegister(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a register of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(at), number) }
+}
+
+// The device with a number among all that have interrupts by messages and are not bridges, from 0 on.
+fn findDevice(wanted usize) void {
+    // SAFETY: only one thread exists.
+    unsafe {
+        device.Bus = pci.Open(board)
+        var left = wanted
+        var number = call.Any
+        while true {
+            number = device.Bus.NextAny(number)
+            if number == call.Any { panic("the device is missing") }
+            if (device.Bus.Read(number, 12) >> 16 & 0x7f) != 0 continue
+            if device.Bus.NextPart(number, partMessages, pci.NoPlace) == pci.NoPlace continue
+            if left == 0 break
+            left -= 1
+        }
+        device.Number = number
+        device.Messages = device.Bus.NextPart(number, partMessages, pci.NoPlace)
+        device.Express = device.Bus.NextPart(number, partExpress, pci.NoPlace)
+        // The last driver may have left it running.
+        device.Bus.TurnOnDeaf(number)
+        for index in none..settingsWords { device.Shadow[index] = device.Bus.Read(number, index * 4) }
+        device.Shadow[1] = device.Shadow[1] & 0xffff0000
+        device.Shadow[12] = 0
+        device.Shadow[device.Messages / 4] = device.Shadow[device.Messages / 4] & 0x3fffffff
+        const table = device.Bus.Read(number, device.Messages + 4)
+        device.Lines = (device.Shadow[device.Messages / 4] >> 16 & 0x7ff) + 1
+        if device.Lines > cage.MostLines { panic("the device has more interrupts than a container can get") }
+        device.Table = table & 7
+        device.TableAt = table & 0xfffffff8
+        measureWindows()
+        if device.Table >= cage.Windows || device.Size[device.Table] < device.TableAt + device.Lines * 16 {
+            panic("the device says that its interrupts lie where nothing is")
+        }
+        showWindows()
+        if (device.Shadow[0] & 0xffff) == makerVirtio { checkVirtio() }
+    }
+}
+
+// Finds out how large the windows are: a window shows the bits of its address that can change. The device answers at
+// none of them meanwhile.
+fn measureWindows() void {
+    // SAFETY: bounds: the index is below 6, and only one thread exists.
+    unsafe {
+        const number = device.Number
+        const state = device.Bus.Read(number, 4) & 0xffff
+        device.Bus.Write(number, 4, state & ~(readsMemory | ownsBus | 1))
+        var index usize = 0
+        while index < cage.Windows {
+            const at = index * 4 + 16
+            const low = device.Bus.Read(number, at)
+            device.Bus.Write(number, at, 0xffffffff)
+            var bits = device.Bus.Read(number, at)
+            device.Bus.Write(number, at, low)
+            const isPort = (low & 1) != 0
+            const isWide = !isPort && (low >> 1 & 3) == 2 && index < 5
+            var high usize = 0
+            if isWide {
+                high = device.Bus.Read(number, at + 4)
+                device.Bus.Write(number, at + 4, 0xffffffff)
+                bits = bits | device.Bus.Read(number, at + 4) << 32
+                device.Bus.Write(number, at + 4, high)
+            } else { bits = bits | 0xffffffff << 32 }
+            // Nobody needs ports today.
+            if !isPort && (bits & 0xfffffff0) != 0 {
+                device.Size[index] = ~(bits & ~fifteen) + 1
+                device.Address[index] = high << 32 | low & 0xfffffff0
+            } else { device.Shadow[4 + index] = 0 }
+            index += if isWide { 2 } else { 1 }
+        }
+        device.Bus.Write(number, 4, state)
+    }
+}
+
+const fifteen usize = 15
+
+fn showWindows() void {
+    // SAFETY: bounds: the index is below 6, and only one thread exists.
+    unsafe {
+        for index in none..cage.Windows {
+            const size = device.Size[index]
+            if size == 0 continue
+            if size < page || size > windowStep || device.Address[index] == 0 {
+                // Another device could have registers in the same page.
+                if index == device.Table { panic("the window with the interrupts has no page of its own") }
+                device.Size[index] = 0
+                device.Shadow[4 + index] = 0
+                continue
+            }
+            if index == device.Table {
+                device.HiddenFrom[index] = device.TableAt / page
+                device.HiddenEnd[index] = (device.TableAt + device.Lines * 16 + page - 1) / page
+                showStretch(index, device.HiddenFrom[index] * page, device.HiddenEnd[index] * page)
+            }
+        }
+    }
+}
+
+// Shows pages of a window here.
+fn showStretch(index usize, from usize, end usize) void {
+    const at = windowsAt + index * windowStep
+    // SAFETY: bounds: the index is below 6.
+    unsafe {
+        const memory = must(call.NewDeviceMemory(board, device.Address[index] + from, (end - from) / page, false),
+            "registers")
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = at + from End = at + end Rights = call.Read | call.Write Private = false
+        }), "to show registers")
+        discard call.Drop(memory)
+    }
+}
+
+// A device of a virtual machine can go around the fence. It says whether it does.
+fn checkVirtio() void {
+    // SAFETY: bounds: a window has a number below 6, and only one thread exists.
+    unsafe {
+        var at = device.Bus.NextPart(device.Number, partMaker, pci.NoPlace)
+        while at != pci.NoPlace {
+            const head = device.Bus.Read(device.Number, at)
+            const index = device.Bus.Read(device.Number, at + 4) & 255
+            const from = device.Bus.Read(device.Number, at + 8)
+            if head >> 24 == 1 && index < cage.Windows && from < device.Size[index] {
+                const start = from / page * page
+                if index != device.Table { showStretch(index, start, start + page) }
+                const common = windowsAt + index * windowStep + from
+                setRegister(common, 1)
+                if (register(common + 4) & 2) != 0 return
+                panic("a device goes around the fence")
+            }
+            at = device.Bus.NextPart(device.Number, partMaker, at)
+        }
+    }
+    panic("a device is older than virtio 1.0")
+}
+
+// Whether the container finds what it wrote instead of what the device has.
+fn isShadow(word usize) bool {
+    // SAFETY: the places never change.
+    unsafe {
+        return word == 1 || word >= 4 && word < 10 || word == 12 || word == 15 || word == device.Messages / 4
+    }
+}
+
+fn readSettings(place usize, size usize) usize {
+    if size == 0 || size > 4 || place >= settingsWords * 4 || place % 4 + size > 4 return 0
+    const word = place / 4
+    // SAFETY: bounds: the place was looked at.
+    unsafe {
+        var value = if isShadow(word) { device.Shadow[word] } else { device.Bus.Read(device.Number, word * 4) }
+        // The device alone knows the upper half of this one.
+        if word == 1 { value = value & 0xffff | device.Bus.Read(device.Number, 4) & 0xffff0000 }
+        return value >> place % 4 * 8 & (one << size * 8) - 1
+    }
+}
+
+fn writeSettings(place usize, size usize, value usize) void {
+    if size == 0 || size > 4 || place >= settingsWords * 4 || place % 4 + size > 4 return
+    const word = place / 4
+    const shift = place % 4 * 8
+    const mask = (one << size * 8) - 1 << shift
+    const written = value << shift & mask
+    // SAFETY: bounds: the place was looked at.
+    unsafe {
+        const next = device.Shadow[word] & ~mask | written
+        if word == 1 {
+            device.Shadow[1] = next & 0xffff
+            giveBus((next & ownsBus) != 0)
+            return
+        }
+        if word >= 4 && word < 10 {
+            device.Shadow[word] = windowBits(word - 4, next)
+            return
+        }
+        if word == 15 { device.Shadow[15] = device.Shadow[15] & ~lineByte | next & lineByte }
+        if word == device.Messages / 4 {
+            const changing usize = 0xc0000000
+            device.Shadow[word] = device.Shadow[word] & ~changing | next & changing
+        }
+        if device.Express == 0 return
+        // The container may set its device back.
+        if word == (device.Express + 8) / 4 && (written & 0x8000) != 0 { resetDevice() }
+        // Whether the link rests while nothing happens is the choice of a driver that knows its device.
+        if word == (device.Express + 16) / 4 && (mask & 3) == 3 {
+            const now = device.Bus.Read(device.Number, word * 4) & 0xffff
+            device.Bus.Write(device.Number, word * 4, now / 4 * 4 | written & 3)
+        }
+    }
+}
+
+const lineByte usize = 255
+
+// What a window says after the container wrote there: only bits that can change do.
+fn windowBits(index usize, value usize) usize {
+    // SAFETY: bounds: the index is below 6.
+    unsafe {
+        const isHigh = index > 0 && device.Size[index - 1] != 0 &&
+            (device.Bus.Read(device.Number, index * 4 + 12) >> 1 & 3) == 2
+        if isHigh return value & ~(device.Size[index - 1] - 1) >> 32 & 0xffffffff
+        if device.Size[index] == 0 return 0
+        return value & ~(device.Size[index] - 1) & 0xfffffff0 | device.Bus.Read(device.Number, index * 4 + 16) & 15
+    }
+}
+
+fn giveBus(owns bool) void {
+    // SAFETY: only the thread for the container comes here.
+    unsafe {
+        device.Bus.Write(device.Number, 4, readsMemory | withoutPins | if owns { ownsBus } else { 0 })
+    }
+}
+
+// Sets the device back, if it can do so by itself. It forgets where its windows lie, and hears it again.
+fn resetDevice() void {
+    // SAFETY: bounds: the index is below 6, and only the thread for the container comes here.
+    unsafe {
+        const number = device.Number
+        giveBus(false)
+        if device.Express == 0 || (device.Bus.Read(number, device.Express + 4) >> 28 & 1) == 0 return
+        var kept [6]usize = [0; 6]
+        for index in none..cage.Windows { kept[index] = device.Bus.Read(number, index * 4 + 16) }
+        // What is still on its way ends first, at most for a tenth of a second.
+        const until = call.Ticks() + call.TicksPerMillisecond() * 100
+        while (device.Bus.Read(number, device.Express + 8) >> 21 & 1) != 0 && call.Ticks() < until { call.Pause() }
+        const state = device.Bus.Read(number, device.Express + 8) & 0xffff
+        device.Bus.Write(number, device.Express + 8, state | 0x8000)
+        call.Sleep(call.Ticks() + call.TicksPerMillisecond() * 100)
+        for index in none..cage.Windows { device.Bus.Write(number, index * 4 + 16, kept[index]) }
+        giveBus(false)
+    }
+}
+
+// Where the registers of an interrupt lie.
+fn entryAt(index usize) usize {
+    // SAFETY: the places never change.
+    unsafe { return windowsAt + device.Table * windowStep + device.TableAt + index * 16 }
+}
+
+// Leads an interrupt of the device to a line, or silences it.
+fn setEntry(index usize, line usize) void {
+    const at = entryAt(index)
+    setRegister(at + 12, 1)
+    if line == call.None return
+    const address = must(call.LookLine(line, false), "to look at a line")
+    setRegister(at, address & 0xffffffff)
+    setRegister(at + 4, address >> 32)
+    setRegister(at + 8, must(call.LookLine(line, true), "to look at a line"))
+    setRegister(at + 12, 0)
+}
+
+// Lets the device send messages at all, or not.
+fn sendMessages(sends bool) void {
+    // SAFETY: only the thread for the container comes here.
+    unsafe {
+        const now = device.Bus.Read(device.Number, device.Messages) & 0x3fffffff
+        device.Bus.Write(device.Number, device.Messages, now | if sends { 0x80000000 } else { 0 })
+    }
+}
+
+// Registers in the pages that the container does not see. The list of interrupts is only what it wrote there.
+fn touch(index usize, place usize, size usize, writes bool, value usize) usize {
+    // SAFETY: bounds: the place lies in the pages that are shown here.
+    unsafe {
+        if index != device.Table || size > 4 || size == 0 || place % size != 0 ||
+            place < device.HiddenFrom[index] * page || place >= device.HiddenEnd[index] * page return 0
+        const end = device.TableAt + device.Lines * 16
+        const isEntry = place >= device.TableAt && place < end
+        const entry = (place - if isEntry { device.TableAt } else { place }) / 4
+        const at = windowsAt + index * windowStep + place / 4 * 4
+        const before = if isEntry { device.Entries[entry] } else { register(at) }
+        const shift = place % 4 * 8
+        const mask = (one << size * 8) - 1 << shift
+        if !writes return (before & mask) >> shift
+        const next = before & ~mask | value << shift & mask
+        if isEntry { device.Entries[entry] = next } else { setRegister(at, next) }
+    }
+    0
+}

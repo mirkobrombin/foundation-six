@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.cageservice
+
+import std.atomic
+import six.blocks
+import six.cage
+import six.call
+import six.house
+import six.store
+
+// Serves the disk of the container with the protocol of `blocks`. Each worker has one place on the desk. The bytes are
+// copied between the memory of a client and that of the container, so a driver never sees the memory of a client.
+
+const sectorSize usize = 512
+
+// A client whose memory is in use until `leave`, as its place in the table plus one, or 0.
+fn enter(mark usize) usize {
+    var found usize = 0
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe {
+        for at in none..mostClients {
+            if here.Clients[at].IsUsed != 0 && here.Clients[at].Mark == mark {
+                here.Clients[at].Busy += 1
+                found = at + 1
+            }
+        }
+    }
+    unlock()
+    found
+}
+
+fn leave(index usize) void {
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe { here.Clients[index].Busy -= 1 }
+    unlock()
+}
+
+fn joinClient(mark usize, memory usize, pages usize) usize {
+    if memory == call.None return blocks.Refused
+    const has = call.Look(memory) else error {
+        discard error
+        return blocks.Refused
+    }
+    if pages <= blocks.Lists || pages > mostShared || has < pages return blocks.Refused
+    forget(mark)
+    var index = mostClients
+    lock()
+    // SAFETY: the lock guards the table.
+    unsafe {
+        for at in none..mostClients {
+            if here.Clients[at].IsUsed == 0 && here.Clients[at].Busy == 0 {
+                index = at
+                break
+            }
+        }
+        var isShown = false
+        if index != mostClients {
+            isShown = show(memory, clientsAt + index * clientStep, pages, call.Read | call.Write)
+            if isShown {
+                here.Clients[index] = Client { Mark = mark IsUsed = 1 Busy = 0 Pages = pages Memory = memory }
+            }
+        }
+        unlock()
+        return if isShown { blocks.Done } else { blocks.Refused }
+    }
+}
+
+// Forgets a client after the last request that uses its memory.
+fn forget(mark usize) void {
+    while true {
+        const found = enter(mark)
+        if found == 0 return
+        const index = found - 1
+        // SAFETY: the lock guards the table, and nobody enters a client that is not used.
+        unsafe {
+            lock()
+            here.Clients[index].IsUsed = 0
+            while here.Clients[index].Busy != 1 {
+                unlock()
+                call.Sleep(call.Ticks() + house.Pace() / 10)
+                lock()
+            }
+            unlock()
+            const from = clientsAt + index * clientStep
+            discard call.TakeAway(call.None, from, from + here.Clients[index].Pages * page)
+            discard call.Drop(here.Clients[index].Memory)
+        }
+        leave(index)
+    }
+}
+
+// Waits until a container is ready, and gives its number, or none when it has no disk.
+fn awaitDisk() usize {
+    // SAFETY: the numbers are atomic.
+    unsafe {
+        const until = call.Ticks() + house.Pace() * patience
+        while true {
+            const round = usize.From(here.Round.Load(.SequentiallyConsistent))
+            const state = (*word(deskAt)).Load(.SequentiallyConsistent)
+            if state == cage.Ready {
+                return if load32(deskAt + cage.DeskKind) == cage.Disk { round } else { call.None }
+            }
+            // A container without a disk ends, and the next one may find it.
+            if isLate(call.Wait(*word(deskAt), state, until)) {
+                discard call.Note(here.Notes, stuck)
+                return call.None
+            }
+        }
+    }
+    call.None
+}
+
+fn isLate(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            false
+        }
+        Err(error): error == .Late
+    }
+}
+
+/// What one request moves: the client, its list, and the first and the number of pages.
+struct Move {
+    What usize
+    From usize
+    Pages usize
+    List usize
+    First usize
+    Count usize
+}
+
+// Copies between the pages of a client and the room of a worker in the container. Gives false when the container ended
+// meanwhile.
+fn copyRoom(round usize, room usize, move Move, size usize, isOut bool) bool {
+    lock()
+    // SAFETY: bounds: the pages of the client were looked at, and the room lies in what the container shows as long as the
+    // lock is taken.
+    unsafe {
+        const isThere = usize.From(here.Round.Load(.SequentiallyConsistent)) == round && room % page == 0 &&
+            room / page + cage.SlotRoomSize / page <= here.Guest
+        if isThere {
+            for at in none..(size + page - 1) / page {
+                const wanted = placeIn(move, at)
+                if wanted < blocks.Lists || wanted >= move.Pages { break }
+                const client = move.From + wanted * page
+                const guest = guestAt + room + at * page
+                const left = size - at * page
+                const piece = store.Piece {
+                    From = if isOut { client } else { guest } Size = if left < page { left } else { page }
+                }
+                piece.CopyTo(if isOut { guest } else { client })
+            }
+        }
+        unlock()
+        return isThere
+    }
+}
+
+fn placeIn(move Move, at usize) usize {
+    get(move.From + move.List * page + at * 8)
+}
+
+// Lets the container do one thing, and asks again as often as it ended before.
+fn ask(worker usize, move Move) usize {
+    const slot = slotAt(worker)
+    // SAFETY: the place on the desk belongs to this worker.
+    unsafe {
+        while true {
+            const round = awaitDisk()
+            if round == call.None return blocks.Failed
+            const sectors = get(deskAt + cage.DeskSectors)
+            const size = sectors * sectorSize
+            var moved usize = 0
+            if move.Count != 0 {
+                const over = (move.First + move.Count) * page
+                moved = move.Count * page - if over > size { over - size } else { 0 }
+            }
+            const room = get(slot + cage.SlotRoom)
+            if move.What == cage.WriteBytes && !copyRoom(round, room, move, moved, true) continue
+            const state = word(slot)
+            (*word(slot + cage.SlotWork)).Store(small(move.What), .Relaxed)
+            put(slot + cage.SlotSector, move.First * (page / sectorSize))
+            (*word(slot + cage.SlotBytes)).Store(small(moved), .Relaxed)
+            lock()
+            const isSame = usize.From(here.Round.Load(.SequentiallyConsistent)) == round
+            if isSame { (*state).Store(cage.Asked, .SequentiallyConsistent) }
+            unlock()
+            if !isSame continue
+            ringBell()
+            const until = call.Ticks() + house.Pace() * patience
+            var seen = (*state).Load(.SequentiallyConsistent)
+            while seen == cage.Asked || seen == cage.Taken {
+                if isLate(call.Wait(*state, seen, until)) {
+                    discard call.Note(here.Notes, stuck)
+                    discard call.Wait(*state, seen, 0)
+                }
+                seen = (*state).Load(.SequentiallyConsistent)
+            }
+            if seen != cage.Done continue
+            if load32(slot + cage.SlotAnswer) != 0 return blocks.Failed
+            if move.What == cage.ReadBytes && !copyRoom(round, room, move, moved, false) continue
+            return blocks.Done
+        }
+    }
+    blocks.Failed
+}
+
+fn small(value usize) u32 {
+    match u32.From(value) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn move(worker usize, client Client, from usize, what usize, first usize, count usize, list usize) usize {
+    if count == 0 || count > blocks.MostPages || list >= blocks.Lists return blocks.Refused
+    if awaitDisk() == call.None return blocks.Failed
+    const size = get(deskAt + cage.DeskSectors) * sectorSize
+    const end = (size + page - 1) / page
+    if first >= end || count > end - first return blocks.Refused
+    const readsOnly = (load32(deskAt + cage.DeskFlags) & cage.ReadsOnly) != 0
+    if what == blocks.Write && (readsOnly || first + count > size / page) return blocks.Refused
+    const wish = Move {
+        What = if what == blocks.Read { cage.ReadBytes } else { cage.WriteBytes }
+        From = from Pages = client.Pages List = list First = first Count = count
+    }
+    for at in none..count {
+        const place = placeIn(wish, at)
+        if place < blocks.Lists || place >= client.Pages return blocks.Refused
+    }
+    ask(worker, wish)
+}
+
+fn serve(worker usize, mark usize, &message call.Message) void {
+    const what = message.Words[0]
+    const attached = call.Attached(&message)
+    if what == blocks.Join {
+        message.Words[0] = if awaitDisk() == call.None { blocks.Failed } else {
+            joinClient(mark, attached, message.Words[1])
+        }
+        message.Words[1] = get(deskAt + cage.DeskSectors) * sectorSize
+        return
+    }
+    if attached != call.None { discard call.Drop(attached) }
+    if what == cage.Renew {
+        const mayChange = (mark & house.MayChange) != 0
+        // SAFETY: the gate never changes.
+        unsafe { if mayChange { discard call.Note(here.Notes, renew) } }
+        message.Words[0] = if mayChange { blocks.Done } else { blocks.Refused }
+        return
+    }
+    if what == blocks.Flush {
+        message.Words[0] = ask(worker, Move { What = cage.Flush From = 0 Pages = 0 List = 0 First = 0 Count = 0 })
+        return
+    }
+    const found = enter(mark)
+    if found == 0 || what != blocks.Read && what != blocks.Write {
+        message.Words[0] = if found == 0 { blocks.Unknown } else { blocks.Refused }
+        if found != 0 { leave(found - 1) }
+        return
+    }
+    const index = found - 1
+    // SAFETY: a client that is busy stays as it is.
+    unsafe {
+        message.Words[0] = move(worker, here.Clients[index], clientsAt + index * clientStep, what, message.Words[1],
+            message.Words[2], message.Words[3])
+    }
+    leave(index)
+}
+
+extern c fn work(index usize) never as six_cage_work {
+    var message = call.Empty()
+    var isAnswer = false
+    while true {
+        const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+        isAnswer = false
+        match heard {
+            Ok(mark): {
+                serve(index, mark, &message)
+                isAnswer = true
+            }
+            Err(error): match error {
+                Lost: {
+                    if message.Words[0] == house.End { call.Leave() }
+                    forget(message.Words[0])
+                }
+                Noted: {}
+                _: { call.Leave() }
+            }
+        }
+    }
+    call.Leave()
+}

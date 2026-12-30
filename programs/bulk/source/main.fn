@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.bulk
+
+import std.atomic
+import six.alone
+import six.blocks
+import six.cage
+import six.call
+
+// Tests a disk with several threads that ask at the same time. Its first number says what to do, one bit each: fill the
+// disk with numbers that follow from their place, keep them, ask for another container again and again meanwhile. In any
+// case it reads the whole disk and tells a sum of all bytes and their places, which somebody outside can compare.
+//
+// It begins with a purse and a gate to a disk.
+
+const gate usize = 1
+const none usize = 0
+const page usize = 4096
+const threads usize = 4
+const chunk usize = 16
+const stackSize usize = 65536
+const sharedAt usize = 1 << 40
+const stacksAt usize = 2 << 40
+
+const fills usize = 1
+const renews usize = 2
+const prime usize = 1 << 40 | 0x1b3
+const golden usize = 0x9e3779b9 << 32 | 0x7f4a7c15
+
+@layout(c)
+struct Bulk {
+    Disk blocks.Disk
+    What usize
+    // The next piece of the disk that nobody took.
+    Next atomic.Atomic<usize>
+    Sum atomic.Atomic<usize>
+    Wrong atomic.Atomic<usize>
+    Kept atomic.Atomic<usize>
+    Renewed atomic.Atomic<usize>
+    Ready atomic.Atomic<u32>
+}
+
+export c var all Bulk as six_bulk_all = Bulk {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            panic(what)
+        }
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page Rights = call.Read | call.Write
+        Private = false
+    }), "to show memory")
+    memory
+}
+
+// What belongs in a place of the disk.
+fn numberAt(place usize) usize {
+    const mixed = (place + 1) * golden
+    mixed ^ mixed >> 29
+}
+
+fn pages() usize {
+    // SAFETY: the disk does not change any more.
+    unsafe { return all.Disk.Size / page }
+}
+
+fn takePiece() usize {
+    // SAFETY: the number is atomic.
+    unsafe { return all.Next.Add(chunk, .Relaxed) }
+}
+
+fn countIn(first usize) usize {
+    if pages() - first < chunk { pages() - first } else { chunk }
+}
+
+fn fillAll(list usize) void {
+    // SAFETY: bounds: the list of this thread has room for a piece.
+    unsafe {
+        const area = sharedAt + (blocks.Lists + list * blocks.MostPages) * page
+        var done usize = 0
+        while true {
+            const first = takePiece()
+            if first >= pages() break
+            const count = countIn(first)
+            for at in none..count * page / 8 {
+                volatileWrite(pointerFromAddress<*usize>(area + at * 8), numberAt(first * page / 8 + at))
+            }
+            if !blocks.MoveOwn(all.Disk, blocks.Write, first, count, list) { discard all.Wrong.Add(1, .Relaxed) }
+            done += 1
+            if done % 16 == 0 { keepAll() }
+            if list == 0 && done % 24 == 0 && (all.What & renews) != 0 {
+                var message = call.Empty()
+                message.Words[0] = cage.Renew
+                discard must(call.Call(gate, &message), "to ask for another container")
+                if message.Words[0] != blocks.Done { panic("nobody may ask for another container") }
+                discard all.Renewed.Add(1, .Relaxed)
+            }
+        }
+    }
+    keepAll()
+}
+
+fn keepAll() void {
+    // SAFETY: the numbers are atomic.
+    unsafe {
+        if blocks.Keep(all.Disk) { discard all.Kept.Add(1, .Relaxed) } else { discard all.Wrong.Add(1, .Relaxed) }
+    }
+}
+
+fn readAll(list usize) void {
+    // SAFETY: bounds: the list of this thread has room for a piece.
+    unsafe {
+        const area = sharedAt + (blocks.Lists + list * blocks.MostPages) * page
+        while true {
+            const first = takePiece()
+            if first >= pages() break
+            const count = countIn(first)
+            if !blocks.MoveOwn(all.Disk, blocks.Read, first, count, list) {
+                discard all.Wrong.Add(1, .Relaxed)
+                continue
+            }
+            for one in none..count {
+                var hash = first + one
+                for at in none..page / 8 {
+                    const number = volatileRead(pointerFromAddress<*const usize>(area + one * page + at * 8))
+                    hash = (hash ^ number) * prime
+                    if (all.What & fills) != 0 && number != numberAt((first + one) * page / 8 + at) {
+                        discard all.Wrong.Add(1, .Relaxed)
+                    }
+                }
+                discard all.Sum.Add(hash, .Relaxed)
+            }
+        }
+    }
+}
+
+// All threads leave together.
+fn meet(most u32) void {
+    // SAFETY: the number is atomic.
+    unsafe {
+        discard all.Ready.Add(1, .SequentiallyConsistent)
+        discard call.Wake(all.Ready, threads)
+        while true {
+            const seen = all.Ready.Load(.SequentiallyConsistent)
+            if seen >= most return
+            discard call.Wait(all.Ready, seen, 0)
+        }
+    }
+}
+
+extern c fn work(list usize) never as six_bulk_work {
+    // SAFETY: the numbers are atomic.
+    unsafe {
+        if (all.What & fills) != 0 { fillAll(list) }
+        meet(4)
+        if list == 0 { all.Next.Store(0, .SequentiallyConsistent) }
+        meet(8)
+        readAll(list)
+        meet(12)
+        if list != 0 { call.LeaveThread() }
+        say("bulk: pages ", pages())
+        say("bulk: sum ", all.Sum.Load(.SequentiallyConsistent))
+        say("bulk: kept ", all.Kept.Load(.SequentiallyConsistent))
+        say("bulk: renewed ", all.Renewed.Load(.SequentiallyConsistent))
+        say("bulk: wrong ", all.Wrong.Load(.SequentiallyConsistent))
+    }
+    call.Leave()
+}
+
+fn say(what String, number usize) void {
+    call.Say(what)
+    call.SayNumber(number)
+    call.Say("\n")
+}
+
+extern c fn begin(number usize) never as _start {
+    // SAFETY: the other threads begin at the end of this.
+    unsafe {
+        all.What = number
+        const shared = blocks.PagesFor(threads)
+        const memory = give(sharedAt, shared)
+        match blocks.Open(gate, memory, shared, sharedAt, 0) {
+            Some(disk): { all.Disk = disk }
+            None: { panic("there is no disk") }
+        }
+        for list in 1..threads {
+            const from = stacksAt + usize.From(list) * stackSize * 2
+            discard give(from, stackSize / page)
+            discard must(call.Start(work, from + stackSize, usize.From(list)), "a thread")
+        }
+    }
+    work(0)
+}
