@@ -30,6 +30,9 @@ const MostListeners usize = 1024
 const listenerSize usize = 48
 /// The most ports for messages.
 const MostPorts usize = 1024
+// How often a port gets a number by chance, and how often any number, until every one had its turn.
+const mixedTries usize = 64
+const portTries usize = mixedTries + 16384
 const portSize usize = 128
 /// In front of each message in a stream: its size in four bytes, its port in four, and its address in sixteen.
 const MessageMark usize = 24
@@ -1070,11 +1073,8 @@ methods Stack {
         const peer = if to.IsNobody() { address.Loop(true) } else { to }
         const ours = self.mineFor(peer) else { return .None }
         var mine usize = 0
-        for turn in none..16448 {
-            self.lastPort = if turn < 64 { self.somePort(self.short(peer), self.lastPort + 1 + turn) } else {
-                (self.lastPort + 1) % 16384
-            }
-            const wanted = self.lastPort + 49152
+        for turn in none..portTries {
+            const wanted = self.nextPort(self.short(peer), turn)
             // Nobody calls itself.
             if self.find(ours, peer, port, wanted) != 0 || wanted == port && ours.Same(peer) { continue }
             mine = wanted
@@ -1105,10 +1105,8 @@ methods Stack {
     /// Gives the number of the listener, or nothing when the port is taken.
     fn Listen(&self, mine address.Address, port usize) Option<usize> {
         if port != 0 return self.listenAt(mine, port)
-        for turn in none..16384 {
-            discard turn
-            self.lastPort = self.somePort(self.short(mine), self.lastPort + 1)
-            const found = self.listenAt(mine, self.lastPort + 49152) else { continue }
+        for turn in none..portTries {
+            const found = self.listenAt(mine, self.nextPort(self.short(mine), turn)) else { continue }
             return .Some(found)
         }
         .None
