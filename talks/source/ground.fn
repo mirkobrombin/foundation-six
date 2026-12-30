@@ -3,6 +3,7 @@ package six.talks
 
 import std.atomic
 import six.address
+import six.call
 import six.flow
 import six.ring
 import six.store
@@ -35,6 +36,8 @@ const linesAt usize = page * 3
 const countersAt usize = page * 7
 const lineSize usize = 64
 const countersOfOne usize = 256
+// A place keeps the memory of streams that had no more bytes than this.
+const keptSize usize = 1 << 16
 
 // Numbers in the line of a place. The state is written last.
 const stateAt usize = 0
@@ -127,6 +130,21 @@ fn StreamIn(ground usize, places usize, size usize, place usize, isOut bool, isG
 /// Makes both streams of a place empty. Nobody may use them meanwhile.
 fn ClearStreams(ground usize, place usize) void {
     store.Clear(ground + countersAt + place * countersOfOne, countersOfOne)
+}
+
+/// Stops showing the memory of the streams of a place that nobody needs any more, if much went through them. Both sides
+/// do this, first the one that knows the internet, and then the program gives that memory back with `Erase`.
+fn HideStreams(ground usize, places usize, size usize, place usize) bool {
+    const counters = ground + countersAt + place * countersOfOne
+    // SAFETY: bounds: the callers name one of the places.
+    unsafe {
+        const out = volatileRead(pointerFromAddress<*const usize>(counters))
+        const into = volatileRead(pointerFromAddress<*const usize>(counters + flow.CounterRoom))
+        if size <= keptSize || out <= keptSize && into <= keptSize return false
+    }
+    const from = ground + streamsAt(places) + place * 2 * size
+    discard call.Forget(call.None, from, from + 2 * size)
+    true
 }
 
 // Reads a number from the line of a place.

@@ -393,6 +393,41 @@ fn testPlaces(sockets talks.Sockets) void {
     if !isAgain { panic("a place does not come back") }
 }
 
+fn paid() usize { must(call.Look(purse), "to look at the purse") }
+
+// The memory of a connection comes back when it is over. A server has to wait for one.
+fn testMemory(sockets talks.Sockets) void {
+    const buffer = buffersAt + servers * bufferSize
+    call.Sleep(house.TicksAt(soon(300)))
+    const before = paid()
+    const socket = needs(sockets.Connect(goalOf(1), soon(30000)), "to call")
+    for turn in none..64 {
+        discard turn
+        discard needs(sockets.Write(socket, piece(buffer, bufferSize), 0), "to write")
+        var taken usize = 0
+        while taken < bufferSize {
+            const more = needs(sockets.Read(socket, buffer, bufferSize - taken, 0), "to read")
+            if more == 0 { panic("a server ended early") }
+            taken += more
+        }
+    }
+    const most = paid()
+    if most < before + streamSize { panic("the streams took no memory") }
+    sockets.End(socket)
+    discard needs(sockets.Read(socket, buffer, 1, 0), "to read the end")
+    sockets.Close(socket)
+    for turn in none..200 {
+        discard turn
+        if paid() < before + bufferSize {
+            call.Say("talk: a connection gave its memory back\n")
+            return
+        }
+        call.Sleep(house.TicksAt(soon(50)))
+    }
+    call.SayNumber(paid() - before)
+    panic(" bytes of a connection never came back")
+}
+
 fn testMany(count usize, mayFail bool) void {
     const memory = give(groundAt, talks.PagesFor(places, streamSize))
     const size = talks.SocketsSize(places)
@@ -432,6 +467,7 @@ fn testMany(count usize, mayFail bool) void {
         startThread(readPair, servers + callers, servers + callers)
         startThread(writePair, servers + callers + 1, servers + callers + 1)
         waitUntil(crowd.Callers, 7)
+        if !mayFail { testMemory(sockets) }
         sockets.Unlisten(crowd.Listener)
         waitUntil(crowd.Others, before + 5)
         const broken = crowd.Broken.Load(.Acquire)

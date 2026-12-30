@@ -125,20 +125,34 @@ fn BeginSockets(gate usize, memory usize, ground usize, places usize, size usize
     const door = numberOf(call.NewDoor())
     const ringer = numberOf(call.NewGate(door, ringMark))
     const timer = numberOf(call.NewTimer(ringer, late))
-    const bell = numberOf(call.NewGate(door, bellMark))
-    if door == call.None || ringer == call.None || timer == call.None || bell == call.None return .None
+    if door == call.None || ringer == call.None || timer == call.None return .None
     const rest = mine + (placesAt + places * placeSize + page - 1) / page * page
-    const net = Begin(gate, bell, memory, ground, places, size, rest) else { return .None }
+    if !IsFit(places, size) return .None
     // SAFETY: the memory belongs to this from now on, and no other thread knows it yet.
     unsafe {
         const all = pointerFromAddress<*heart>(mine)
         (*all).Door = door
         (*all).Ringer = ringer
         (*all).Timer = timer
-        (*all).Net = net
+        // The service may fail while it hears of this program for the first time.
+        for turn in none..mostTries {
+            const bell = numberOf(call.NewGate(door, bellMark + turn))
+            if bell == call.None return .None
+            match Begin(gate, bell, memory, ground, places, size, rest) {
+                Some(net): {
+                    (*all).Net = net
+                    (*all).Deaths.Store(asSmall(turn), .SequentiallyConsistent)
+                    return .Some(Sockets { At = mine })
+                }
+                None: { pause(turn) }
+            }
+        }
     }
-    .Some(Sockets { At = mine })
+    .None
 }
+
+// Between two tries to reach a service that fails: none at first, since the next one is mostly there already.
+fn pause(turn usize) void { if turn > 8 { call.Sleep(house.TicksAt(house.Elapsed() + (10 << 20))) } }
 
 fn numberOf(outcome Result<usize, call.Refusal>) usize {
     match outcome {
@@ -331,11 +345,28 @@ methods Sockets {
         isNews
     }
 
+    // Gives the memory of a free place back, unless a thread still copies for its old socket: then it stays until the
+    // place is free again. The caller has the lock.
+    fn giveBack(self, place usize) void {
+        const taking = self.placeAt(place, takeLockAt)
+        const giving = self.placeAt(place, giveLockAt)
+        // SAFETY: the memory lives as long as the program, and with both locks nobody copies.
+        unsafe {
+            if !house.TryLock(*wordOf(taking)) return
+            if house.TryLock(*wordOf(giving)) {
+                (*self.all()).Net.giveBack(place)
+                self.unlock(giving)
+            }
+            self.unlock(taking)
+        }
+    }
+
     // Puts a place back into the list, and tells listeners that miss one. The caller has the lock.
     fn setFree(self, place usize, isLooker bool) void {
         // SAFETY: the memory lives as long as the program.
         unsafe {
             (*self.all()).Net.setFree(place)
+            self.giveBack(place)
             if (*self.all()).IsShort.Swap(0, .SequentiallyConsistent) == 0 return
             for index in none..MostListeners {
                 const one = self.listenerOf(index)
@@ -363,14 +394,17 @@ methods Sockets {
                 isRight = (*all).Net.Again(bell)
                 if isRight { break }
                 // It failed once more just now.
-                if turn > 8 { call.Sleep(house.TicksAt(house.Elapsed() + (10 << 20))) }
+                pause(turn)
             }
             if !isRight { (*all).IsGone = 1 }
             // Threads that ask for a place just now still have it, and look themselves how that went.
             (*all).Net.freeCount = 0
             for place in none..(*all).Net.Places {
                 (*all).Net.setUsed(place)
-                if self.load(self.placeAt(place, askedAt)) == 0 { (*all).Net.setFree(place) }
+                if self.load(self.placeAt(place, askedAt)) == 0 {
+                    (*all).Net.setFree(place)
+                    self.giveBack(place)
+                }
             }
             for place in none..(*all).Net.Places { self.ring(self.placeAt(place, eventAt), true) }
             discard call.Wake((*all).Deaths, 1 << 30)
