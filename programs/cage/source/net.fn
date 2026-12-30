@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.cageservice
+
+import std.atomic
+import six.cage
+import six.call
+import six.house
+import six.links
+import six.ring
+import six.store
+
+// Serves the network card of the container with the protocol of `links`. One thread does everything. It copies packets
+// between the places of its client and those on the desk, so a driver never sees the memory of the client. What was on
+// the way when a container ends is lost, as on any wire.
+
+const linkAt usize = clientsAt
+const low usize = 0xffffffff
+const goesOn usize = 1
+const isNews usize = 2
+
+struct Card {
+    // The bell of this thread.
+    gate usize
+    isHere bool
+    mark usize
+    memory usize
+    places usize
+    large usize
+    bell usize
+    toSend ring.Ring
+    sent ring.Ring
+    empty ring.Ring
+    came ring.Ring
+    // Which container the numbers behind this belong to, and the next place for each direction.
+    round usize
+    nextSent usize
+    nextCame usize
+}
+
+fn newCard(gate usize) Card {
+    const nothing = ring.Taker(linkAt, linkAt, 1)
+    Card {
+        gate = gate
+        isHere = false
+        mark = 0
+        memory = call.None
+        places = 0
+        large = 0
+        bell = call.None
+        toSend = nothing
+        sent = nothing
+        empty = nothing
+        came = nothing
+        round = call.None
+        nextSent = 0
+        nextCame = 0
+    }
+}
+
+methods Card {
+    fn leave(&self) void {
+        if !self.isHere return
+        self.isHere = false
+        const pages = links.PagesFor(self.places, self.large)
+        discard call.TakeAway(call.None, linkAt, linkAt + pages * page)
+        discard call.Drop(self.memory)
+        if self.bell != call.None { discard call.Drop(self.bell) }
+        self.bell = call.None
+    }
+
+    fn join(&self, mark usize, memory usize, places usize, large usize) usize {
+        if memory == call.None return links.Refused
+        const has = call.Look(memory) else error {
+            discard error
+            return links.Refused
+        }
+        // One client is enough, and the last one counts, because the one before may have failed.
+        self.leave()
+        const isFit = places >= 2 && places <= links.MostPlaces && places % 2 == 0 && large <= links.MostLarge
+        if !isFit || has < links.PagesFor(places, large) return links.Refused
+        if !show(memory, linkAt, links.PagesFor(places, large), call.Read | call.Write) return links.Refused
+        self.isHere = true
+        self.mark = mark
+        self.memory = memory
+        self.places = places
+        self.large = large
+        self.toSend = links.RingIn(linkAt, links.ToSend, false)
+        self.sent = links.RingIn(linkAt, links.Sent, true)
+        self.empty = links.RingIn(linkAt, links.Empty, false)
+        self.came = links.RingIn(linkAt, links.Came, true)
+        links.Done
+    }
+
+    fn serve(&self, mark usize, &message call.Message) void {
+        const what = message.Words[0]
+        const attached = call.Attached(&message)
+        if what == links.Join {
+            const isReady = awaitReady(cage.Net) != call.None
+            const answer = if isReady { self.join(mark, attached, message.Words[1], message.Words[2]) } else {
+                links.Refused
+            }
+            if answer != links.Done && attached != call.None { discard call.Drop(attached) }
+            const most = get(deskAt + cage.DeskSectors)
+            const carries = if most > links.MostSize - links.LeastSize { links.MostSize - links.LeastSize } else { most }
+            message.Words = [answer, get(deskAt + cage.DeskAddress), carries, 0, 0, 0, 0, 0]
+            return
+        }
+        const isKnown = self.isHere && self.mark == mark
+        if what == links.Bell && isKnown && attached != call.None {
+            if self.bell != call.None { discard call.Drop(self.bell) }
+            self.bell = attached
+            message.Words[0] = links.Done
+            return
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        if what == cage.Renew && (mark & house.MayChange) != 0 {
+            // SAFETY: the gate never changes.
+            unsafe { discard call.Note(here.Notes, renew) }
+            message.Words[0] = links.Done
+            return
+        }
+        message.Words[0] = if !isKnown { links.Unknown } else if what == links.Look { links.Done } else {
+            links.Refused
+        }
+    }
+
+    // Where a place of the client lies, and 0 for one that cannot be.
+    fn placeAt(self, place usize) usize {
+        const from = linkAt + links.Heads * page
+        if place < self.places return from + place * links.PlaceSize
+        if place >= self.places + self.large return 0
+        from + (self.places * links.PlaceSize + page - 1) / page * page + (place - self.places) * links.LargeSize
+    }
+
+    // Whether a container is ready. The caller has the lock. All empty places lie on the desk of a new one first.
+    fn isReady(&self) bool {
+        if load32(deskAt) != usize.From(cage.Ready) || load32(deskAt + cage.DeskKind) != cage.Net return false
+        // SAFETY: the numbers are atomic.
+        unsafe {
+            const round = usize.From(here.Round.Load(.SequentiallyConsistent))
+            if round == self.round return true
+            self.round = round
+            self.nextSent = 0
+            self.nextCame = 0
+            for index in none..cage.NetSlots {
+                const slot = slotAt(cage.NetSlots + index)
+                (*word(slot + cage.SlotWork)).Store(small(cage.Receive), .Relaxed)
+                (*word(slot)).Store(cage.Asked, .SequentiallyConsistent)
+            }
+        }
+        true
+    }
+
+    // Where the packet of a slot lies here, or 0 when the container says nonsense. The caller has the lock.
+    fn roomOf(self, slot usize) usize {
+        const room = get(slot + cage.SlotRoom)
+        // SAFETY: the lock guards what is shown.
+        unsafe {
+            const end = here.Guest * page
+            return if room % 8 != 0 || end < cage.NetRoomSize || room > end - cage.NetRoomSize { 0 } else {
+                guestAt + room
+            }
+        }
+    }
+
+    fn canSend(self) bool {
+        const state = load32(slotAt(self.nextSent))
+        state != usize.From(cage.Asked) && state != usize.From(cage.Taken)
+    }
+
+    fn hasPacket(self) bool {
+        load32(slotAt(cage.NetSlots + self.nextCame)) == usize.From(cage.Done)
+    }
+
+    // Moves everything that can be moved. Gives whether there was something.
+    fn pump(&self) bool {
+        if !self.isHere return false
+        lock()
+        var hasSent = false
+        var hasCome = false
+        const isReady = self.isReady()
+        var isGood = true
+        while isReady && isGood && self.canSend() {
+            const next = self.toSend.Take() else { break }
+            isGood = self.send(next & low, next >> 32)
+            hasSent = true
+        }
+        while isReady && isGood && self.hasPacket() {
+            // What cannot be a packet takes no place of the client.
+            if !self.isPacket() {
+                self.askNext()
+                continue
+            }
+            const place = self.empty.Take() else { break }
+            isGood = self.receive(place)
+            hasCome = true
+        }
+        unlock()
+        const isBroken = self.toSend.IsBroken || self.empty.IsBroken || self.sent.IsBroken || self.came.IsBroken
+        if !isGood || isBroken {
+            self.leave()
+            return true
+        }
+        if hasSent { ringBell() }
+        hasSent || hasCome
+    }
+
+    fn send(&self, place usize, size usize) bool {
+        const from = self.placeAt(place)
+        const isFit = size >= links.LeastSize + links.HeadSize && size <= links.MostSize + links.HeadSize
+        if from == 0 || !isFit return false
+        const slot = slotAt(self.nextSent)
+        const room = self.roomOf(slot)
+        if room != 0 {
+            const packet = store.Piece {
+                From = from + links.HeadSize Size = size - links.HeadSize
+            }
+            packet.CopyTo(room)
+            // SAFETY: the place on the desk belongs to this side as long as nothing is asked there.
+            unsafe {
+                (*word(slot + cage.SlotWork)).Store(small(cage.Send), .Relaxed)
+                (*word(slot + cage.SlotBytes)).Store(small(packet.Size), .Relaxed)
+                (*word(slot)).Store(cage.Asked, .SequentiallyConsistent)
+            }
+            self.nextSent = (self.nextSent + 1) % cage.NetSlots
+        }
+        discard self.sent.Give(place)
+        true
+    }
+
+    fn receive(&self, place usize) bool {
+        if place >= self.places return false
+        const to = self.placeAt(place)
+        const slot = slotAt(cage.NetSlots + self.nextCame)
+        const packet = store.Piece {
+            From = self.roomOf(slot) Size = self.sizeOf(slot)
+        }
+        // The head says nothing but that the packet lies in one place.
+        put(to, 0)
+        // SAFETY: the place has room for a head and the longest packet.
+        unsafe { volatileWrite(pointerFromAddress<*u32>(to + 8), 0x10000) }
+        packet.CopyTo(to + links.HeadSize)
+        self.askNext()
+        self.came.Give(packet.Size + links.HeadSize << 32 | place)
+    }
+
+    fn isPacket(self) bool {
+        const slot = slotAt(cage.NetSlots + self.nextCame)
+        self.roomOf(slot) != 0 && load32(slot + cage.SlotBytes) >= links.LeastSize
+    }
+
+    // The container could change the number after a look, so a longer packet is always cut.
+    fn sizeOf(self, slot usize) usize {
+        const size = load32(slot + cage.SlotBytes)
+        if size > links.MostSize || size < links.LeastSize { links.MostSize } else { size }
+    }
+
+    // Gives the place of the last packet back to the container.
+    fn askNext(&self) void {
+        // SAFETY: the place on the desk belongs to this side when it is done.
+        unsafe { (*word(slotAt(cage.NetSlots + self.nextCame))).Store(cage.Asked, .SequentiallyConsistent) }
+        self.nextCame = (self.nextCame + 1) % cage.NetSlots
+    }
+
+    // The gate to wake the client, or none when it is awake or has nothing to do.
+    fn sleeper(&self) usize {
+        if !self.isHere || self.bell == call.None return call.None
+        const isNeeded = self.came.Waiting() != 0 || self.sent.Waiting() > self.places / 8
+        if isNeeded && links.DoesSleep(linkAt, links.ClientSleeps) { self.bell } else { call.None }
+    }
+
+    // Whether nothing is left to do, so that this thread can sleep until somebody wakes it.
+    fn rest(&self) bool {
+        if !self.isHere return true
+        links.SetSleeps(linkAt, links.CardSleeps, 1)
+        lock()
+        const isReady = self.isReady()
+        const isLeft = isReady && (self.canSend() && self.toSend.Waiting() != 0 ||
+            self.hasPacket() && self.empty.Waiting() != 0)
+        unlock()
+        !isLeft
+    }
+
+    fn run(&self) never {
+        var message = call.Empty()
+        var isAnswer = false
+        while true {
+            const isBusy = self.pump() || !self.rest()
+            const bell = self.sleeper()
+            if bell != call.None { discard call.Note(bell, links.Awake) }
+            if isBusy {
+                if self.isHere { links.SetSleeps(linkAt, links.CardSleeps, 0) }
+                if !isAnswer continue
+                discard call.Note(self.gate, goesOn)
+            }
+            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            isAnswer = false
+            if self.isHere { links.SetSleeps(linkAt, links.CardSleeps, 0) }
+            match heard {
+                Ok(mark): {
+                    self.serve(mark, &message)
+                    isAnswer = true
+                }
+                Err(error): match error {
+                    Lost: {
+                        if message.Words[0] == house.End { call.Leave() }
+                        if self.isHere && self.mark == message.Words[0] { self.leave() }
+                    }
+                    Noted: {}
+                    _: { call.Leave() }
+                }
+            }
+        }
+        call.Leave()
+    }
+}
+
+extern c fn carry(index usize) never as six_cage_carry {
+    discard index
+    var card = newCard(must(call.NewGate(door, 0), "a gate"))
+    card.run()
+}
+
+// Turns news of the container into notes at the door, where the thread above sleeps.
+extern c fn hear(index usize) never as six_cage_hear {
+    discard index
+    const gate = must(call.NewGate(door, 0), "a gate")
+    const news = word(deskAt + cage.DeskNews)
+    // SAFETY: the number is atomic, and the desk stays.
+    unsafe {
+        while true {
+            const seen = (*news).Load(.SequentiallyConsistent)
+            discard call.Note(gate, isNews)
+            discard call.Wait(*news, seen, 0)
+        }
+    }
+    call.Leave()
+}

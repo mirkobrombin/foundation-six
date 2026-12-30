@@ -6,12 +6,15 @@
  * The desk: memory that this kernel shares with the program that serves its device to others. The same layout is
  * written down in cage/source/cage.fn.
  */
-#define SIX_PAGES	2
-#define SIX_SLOTS	32
-#define SIX_ROOM	131072
+#define SIX_PAGES	5
+#define SIX_DISK_SLOTS	32
+#define SIX_DISK_ROOM	131072
+/* So many places for packets to send, and as many for those that come. */
+#define SIX_NET_SLOTS	128
+#define SIX_NET_ROOM	2048
 
 enum { SIX_STARTING, SIX_READY, SIX_FAILED };
-enum { SIX_DISK = 1 };
+enum { SIX_DISK = 1, SIX_NET };
 enum { SIX_READS_ONLY = 1 };
 enum { SIX_FREE, SIX_ASKED, SIX_TAKEN, SIX_DONE };
 enum { SIX_READ = 1, SIX_WRITE, SIX_FLUSH };
@@ -23,6 +26,7 @@ struct six_head {
 	unsigned int flags;
 	unsigned int slots;
 	unsigned char address[8];
+	unsigned int news;
 };
 
 struct six_slot {

@@ -91,8 +91,8 @@ fn forget(mark usize) void {
     }
 }
 
-// Waits until a container is ready, and gives its number, or none when it has no disk.
-fn awaitDisk() usize {
+// Waits until a container is ready, and gives its number, or none when it does not have a device of this kind.
+fn awaitReady(kind usize) usize {
     // SAFETY: the numbers are atomic.
     unsafe {
         const until = call.Ticks() + house.Pace() * patience
@@ -100,7 +100,7 @@ fn awaitDisk() usize {
             const round = usize.From(here.Round.Load(.SequentiallyConsistent))
             const state = (*word(deskAt)).Load(.SequentiallyConsistent)
             if state == cage.Ready {
-                return if load32(deskAt + cage.DeskKind) == cage.Disk { round } else { call.None }
+                return if load32(deskAt + cage.DeskKind) == kind { round } else { call.None }
             }
             // A container without a disk ends, and the next one may find it.
             if isLate(call.Wait(*word(deskAt), state, until)) {
@@ -140,7 +140,7 @@ fn copyRoom(round usize, room usize, move Move, size usize, isOut bool) bool {
     // lock is taken.
     unsafe {
         const isThere = usize.From(here.Round.Load(.SequentiallyConsistent)) == round && room % page == 0 &&
-            room / page + cage.SlotRoomSize / page <= here.Guest
+            room / page + cage.DiskRoomSize / page <= here.Guest
         if isThere {
             for at in none..(size + page - 1) / page {
                 const wanted = placeIn(move, at)
@@ -169,7 +169,7 @@ fn ask(worker usize, move Move) usize {
     // SAFETY: the place on the desk belongs to this worker.
     unsafe {
         while true {
-            const round = awaitDisk()
+            const round = awaitReady(cage.Disk)
             if round == call.None return blocks.Failed
             const sectors = get(deskAt + cage.DeskSectors)
             const size = sectors * sectorSize
@@ -220,7 +220,7 @@ fn small(value usize) u32 {
 
 fn move(worker usize, client Client, from usize, what usize, first usize, count usize, list usize) usize {
     if count == 0 || count > blocks.MostPages || list >= blocks.Lists return blocks.Refused
-    if awaitDisk() == call.None return blocks.Failed
+    if awaitReady(cage.Disk) == call.None return blocks.Failed
     const size = get(deskAt + cage.DeskSectors) * sectorSize
     const end = (size + page - 1) / page
     if first >= end || count > end - first return blocks.Refused
@@ -241,7 +241,7 @@ fn serve(worker usize, mark usize, &message call.Message) void {
     const what = message.Words[0]
     const attached = call.Attached(&message)
     if what == blocks.Join {
-        message.Words[0] = if awaitDisk() == call.None { blocks.Failed } else {
+        message.Words[0] = if awaitReady(cage.Disk) == call.None { blocks.Failed } else {
             joinClient(mark, attached, message.Words[1])
         }
         message.Words[1] = get(deskAt + cage.DeskSectors) * sectorSize

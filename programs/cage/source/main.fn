@@ -60,6 +60,8 @@ const deviceName usize = 8
 // So long, in milliseconds, may one request take, and the start of a container.
 const patience usize = 20000
 const mostFailures usize = 5
+// The kind of a device in its settings.
+const classNetwork usize = 2
 
 @layout(c)
 struct Client {
@@ -213,6 +215,8 @@ fn endContainer() void {
             (*state).Store(cage.Again, .SequentiallyConsistent)
             discard call.Wake(*state, 8)
         }
+        discard (*word(deskAt + cage.DeskNews)).Add(1, .SequentiallyConsistent)
+        discard call.Wake(*word(deskAt + cage.DeskNews), 8)
         if here.Guest != 0 { discard call.TakeAway(call.None, guestAt, guestAt + here.Guest * page) }
         here.Guest = 0
         unlock()
@@ -451,6 +455,14 @@ fn beginAgain(isEnded bool, isWanted bool) void {
     }
 }
 
+// Memory for the stack of a thread, as the address behind it.
+fn newStack(index usize) usize {
+    const from = stacksAt + index * stackSize * 2
+    const memory = must(call.NewMemory(stackSize / page), "memory")
+    if !show(memory, from, stackSize / page, call.Read | call.Write) { panic("a stack cannot be seen") }
+    from + stackSize
+}
+
 fn start(number usize) void {
     // SAFETY: the other threads begin at the end of this.
     unsafe {
@@ -467,11 +479,11 @@ fn start(number usize) void {
         if !show(here.Desk, deskAt, cage.DeskPages, call.Read | call.Write) { panic("the desk cannot be seen") }
         resetDevice()
         beginContainer()
-        for index in none..mostWorkers {
-            const from = stacksAt + index * stackSize * 2
-            const memory = must(call.NewMemory(stackSize / page), "memory")
-            if !show(memory, from, stackSize / page, call.Read | call.Write) { panic("a stack cannot be seen") }
-            discard must(call.Start(work, from + stackSize, index), "a thread")
+        if device.Shadow[2] >> 24 == classNetwork {
+            discard must(call.Start(carry, newStack(0), 0), "a thread")
+            discard must(call.Start(hear, newStack(1), 0), "a thread")
+        } else {
+            for index in none..mostWorkers { discard must(call.Start(work, newStack(index), index), "a thread") }
         }
     }
     watchContainer()
