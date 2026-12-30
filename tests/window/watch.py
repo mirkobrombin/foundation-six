@@ -136,7 +136,8 @@ for turn in range(rounds + 1):
                     file.write(b"P6\n%d %d\n255\n" % (width, height) + pixels)
             break
 try:
-    for _ in range(20 if frail else 1):
+    # A service that fails often rests for up to five seconds before it begins again, and nobody hears a key meanwhile.
+    for _ in range(60 if frail else 1):
         press("f10")
         time.sleep(0.2)
 except (OSError, ValueError):
