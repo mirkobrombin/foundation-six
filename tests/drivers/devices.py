@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Tests a driver of Linux in a container with a disk of a virtual machine, after build.sh and container/build.sh.
+"""Tests drivers of Linux in a container with devices of a virtual machine, after build.sh and container/build.sh.
 
-  disk.py LINUX [DEVICE] [MEGABYTES]
+  devices.py LINUX DEVICE [MEGABYTES]
 
-LINUX is the program that container/build.sh made. DEVICE is virtio (with our own driver as well) or nvme. Each round
-starts a machine, and the bytes in the file of its disk are compared with what the system read and wrote:
+LINUX is the program that container/build.sh made. DEVICE is a disk, virtio (with our own driver as well) or nvme, or a
+network card, virtio-net or e1000e. A card is on one wire with a card that our own driver has. Packets of all sizes go
+both ways at once, and each byte is compared. With a disk each round starts a machine, and the bytes in the file of its
+disk are compared with what the system read and wrote:
   read   a disk with random bytes, whose sum has to be the same inside and outside, also with our own driver
   write  the system fills the disk, and the file has to have every byte
   renew  the same, while containers are ended again and again
@@ -23,7 +25,11 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 WORK = ROOT / "build" / "drivers"
 PAGE = 4096
-DEVICES = {
+CARDS = {
+    "virtio-net": "virtio-net-pci,netdev=one,iommu_platform=on,disable-legacy=on",
+    "e1000e": "e1000e,netdev=one",
+}
+DISKS = {
     "virtio": "virtio-blk-pci,drive=disk,iommu_platform=on,disable-legacy=on",
     "nvme": "nvme,drive=disk,serial=six",
 }
@@ -69,21 +75,28 @@ def make_box(linux):
     pack(folder, WORK / "box")
 
 
-def run(name, what, disk, device):
+def start(name, what, *devices):
+    """Starts a system with these devices, and gives what it said."""
     services = WORK / "services"
     services.write_text((HERE / f"{name}.services").read_text().replace("WHAT", str(what)))
     bundle = WORK / "bundle.cpio"
-    files = [str(WORK / "box")] if name == "linux" else []
+    files = [str(WORK / "box")] if name != "own" else []
     subprocess.run([str(ROOT / "system/make.sh"), str(bundle), str(ROOT / "build/keys"), str(services), *files], check=True)
     machine = subprocess.run(
-        [str(ROOT / "run.sh"), "-drive", f"file={disk},if=none,id=disk,format=raw,cache=unsafe", "-device", DEVICES[device]],
+        [str(ROOT / "run.sh"), *devices],
         env={**os.environ, "BUNDLE": str(bundle), "MEMORY": "512", "LIMIT": os.environ.get("LIMIT", "200")},
         stdout=subprocess.PIPE, text=True, errors="replace")
-    said = dict(re.findall(r"bulk: (\w+) (\d+)", machine.stdout))
     (WORK / "output").write_text(machine.stdout)
+    return machine.stdout
+
+
+def run(name, what, disk, device):
+    """Lets the program bulk use the disk, and gives its numbers."""
+    drive = f"file={disk},if=none,id=disk,format=raw,cache=unsafe"
+    output = start(name, what, "-drive", drive, "-device", DISKS[device])
+    said = dict(re.findall(r"bulk: (\w+) (\d+)", output))
     if "wrong" not in said:
-        print(machine.stdout[-6000:])
-        sys.exit(f"{name}: no result, code {machine.returncode}")
+        sys.exit(output[-6000:] + f"\n{name}: no result")
     print(f"  {name}: " + ", ".join(f"{key} {value}" for key, value in said.items()))
     return {key: int(value) for key, value in said.items()}
 
@@ -94,11 +107,14 @@ def check(good, what):
         sys.exit(1)
 
 
-def main():
-    linux, device = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "virtio"
-    size = int(sys.argv[3] if len(sys.argv) > 3 else 64) << 20
-    WORK.mkdir(parents=True, exist_ok=True)
-    make_box(linux)
+def test_card(device):
+    output = start("wire", 0, "-netdev", "hubport,id=one,hubid=0", "-device", CARDS[device], "-netdev",
+        "hubport,id=two,hubid=0", "-device", CARDS["virtio-net"].replace("one", "two"))
+    print(output[-1500:])
+    check("all bytes right" in output, f"{device} sends and receives every byte")
+
+
+def test_disk(device, size):
     disk = WORK / "disk"
     own = ["own"] if device == "virtio" else []
 
@@ -118,6 +134,16 @@ def main():
         check(said["wrong"] == 0 and (what != 3 or said["renewed"] > 0), f"{name} writes and reads again{ending}")
         check(bool((numbers_of(disk) == wanted(size // PAGE)).all()), "every byte is in the file")
     disk.unlink()
+
+
+def main():
+    linux, device = sys.argv[1:3]
+    WORK.mkdir(parents=True, exist_ok=True)
+    make_box(linux)
+    if device in CARDS:
+        test_card(device)
+    else:
+        test_disk(device, int(sys.argv[3] if len(sys.argv) > 3 else 64) << 20)
 
 
 main()
