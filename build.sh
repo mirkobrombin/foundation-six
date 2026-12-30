@@ -62,7 +62,7 @@ image() {
 }
 
 programs='first ask answer many rules stray device'
-services='disk files look change sinit frail net inet names wire talk pair linux'
+services='screen disk files look change sinit frail net inet names wire talk pair linux paint'
 made=$(ls -lL "$(command -v "$compiler")")
 if [ "$made" != "$(cat build/compiler 2> /dev/null)" ]; then
     rm -f build/six build/bundle/personality

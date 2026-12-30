@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.virtio
+
+import six.call
+import six.queue
+import six.store
+
+// One queue of a device with everything that a driver needs for it: its pages, what is kept about it, a number behind
+// each token, and the list of parts of the next chain. All of it lies in a stretch of `WayPages` pages.
+
+/// The pages of a queue with what belongs to it.
+const WayPages usize = 8
+const keptAt usize = 3 * page
+const numbersAt usize = 5 * page
+const partsAt usize = 6 * page
+const seenAt usize = 7 * page
+/// The most parts of a chain.
+const MostParts usize = page / 16
+
+fn put(at usize, value usize) void {
+    // SAFETY: the callers name a number of their own.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+fn get(at usize) usize {
+    // SAFETY: the callers name a number of their own.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+struct Way {
+    Queue queue.Queue
+    index usize
+    from usize
+    bell usize
+    // How many parts the next chain has so far, and how many of them the device only reads.
+    parts usize
+    readable usize
+}
+
+/// A queue of a device in memory of this program, which is zeros.
+///
+/// SAFETY: the stretch belongs to the queue alone.
+fn NewWay(index usize, from usize) Way {
+    Way {
+        Queue = queue.New(1, from, from + keptAt, false)
+        index = index
+        from = from
+        bell = 0
+        parts = 0
+        readable = 0
+    }
+}
+
+/// Shows the memory of such a stretch to the device, which writes only to one page of it. Gives false when that fails.
+fn ShowWay(&device Device, memory usize, from usize) bool {
+    const list = from + seenAt
+    device.Show(memory, 0, 2, call.Read, list) &&
+        device.Show(memory, 2, 1, call.Read | call.Write, list + 16)
+}
+
+methods Way {
+    /// Connects the queue, which the device forgot, and lets its interrupts come through a vector.
+    fn Begin(&self, device Device, vector usize) void {
+        const entries = device.Entries(self.index)
+        const size = if entries > queue.MostEntries { queue.MostEntries } else { entries }
+        store.Clear(self.from, queue.Pages * page)
+        self.Queue = queue.New(size, self.from, self.from + keptAt, device.Has(Events))
+        self.bell = device.Connect(self.index, size, self.from + seenAt, vector)
+        self.parts = 0
+        self.readable = 0
+    }
+
+    /// Adds a part to the next chain. Those that the device reads come first.
+    fn Part(&self, address usize, size usize, isRead bool) void {
+        if self.parts == MostParts { panic("a chain has too many parts") }
+        const at = self.from + partsAt + self.parts * 16
+        put(at, address)
+        put(at + 8, size)
+        self.parts += 1
+        if isRead { self.readable += 1 }
+    }
+
+    /// Offers the chain. The number comes back when the device is done.
+    fn Offer(&self, number usize) void {
+        const token = self.Queue.Add(self.from + partsAt, self.parts, self.readable) else {
+            panic("a queue has less room than it said")
+        }
+        put(self.from + numbersAt + token * 8, number)
+        self.parts = 0
+        self.readable = 0
+    }
+
+    /// The number that came with a chain.
+    fn NumberOf(self, token usize) usize {
+        get(self.from + numbersAt + token * 8)
+    }
+
+    /// Tells the device about what was offered, if it has to know.
+    fn Tell(&self) void {
+        if self.Queue.MustTell() { Tell(self.bell, self.index) }
+    }
+}

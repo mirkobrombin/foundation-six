@@ -65,6 +65,7 @@ One line for each service, in the order in which they start. A line that begins 
 | --- | --- | --- |
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
 | `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. The last thing is `keep:641`, memory for the users of its clients. From bit 8 on: megabytes of cache |
+| `screen` | a virtio graphics card, protocol in `screens` | which card, from 0 |
 | `net` | a virtio network card, protocol in `links` | which card, from 0 |
 | `inet` | TCP, UDP and ICMP over that card, protocol in `talks` | the address, or 0 to ask the network for one |
 | `names` | finds the addresses of names with DNS, protocol in `names` | none |
@@ -73,8 +74,8 @@ The number of `inet` holds the address in its lowest 32 bits, with the first par
 it has the size of the network, such as 24, and from bit 40 on the last part of the address of the gateway, or 0
 without one.
 
-`look`, `wire`, `talk` and `frail` are tests: they read every file, send packets, talk over TCP and UDP, and let
-another service die at work.
+`look`, `wire`, `talk`, `paint` and `frail` are tests: they read every file, send packets, talk over TCP and
+UDP, draw pictures, and let another service die at work.
 
 A disk, the files and a network card may fail at any time. Their clients ask again, share their memory again
 with the new one, and go on. Packets on the way get lost, and `inet` sends them again, so that connections last when the
@@ -134,3 +135,29 @@ with the mark `house.End` is gone. It then finishes its work and leaves. After t
 
 `linux/build.sh` builds the same packages into a program for Linux, `build/tool`. It reads the same images,
 measures, and tests the readers with damaged images and the queue with a device that breaks the rules.
+
+## Screens
+
+`screen` shows pictures for one client, the program that puts all windows together. The pictures are memory of the
+client, and the card reads them from there. `screen` cannot see them.
+
+- `Add` tells about a picture once. `Show` puts it on a screen with the next frame. The offer goes through shared
+  memory, and only a service that sleeps gets a message.
+- For each frame the client hears its number and its time, and for each picture when nobody reads it any more. Of
+  several pictures for the same frame only the last one is seen.
+- `NextFrame` says when the next frame comes, so the client can sleep until shortly before that.
+- `MovePointer` needs no frame.
+- The client waits for one number in shared memory, together with those of other services, by `call.WaitAny`. When
+  `screen` ends, however it ends, the core changes that number. `Again` begins with the new one, which gets the same
+  pictures.
+
+A virtio card has no beat of its own. `screen` counts the frames, as often as the screen says that it shows one, or 60
+times in a second. It uses no functions of the card for drawing.
+
+`tests/screens/watch.py` starts a system and compares every pixel of the screen with what `paint` drew:
+
+    system/make.sh paint.cpio KEYS system/paint.services
+    tests/screens/watch.py paint.cpio DISK
+
+`system/sizes.services` changes the size of the screens from outside, with SCREENS=2 also of a second one, and in
+`system/frailpaint.services` the service fails every 1.1 seconds.

@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.paint
+
+import six.call
+import six.screens
+
+// The pictures of this test, and what the other side has to find on the screen.
+
+const none usize = 0
+const page usize = 4096
+const picturesAt usize = 3 << 40
+const pictureStep usize = 1 << 30
+const pictures usize = 3
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("paint: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn expect(isRight bool, what String) void {
+    if !isRight {
+        call.Say("paint: ")
+        panic(what)
+    }
+}
+
+fn give(from usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+// Every pattern has another pixel at each place. The highest byte is one that nobody may look at.
+fn pixel(x usize, y usize, pattern usize) usize {
+    const blue = x + pattern * 37 & 255
+    const green = y + pattern * 11 & 255
+    const red = (x / 256 * 16 + y / 256 * 64 + pattern * 13) & 255
+    0xaa << 24 | red << 16 | green << 8 | blue
+}
+
+fn put(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        0
+    }
+    // SAFETY: the callers stay within a picture.
+    unsafe { *pointerFromAddress<*u32>(at) = number }
+}
+
+struct Canvas {
+    Number usize
+    Memory usize
+    From usize
+    Width usize
+    Height usize
+}
+
+fn newCanvas(number usize, width usize, height usize) Canvas {
+    const from = picturesAt + number * pictureStep
+    Canvas {
+        Number = number
+        Memory = give(from, (width * height * 4 + page - 1) / page)
+        From = from
+        Width = width
+        Height = height
+    }
+}
+
+methods Canvas {
+    fn all(self) screens.Area {
+        screens.Area {
+            X = 0
+            Y = 0
+            Width = self.Width
+            Height = self.Height
+        }
+    }
+
+    fn fill(self, area screens.Area, pattern usize) void {
+        for y in area.Y..area.Y + area.Height {
+            const line = self.From + y * self.Width * 4
+            for x in area.X..area.X + area.Width { put(line + x * 4, pixel(x, y, pattern)) }
+        }
+    }
+
+    fn picture(self) screens.Picture {
+        screens.Picture {
+            Memory = self.Memory
+            Offset = 0
+            Width = self.Width
+            Height = self.Height
+            Line = self.Width * 4
+            Format = .Bgrx
+        }
+    }
+}
+
+fn sayNumbers(values [6]usize, count usize) void {
+    for at in none..count {
+        call.Say(" ")
+        call.SayNumber(values[at])
+    }
+}
+
+// Tells the other side what is on a screen now: its number, a size and a pattern, and an area with another pattern. The other
+// side looks at every pixel within so many milliseconds.
+fn ask(screen usize, width usize, height usize, pattern usize, area screens.Area, other usize, time usize) void {
+    call.Say("paint: look")
+    sayNumbers([screen, width, height, pattern, 0, 0], 4)
+    sayNumbers([area.X, area.Y, area.Width, area.Height, other, time], 6)
+    call.Say("\n")
+    call.Sleep(call.Ticks() + time * call.TicksPerMillisecond())
+}
+
+fn look(width usize, height usize, pattern usize, area screens.Area, other usize) void {
+    ask(0, width, height, pattern, area, other, 700)
+    call.Say("paint: goes on\n")
+}

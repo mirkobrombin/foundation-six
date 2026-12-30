@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.events
+
+import std.atomic
+import six.call
+import six.ring
+
+// How a service tells one client what happened, through memory that both see. Each event is the time and one more
+// number. The client waits for one number in that memory, so it can wait for several services at once with
+// `call.WaitAny`, and the same number says when the service is gone.
+
+/// The bytes in front of the events.
+const HeadSize usize = 256
+/// The bytes that an event takes.
+const EventSize usize = 16
+/// Where the number lies that the client waits for. A token of `call.NewToken` sets the bit `GoneBit` there.
+const NewsAt usize = 0
+
+const sleepsAt usize = 64
+const countersAt usize = 128
+
+/// Something that happened.
+struct Event {
+    /// When, in ticks of the processor.
+    Time usize
+    What usize
+}
+
+/// The side of the service.
+struct Teller {
+    memory usize
+    ring ring.Ring
+    isNews bool
+}
+
+/// The side of the client.
+struct Hearer {
+    memory usize
+    ring ring.Ring
+    gone usize
+}
+
+fn wordOf(at usize) *atomic.Atomic<u32> {
+    // SAFETY: the callers name a number in the shared memory.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(at) }
+}
+
+/// The side of the service in shared memory of zeros, with room for so many events, a power of two.
+///
+/// SAFETY: the memory has `HeadSize` bytes and `EventSize` more for each event.
+fn Sending(memory usize, count usize) Teller {
+    Teller {
+        memory = memory
+        ring = ring.Giver(memory + HeadSize, memory + countersAt, count * 2)
+        isNews = false
+    }
+}
+
+/// The side of the client in the same memory. When it begins anew with another service it says another turn, so that
+/// the token of the one before, which may go late, does not count any more.
+///
+/// SAFETY: the same as for `Sending`.
+fn Hearing(memory usize, count usize, turn usize) Hearer {
+    Hearer {
+        memory = memory
+        ring = ring.Taker(memory + HeadSize, memory + countersAt, count * 2)
+        gone = 1 + turn % 2
+    }
+}
+
+methods Teller {
+    /// How many more events have room.
+    fn Room(&self) usize {
+        self.ring.Room() / 2
+    }
+
+    /// Adds an event. Gives false when there is no room. `Publish` follows after the last one of a group.
+    fn Send(&self, time usize, what usize) bool {
+        if self.Room() == 0 return false
+        self.isNews = true
+        self.ring.Give(time) && self.ring.Give(what)
+    }
+
+    /// Wakes the client if it sleeps and something was added.
+    fn Publish(&self) void {
+        if !self.isNews return
+        self.isNews = false
+        // The events are out before this side looks whether the other one sleeps.
+        atomic.Fence(.SequentiallyConsistent)
+        // SAFETY: bounds: both numbers lie in the head.
+        unsafe {
+            if (*wordOf(self.memory + sleepsAt)).Load(.SequentiallyConsistent) == 0 return
+            const news = wordOf(self.memory + NewsAt)
+            // The two lowest bits belong to tokens.
+            discard (*news).Add(4, .SequentiallyConsistent)
+            discard call.Wake(*news, 1 << 30)
+        }
+    }
+
+    /// Whether the client broke the rules.
+    fn IsBroken(self) bool {
+        self.ring.IsBroken
+    }
+}
+
+methods Hearer {
+    /// The next event, if there is one.
+    fn Take(&self) Option<Event> {
+        // Both numbers of an event have to be there.
+        if self.ring.Waiting() < 2 return .None
+        const time = self.ring.Take() else { return .None }
+        const what = self.ring.Take() else { return .None }
+        .Some(Event {
+            Time = time
+            What = what
+        })
+    }
+
+    /// Says that this program goes to sleep, and gives what to wait for. It gives nothing when something came
+    /// already or the service is gone. `Rise` follows in any case.
+    fn Rest(&self) Option<call.Expected> {
+        // SAFETY: bounds: both numbers lie in the head.
+        unsafe {
+            const news = (*wordOf(self.memory + NewsAt)).Load(.SequentiallyConsistent)
+            (*wordOf(self.memory + sleepsAt)).Store(1, .SequentiallyConsistent)
+            atomic.Fence(.SequentiallyConsistent)
+            if (usize.From(news) & self.gone) != 0 || self.ring.Waiting() >= 2 return .None
+            return .Some(call.Expected {
+                Address = self.memory + NewsAt
+                Value = usize.From(news)
+            })
+        }
+    }
+
+    /// Says that this program is awake.
+    fn Rise(self) void {
+        // SAFETY: bounds: the number lies in the head.
+        unsafe { (*wordOf(self.memory + sleepsAt)).Store(0, .SequentiallyConsistent) }
+    }
+
+    /// The bit that the token of this service sets when the service ends.
+    fn GoneBit(self) usize {
+        self.gone
+    }
+
+    /// Whether the service ended. What it had told before can still be taken.
+    fn IsGone(self) bool {
+        // SAFETY: bounds: the number lies in the head.
+        unsafe {
+            const news = (*wordOf(self.memory + NewsAt)).Load(.SequentiallyConsistent)
+            return (usize.From(news) & self.gone) != 0
+        }
+    }
+
+    /// Whether the service broke the rules.
+    fn IsBroken(self) bool {
+        self.ring.IsBroken
+    }
+}

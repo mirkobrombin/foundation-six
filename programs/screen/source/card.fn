@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.screen
+
+import six.call
+import six.screens
+import six.store
+import six.virtio
+
+// What this program asks of the card (VIRTIO 1.3, section 5.7.6), and what comes back.
+
+const askScreens usize = 0x100
+const askCreate usize = 0x101
+const askForget usize = 0x102
+const askScanout usize = 0x103
+const askFlush usize = 0x104
+const askTransfer usize = 0x105
+const askAttach usize = 0x106
+const askPlate usize = 0x10a
+const askPointer usize = 0x300
+const askMove usize = 0x301
+const saysDone usize = 0x1100
+const saysScreens usize = 0x1101
+const saysPlate usize = 0x1104
+const fence usize = 1
+const headSize usize = 24
+
+const hasPlates usize = 1 << 1
+
+// A page of requests with room for short answers. Each of them has a slot.
+const slotsAt usize = 3 << 40
+const slotSize usize = 128
+const answerAt usize = 64
+const mostSlots usize = page / slotSize
+
+// A page for what does not fit there: the list of screens, what one of them says about itself, and the pointer.
+const longAt usize = slotsAt + page
+const listAt usize = longAt
+const listSize usize = headSize + screens.MostScreens * 24
+const plateAt usize = longAt + 1024
+const plateSize usize = headSize + 8 + screens.PlateSize
+const pointerAt usize = longAt + 3072
+
+// Where the pages of a picture lie, for the device. Behind a fence they are in one row.
+const rowsAt usize = 4 << 40
+const mostRowPages usize = 64
+const rowSize usize = 16
+
+// Where this program sees the addresses of its own pages for the device.
+const seenAt usize = 5 << 40
+
+/// What a request was for.
+enum Kind {
+    Nothing
+    /// Reads the changed part of a picture.
+    Transfer
+    /// Lets a screen show a picture, or a changed part of it.
+    Flush
+    List
+    Plate
+    /// Connects a screen with a picture. Nothing follows from the answer.
+    Scanout
+    /// Somebody waits for the answer.
+    Settle
+}
+
+struct Slot {
+    Kind Kind
+    Who usize
+}
+
+fn slotAt(slot usize) usize {
+    slotsAt + slot * slotSize
+}
+
+fn answerIn(slot usize) usize {
+    const answer = store.Piece {
+        From = slotAt(slot) + answerAt
+        Size = headSize
+    }
+    answer.Word(0)
+}
+
+fn numberOfFormat(format usize) usize {
+    match format {
+        0: 2
+        1: 1
+        2: 134
+        _: 67
+    }
+}
+
+struct Card {
+    device virtio.Device
+    control virtio.Way
+    cursor virtio.Way
+    slots [32]Slot
+    freeSlots usize
+    fences usize
+    rowPages usize
+}
+
+methods Card {
+    // Whether so many more requests can be made at once.
+    fn hasRoom(self, count usize) bool {
+        self.freeSlots >= count && self.control.Queue.Free() >= count * 2
+    }
+
+    // Begins a request in a free slot. The callers looked for room.
+    fn begin(&self, what usize, kind Kind, who usize) usize {
+        for slot in none..mostSlots {
+            if self.slots[slot].Kind != .Nothing { continue }
+            self.slots[slot] = Slot {
+                Kind = kind
+                Who = who
+            }
+            self.freeSlots -= 1
+            store.Clear(slotAt(slot), slotSize)
+            self.head(slotAt(slot), what)
+            return slot
+        }
+        panic("no request is free")
+    }
+
+    // Every request has a fence, so its answer says that the work is done.
+    fn head(&self, at usize, what usize) void {
+        self.fences += 1
+        store.PutWord(at, what)
+        store.PutWord(at + 4, fence)
+        store.PutLong(at + 8, self.fences)
+    }
+
+    fn seen(self, address usize) usize {
+        get(seenAt + (address - slotsAt) / page * 8) + address % page
+    }
+
+    // Sends a request of so many bytes, whose answer is short.
+    fn send(&self, slot usize, size usize) void {
+        self.control.Part(self.seen(slotAt(slot)), size, true)
+        self.control.Part(self.seen(slotAt(slot) + answerAt), headSize, false)
+        self.control.Offer(slot)
+    }
+
+    // The same with a long answer, which goes elsewhere.
+    fn sendFor(&self, slot usize, size usize, answer usize, answerSize usize) void {
+        store.Clear(answer, answerSize)
+        self.control.Part(self.seen(slotAt(slot)), size, true)
+        self.control.Part(self.seen(answer), answerSize, false)
+        self.control.Offer(slot)
+    }
+
+    fn free(&self, slot usize) void {
+        self.slots[slot].Kind = .Nothing
+        self.freeSlots += 1
+    }
+
+    fn askList(&self) void {
+        self.sendFor(self.begin(askScreens, .List, 0), headSize, listAt, listSize)
+    }
+
+    fn askForPlate(&self, screen usize) void {
+        const slot = self.begin(askPlate, .Plate, screen)
+        store.PutWord(slotAt(slot) + 24, screen)
+        self.sendFor(slot, 32, plateAt, plateSize)
+    }
+
+    fn create(&self, number usize, width usize, height usize, format usize) usize {
+        const slot = self.begin(askCreate, .Settle, 0)
+        const at = slotAt(slot)
+        store.PutWord(at + 24, number + 1)
+        store.PutWord(at + 28, numberOfFormat(format))
+        store.PutWord(at + 32, width)
+        store.PutWord(at + 36, height)
+        self.send(slot, 40)
+        slot
+    }
+
+    // Writes down where the device sees the pages of a picture. Gives how many rows they form, or 0 when there are too
+    // many.
+    fn putRows(self, list usize, pages usize) usize {
+        var rows usize = 0
+        var begin usize = 0
+        while begin < pages {
+            const address = get(list + begin * 8)
+            var end = begin + 1
+            while end < pages && get(list + end * 8) == address + (end - begin) * page { end += 1 }
+            if rows == self.rowPages * page / rowSize return 0
+            const at = rowsAt + rows * rowSize
+            store.PutLong(at, address)
+            store.PutLong(at + 8, (end - begin) * page)
+            rows += 1
+            begin = end
+        }
+        rows
+    }
+
+    // How many parts the request needs that names so many rows.
+    fn partsFor(self, rows usize) usize {
+        (rows * rowSize + page - 1) / page + 2
+    }
+
+    fn attach(&self, number usize, rows usize) usize {
+        const slot = self.begin(askAttach, .Settle, 0)
+        const at = slotAt(slot)
+        store.PutWord(at + 24, number + 1)
+        store.PutWord(at + 28, rows)
+        self.control.Part(self.seen(at), 32, true)
+        var left = rows * rowSize
+        var row usize = 0
+        while left != 0 {
+            const size = if left < page { left } else { page }
+            self.control.Part(get(seenAt + (2 + row) * 8), size, true)
+            left -= size
+            row += 1
+        }
+        self.control.Part(self.seen(at + answerAt), headSize, false)
+        self.control.Offer(slot)
+        slot
+    }
+
+    fn forget(&self, number usize) usize {
+        const slot = self.begin(askForget, .Settle, 0)
+        store.PutWord(slotAt(slot) + 24, number + 1)
+        self.send(slot, 32)
+        slot
+    }
+
+    fn putArea(self, at usize, area screens.Area) void {
+        store.PutWord(at, area.X)
+        store.PutWord(at + 4, area.Y)
+        store.PutWord(at + 8, area.Width)
+        store.PutWord(at + 12, area.Height)
+    }
+
+    // Lets the device read a part of a picture whose lines have so many pixels.
+    fn transfer(&self, number usize, width usize, area screens.Area, kind Kind) usize {
+        const slot = self.begin(askTransfer, kind, number)
+        const at = slotAt(slot)
+        self.putArea(at + 24, area)
+        store.PutLong(at + 40, (area.Y * width + area.X) * 4)
+        store.PutWord(at + 48, number + 1)
+        self.send(slot, 56)
+        slot
+    }
+
+    // Connects a screen with a picture, or with nothing when the number is `NoPicture`.
+    fn connect(&self, screen usize, number usize, area screens.Area) void {
+        const slot = self.begin(askScanout, .Scanout, 0)
+        const at = slotAt(slot)
+        self.putArea(at + 24, area)
+        store.PutWord(at + 40, screen)
+        store.PutWord(at + 44, if number == screens.NoPicture { 0 } else { number + 1 })
+        self.send(slot, 48)
+    }
+
+    fn flush(&self, screen usize, number usize, area screens.Area) void {
+        const slot = self.begin(askFlush, .Flush, screen)
+        const at = slotAt(slot)
+        self.putArea(at + 24, area)
+        store.PutWord(at + 40, number + 1)
+        self.send(slot, 48)
+    }
+
+    // Moves the pointer, and gives it a new shape as well if wanted. One such request is on the way at a time.
+    fn point(&self, isNew bool, place usize, shape usize, hotX usize, hotY usize) void {
+        store.Clear(pointerAt, slotSize)
+        self.head(pointerAt, if isNew { askPointer } else { askMove })
+        store.PutWord(pointerAt + 24, place >> 32)
+        store.PutWord(pointerAt + 28, place & 0xffff)
+        store.PutWord(pointerAt + 32, place >> 16 & 0xffff)
+        store.PutWord(pointerAt + 40, if shape == screens.NoPicture { 0 } else { shape + 1 })
+        store.PutWord(pointerAt + 44, hotX)
+        store.PutWord(pointerAt + 48, hotY)
+        self.cursor.Part(self.seen(pointerAt), 56, true)
+        self.cursor.Part(self.seen(pointerAt + answerAt), headSize, false)
+        self.cursor.Offer(0)
+    }
+
+    fn tell(&self) void {
+        self.control.Tell()
+        self.cursor.Tell()
+    }
+}
+
+fn newCard($device virtio.Device) Card {
+    // The queues write to their memory at once.
+    const first = give(queuesAt, virtio.WayPages)
+    const second = give(queuesAt + queueStep, virtio.WayPages)
+    var card = Card {
+        device = device
+        control = virtio.NewWay(0, queuesAt)
+        cursor = virtio.NewWay(1, queuesAt + queueStep)
+        slots = [Slot { Kind = .Nothing Who = 0 }; 32]
+        freeSlots = mostSlots
+        fences = 0
+        rowPages = if device.IsFenced() { 1 } else { mostRowPages }
+    }
+    card.show(first, second)
+    card
+}
+
+methods Card {
+    fn show(&self, first usize, second usize) void {
+        const memory = give(slotsAt, 2)
+        discard give(seenAt, 1)
+        const rows = give(rowsAt, self.rowPages)
+        const isShown = virtio.ShowWay(&self.device, first, queuesAt) &&
+            virtio.ShowWay(&self.device, second, queuesAt + queueStep) &&
+            self.device.Show(memory, 0, 2, call.Read | call.Write, seenAt) &&
+            self.device.Show(rows, 0, self.rowPages, call.Read, seenAt + 16)
+        if !isShown { panic("the card sees no memory") }
+    }
+
+    // Starts the device again. It forgets all pictures and shows nothing.
+    fn restart(&self) void {
+        self.device.Agree(virtio.Events | hasPlates)
+        self.control.Begin(self.device, 0)
+        self.cursor.Begin(self.device, 0)
+        for slot in none..mostSlots { self.slots[slot].Kind = .Nothing }
+        self.freeSlots = mostSlots
+        if self.device.Vectors > 1 { self.device.AskForChanges(1) }
+        self.device.Go()
+    }
+}

@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.paint
+
+import six.alone
+import six.call
+import six.screens
+
+// Tests the screens. It draws pictures whose every pixel is known, says what has to be on the screen, and somebody
+// outside of the machine looks (tests/screens). With number 1 it tries everything once, and with number 2 screens that
+// change their size. With a larger one it shows so many frames while the program with the card may fail at any time. An
+// odd number leaves the looks out.
+//
+// It begins with a purse and a gate to the screens.
+
+const gate usize = 1
+const sharedAt usize = 2 << 40
+const waitingAt usize = 1 << 40
+
+struct Easel {
+    screens screens.Screens
+    shared usize
+    canvases [3]Canvas
+    isFree [16]bool
+    // What was heard: the last frame, how many, and changes of the screens.
+    last screens.Frame
+    frames usize
+    changes usize
+    deaths usize
+}
+
+fn noFrame() screens.Frame {
+    screens.Frame {
+        Time = 0
+        Screen = 0
+        Picture = screens.NoPicture
+        Number = 0
+    }
+}
+
+methods Easel {
+    // Takes news, or sleeps until some come. Gives false when none came before a date.
+    fn hear(&self, date usize) bool {
+        self.screens.Wake()
+        while true {
+            const next = self.screens.Take() else {
+                expect(!self.screens.Meeting.IsBroken, "the screens broke the rules")
+                if !self.screens.Meeting.IsAlive() return true
+                var isLate = false
+                const word = self.screens.Meeting.Rest() else {
+                    self.screens.Meeting.Rise()
+                    continue
+                }
+                // SAFETY: the page belongs to this program.
+                unsafe { *pointerFromAddress<*call.Expected>(waitingAt) = word }
+                match call.WaitAny(waitingAt, 1, date) {
+                    Ok(value): { discard value }
+                    Err(error): { isLate = error == .Late }
+                }
+                self.screens.Meeting.Rise()
+                if isLate return false
+                continue
+            }
+            match next {
+                Shown(frame): {
+                    self.last = frame
+                    self.frames += 1
+                }
+                Free(picture): {
+                    expect(picture < 16 && !self.isFree[picture], "a picture is free twice")
+                    self.isFree[picture] = true
+                }
+                Changed(screen): {
+                    discard screen
+                    self.changes += 1
+                }
+            }
+            return true
+        }
+        false
+    }
+
+    fn soon(self) usize {
+        call.Ticks() + 2000 * call.TicksPerMillisecond()
+    }
+
+    fn show(&self, number usize, area screens.Area) void {
+        self.showOn(0, number, area)
+    }
+
+    fn showOn(&self, screen usize, number usize, area screens.Area) void {
+        expect(self.isFree[number], "a picture is shown before it is free")
+        self.isFree[number] = false
+        expect(self.screens.Show(screen, number, area), "too many pictures wait")
+    }
+
+    // Shows a picture and waits until it is on the screen and free again.
+    fn present(&self, number usize, area screens.Area) void {
+        self.presentOn(0, number, area)
+    }
+
+    fn presentOn(&self, screen usize, number usize, area screens.Area) void {
+        self.showOn(screen, number, area)
+        const before = self.frames
+        while self.frames == before || !self.isFree[number] {
+            expect(self.hear(self.soon()), "a picture is not shown")
+        }
+        expect(self.last.Picture == number && self.last.Screen == screen, "another picture is shown")
+    }
+
+    // Begins anew. What the old one told is not true any more, and the new one gets all pictures again.
+    fn begin(&self) void {
+        self.deaths += 1
+        while !self.screens.Again() || !self.addAll() { call.Sleep(call.Ticks() + call.TicksPerMillisecond()) }
+    }
+
+    fn addAll(&self) bool {
+        for number in none..pictures {
+            if !self.screens.Add(number, self.canvases[number].picture()) return false
+            self.isFree[number] = true
+        }
+        true
+    }
+}
+
+fn sayScreen(index usize, screen screens.Screen) void {
+    call.Say("paint: screen")
+    sayNumbers([index, screen.Width, screen.Height, screen.X, screen.Y, screen.Rate], 6)
+    sayNumbers([screen.WidthInMillimetres, screen.HeightInMillimetres, 0, 0, 0, 0], 2)
+    call.Say("\n")
+}
+
+fn newEasel() Easel {
+    const shared = give(sharedAt, screens.Pages)
+    discard give(waitingAt, 1)
+    const opened = screens.Open(gate, shared, sharedAt) else { panic("no screens answer") }
+    const first = opened.Get(0)
+    for index in none..opened.Count { if opened.Get(index).IsOn { sayScreen(index, opened.Get(index)) } }
+    expect(first.IsOn && first.Width <= 4096 && first.Height <= 2304, "the first screen has a wrong size")
+    var easel = Easel {
+        screens = opened
+        shared = shared
+        canvases = [newCanvas(0, first.Width, first.Height), newCanvas(1, first.Width, first.Height),
+            newCanvas(2, first.Width, first.Height)]
+        isFree = [true; 16]
+        last = noFrame()
+        frames = 0
+        changes = 0
+        deaths = 0
+    }
+    if !easel.addAll() {
+        expect(!easel.screens.Meeting.IsAlive(), "a picture is refused")
+        easel.begin()
+    }
+    easel
+}
+
+fn area(x usize, y usize, width usize, height usize) screens.Area {
+    screens.Area {
+        X = x
+        Y = y
+        Width = width
+        Height = height
+    }
+}
+
+fn checkPixels(&easel Easel) void {
+    const one = easel.canvases[0]
+    const nothing = area(0, 0, 0, 0)
+    one.fill(one.all(), 1)
+    easel.present(0, one.all())
+    look(one.Width, one.Height, 1, nothing, 0)
+    // More is drawn than told, and only what is told may be seen.
+    const told = area(37, 211, 503, 97)
+    one.fill(one.all(), 2)
+    easel.present(0, told)
+    look(one.Width, one.Height, 1, told, 2)
+    // Two parts of the same picture in one frame.
+    const other = area(700, 5, 211, 400)
+    one.fill(one.all(), 1)
+    easel.show(0, area(37, 211, 503, 50))
+    while !easel.isFree[0] { expect(easel.hear(easel.soon()), "a picture is not free") }
+    easel.present(0, area(37, 261, 503, 47))
+    look(one.Width, one.Height, 1, nothing, 0)
+    one.fill(other, 3)
+    easel.present(0, other)
+    look(one.Width, one.Height, 1, other, 3)
+    // Of two pictures for the same frame only the second one is seen.
+    const second = easel.canvases[1]
+    const third = easel.canvases[2]
+    second.fill(second.all(), 4)
+    third.fill(third.all(), 5)
+    const before = easel.last.Number
+    easel.show(1, second.all())
+    easel.present(2, third.all())
+    while !easel.isFree[1] { expect(easel.hear(easel.soon()), "a picture that nobody saw is not free") }
+    look(third.Width, third.Height, 5, nothing, 0)
+    expect(easel.last.Number - before <= 2, "too many frames for two pictures")
+    // Dark, and back.
+    easel.show(1, second.all())
+    while easel.last.Picture != 1 { expect(easel.hear(easel.soon()), "a picture is not shown") }
+    look(second.Width, second.Height, 4, nothing, 0)
+    call.Say("paint: every pixel that changed was told\n")
+}
+
+// Shows two pictures in turn as fast as it can, and looks at the times of the frames.
+fn checkBeat(&easel Easel, count usize) void {
+    const period = easel.screens.Get(0).Period
+    easel.present(0, easel.canvases[0].all())
+    const first = easel.last
+    var longest usize = 0
+    var before = first
+    for turn in none..count {
+        const number = turn % 2
+        easel.show(number, area(turn % 1000, 0, 16, 16))
+        while easel.last.Number == before.Number || !easel.isFree[number] {
+            expect(easel.hear(easel.soon()), "a frame does not come")
+        }
+        const now = easel.last
+        expect(now.Number == before.Number + 1, "a frame has a wrong number")
+        expect(now.Time > before.Time && (now.Time - before.Time) % period == 0, "a frame is beside the beat")
+        const step = (now.Time - before.Time) / period
+        if step > longest { longest = step }
+        before = now
+    }
+    call.Say("paint: ")
+    call.SayNumber(count)
+    call.Say(" frames took")
+    sayNumbers([(before.Time - first.Time) / period, longest, 0, 0, 0, 0], 2)
+    call.Say(" beats, all and the longest one\n")
+    // A program that never waits for a frame still gets not more than one for each beat.
+    const from = call.Ticks()
+    const old = easel.frames
+    var shown usize = 0
+    while call.Ticks() - from < 60 * period {
+        for number in none..2 {
+            if !easel.isFree[number] { continue }
+            easel.show(number, area(shown % 1000, 20, 16, 16))
+            shown += 1
+        }
+        discard easel.hear(easel.soon())
+    }
+    const seen = easel.frames - old
+    call.Say("paint: ")
+    call.SayNumber(shown)
+    call.Say(" pictures in 60 beats became ")
+    call.SayNumber(seen)
+    call.Say(" frames\n")
+    expect(seen <= 62 && seen >= 30, "a wrong count of frames")
+    // What is still on its way comes before the next test.
+    while easel.hear(call.Ticks() + 100 * call.TicksPerMillisecond()) {}
+}
+
+fn checkRules(&easel Easel) void {
+    const good = easel.canvases[0].picture()
+    var bad = good
+    expect(!easel.screens.Add(0, good), "a number was given twice")
+    expect(!easel.screens.Add(64, good), "a number is too large")
+    bad.Height += 1
+    expect(!easel.screens.Add(9, bad), "a picture is larger than its memory")
+    bad = good
+    bad.Line += 4
+    expect(!easel.screens.Add(9, bad), "a line has a wrong size")
+    bad = good
+    bad.Offset = 8
+    expect(!easel.screens.Add(9, bad), "a picture begins within a page")
+    bad = good
+    bad.Width = 0
+    expect(!easel.screens.Add(9, bad), "a picture without pixels")
+    bad = good
+    bad.Offset = page
+    expect(!easel.screens.Add(9, bad), "a picture ends behind its memory")
+    bad.Height -= 2
+    expect(easel.screens.Add(9, bad), "a picture behind an offset is refused")
+    expect(!easel.screens.Point(9, 0, 0), "a pointer has a wrong size")
+    expect(easel.screens.Remove(9) && !easel.screens.Remove(9), "a picture does not go")
+    easel.present(0, area(0, 0, 0, 0))
+    expect(!easel.screens.Remove(0), "a picture went from the screen")
+    // Many come and go, as when somebody drags the corner of a window.
+    for turn in none..300 {
+        bad = good
+        bad.Height = 1 + turn % good.Height
+        expect(easel.screens.Add(10 + turn % 50, bad), "a picture is refused after many")
+        if turn >= 20 { expect(easel.screens.Remove(10 + (turn - 20) % 50), "a picture stays after many") }
+    }
+    for turn in none..20 { expect(easel.screens.Remove(40 + turn), "a picture stays") }
+    // Whoever breaks the rules has to begin anew.
+    expect(easel.screens.Show(0, 0, area(1, 0, good.Width, 1)), "no room")
+    while easel.screens.Meeting.IsAlive() { expect(easel.hear(easel.soon()), "a picture beside its edge was taken") }
+    expect(easel.screens.Again() && easel.addAll(), "nobody can begin anew")
+    easel.present(2, easel.canvases[2].all())
+    look(good.Width, good.Height, 5, area(0, 0, 0, 0), 0)
+    call.Say("paint: every wrong request was refused\n")
+}
+
+fn checkPointer(&easel Easel) void {
+    const side = screens.PointerSide
+    const canvas = newCanvas(3, side, side)
+    canvas.fill(canvas.all(), 7)
+    var picture = canvas.picture()
+    picture.Format = .Bgra
+    expect(easel.screens.Add(3, picture) && easel.screens.Point(3, 5, 9), "the pointer is refused")
+    for step in none..50 {
+        easel.screens.MovePointer(0, 100 + step * 3, 200 + step)
+        easel.screens.Wake()
+        call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+    }
+    expect(!easel.screens.Remove(3), "the pointer went away")
+    expect(easel.screens.Point(screens.NoPicture, 0, 0) && easel.screens.Remove(3), "the pointer stays")
+    call.Say("paint: the pointer moved to 247 249\n")
+}
+
+fn checkDark(&easel Easel) void {
+    const before = easel.frames
+    expect(easel.screens.Show(0, screens.NoPicture, area(0, 0, 0, 0)), "no room")
+    while easel.frames == before { expect(easel.hear(easel.soon()), "the screen stays") }
+    expect(easel.last.Picture == screens.NoPicture, "the screen is not dark")
+    for number in none..pictures { expect(easel.screens.Remove(number), "a picture stays on a dark screen") }
+    expect(easel.addAll(), "a picture does not come back")
+    call.Say("paint: the screen was dark\n")
+}
+
+// Asks for another size of a screen from outside, as when somebody drags the corner of the window of a virtual machine.
+fn resize(&easel Easel, screen usize, width usize, height usize) void {
+    call.Say("paint: resize")
+    sayNumbers([screen, width, height, 0, 0, 0], 3)
+    call.Say("\n")
+    const before = easel.changes
+    const date = call.Ticks() + 10000 * call.TicksPerMillisecond()
+    while easel.changes == before || easel.screens.Get(screen).Width != width {
+        expect(easel.hear(date), "the screen keeps its size")
+    }
+    const now = easel.screens.Get(screen)
+    expect(now.IsOn && now.Height == height, "the screen has another height")
+}
+
+fn followSizes(&easel Easel) void {
+    const sizes [8]usize = [1024, 640, 1600, 900, 800, 600, 1280, 720]
+    easel.canvases[0].fill(easel.canvases[0].all(), 1)
+    easel.present(0, easel.canvases[0].all())
+    var old usize = 0
+    for turn in none..4 {
+        const number = turn + 4
+        const width = sizes[turn * 2]
+        const height = sizes[turn * 2 + 1]
+        resize(&easel, 0, width, height)
+        const canvas = newCanvas(number, width, height)
+        canvas.fill(canvas.all(), 20 + turn)
+        expect(easel.screens.Add(number, canvas.picture()), "a picture of the new size is refused")
+        easel.present(number, canvas.all())
+        look(width, height, 20 + turn, area(0, 0, 0, 0), 0)
+        expect(easel.screens.Remove(old), "the old picture stays")
+        old = number
+    }
+    call.Say("paint: the screen had four other sizes\n")
+    if easel.screens.Count > 1 { useSecond(&easel, old) }
+}
+
+// Turns a second screen on. Each shows a picture of its own, and then both the same one.
+fn useSecond(&easel Easel, first usize) void {
+    expect(!easel.screens.Get(1).IsOn, "the second screen is on already")
+    resize(&easel, 1, 640, 480)
+    const canvas = newCanvas(9, 640, 480)
+    canvas.fill(canvas.all(), 30)
+    expect(easel.screens.Add(9, canvas.picture()), "a picture for the second screen is refused")
+    easel.presentOn(1, 9, canvas.all())
+    const nothing = area(0, 0, 0, 0)
+    ask(1, 640, 480, 30, nothing, 0, 700)
+    call.Say("paint: goes on\n")
+    look(1280, 720, 23, nothing, 0)
+    easel.presentOn(0, 9, canvas.all())
+    look(640, 480, 30, nothing, 0)
+    expect(easel.screens.Remove(first) && !easel.screens.Remove(9), "the wrong picture goes")
+    call.Say("paint: two screens had pictures of their own\n")
+}
+
+// Shows frames while the other side may fail. The pictures stay here, so the last one comes back each time.
+fn outlive(&easel Easel, count usize) void {
+    const size = easel.canvases[0].all()
+    var looks usize = 0
+    var turn usize = 0
+    while turn < count {
+        const number = turn % 2
+        const mark = area(turn * 7 % (size.Width - 40), turn * 3 % (size.Height - 40), 40, 40)
+        easel.canvases[number].fill(size, 10 + turn / 100)
+        easel.canvases[number].fill(mark, turn)
+        const before = easel.frames
+        easel.show(number, size)
+        while easel.screens.Meeting.IsAlive() && (easel.frames == before || !easel.isFree[number]) {
+            discard easel.hear(easel.soon())
+        }
+        if easel.screens.Meeting.IsAlive() && turn % 50 == 49 && count % 2 == 0 {
+            ask(0, size.Width, size.Height, 10 + turn / 100, mark, turn, 250)
+            const isSeen = easel.screens.Meeting.IsAlive()
+            call.Say(if isSeen { "paint: goes on\n" } else { "paint: that look does not count\n" })
+            if isSeen { looks += 1 }
+        }
+        if easel.screens.Meeting.IsAlive() {
+            turn += 1
+            continue
+        }
+        easel.begin()
+    }
+    call.Say("paint: ")
+    call.SayNumber(count)
+    call.Say(" frames, looks at the screen:")
+    sayNumbers([looks, 0, 0, 0, 0, 0], 1)
+    call.Say(", the screens began anew: ")
+    call.SayNumber(easel.deaths)
+    call.Say("\n")
+}
+
+extern c fn begin(count usize) never as _start {
+    var easel = newEasel()
+    if count == 1 {
+        checkPixels(&easel)
+        checkBeat(&easel, 120)
+        checkPointer(&easel)
+        checkRules(&easel)
+        checkDark(&easel)
+    } else if count == 2 { followSizes(&easel) } else { outlive(&easel, count) }
+    call.Say("paint: ok\n")
+    call.Leave()
+}

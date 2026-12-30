@@ -16,6 +16,8 @@ const maker usize = 0x1af4
 /// The kinds of devices.
 const Network usize = 1
 const Disk usize = 2
+const Screens usize = 16
+const Input usize = 18
 
 /// Both sides say from which entry of a queue on they want to be told.
 const Events usize = 1 << 29
@@ -31,7 +33,11 @@ const lostDevice usize = 64
 
 // Where this program sees a device, one window after the other.
 const windows usize = 1 << 40
+const windowStep usize = 1 << 28
 const noVector usize = 0xffff
+const mostAtOnce usize = 512
+/// Below this address `Show` decides where a device sees memory.
+const OwnPlaces usize = 1 << 34
 
 /// A device that a driver works with.
 @layout(c)
@@ -122,6 +128,11 @@ fn Find(&bus pci.Bus, kind usize, last usize) usize {
 /// Starts a device again and agrees with it on what is wanted and offered. When it reaches for memory
 /// that it was not shown, the gate gets the bits.
 fn Open(board usize, bus pci.Bus, number usize, wanted usize, gate usize, bits usize) Device {
+    OpenBeside(0, board, bus, number, wanted, gate, bits)
+}
+
+/// The same for a program with several devices. Each one has another place, from 0 to 255, for its windows.
+fn OpenBeside(place usize, board usize, bus pci.Bus, number usize, wanted usize, gate usize, bits usize) Device {
     var device = Device {
         Features = 0
         Queues = 0
@@ -139,13 +150,18 @@ fn Open(board usize, bus pci.Bus, number usize, wanted usize, gate usize, bits u
         special = 0
         vectors = 0
         isr = 0
-        free = windows
+        free = windows + place * windowStep
         shown = page
     }
-    discard must(call.PutBehind(board, device.sight, number), "to attach the device")
-    bus.TurnOn(number)
+    // A driver that failed left the device running. It is stopped before it sees memory again, or what it still wants
+    // would look like the fault of this program.
+    bus.TurnOnDeaf(number)
     device.findWindows()
     if device.common == 0 || device.bells == 0 { panic("a device is older than virtio 1.0") }
+    device.Stop()
+    discard must(call.PutBehind(board, device.sight, number), "to attach the device")
+    discard device.HasStrayed()
+    bus.TurnOn(number)
     device.Agree(wanted)
     device.Queues = read16(device.common + 18)
     device
@@ -179,6 +195,12 @@ methods Device {
         if (read8(self.common + 20) & agreed) == 0 { panic("a device does not agree") }
         // No interrupt for changes of the settings.
         write16(self.common + 16, noVector)
+    }
+
+    /// Asks for an interrupt when the device changes its settings, until the next `Agree`.
+    fn AskForChanges(self, vector usize) void {
+        write16(self.common + 16, vector)
+        if read16(self.common + 16) != vector { panic("a device takes no interrupt for its settings") }
     }
 
     /// Whether the device reached for memory that it was not shown, since the last look.
@@ -248,19 +270,26 @@ methods Device {
     /// Shows a stretch of memory to the device, and writes for each page where it sees it into a list of
     /// numbers of 8 bytes.
     fn Show(&self, memory usize, first usize, pages usize, rights usize, list usize) bool {
-        // Behind a fence the whole stretch is in a row. Without one only each page is.
-        const step = if self.isFenced { pages } else { 1 }
+        if !self.ShowAt(self.shown, memory, first, pages, rights, list) return false
+        self.shown += pages * page
+        true
+    }
+
+    /// The same at a place where the device sees nothing yet. The driver decides about the places from `OwnPlaces` on.
+    /// Without a fence the memory lies elsewhere, so only the list counts.
+    fn ShowAt(self, from usize, memory usize, first usize, pages usize, rights usize, list usize) bool {
         var done usize = 0
         while done < pages {
-            const from = self.shown
+            const step = self.stepFor(pages - done)
+            const place = from + done * page
             const shown = call.ShowDevices(self.sight, call.Stretch {
-                Memory = memory Offset = first + done From = from End = from + step * page
+                Memory = memory Offset = first + done From = place End = place + step * page
                 Rights = rights Private = false
             }) else error {
                 discard error
+                self.Hide(done, list)
                 return false
             }
-            self.shown = from + step * page
             for at in none..step {
                 // SAFETY: the caller owns the list.
                 unsafe { *pointerFromAddress<*usize>(list + (done + at) * 8) = shown + at * page }
@@ -272,17 +301,23 @@ methods Device {
 
     /// Hides everything again that was shown with a list.
     fn Hide(self, pages usize, list usize) void {
-        const step = if self.isFenced { pages } else { 1 }
         const shown = store.Piece {
             From = list
             Size = pages * 8
         }
         var at usize = 0
         while at < pages {
+            const step = self.stepFor(pages - at)
             const from = shown.Long(at * 8)
             discard must(call.HideDevices(self.sight, from, from + step * page), "to hide memory")
             at += step
         }
+    }
+
+    // How many of so many pages the core shows or hides at once. Behind a fence they are in a row, and without one only
+    // each page is.
+    fn stepFor(self, left usize) usize {
+        if !self.isFenced { 1 } else if left < mostAtOnce { left } else { mostAtOnce }
     }
 
     /// Lets an interrupt of the device come through a line.
@@ -331,6 +366,11 @@ methods Device {
         write8(self.common + 20, seen | driven | agreed | ready)
     }
 
+    /// Whether the device sees memory in rows, wherever the pages lie.
+    fn IsFenced(self) bool {
+        self.isFenced
+    }
+
     /// Whether the device gave up.
     fn IsLost(self) bool {
         (read8(self.common + 20) & lostDevice) != 0
@@ -347,6 +387,12 @@ methods Device {
         if size == 1 { read8(self.special + at) } else if size == 2 { read16(self.special + at) } else {
             read32(self.special + at)
         }
+    }
+
+    /// Writes a number of 1 or 4 bytes to these settings.
+    fn SetSetting(self, at usize, size usize, value usize) void {
+        if at + size > self.Settings return
+        if size == 1 { write8(self.special + at, value) } else { write32(self.special + at, value) }
     }
 }
 

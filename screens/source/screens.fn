@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.screens
+
+import six.call
+import six.events
+import six.ring
+import six.store
+
+// How a program shows pictures on the screens of a machine, which another program drives. The pictures lie in memory
+// of the client. It draws there, and the graphics card reads them from there. So nothing is copied on the way, and
+// the pictures are still there when the program with the card fails.
+//
+// Both share a few pages: a ring of offers (show this picture), the events that come back (a picture was shown, a
+// picture is free again), the place of the pointer, and what is known about each screen. Messages are only needed to
+// begin and to add or remove pictures.
+
+/// What a message asks for, in its first number, besides those of `events`. This one brings the memory of a picture,
+/// with its number, offset, width, height, bytes in a line, and format.
+const Add usize = events.FirstOwn
+/// Forgets a picture.
+const Remove usize = events.FirstOwn + 1
+/// Makes a picture the pointer, with the place in it that points. `NoPicture` hides the pointer.
+const Point usize = events.FirstOwn + 2
+
+/// The most screens and pictures.
+const MostScreens usize = 16
+const MostPictures usize = 64
+/// Showing this on a screen makes it dark.
+const NoPicture usize = 255
+/// The most pixels in a line, and lines.
+const MostSide usize = 16384
+/// The most bytes of a picture.
+const MostBytes usize = 64 << 20
+/// The width and height of a pointer.
+const PointerSide usize = 64
+
+/// How the four bytes of a pixel follow each other in memory. An `X` is not looked at.
+enum Format {
+    Bgrx
+    Bgra
+    Rgbx
+    Rgba
+}
+
+const none usize = 0
+const page usize = store.PageSize
+const low usize = 0xffffffff
+const side usize = 0xffff
+
+/// The shared pages: the events, the offers and the pointer, then the screens, then what they say about themselves.
+const Pages usize = 6
+/// The most events and offers that wait.
+const MostEvents usize = 128
+const MostOffers usize = 64
+const offerCounters usize = 2304
+const offerList usize = offerCounters + ring.CounterRoom
+/// Where the service says that it sleeps, and where the pointer is.
+const SleepsAt usize = 3520
+const PointerAt usize = 3584
+const screensAt usize = page
+const screenSize usize = 256
+const platesAt usize = 2 * page
+
+/// What an event is about, in the lowest byte of its number.
+const wasShown usize = 1
+const isFree usize = 2
+const hasChanged usize = 3
+
+/// A frame that is on a screen since a time. Frames count from 1.
+struct Frame {
+    Time usize
+    Screen usize
+    Picture usize
+    Number usize
+}
+
+/// Something that the service told.
+enum News {
+    Shown(Frame)
+    /// Nobody reads a picture any more, so it can be drawn anew.
+    Free(usize)
+    /// A screen is new, is gone, or wants another size.
+    Changed(usize)
+}
+
+/// A part of a picture.
+struct Area {
+    X usize
+    Y usize
+    Width usize
+    Height usize
+}
+
+/// A picture of the client, in shared memory that begins at an offset.
+struct Picture {
+    Memory usize
+    Offset usize
+    Width usize
+    Height usize
+    /// The bytes from one line to the next, as `LineFor` gives them.
+    Line usize
+    Format Format
+}
+
+/// What is known about a screen.
+struct Screen {
+    IsOn bool
+    /// The size that fits best.
+    Width usize
+    Height usize
+    /// Where it stands beside the others.
+    X usize
+    Y usize
+    /// How many frames it shows in 1000 seconds.
+    Rate usize
+    /// The ticks between two frames.
+    Period usize
+    /// The last frame, and when it was shown.
+    Frame usize
+    Time usize
+    /// Its size in millimetres, or 0.
+    WidthInMillimetres usize
+    HeightInMillimetres usize
+}
+
+fn load(at usize) usize {
+    // SAFETY: the callers stay within the shared memory.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}
+
+fn keep(at usize, value usize) void {
+    // SAFETY: the callers stay within the shared memory.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+}
+
+/// The ring of offers in the shared memory.
+fn OffersIn(memory usize, isGiver bool) ring.Ring {
+    const list = memory + offerList
+    if isGiver return ring.Giver(list, memory + offerCounters, MostOffers * 2)
+    ring.Taker(list, memory + offerCounters, MostOffers * 2)
+}
+
+/// Writes down what is known about a screen, for the client.
+fn PutScreen(memory usize, index usize, screen Screen) void {
+    const at = memory + screensAt + index * screenSize
+    keep(at, if screen.IsOn { 1 } else { 0 })
+    keep(at + 8, screen.Width)
+    keep(at + 16, screen.Height)
+    keep(at + 24, screen.X)
+    keep(at + 32, screen.Y)
+    keep(at + 40, screen.Rate)
+    keep(at + 48, screen.Period)
+    keep(at + 56, screen.Frame)
+    keep(at + 64, screen.Time)
+    keep(at + 72, screen.WidthInMillimetres)
+    keep(at + 80, screen.HeightInMillimetres)
+}
+
+/// Writes down only the last frame of a screen.
+fn PutFrame(memory usize, index usize, frame usize, time usize) void {
+    const at = memory + screensAt + index * screenSize
+    keep(at + 56, frame)
+    keep(at + 64, time)
+}
+
+/// What is known about a screen.
+fn GetScreen(memory usize, index usize) Screen {
+    const at = memory + screensAt + index * screenSize
+    Screen {
+        IsOn = load(at) != 0
+        Width = load(at + 8)
+        Height = load(at + 16)
+        X = load(at + 24)
+        Y = load(at + 32)
+        Rate = load(at + 40)
+        Period = load(at + 48)
+        Frame = load(at + 56)
+        Time = load(at + 64)
+        WidthInMillimetres = load(at + 72)
+        HeightInMillimetres = load(at + 80)
+    }
+}
+
+/// Where the text lies that a screen says about itself.
+fn PlateAt(memory usize, index usize) usize {
+    memory + platesAt + index * PlateSize
+}
+
+/// The two numbers of an offer.
+fn OfferOf(screen usize, picture usize) usize {
+    screen << 8 | picture
+}
+
+fn PackArea(area Area) usize {
+    area.X | area.Y << 16 | area.Width << 32 | area.Height << 48
+}
+
+fn UnpackArea(value usize) Area {
+    Area {
+        X = value & side
+        Y = value >> 16 & side
+        Width = value >> 32 & side
+        Height = value >> 48
+    }
+}
+
+/// The numbers of events.
+fn ShownEvent(screen usize, picture usize, frame usize) usize {
+    (frame & low) << 32 | picture << 16 | screen << 8 | wasShown
+}
+
+fn FreeEvent(picture usize) usize {
+    picture << 16 | isFree
+}
+
+fn ChangedEvent(screen usize) usize {
+    screen << 8 | hasChanged
+}
+
+/// The format as a number in a message, and back.
+fn NumberOf(format Format) usize {
+    match format {
+        Bgrx: 0
+        Bgra: 1
+        Rgbx: 2
+        Rgba: 3
+    }
+}
+
+/// The place of the pointer as one number.
+fn PlaceOf(screen usize, x usize, y usize) usize {
+    (screen & 255) << 32 | (y & side) << 16 | x & side
+}
+
+/// The screens of a machine, for one client.
+struct Screens {
+    /// How many there can be. `Get` says which of them are on.
+    Count usize
+    /// What it waits for, and whether the service is still there.
+    Meeting events.Meeting
+    step usize
+    memory usize
+    offers ring.Ring
+}
+
+/// Begins with the screens behind a gate. The memory is shared, zeros, and of `Pages` pages, and this program sees it
+/// at an address.
+fn Open(gate usize, shared usize, memory usize) Option<Screens> {
+    var screens = Screens {
+        Count = 0
+        Meeting = events.NewMeeting(gate, shared, memory, Pages, MostEvents)
+        step = 1
+        memory = memory
+        offers = OffersIn(memory, true)
+    }
+    if !screens.Again() return .None
+    .Some(screens)
+}
+
+methods Screens {
+    /// Begins anew, after the service did. The client adds its pictures again and shows them. None of them is busy.
+    fn Again(&self) bool {
+        const pointer = load(self.memory + PointerAt)
+        var message = call.Empty()
+        const isMet = self.Meeting.Again(&message)
+        keep(self.memory + PointerAt, pointer)
+        self.offers = OffersIn(self.memory, true)
+        self.Count = if message.Words[1] > MostScreens { MostScreens } else { message.Words[1] }
+        self.step = if message.Words[2] == 0 { 1 } else { message.Words[2] }
+        isMet
+    }
+
+    /// The bytes that a line of so many pixels takes, so that the card can read it.
+    fn LineFor(self, width usize) usize {
+        (width * 4 + self.step - 1) / self.step * self.step
+    }
+
+    /// What is known about a screen.
+    fn Get(self, index usize) Screen {
+        GetScreen(self.memory, index)
+    }
+
+    /// What a screen says about itself, as EDID.
+    fn Plate(self, index usize) store.Piece {
+        store.Piece {
+            From = PlateAt(self.memory, index)
+            Size = PlateSize
+        }
+    }
+
+    /// Adds a picture under a number below `MostPictures` that the client chooses.
+    fn Add(&self, number usize, picture Picture) bool {
+        var message = call.Empty()
+        const format = NumberOf(picture.Format)
+        message.Words = [Add, number, picture.Offset, picture.Width, picture.Height, picture.Line, format, 0]
+        call.Attach(&message, picture.Memory, call.Read)
+        self.Meeting.Ask(&message)
+    }
+
+    /// Forgets a picture. It must not be on a screen or on its way there.
+    fn Remove(&self, number usize) bool {
+        var message = call.Empty()
+        message.Words[0] = Remove
+        message.Words[1] = number
+        self.Meeting.Ask(&message)
+    }
+
+    /// Shows a picture on a screen from the next frame on. The area is what changed in this picture since it was shown
+    /// last, and all of it the first time. The picture belongs to the service until the news `Free`. When two are
+    /// shown before the next frame, only the second one is seen. Gives false when too many wait. `Wake` follows after
+    /// the last one of a group.
+    fn Show(&self, screen usize, picture usize, area Area) bool {
+        if self.offers.Room() < 2 return false
+        self.offers.Give(OfferOf(screen, picture)) && self.offers.Give(PackArea(area))
+    }
+
+    /// Makes a picture of `PointerSide` pixels each way with the format `Bgra` the pointer. It points with one of its
+    /// pixels. The picture is read before this returns.
+    fn Point(&self, picture usize, x usize, y usize) bool {
+        var message = call.Empty()
+        message.Words = [Point, picture, x, y, 0, 0, 0, 0]
+        self.Meeting.Ask(&message)
+    }
+
+    /// Moves the pointer, without waiting for a frame. `Wake` follows.
+    fn MovePointer(self, screen usize, x usize, y usize) void {
+        keep(self.memory + PointerAt, PlaceOf(screen, x, y))
+    }
+
+    /// Wakes the service if it sleeps, after showing or moving something.
+    fn Wake(self) void {
+        self.Meeting.Wake(SleepsAt)
+    }
+
+    /// What the service told next, if there is something.
+    fn Take(&self) Option<News> {
+        while true {
+            const event = self.Meeting.Take() else { return .None }
+            const screen = event.What >> 8 & 255
+            const picture = event.What >> 16 & 255
+            const what = event.What & 255
+            if what == wasShown {
+                return .Some(.Shown(Frame {
+                    Time = event.Time
+                    Screen = screen
+                    Picture = picture
+                    Number = event.What >> 32
+                }))
+            }
+            if what == isFree return .Some(.Free(picture))
+            if what == hasChanged return .Some(.Changed(screen))
+        }
+        .None
+    }
+
+    /// When the next frame of a screen after a date can be shown. What comes at the last moment may miss it.
+    fn NextFrame(self, index usize, date usize) usize {
+        FrameAfter(self.Get(index), date)
+    }
+}
+
+/// The first frame of a screen after a date.
+fn FrameAfter(screen Screen, date usize) usize {
+    if screen.Period == 0 return date
+    if date < screen.Time return screen.Time
+    screen.Time + ((date - screen.Time) / screen.Period + 1) * screen.Period
+}

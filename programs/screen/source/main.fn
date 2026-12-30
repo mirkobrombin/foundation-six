@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.screen
+
+import six.alone
+import six.call
+import six.events
+import six.house
+import six.pci
+import six.ring
+import six.screens
+import six.store
+import six.virtio
+
+// The graphics card of a virtual machine (virtio-gpu), without its functions for drawing. The card reads the pictures
+// from memory of the client. This program shows that memory to the card and never sees it itself.
+//
+// The card has no beat of its own. This program counts the frames, as often as the screen says that it shows one. A
+// picture goes to the card as soon as it is offered, and to the screen with the next beat. Without anything to show
+// there is no beat, and this program sleeps.
+//
+// It begins with a purse, the board, and a door. Its first number says which card it takes. One thread does
+// everything: notes of the client, interrupts, and the timer wake it at the same door.
+
+const board usize = 1
+const door usize = 2
+
+const rang usize = 2
+const strayed usize = 4
+const goesOn usize = 8
+const changed usize = 16
+const beat usize = 32
+
+const clientAt usize = 6 << 40
+// For each picture where the card sees its pages, a number of 8 bytes for each.
+const picturesAt usize = 7 << 40
+const pictureStep usize = 1 << 20
+// The card sees each picture at a place of its own.
+const placeStep usize = 64 << 20
+// What the screens say about themselves, away from the card.
+const platesAt usize = 8 << 40
+
+const usualRate usize = 60000
+const leastRate usize = 10000
+const mostRate usize = 1000000
+
+struct Picture {
+    IsHere bool
+    Width usize
+    Height usize
+    Format usize
+    Pages usize
+    // So many requests read it now.
+    Moving usize
+}
+
+struct Stand {
+    Screen screens.Screen
+    // The picture on the screen, and the one that comes with the next beat if there is one.
+    Front usize
+    IsNext bool
+    Next usize
+    // What changed in the next one since the screen saw it.
+    Area screens.Area
+    // When the next one is shown.
+    Date usize
+    // The card works on a frame, which was due at a beat.
+    IsShowing bool
+    Beat usize
+}
+
+struct Pointer {
+    // The picture, or `NoPicture`, and which of its pixels points.
+    Shape usize
+    X usize
+    Y usize
+    // The card does not know the shape yet.
+    IsNew bool
+    IsMoving bool
+    // The place that the card knows.
+    Place usize
+}
+
+struct Service {
+    card Card
+    gate usize
+    line usize
+    changes usize
+    timer usize
+    // When the timer rings, or 0.
+    alarm usize
+    count usize
+    // What is known about the screens is complete.
+    isKnown bool
+    // The settings changed while the card was asked about them.
+    isStale bool
+    guest events.Guest
+    offers ring.Ring
+    // Events for which there has to be room when something is done.
+    owed usize
+    pictures [64]Picture
+    stands [16]Stand
+    // For each screen a bit when the client has to hear of a change.
+    news usize
+    pointer Pointer
+    // What the card said to the request that a caller waits for, or 0.
+    settled usize
+    // The one who calls right now went away.
+    isLost bool
+}
+
+fn noScreen() screens.Screen {
+    screens.Screen {
+        IsOn = false
+        Width = 0
+        Height = 0
+        X = 0
+        Y = 0
+        Rate = 0
+        Period = 0
+        Frame = 0
+        Time = 0
+        WidthInMillimetres = 0
+        HeightInMillimetres = 0
+    }
+}
+
+fn noArea() screens.Area {
+    screens.Area {
+        X = 0
+        Y = 0
+        Width = 0
+        Height = 0
+    }
+}
+
+fn noStand() Stand {
+    Stand {
+        Screen = noScreen()
+        Front = screens.NoPicture
+        IsNext = false
+        Next = screens.NoPicture
+        Area = noArea()
+        Date = 0
+        IsShowing = false
+        Beat = 0
+    }
+}
+
+fn noPicture() Picture {
+    Picture {
+        IsHere = false
+        Width = 0
+        Height = 0
+        Format = 0
+        Pages = 0
+        Moving = 0
+    }
+}
+
+fn noPointer() Pointer {
+    Pointer {
+        Shape = screens.NoPicture
+        X = 0
+        Y = 0
+        IsNew = true
+        IsMoving = false
+        Place = 0
+    }
+}
+
+fn isEmpty(area screens.Area) bool {
+    area.Width == 0 || area.Height == 0
+}
+
+// The smallest area that holds both.
+fn joined(one screens.Area, other screens.Area) screens.Area {
+    if isEmpty(one) return other
+    if isEmpty(other) return one
+    const x = if one.X < other.X { one.X } else { other.X }
+    const y = if one.Y < other.Y { one.Y } else { other.Y }
+    const right = if one.X + one.Width > other.X + other.Width { one.X + one.Width } else { other.X + other.Width }
+    const down = if one.Y + one.Height > other.Y + other.Height { one.Y + one.Height } else {
+        other.Y + other.Height
+    }
+    screens.Area {
+        X = x
+        Y = y
+        Width = right - x
+        Height = down - y
+    }
+}
+
+fn listOf(number usize) usize {
+    picturesAt + number * pictureStep
+}
+
+fn listPages(pages usize) usize {
+    (pages * 8 + page - 1) / page
+}
+
+methods Picture {
+    fn all(self) screens.Area {
+        screens.Area {
+            X = 0
+            Y = 0
+            Width = self.Width
+            Height = self.Height
+        }
+    }
+}
+
+methods Service {
+    // Asks the card anew which screens there are.
+    fn learn(&self) void {
+        self.isKnown = false
+        self.isStale = false
+        self.card.askList()
+    }
+
+    // The card forgets everything, and the memory of the client is no longer seen by it.
+    fn leave(&self) void {
+        self.card.device.Stop()
+        for number in none..screens.MostPictures {
+            if self.pictures[number].IsHere { self.hide(number) }
+        }
+        for index in none..screens.MostScreens {
+            self.stands[index].Front = screens.NoPicture
+            self.stands[index].IsNext = false
+            self.stands[index].IsShowing = false
+        }
+        self.pointer = noPointer()
+        self.news = 0
+        self.guest.Leave()
+        self.owed = 0
+        self.card.restart()
+        self.learn()
+    }
+
+    fn hide(&self, number usize) void {
+        const pages = self.pictures[number].Pages
+        self.card.device.Hide(pages, listOf(number))
+        discard call.TakeAway(call.None, listOf(number), listOf(number) + listPages(pages) * page)
+        self.pictures[number] = noPicture()
+    }
+
+    // Waits for the card while somebody waits for an answer, so nobody else can call here.
+    fn pause(&self) void {
+        self.card.tell()
+        if self.collect() || self.card.control.Queue.AskForNext() return
+        var message = call.Empty()
+        match call.Listen(door, &message) {
+            Ok(mark): {
+                discard mark
+                panic("a call came while another one waits")
+            }
+            Err(error): self.hear(error, message.Words[0])
+        }
+        self.card.control.Queue.AskForNothing()
+    }
+
+    // Waits until the card answered a request, and gives whether it did as asked.
+    fn settle(&self) bool {
+        while self.settled == 0 { self.pause() }
+        const answer = self.settled
+        self.settled = 0
+        answer == saysDone
+    }
+
+    fn waitForRoom(&self, requests usize, parts usize) bool {
+        while !self.card.hasRoom(requests) || self.card.control.Queue.Free() < parts {
+            if self.card.control.Queue.Pending() == 0 return false
+            self.pause()
+        }
+        true
+    }
+
+    fn join(&self, mark usize, memory usize) usize {
+        // The last client counts, because the one before may have failed.
+        if self.guest.IsHere { self.leave() }
+        while !self.isKnown { self.pause() }
+        if !self.guest.Join(mark, memory) return events.Refused
+        self.offers = screens.OffersIn(clientAt, false)
+        self.news = 0
+        for index in none..self.count { self.show(index) }
+        events.Done
+    }
+
+    // Writes down for the client what is known about a screen.
+    fn show(self, index usize) void {
+        const plate = store.Piece {
+            From = platesAt + index * screens.PlateSize
+            Size = screens.PlateSize
+        }
+        plate.CopyTo(screens.PlateAt(clientAt, index))
+        screens.PutScreen(clientAt, index, self.stands[index].Screen)
+    }
+
+    fn add(&self, &message call.Message, memory usize) usize {
+        const number = message.Words[1]
+        const offset = message.Words[2]
+        const width = message.Words[3]
+        const height = message.Words[4]
+        const format = message.Words[6]
+        if memory == call.None || number >= screens.MostPictures || format > 3 return events.Refused
+        if self.pictures[number].IsHere || offset % page != 0 return events.Refused
+        const isFit = width != 0 && height != 0 && width <= screens.MostSide && height <= screens.MostSide
+        if !isFit || message.Words[5] != width * 4 || width * 4 * height > screens.MostBytes return events.Refused
+        const pages = (width * 4 * height + page - 1) / page
+        const has = call.Look(memory) else error {
+            discard error
+            return events.Refused
+        }
+        if offset / page > has || pages > has - offset / page return events.Refused
+        const list = listOf(number)
+        discard must(call.Drop(give(list, listPages(pages))), "to forget memory")
+        const place = virtio.OwnPlaces + number * placeStep
+        if !self.card.device.ShowAt(place, memory, offset / page, pages, call.Read, list) {
+            discard call.TakeAway(call.None, list, list + listPages(pages) * page)
+            return events.Refused
+        }
+        self.pictures[number] = Picture {
+            IsHere = true
+            Width = width
+            Height = height
+            Format = format
+            Pages = pages
+            Moving = 0
+        }
+        const rows = self.card.putRows(list, pages)
+        if rows == 0 || !self.waitForRoom(1, 2) {
+            self.hide(number)
+            return events.Refused
+        }
+        discard self.card.create(number, width, height, format)
+        if !self.settle() {
+            self.hide(number)
+            return events.Refused
+        }
+        const isAttached = self.waitForRoom(1, self.card.partsFor(rows)) && self.attach(number, rows)
+        if isAttached return events.Done
+        self.forget(number)
+        events.Refused
+    }
+
+    fn attach(&self, number usize, rows usize) bool {
+        discard self.card.attach(number, rows)
+        self.settle()
+    }
+
+    fn forget(&self, number usize) void {
+        if self.waitForRoom(1, 2) {
+            discard self.card.forget(number)
+            discard self.settle()
+        }
+        self.hide(number)
+    }
+
+    // Whether a picture may not go away yet.
+    fn isBusy(self, number usize) bool {
+        if self.pictures[number].Moving != 0 || self.pointer.Shape == number return true
+        for index in none..self.count {
+            const stand = self.stands[index]
+            if stand.Front == number || stand.IsNext && stand.Next == number return true
+        }
+        false
+    }
+
+    fn remove(&self, number usize) usize {
+        if number >= screens.MostPictures || !self.pictures[number].IsHere || self.isBusy(number) {
+            return events.Refused
+        }
+        self.forget(number)
+        events.Done
+    }
+
+    fn point(&self, number usize, x usize, y usize) usize {
+        if number != screens.NoPicture {
+            if number >= screens.MostPictures || !self.pictures[number].IsHere return events.Refused
+            const picture = self.pictures[number]
+            const side = screens.PointerSide
+            if picture.Width != side || picture.Height != side || picture.Format != 1 return events.Refused
+            if x >= side || y >= side || !self.waitForRoom(1, 2) return events.Refused
+            discard self.card.transfer(number, side, picture.all(), .Settle)
+            if !self.settle() return events.Refused
+        }
+        self.pointer.Shape = number
+        self.pointer.X = x
+        self.pointer.Y = y
+        self.pointer.IsNew = true
+        events.Done
+    }
+
+    fn serve(&self, mark usize, &message call.Message) void {
+        const what = message.Words[0]
+        const attached = call.Attached(&message)
+        if what == events.Join {
+            const answer = self.join(mark, attached)
+            if answer != events.Done && attached != call.None { discard call.Drop(attached) }
+            // The card wants lines without anything between them.
+            message = call.Empty()
+            message.Words = [answer, self.count, 4, 0, 0, 0, 0, 0]
+            return
+        }
+        const isKnown = self.guest.Is(mark)
+        if what == events.Token && self.guest.TakeToken(mark, attached) {
+            message.Words[0] = events.Done
+            return
+        }
+        var answer = if isKnown { events.Refused } else { events.Unknown }
+        if isKnown {
+            if what == events.Look { answer = events.Done } else if what == screens.Add {
+                answer = self.add(&message, attached)
+            } else if what == screens.Remove { answer = self.remove(message.Words[1]) } else if what == screens.Point {
+                answer = self.point(message.Words[1], message.Words[2], message.Words[3])
+            }
+        }
+        // The card sees the memory on without the handle.
+        if attached != call.None { discard call.Drop(attached) }
+        message = call.Empty()
+        message.Words[0] = answer
+    }
+
+    // Tells the client something for which there is room.
+    fn send(&self, time usize, what usize) void {
+        if self.guest.IsHere { discard self.guest.Teller.Send(time, what) }
+    }
+
+    // Reads the list of screens that the card gave.
+    fn readList(&self) void {
+        const list = store.Piece {
+            From = listAt
+            Size = listSize
+        }
+        if list.Word(0) != saysScreens { panic("the card does not name its screens") }
+        var isAny = false
+        for index in none..self.count {
+            const at = headSize + index * 24
+            const width = list.Word(at + 8)
+            const height = list.Word(at + 12)
+            const isOn = list.Word(at + 16) != 0 && width != 0 && height != 0
+            if isOn { isAny = true }
+            self.place(index, isOn, width, height, list.Word(at), list.Word(at + 4))
+        }
+        // A card without any screen gets a usual one, as the specification proposes.
+        if !isAny { self.place(0, true, 1024, 768, 0, 0) }
+        self.askPlateFrom(0)
+    }
+
+    fn place(&self, index usize, isOn bool, width usize, height usize, x usize, y usize) void {
+        const old = self.stands[index].Screen
+        const isSame = old.IsOn == isOn && old.Width == width && old.Height == height && old.X == x && old.Y == y
+        if isSame return
+        self.news = self.news | bit(index)
+        self.stands[index].Screen.IsOn = isOn
+        self.stands[index].Screen.Width = width
+        self.stands[index].Screen.Height = height
+        self.stands[index].Screen.X = x
+        self.stands[index].Screen.Y = y
+    }
+
+    // Asks what a screen says about itself, or the next one that is on, and ends when there is none.
+    fn askPlateFrom(&self, first usize) void {
+        if self.card.device.Has(hasPlates) {
+            for index in first..self.count {
+                if !self.stands[index].Screen.IsOn { continue }
+                self.card.askForPlate(index)
+                return
+            }
+        }
+        for index in none..self.count {
+            if self.stands[index].Screen.Rate == 0 { self.setRate(index, usualRate) }
+            if self.guest.IsHere { self.show(index) }
+        }
+        self.isKnown = true
+        if self.isStale { self.learn() }
+    }
+
+    fn setRate(&self, index usize, rate usize) void {
+        const right = if rate < leastRate || rate > mostRate { usualRate } else { rate }
+        if self.stands[index].Screen.Rate == right return
+        self.stands[index].Screen.Rate = right
+        self.stands[index].Screen.Period = call.TicksPerMillisecond() * 1000000 / right
+        self.news = self.news | bit(index)
+    }
+
+    fn readPlate(&self, index usize) void {
+        const said = store.Piece {
+            From = plateAt
+            Size = plateSize
+        }
+        if said.Word(0) == saysPlate {
+            // The card can change its answer, so it is copied before anything is read.
+            const size = said.Word(24)
+            const kept = platesAt + index * screens.PlateSize
+            store.Clear(kept, screens.PlateSize)
+            const taken = if size > screens.PlateSize { screens.PlateSize } else { size }
+            said.Part(headSize + 8, taken).CopyTo(kept)
+            const plate = screens.ReadPlate(store.Piece {
+                From = kept
+                Size = taken
+            })
+            self.setRate(index, plate.Rate)
+            self.stands[index].Screen.WidthInMillimetres = plate.Width
+            self.stands[index].Screen.HeightInMillimetres = plate.Height
+        }
+        self.askPlateFrom(index + 1)
+    }
+
+    // The card is done with a request.
+    fn finish(&self, slot usize) void {
+        const done = self.card.slots[slot]
+        self.card.free(slot)
+        const answer = answerIn(slot)
+        match done.Kind {
+            List: { self.readList() }
+            Plate: { self.readPlate(done.Who) }
+            Settle: { self.settled = if answer == 0 { 1 } else { answer } }
+            Scanout: { expectDone(answer) }
+            Transfer: {
+                expectDone(answer)
+                self.pictures[done.Who].Moving -= 1
+                if self.pictures[done.Who].Moving == 0 {
+                    self.owed -= 1
+                    self.send(call.Ticks(), screens.FreeEvent(done.Who))
+                }
+            }
+            Flush: {
+                expectDone(answer)
+                self.wasShown(done.Who)
+            }
+            Nothing: { panic("the card answers what nobody asked") }
+        }
+    }
+
+    fn wasShown(&self, index usize) void {
+        self.stands[index].IsShowing = false
+        self.stands[index].Screen.Frame += 1
+        const frame = self.stands[index].Screen.Frame
+        const time = self.stands[index].Beat
+        self.stands[index].Screen.Time = time
+        if !self.guest.IsHere return
+        screens.PutFrame(clientAt, index, frame, time)
+        self.owed -= 1
+        self.send(time, screens.ShownEvent(index, self.stands[index].Front, frame))
+    }
+
+    // Takes back what the card is done with. Gives whether there was something.
+    fn collect(&self) bool {
+        var isNews = false
+        while true {
+            const used = self.card.control.Queue.Take() else { break }
+            self.finish(self.card.control.NumberOf(used.Token))
+            isNews = true
+        }
+        while true {
+            const used = self.card.cursor.Queue.Take() else { break }
+            discard used
+            self.pointer.IsMoving = false
+            isNews = true
+        }
+        if self.card.control.Queue.IsBroken || self.card.cursor.Queue.IsBroken {
+            panic("the card broke the rules of its queue")
+        }
+        isNews
+    }
+
+    // Takes what the client wants to show. Gives false when it broke the rules.
+    fn takeOffers(&self) bool {
+        // An offer needs one request, and two events later. Some room stays for changes of the screens.
+        while self.card.hasRoom(4) && self.guest.Teller.Room() >= self.owed + 2 + screens.MostScreens {
+            if self.offers.Waiting() < 2 return !self.offers.IsBroken
+            const what = self.offers.Take() else { return false }
+            const where = self.offers.Take() else { return false }
+            if !self.offered(what >> 8, what & 255, screens.UnpackArea(where)) return false
+        }
+        true
+    }
+
+    fn offered(&self, index usize, number usize, area screens.Area) bool {
+        if index >= self.count return false
+        if number != screens.NoPicture {
+            if number >= screens.MostPictures || !self.pictures[number].IsHere return false
+            const picture = self.pictures[number]
+            if area.X + area.Width > picture.Width || area.Y + area.Height > picture.Height return false
+            if !isEmpty(area) {
+                if picture.Moving == 0 { self.owed += 1 }
+                self.pictures[number].Moving += 1
+                discard self.card.transfer(number, picture.Width, area, .Transfer)
+            } else if picture.Moving == 0 { self.send(call.Ticks(), screens.FreeEvent(number)) }
+        }
+        const stand = self.stands[index]
+        // One event tells about the frame, however many offers become one.
+        if !stand.IsNext {
+            self.owed += 1
+            self.stands[index].Date = screens.FrameAfter(stand.Screen, call.Ticks())
+        }
+        const isWhole = number != screens.NoPicture && (stand.IsNext && stand.Next != number ||
+            !stand.IsNext && stand.Front != number)
+        self.stands[index].Area = if isWhole { self.pictures[number].all() } else if stand.IsNext {
+            joined(stand.Area, area)
+        } else { area }
+        self.stands[index].IsNext = true
+        self.stands[index].Next = number
+        true
+    }
+
+    fn isReady(self, index usize) bool {
+        const stand = self.stands[index]
+        if !stand.IsNext || stand.IsShowing return false
+        stand.Next == screens.NoPicture || self.pictures[stand.Next].Moving == 0
+    }
+
+    // Puts the pictures on the screens whose beat came. Gives whether there was one.
+    fn showDue(&self) bool {
+        var isNews = false
+        for index in none..self.count {
+            if !self.isReady(index) || !self.card.hasRoom(2) { continue }
+            const stand = self.stands[index]
+            const now = call.Ticks()
+            if now < stand.Date { continue }
+            // The time of a frame is its beat, so that they stay evenly apart.
+            const next = screens.FrameAfter(stand.Screen, now)
+            const time = if next - now > stand.Screen.Period { stand.Date } else { next - stand.Screen.Period }
+            self.stands[index].Beat = if time < stand.Date { stand.Date } else { time }
+            self.stands[index].IsNext = false
+            isNews = true
+            const number = stand.Next
+            const isDark = number == screens.NoPicture
+            if stand.Front != number {
+                const all = if isDark { noArea() } else { self.pictures[number].all() }
+                self.card.connect(index, number, all)
+            }
+            self.stands[index].Front = number
+            if isDark || isEmpty(stand.Area) {
+                self.wasShown(index)
+                continue
+            }
+            self.stands[index].IsShowing = true
+            self.card.flush(index, number, stand.Area)
+        }
+        isNews
+    }
+
+    fn movePointer(&self) bool {
+        if self.pointer.IsMoving return false
+        const place = if self.guest.IsHere { get(clientAt + screens.PointerAt) } else { self.pointer.Place }
+        const isMoved = place != self.pointer.Place && place >> 32 < self.count
+        if !self.pointer.IsNew && (!isMoved || self.pointer.Shape == screens.NoPicture) return false
+        if isMoved { self.pointer.Place = place }
+        const shape = self.pointer.Shape
+        self.card.point(self.pointer.IsNew, self.pointer.Place, shape, self.pointer.X, self.pointer.Y)
+        self.pointer.IsNew = false
+        self.pointer.IsMoving = true
+        true
+    }
+
+    fn sendNews(&self) void {
+        if !self.guest.IsHere || !self.isKnown || self.news == 0 return
+        for index in none..self.count {
+            if (self.news & bit(index)) == 0 || self.guest.Teller.Room() <= self.owed { continue }
+            self.news = self.news & ~bit(index)
+            self.send(call.Ticks(), screens.ChangedEvent(index))
+        }
+    }
+
+    // Does everything that can be done. Gives whether there was something.
+    fn pump(&self) bool {
+        var isNews = self.collect()
+        if self.guest.IsHere {
+            const before = self.card.fences
+            if !self.takeOffers() || self.guest.Teller.IsBroken() {
+                self.leave()
+                return true
+            }
+            if self.card.fences != before { isNews = true }
+        }
+        if self.showDue() { isNews = true }
+        if self.movePointer() { isNews = true }
+        self.sendNews()
+        self.card.tell()
+        self.guest.Teller.Publish()
+        isNews
+    }
+
+    // Sets the timer for the next beat that has something to show.
+    fn setAlarm(&self) void {
+        var first usize = 0
+        for index in none..self.count {
+            if !self.isReady(index) { continue }
+            const date = self.stands[index].Date
+            if first == 0 || date < first { first = date }
+        }
+        if first == self.alarm return
+        self.alarm = first
+        discard must(call.SetTimer(self.timer, first, 0), "to set the timer")
+    }
+
+    // Whether nothing is left to do, so that this program can sleep until somebody wakes it.
+    fn rest(&self) bool {
+        if self.guest.IsHere { events.SetSleeps(clientAt + screens.SleepsAt, 1) }
+        self.setAlarm()
+        const isBack = self.card.control.Queue.Pending() != 0 && self.card.control.Queue.AskForNext()
+        const isPointed = self.card.cursor.Queue.Pending() != 0 && self.card.cursor.Queue.AskForNext()
+        if isBack || isPointed return false
+        if !self.guest.IsHere return true
+        const canTake = self.card.hasRoom(4) &&
+            self.guest.Teller.Room() >= self.owed + 2 + screens.MostScreens
+        if canTake && self.offers.Waiting() >= 2 return false
+        const place = get(clientAt + screens.PointerAt)
+        const canMove = !self.pointer.IsMoving && self.pointer.Shape != screens.NoPicture
+        !(canMove && place != self.pointer.Place && place >> 32 < self.count)
+    }
+
+    fn rise(&self) void {
+        if self.guest.IsHere { events.SetSleeps(clientAt + screens.SleepsAt, 0) }
+        self.card.control.Queue.AskForNothing()
+        self.card.cursor.Queue.AskForNothing()
+    }
+
+    // What came instead of a call. While somebody waits for an answer, a client that went away is only remembered.
+    fn hear(&self, error call.Refusal, what usize) void {
+        if error == .Lost {
+            if what == house.End { call.Leave() }
+            if self.guest.Is(what) { self.isLost = true }
+            return
+        }
+        if error != .Noted { call.Leave() }
+        // A client can leave these bits as well, so they only say where to look.
+        if (what & strayed) != 0 && self.card.device.HasStrayed() { panic("the card reached for memory of others") }
+        if (what & rang) != 0 { discard call.Arm(self.line) }
+        if (what & changed) != 0 && self.changes != call.None {
+            discard call.Arm(self.changes)
+            const pending = self.card.device.Setting(0, 4)
+            if pending != 0 { self.card.device.SetSetting(4, 4, pending) }
+            // While it answers, one more question at the end is enough.
+            if self.isKnown && self.card.hasRoom(1) { self.learn() } else { self.isStale = true }
+        }
+        if (what & beat) != 0 { self.alarm = 0 }
+    }
+
+    fn run(&self) never {
+        var message = call.Empty()
+        var isAnswer = false
+        while true {
+            if self.isLost {
+                self.isLost = false
+                self.leave()
+            }
+            // Sleep only when nothing is left. A caller gets its answer at once, and then a note of this
+            // program to itself brings it back.
+            if self.pump() || !self.rest() {
+                self.rise()
+                if !isAnswer { continue }
+                discard call.Note(self.gate, goesOn)
+            }
+            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            isAnswer = false
+            self.rise()
+            match heard {
+                Ok(mark): {
+                    self.serve(mark, &message)
+                    isAnswer = true
+                }
+                Err(error): { self.hear(error, message.Words[0]) }
+            }
+        }
+        call.Leave()
+    }
+}
+
+fn bit(index usize) usize {
+    const one usize = 1
+    one << index
+}
+
+fn expectDone(answer usize) void {
+    if answer != saysDone { panic("the card refused a request") }
+}
+
+extern c fn begin(wanted usize) never as _start {
+    var bus = pci.Open(board)
+    var number = virtio.Find(&bus, virtio.Screens, call.Any)
+    for skipped in none..wanted {
+        discard skipped
+        if number != call.Any { number = virtio.Find(&bus, virtio.Screens, number) }
+    }
+    if number == call.Any { panic("there is no such card") }
+    const gate = must(call.NewGate(door, 0), "a gate")
+    const device = virtio.Open(board, bus, number, virtio.Events | hasPlates, gate, strayed)
+    if device.Vectors == 0 || device.Queues < 2 { panic("the card is too small") }
+    discard give(platesAt, screens.MostScreens * screens.PlateSize / page)
+    var drive = Service {
+        card = newCard(device)
+        gate = gate
+        line = must(call.NewLine(board, number, call.Any, 0, gate, rang), "a line")
+        changes = call.None
+        timer = must(call.NewTimer(gate, beat), "a timer")
+        alarm = 0
+        count = device.Setting(8, 4)
+        isKnown = false
+        isStale = false
+        guest = events.NoGuest(clientAt, screens.Pages, screens.MostEvents)
+        offers = screens.OffersIn(clientAt, false)
+        owed = 0
+        pictures = [noPicture(); 64]
+        stands = [noStand(); 16]
+        news = 0
+        pointer = noPointer()
+        settled = 0
+        isLost = false
+    }
+    if drive.count == 0 || drive.count > screens.MostScreens { panic("the card has no screens") }
+    drive.card.device.SetVector(0, drive.line)
+    if device.Vectors > 1 {
+        drive.changes = must(call.NewLine(board, number, call.Any, 0, gate, changed), "a line")
+        drive.card.device.SetVector(1, drive.changes)
+    }
+    call.Say("screen: a card with room for ")
+    call.SayNumber(drive.count)
+    call.Say(if drive.count == 1 { " screen\n" } else { " screens\n" })
+    drive.leave()
+    drive.run()
+}

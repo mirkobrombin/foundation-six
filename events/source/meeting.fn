@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.events
+
+import std.atomic
+import six.call
+import six.store
+
+// How a client and a service with events find each other, and what happens when one of them ends. The client owns the
+// shared memory, so it has it still when the service fails, and begins anew with the next one.
+
+/// What a message asks for, in its first number. `Join` brings the shared memory, `Token` what sets a bit in it when
+/// the service ends, and `Look` only asks. Each service has more of them from `FirstOwn` on.
+const Join usize = 1
+const Token usize = 2
+const Look usize = 3
+const FirstOwn usize = 4
+
+/// What an answer says, in its first number.
+const Done usize = 0
+const Refused usize = 1
+/// The service began anew and does not know this client yet.
+const Unknown usize = 2
+
+/// The bit that a client leaves at the door of the service.
+const Awake usize = 1
+
+const none usize = 0
+
+/// The side of a client.
+struct Meeting {
+    /// The service broke the rules, and `Again` begins anew.
+    IsBroken bool
+    gate usize
+    shared usize
+    memory usize
+    pages usize
+    count usize
+    // How often it began anew.
+    turn usize
+    // A call found out that the service is gone, perhaps before its token did.
+    isLost bool
+    hearer Hearer
+}
+
+/// A client that did not begin yet. The memory has so many pages, and the events, of which there can be so many, lie
+/// at its beginning. This program sees it at an address.
+fn NewMeeting(gate usize, shared usize, memory usize, pages usize, count usize) Meeting {
+    Meeting {
+        IsBroken = false
+        gate = gate
+        shared = shared
+        memory = memory
+        pages = pages
+        count = count
+        turn = 0
+        isLost = true
+        hearer = Hearing(memory, count, 0)
+    }
+}
+
+methods Meeting {
+    /// Sends a message, which the answer replaces. Gives whether the service did what it asks for.
+    fn Ask(&self, &message call.Message) bool {
+        const answer = call.Call(self.gate, &message) else error {
+            discard error
+            self.isLost = true
+            return false
+        }
+        discard answer
+        if message.Words[0] == Unknown { self.isLost = true }
+        message.Words[0] == Done
+    }
+
+    /// Begins, or begins anew after the service did. The shared memory is zeros afterwards, apart from what the service
+    /// writes. The answer to `Join` is left in the message.
+    fn Again(&self, &message call.Message) bool {
+        store.Clear(self.memory, self.pages * store.PageSize)
+        self.turn += 1
+        self.hearer = Hearing(self.memory, self.count, self.turn)
+        self.IsBroken = false
+        self.isLost = false
+        message = call.Empty()
+        message.Words[0] = Join
+        call.Attach(&message, self.shared, call.Read | call.Write)
+        if !self.Ask(&message) return false
+        const token = call.NewToken(self.shared, NewsAt, self.hearer.GoneBit()) else error {
+            discard error
+            return false
+        }
+        var second = call.Empty()
+        second.Words[0] = Token
+        call.Hand(&second, token, 0)
+        if self.Ask(&second) return true
+        // A service that ended meanwhile left the token here.
+        discard call.Drop(token)
+        false
+    }
+
+    /// Whether the service is still the one that this client began with.
+    fn IsAlive(self) bool {
+        !self.isLost && !self.hearer.IsGone()
+    }
+
+    /// The next event, if there is one.
+    fn Take(&self) Option<Event> {
+        const event = self.hearer.Take() else {
+            if self.hearer.IsBroken() { self.IsBroken = true }
+            return .None
+        }
+        .Some(event)
+    }
+
+    /// Says that this program goes to sleep, and gives what to wait for with `call.WaitAny`. It gives nothing when
+    /// there is an event already or the service is gone. Call `Rise` in any case.
+    fn Rest(&self) Option<call.Expected> {
+        if self.isLost return .None
+        self.hearer.Rest()
+    }
+
+    /// Says that this program is awake.
+    fn Rise(self) void {
+        self.hearer.Rise()
+    }
+
+    /// Wakes the service if its word at a place of the shared memory says that it sleeps.
+    fn Wake(self, sleepsAt usize) void {
+        if SleepOf(self.memory + sleepsAt) != 0 { discard call.Note(self.gate, Awake) }
+    }
+}
+
+/// The side of the service, which has one client at a time.
+struct Guest {
+    IsHere bool
+    Teller Teller
+    mark usize
+    memory usize
+    token usize
+    at usize
+    pages usize
+    count usize
+}
+
+/// Nobody yet. The service will see the shared memory at an address.
+fn NoGuest(at usize, pages usize, count usize) Guest {
+    Guest {
+        IsHere = false
+        Teller = Sending(at, count)
+        mark = 0
+        memory = call.None
+        token = call.None
+        at = at
+        pages = pages
+        count = count
+    }
+}
+
+methods Guest {
+    /// Whether a call comes from the client.
+    fn Is(self, mark usize) bool {
+        self.IsHere && self.mark == mark
+    }
+
+    /// Takes the memory of a new client, after the last one left. When it is not good enough the caller keeps it.
+    fn Join(&self, mark usize, memory usize) bool {
+        if self.IsHere || memory == call.None return false
+        const has = call.Look(memory) else error {
+            discard error
+            return false
+        }
+        if has < self.pages return false
+        const shown = call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = self.at End = self.at + self.pages * store.PageSize
+            Rights = call.Read | call.Write Private = false
+        }) else error {
+            discard error
+            return false
+        }
+        discard shown
+        self.IsHere = true
+        self.Teller = Sending(self.at, self.count)
+        self.mark = mark
+        self.memory = memory
+        true
+    }
+
+    /// Takes the token of the client. Gives false when it has one, or the call comes from somebody else.
+    fn TakeToken(&self, mark usize, token usize) bool {
+        if !self.Is(mark) || token == call.None || self.token != call.None return false
+        self.token = token
+        true
+    }
+
+    /// Forgets the client. Without its token it hears that it has to begin anew.
+    fn Leave(&self) void {
+        if !self.IsHere return
+        discard call.TakeAway(call.None, self.at, self.at + self.pages * store.PageSize)
+        discard call.Drop(self.memory)
+        if self.token != call.None { discard call.Drop(self.token) }
+        self.IsHere = false
+        self.memory = call.None
+        self.token = call.None
+    }
+}
+
+/// Says in shared memory whether this side sleeps, with a value that is not 0. It looks at everything once more afterwards, or both could sleep.
+fn SetSleeps(at usize, value usize) void {
+    // SAFETY: the callers name a number in the shared memory.
+    unsafe { volatileWrite(pointerFromAddress<*usize>(at), value) }
+    atomic.Fence(.SequentiallyConsistent)
+}
+
+/// What the other side said there, seen after everything that this one wrote.
+fn SleepOf(at usize) usize {
+    atomic.Fence(.SequentiallyConsistent)
+    // SAFETY: the callers name a number in the shared memory.
+    unsafe { return volatileRead(pointerFromAddress<*const usize>(at)) }
+}

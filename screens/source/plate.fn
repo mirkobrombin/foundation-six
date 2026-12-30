@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.screens
+
+import six.store
+
+// What a screen says about itself, in the first 128 bytes of its EDID (VESA E-EDID 1.4, section 3).
+
+/// The most bytes of such a text.
+const PlateSize usize = 1024
+const block usize = 128
+const timing usize = 54
+
+/// What this program takes from it.
+struct Plate {
+    /// How often the screen shows a picture in 1000 seconds, or 0 when it does not say so.
+    Rate usize
+    /// Its size in millimetres, or 0.
+    Width usize
+    Height usize
+}
+
+/// Reads the text of a screen. One that is damaged says nothing.
+fn ReadPlate(text store.Piece) Plate {
+    const nothing = Plate {
+        Rate = 0
+        Width = 0
+        Height = 0
+    }
+    if text.Size < block || text.Word(0) != 0xffffff00 || text.Word(4) != 0x00ffffff return nothing
+    var sum usize = 0
+    for at in 0..block { sum += text.Byte(at) }
+    if (sum & 255) != 0 return nothing
+    // The first timing is the one that the screen likes best. A clock of 0 marks something else.
+    const clock = text.Half(timing) * 10000
+    if clock == 0 return nothing
+    const across = text.Byte(timing + 4)
+    const down = text.Byte(timing + 7)
+    const columns = text.Byte(timing + 2) + text.Byte(timing + 3) + ((across >> 4) + (across & 15)) * 256
+    const lines = text.Byte(timing + 5) + text.Byte(timing + 6) + ((down >> 4) + (down & 15)) * 256
+    if columns == 0 || lines == 0 return nothing
+    const sizes = text.Byte(timing + 14)
+    Plate {
+        Rate = clock * 1000 / (columns * lines)
+        Width = text.Byte(timing + 12) + (sizes >> 4) * 256
+        Height = text.Byte(timing + 13) + (sizes & 15) * 256
+    }
+}
