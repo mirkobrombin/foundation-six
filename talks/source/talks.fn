@@ -54,6 +54,7 @@ const kept usize = 128
 const usedAt usize = 56
 
 /// The way to the internet of this program. Its own memory has the ends of the streams.
+@layout(c)
 struct Net {
     Gate usize
     Ground usize
@@ -171,6 +172,8 @@ methods Net {
         answer == Done && self.bit < 64
     }
 
+    fn setUsed(&self, place usize) void { self.setOwnWord(page + place * kept + usedAt, 1) }
+
     // A place can be told to be free twice, but it is so only once.
     fn setFree(&self, place usize) void {
         const mark = page + place * kept + usedAt
@@ -223,24 +226,29 @@ methods Net {
         })
     }
 
-    // A free place with empty streams.
-    fn takePlace(&self) usize {
+    // Takes a free place out of the list.
+    fn nextFree(&self) usize {
         if self.freeCount == 0 return MostPlaces
         self.freeCount -= 1
         const place = self.ownWord(freeOnes + self.freeCount * 8)
         self.setOwnWord(page + place * kept + usedAt, 1)
+        place
+    }
+
+    // Makes the streams of a place empty.
+    fn prepare(&self, place usize) void {
         ClearStreams(self.Ground, place)
         // SAFETY: bounds: the place is one of those that this program shares.
         unsafe {
             *self.endAt(place, true) = StreamIn(self.Ground, self.Places, self.Size, place, true, true)
             *self.endAt(place, false) = StreamIn(self.Ground, self.Places, self.Size, place, false, false)
         }
-        place
     }
 
     fn open(&self, what usize, first usize, one address.Address) Result<usize, usize> {
-        const place = self.takePlace()
+        const place = self.nextFree()
         if place == MostPlaces return .Err(Full)
+        self.prepare(place)
         match self.Ask(what, place, first, one) {
             Ok(words): {
                 discard words
@@ -339,6 +347,13 @@ methods Net {
 
     /// Sends a message from a port to an address. Gives false when there is no room now.
     fn Send(&self, place usize, to Peer, piece store.Piece) bool {
+        if !self.put(place, to, piece) return false
+        Tell(self.Ground, ToServe, &self.toServe, place)
+        true
+    }
+
+    // Puts a message into the stream of a port.
+    fn put(&self, place usize, to Peer, piece store.Piece) bool {
         // SAFETY: bounds: the place is one of those that this program shares, and the mark lives as long as the call.
         unsafe {
             const end = self.endAt(place, true)
@@ -352,7 +367,6 @@ methods Net {
             (*end).Write((*end).Count + MarkSize, piece)
             (*end).Advance(MarkSize + piece.Size)
         }
-        Tell(self.Ground, ToServe, &self.toServe, place)
         true
     }
 
@@ -380,10 +394,17 @@ methods Net {
         }
     }
 
+    // Lets the other side look at a place.
+    fn tellOther(&self, place usize) void { Tell(self.Ground, ToServe, &self.toServe, place) }
+
+    fn nextTold(&self) Option<usize> {
+        const place = NextTold(self.Ground, ToLook, &self.toLook) else { return .None }
+        if place >= self.Places { .None } else { .Some(place) }
+    }
+
     /// The next place where something happened: its state is another one, bytes came, or there is more room.
     fn Next(&self) Option<usize> {
-        const place = NextTold(self.Ground, ToLook, &self.toLook) else { return .None }
-        if place >= self.Places return .None
+        const place = self.nextTold() else { return .None }
         // A place that was let go is free from now on.
         if self.State(place) == Free {
             self.setFree(place)

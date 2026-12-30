@@ -96,6 +96,11 @@ own, which can change files only if the one who asked can. There can be 4096 cli
 first four bytes whether the memory is still right: 0, or 1 from the moment before the file changes. `paths.MarkOf`
 gives its place. It also becomes 1 when `files` fails, because the core writes it when a token of `files` is gone.
 
+A program reaches the network in one of two ways, both in `talks`. `Net` is for one thread that looks after many
+connections itself, and never waits. `Sockets` is for programs with threads: each request waits until it is done or a
+date comes, and any number of threads can wait at the same time. When `inet` fails, sockets answer `Lost`, and those
+who listen go on at the next one.
+
 When all jobs are done, `sinit` ends the services, the last one first. A service that has a door hears that a gate
 with the mark `house.End` is gone. It then finishes its work and leaves. After three seconds `sinit` stops it.
 

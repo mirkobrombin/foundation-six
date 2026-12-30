@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.talk
+
+import std.atomic
+import six.address
+import six.call
+import six.chance
+import six.house
+import six.store
+import six.talks
+
+// Many threads with one `Sockets`: some answer calls, others make them, two share one socket, and some only wait until
+// a date comes or somebody closes what they wait for. When the service of the network fails meanwhile, calls break, but
+// no byte is wrong, no thread stays behind, and in the end every place is free again.
+
+const threadStacks usize = 5 << 40
+const threadStack usize = 1 << 16
+const buffersAt usize = 6 << 40
+const bufferSize usize = 1 << 16
+const mostBytes usize = 200000
+const servers usize = 4
+const callers usize = 6
+const manyPort usize = 4100
+const quietPort usize = 4101
+
+@layout(c)
+struct Crowd {
+    Net usize
+    Listener usize
+    Count usize
+    Home address.Address
+    Gateway address.Address
+    Next atomic.Atomic<u32>
+    Broken atomic.Atomic<u32>
+    Bytes atomic.Atomic<usize>
+    // How many callers are done, and all other threads.
+    Callers atomic.Atomic<u32>
+    Others atomic.Atomic<u32>
+    // A socket plus one for the reader of a pair, and how far that is.
+    Shared atomic.Atomic<usize>
+    Turn atomic.Atomic<u32>
+}
+
+export c var crowd Crowd as six_talk_crowd = Crowd {}
+
+fn waitUntil(number atomic.Atomic<u32>, least u32) void {
+    while true {
+        const seen = number.Load(.Acquire)
+        if seen >= least return
+        discard call.Wait(number, seen, 0)
+    }
+}
+
+fn arrive(number atomic.Atomic<u32>) void {
+    discard number.Add(1, .Release)
+    discard call.Wake(number, 1000)
+}
+
+fn crowdNet() talks.Sockets {
+    // SAFETY: the number is written before other threads begin.
+    unsafe { return talks.Sockets { At = crowd.Net } }
+}
+
+// Only a failure of the service may break anything.
+fn broke(why talks.Trouble, where String) void {
+    if why != .Lost && why != .Closed && why != .Broken {
+        call.Say("talk: ")
+        panic(where)
+    }
+}
+
+fn piece(from usize, size usize) store.Piece {
+    store.Piece {
+        From = from
+        Size = size
+    }
+}
+
+// Sends everything back.
+extern c fn serveMany(number usize) never as six_talk_serve {
+    const sockets = crowdNet()
+    const buffer = buffersAt + number * bufferSize
+    // SAFETY: the shared numbers are atomic or written before.
+    unsafe {
+        while true {
+            const socket = sockets.Accept(crowd.Listener, 0) else error {
+                if error != .Closed { panic("nobody can call any more") }
+                break
+            }
+            while true {
+                const size = sockets.Read(socket, buffer, bufferSize, 0) else error {
+                    broke(error, "a server cannot read")
+                    break
+                }
+                if size == 0 { break }
+                const given = sockets.Write(socket, piece(buffer, size), 0) else error {
+                    broke(error, "a server cannot write")
+                    break
+                }
+                discard given
+            }
+            sockets.Close(socket)
+        }
+        arrive(crowd.Others)
+    }
+    call.LeaveThread()
+}
+
+fn goalOf(index usize) talks.Peer {
+    // SAFETY: the addresses are written before other threads begin.
+    unsafe {
+        const one = match index % 4 {
+            0: address.Loop(true)
+            1: address.Loop(false)
+            2: crowd.Home
+            _: crowd.Gateway
+        }
+        return talks.Peer {
+            Address = one
+            Port = if index % 4 == 3 { echoPort } else { manyPort }
+        }
+    }
+}
+
+// One call: gives a part, takes it back, and looks at each byte. Gives false when it broke.
+fn callOnce(sockets talks.Sockets, index usize, buffer usize, total usize) bool {
+    const socket = sockets.Connect(goalOf(index), house.Elapsed() + (30 << 30)) else error {
+        broke(error, "nobody answers a call")
+        return false
+    }
+    var given usize = 0
+    var isRight = true
+    while given < total && isRight {
+        const size = if total - given < bufferSize { total - given } else { bufferSize }
+        for at in none..size { store.PutByte(buffer + at, letter(index, given + at)) }
+        const written = sockets.Write(socket, piece(buffer, size), 0) else error {
+            broke(error, "a caller cannot write")
+            isRight = false
+            break
+        }
+        discard written
+        var taken usize = 0
+        while taken < size {
+            const more = sockets.Read(socket, buffer, size - taken, 0) else error {
+                broke(error, "a caller cannot read")
+                isRight = false
+                break
+            }
+            if more == 0 {
+                isRight = false
+                break
+            }
+            for at in none..more {
+                if piece(buffer, more).Byte(at) != letter(index, given + taken + at) { panic("a byte is wrong") }
+            }
+            taken += more
+        }
+        given += size
+    }
+    if isRight {
+        sockets.End(socket)
+        match sockets.Read(socket, buffer, 1, 0) {
+            Ok(size): { if size != 0 { panic("there are too many bytes") } }
+            Err(error): {
+                broke(error, "a caller cannot end")
+                isRight = false
+            }
+        }
+    }
+    sockets.Close(socket)
+    isRight
+}
+
+extern c fn callMany(number usize) never as six_talk_call {
+    const sockets = crowdNet()
+    const buffer = buffersAt + number * bufferSize
+    var dice = number * 977 + 3
+    // SAFETY: the shared numbers are atomic or written before.
+    unsafe {
+        while true {
+            const index = usize.From(crowd.Next.Add(1, .AcquireRelease))
+            if index >= crowd.Count { break }
+            const total = chance.Below(&dice, mostBytes)
+            if callOnce(sockets, index, buffer, total) { discard crowd.Bytes.Add(total, .Relaxed) } else {
+                discard crowd.Broken.Add(1, .Relaxed)
+            }
+        }
+        arrive(crowd.Callers)
+    }
+    call.LeaveThread()
+}
+
+// Reads what comes back while another thread writes to the same socket.
+extern c fn readPair(number usize) never as six_talk_read {
+    const sockets = crowdNet()
+    const buffer = buffersAt + number * bufferSize
+    // SAFETY: the shared numbers are atomic.
+    unsafe {
+        var turn u32 = 1
+        while true {
+            waitUntil(crowd.Turn, turn)
+            const shared = crowd.Shared.Load(.Acquire)
+            if shared == 0 { break }
+            const socket = shared - 1
+            var taken usize = 0
+            while true {
+                const size = sockets.Read(socket, buffer, bufferSize, 0) else error {
+                    broke(error, "a reader cannot read")
+                    break
+                }
+                if size == 0 { break }
+                for at in none..size {
+                    if piece(buffer, size).Byte(at) != letter(7, taken + at) { panic("a byte is wrong") }
+                }
+                taken += size
+            }
+            discard crowd.Bytes.Add(taken, .Relaxed)
+            arrive(crowd.Turn)
+            turn += 2
+        }
+        arrive(crowd.Others)
+    }
+    call.LeaveThread()
+}
+
+extern c fn writePair(number usize) never as six_talk_write {
+    const sockets = crowdNet()
+    const buffer = buffersAt + number * bufferSize
+    // SAFETY: the shared numbers are atomic.
+    unsafe {
+        var turn u32 = 0
+        for round in none..20 {
+            const socket = sockets.Connect(goalOf(round), 0) else error {
+                broke(error, "nobody answers a pair")
+                continue
+            }
+            crowd.Shared.Store(socket + 1, .Release)
+            arrive(crowd.Turn)
+            var given usize = 0
+            while given < 3000000 {
+                for at in none..bufferSize { store.PutByte(buffer + at, letter(7, given + at)) }
+                const size = sockets.Write(socket, piece(buffer, bufferSize), 0) else error {
+                    broke(error, "a writer cannot write")
+                    break
+                }
+                given += size
+            }
+            sockets.End(socket)
+            turn += 2
+            waitUntil(crowd.Turn, turn)
+            sockets.Close(socket)
+        }
+        crowd.Shared.Store(0, .Release)
+        arrive(crowd.Turn)
+        arrive(crowd.Callers)
+    }
+    call.LeaveThread()
+}
+
+// Waits for something that never comes, until another thread closes it.
+extern c fn waitForNobody(socket usize) never as six_talk_nobody {
+    const sockets = crowdNet()
+    match sockets.Read(socket, buffersAt + 15 * bufferSize, 1, 0) {
+        Ok(size): {
+            discard size
+            panic("something came from nobody")
+        }
+        Err(error): { if error != .Closed { panic("a closed socket has another answer") } }
+    }
+    // SAFETY: the number is atomic.
+    unsafe { arrive(crowd.Others) }
+    call.LeaveThread()
+}
+
+fn startThread(work extern c fn(usize) never, index usize, number usize) void {
+    discard must(call.Start(work, threadStacks + (index + 1) * threadStack, number), "a thread")
+}
+
+fn needs(outcome Result<usize, talks.Trouble>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            panic(what)
+        }
+    }
+}
+
+fn troubleOf(outcome Result<usize, talks.Trouble>) Option<talks.Trouble> {
+    match outcome {
+        Ok(value): {
+            discard value
+            .None
+        }
+        Err(error): .Some(error)
+    }
+}
+
+fn hasTrouble(outcome Result<usize, talks.Trouble>, wanted talks.Trouble, what String) void {
+    match troubleOf(outcome) {
+        Some(why): { if why != wanted { panic(what) } }
+        None: { panic(what) }
+    }
+}
+
+fn soon(milliseconds usize) usize { house.Elapsed() + milliseconds * 1000000 }
+
+// Dates, and what one thread does to another one that waits.
+fn testWaits(sockets talks.Sockets) void {
+    const buffer = buffersAt + 14 * bufferSize
+    const loop = address.Loop(true)
+    const quiet = needs(sockets.Listen(at(loop, quietPort), 2), "to listen")
+    hasTrouble(sockets.Listen(at(loop, quietPort), 2), .Taken, "a port has two owners")
+    hasTrouble(sockets.Accept(quiet, soon(20)), .Late, "nobody called, and somebody came")
+    hasTrouble(sockets.Connect(at(loop, quietPort + 1), 0), .Broken, "a closed port answers")
+    hasTrouble(sockets.Connect(at(address.Address { High = 0xfd00 << 48 Low = 1 }, 1), 0), .NoWay, "there is a way")
+    const caller = needs(sockets.Connect(at(loop, quietPort), soon(5000)), "to call")
+    const called = needs(sockets.Accept(quiet, soon(5000)), "to answer")
+    const from = house.Elapsed()
+    hasTrouble(sockets.Read(caller, buffer, 1, soon(30)), .Late, "nothing came, and a byte is there")
+    if house.Elapsed() - from < 30000000 { panic("a date came too early") }
+    startThread(waitForNobody, 14, caller)
+    startThread(waitForNobody, 15, called)
+    call.Sleep(house.TicksAt(soon(20)))
+    sockets.Close(caller)
+    sockets.Close(called)
+    // SAFETY: the number is atomic.
+    unsafe { waitUntil(crowd.Others, 2) }
+    hasTrouble(sockets.Read(caller, buffer, 1, 0), .Closed, "a closed socket reads")
+    sockets.Unlisten(quiet)
+    hasTrouble(sockets.Accept(quiet, 0), .Closed, "a closed listener answers")
+    const port = needs(sockets.OpenPort(at(loop, 0)), "a port")
+    const mine = sockets.Mine(port) else { panic("a port has no number") }
+    match sockets.Send(port, at(loop, mine.Port), piece(buffer, streamSize), 0) {
+        Ok: { panic("a message is too large") }
+        Err(error): { if error != .Large { panic("a message is too large in another way") } }
+    }
+    for size in [none, 5, 1000, 40000] {
+        match sockets.Send(port, at(loop, mine.Port), piece(buffer, size), 0) {
+            Ok: {}
+            Err(error): {
+                discard error
+                panic("a message does not go")
+            }
+        }
+        var peer = talks.NoPeer()
+        if needs(sockets.Hear(port, buffer, bufferSize, &peer, soon(5000)), "to hear") != size || peer.Port != mine.Port {
+            panic("a message is another one")
+        }
+    }
+    sockets.Close(port)
+}
+
+// Every place can be taken once, and no more.
+fn testPlaces(sockets talks.Sockets) void {
+    var found usize = 0
+    var last usize = 0
+    // The service frees the last ones a moment after they were closed.
+    for turn in none..200 {
+        discard turn
+        match sockets.OpenPort(at(address.Loop(true), 0)) {
+            Ok(socket): {
+                found += 1
+                last = socket
+            }
+            Err(error): {
+                if error != .Full { panic("a port does not open") }
+                if found == places { break }
+                call.Sleep(house.TicksAt(soon(50)))
+            }
+        }
+    }
+    if found != places {
+        call.SayNumber(found)
+        panic(" places are free, which is wrong")
+    }
+    sockets.Close(last)
+    var isAgain = false
+    for turn in none..200 {
+        discard turn
+        match sockets.OpenPort(at(address.Loop(true), 0)) {
+            Ok(socket): {
+                discard socket
+                isAgain = true
+                break
+            }
+            Err(error): {
+                discard error
+                call.Sleep(house.TicksAt(soon(10)))
+            }
+        }
+    }
+    if !isAgain { panic("a place does not come back") }
+}
+
+fn testMany(count usize, mayFail bool) void {
+    const memory = give(groundAt, talks.PagesFor(places, streamSize))
+    const size = talks.SocketsSize(places)
+    discard give(mineAt, size / page)
+    discard give(threadStacks, 17 * threadStack / page)
+    discard give(buffersAt, 16 * bufferSize / page)
+    const sockets = talks.BeginSockets(net, memory, groundAt, places, streamSize, mineAt) else {
+        panic("the internet does not answer")
+    }
+    var home = sockets.Home(0)
+    while true {
+        match home {
+            Some(one): {
+                // SAFETY: no other thread runs yet.
+                unsafe {
+                    crowd.Home = one.Address
+                    crowd.Gateway = one.Gateway
+                    crowd.Net = sockets.At
+                    crowd.Count = count
+                }
+                break
+            }
+            None: { call.Sleep(house.TicksAt(soon(50))) }
+        }
+        home = sockets.Home(0)
+    }
+    if !mayFail {
+        testWaits(sockets)
+        call.Say("talk: dates and closed sockets are right\n")
+    }
+    // SAFETY: the numbers are atomic, or no thread that reads them runs yet.
+    unsafe {
+        const before = crowd.Others.Load(.Acquire)
+        crowd.Listener = needs(sockets.Listen(anyAt(manyPort), 8), "to listen")
+        for index in none..servers { startThread(serveMany, index, index) }
+        for index in none..callers { startThread(callMany, servers + index, servers + index) }
+        startThread(readPair, servers + callers, servers + callers)
+        startThread(writePair, servers + callers + 1, servers + callers + 1)
+        waitUntil(crowd.Callers, 7)
+        sockets.Unlisten(crowd.Listener)
+        waitUntil(crowd.Others, before + 5)
+        const broken = crowd.Broken.Load(.Acquire)
+        call.Say("talk: ")
+        call.SayNumber(count)
+        call.Say(" calls of many threads, ")
+        call.SayNumber(usize.From(broken))
+        call.Say(" broken, ")
+        call.SayNumber(crowd.Bytes.Load(.Acquire))
+        call.Say(" bytes there and back\n")
+        if broken != 0 && !mayFail { panic("calls broke") }
+    }
+    testPlaces(sockets)
+    call.Say("talk: every place is free again\n")
+}
