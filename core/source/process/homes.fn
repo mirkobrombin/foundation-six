@@ -15,10 +15,16 @@ fn isAllowed(thread *Thread, index usize) bool {
     }
 }
 
-// Where a thread that becomes ready should run: where it ran last, or on a processor that rests.
+// Where a thread that becomes ready should run: here if this processor just lost its thread and has no other,
+// else where it ran last, or on a processor that rests. Waking another processor takes far longer than
+// going on here.
 fn homeFor(thread *Thread) usize {
     // SAFETY: bounds: an index is below 256.
     unsafe {
+        const here = work()
+        if isNull((*here).Current) && (*here).Bits == 0 && isAllowed(thread, (*here).Index) {
+            return (*here).Index
+        }
         const home = (*thread).Home
         if (*thread).Bound == 0 {
             if rests(home) return home
@@ -106,13 +112,12 @@ fn setHomes(thread *Thread, at usize) usize {
     }
 }
 
-// One of the four words for a thread, or for the first of a program with 0. Behind them (4) stands whether
-// it has a list at all.
+// One of the four words for a thread, or for the first of a program with 0.
 fn lookHomes(asker *Thread, at usize, number usize, word usize) usize {
     // SAFETY: as above.
     unsafe {
         const program = programFor((*asker).Program, at)
-        if isNull(program) || word > 4 return refused(Wrong)
+        if isNull(program) || word > 3 return refused(Wrong)
         var found = refused(Gone)
         memory.Take(addressOf((*program).Lock))
         var next = (*program).Threads
@@ -120,10 +125,6 @@ fn lookHomes(asker *Thread, at usize, number usize, word usize) usize {
             const meant = (*next).Number == number || (number == 0 && at != self) ||
                 (number == 0 && next == asker)
             if meant {
-                if word == 4 {
-                    found = (*next).Bound
-                    break
-                }
                 const from = word * 64
                 const count = Processors()
                 const every usize = if count >= from + 64 { ~none } else {

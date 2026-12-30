@@ -517,10 +517,11 @@ fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
         if !isNull(shown) { keep(addressOf((*shown).Object)) }
         const used = placeRegion(to, region)
         var walk = Walk {
-            Soon = soon Shown = !isNull(shown) Whole = whole Rights = (*region).Rights Changed = false
-            Left = mostFound Tables = mostTables
+            Soon = soon Shown = !isNull(shown) Rights = (*region).Rights Changed = false
+            Left = mostFound
         }
-        const good = shareEntries(program, to, start, end, &walk)
+        // It finds all that both write to by itself.
+        const good = whole || shareEntries(program, to, start, end, &walk)
         memory.Drop(addressOf((*to).Lock))
         if walk.Changed { forgetEverywhere(program) }
         memory.Drop(addressOf((*program).Lock))
@@ -532,21 +533,17 @@ fn cloneFrom(program *Program, to *Program, from usize, soon Soon) usize {
     }
 }
 
-// How many pages of shared memory a new program finds at once in a stretch, and how many tables are
-// searched for them. It finds all others by itself.
+// How many pages of shared memory a new program finds at once in a stretch. It finds all others by itself.
 const mostFound usize = 512
-const mostTables usize = 64
 
 struct Walk {
     Soon Soon
-    // Whether the stretch shows shared memory, and whether both write to the same.
+    // Whether the stretch shows shared memory.
     Shown bool
-    Whole bool
     Rights usize
     // Whether the source lost the right to write to a page.
     Changed bool
     Left usize
-    Tables usize
 }
 
 fn shareEntries(program *Program, to *Program, from usize, end usize, &walk Walk) bool {
@@ -556,10 +553,6 @@ fn shareEntries(program *Program, to *Program, from usize, end usize, &walk Walk
     unsafe {
         at = memory.NextShown((*program).Root, at, end)
         while at < end {
-            if walk.Whole {
-                if walk.Tables == 0 || walk.Left == 0 return true
-                walk.Tables -= 1
-            }
             const next = at / memory.Reached * memory.Reached + memory.Reached
             const last = if next < end { next } else { end }
             var place = memory.Leaf((*program).Root, at, false, &nothing)
@@ -607,7 +600,7 @@ fn shareEntry(to *Program, at usize, place usize, target usize, entry usize, &wa
         walk.Changed = true
         return true
     }
-    const still = if walk.Whole { entry } else { entry & ~memory.Write }
+    const still = entry & ~memory.Write
     if still != entry {
         discard memory.SetEntryAt(place, still)
         walk.Changed = true
