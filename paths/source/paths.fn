@@ -2,9 +2,14 @@
 package six.paths
 
 import six.call
+import six.files
 
 // How a program reads files of another program. Both share some memory, in which names and bytes go from
 // one to the other. One message opens a file, tells what it is, and reads it.
+//
+// Files can change when their disk allows it and the gate of the program does. A change is there for everybody at
+// once. It stays without power after `Keep`, or after a few seconds. When the program with the files fails, what was
+// not kept is gone, and whoever used it hears `Lost` once.
 
 /// What a message asks for, in its first number.
 const Join usize = 1
@@ -13,6 +18,17 @@ const Read usize = 3
 const List usize = 4
 const Attributes usize = 5
 const Whole usize = 6
+const LetGo usize = 7
+const Create usize = 8
+const Write usize = 9
+const Cut usize = 10
+const Link usize = 11
+const Remove usize = 12
+const Rename usize = 13
+const Change usize = 14
+const Mark usize = 15
+const Keep usize = 16
+const KeepAll usize = 17
 
 /// What an answer says, in its first number.
 const Done usize = 0
@@ -23,11 +39,55 @@ const Wrong usize = 3
 const Unknown usize = 4
 /// The program with the files has no memory left for it.
 const Full usize = 5
+/// The program with the files began anew. Changes that were not kept may be gone, and numbers of files are not good
+/// any more. The next message counts again.
+const Lost usize = 6
+/// There is already something of this name.
+const Exists usize = 7
+/// A folder still has names in it.
+const Filled usize = 8
+/// The files cannot be changed, or not by this program.
+const Fixed usize = 9
 
 /// Look at a link itself, not at what it leads to.
 const Stay usize = 1
+/// Keep the file for this program, also when its last name goes away, until `LetGo`.
+const Hold usize = 2
+/// The name belongs to a folder.
+const Folder usize = 4
+/// Take the attribute away.
+const Gone usize = 8
+/// The place behind the last byte of a file, wherever that is when the bytes are written.
+const Behind usize = 0xffffffff << 32 | 0xffffffff
 /// The first folder.
 const Root usize = 0
+
+/// Some bytes of the shared memory.
+struct Place {
+    At usize
+    Size usize
+}
+
+/// The bytes that a message names with one number.
+fn PlaceOf(word usize) Place {
+    Place {
+        At = word >> 32
+        Size = word & 0xffffffff
+    }
+}
+
+/// No bytes.
+fn NoPlace() Place {
+    Place {
+        At = 0
+        Size = 0
+    }
+}
+
+methods Place {
+    /// Both numbers in one.
+    fn Word(self) usize { self.At << 32 | self.Size }
+}
 
 /// Files that this program can read, with the memory that both sides share.
 struct Tree {
@@ -77,11 +137,12 @@ fn isOpen(gate usize) bool {
     }
 }
 
-fn join(gate usize, memory usize, size usize) bool {
+fn join(gate usize, memory usize, size usize, isAgain bool) bool {
     while true {
         var message = call.Empty()
         message.Words[0] = Join
         message.Words[1] = size
+        message.Words[2] = if isAgain { 1 } else { 0 }
         call.Attach(&message, memory, call.Read | call.Write)
         const answer = ask(gate, &message)
         if answer != Unknown return answer == Done
@@ -91,7 +152,7 @@ fn join(gate usize, memory usize, size usize) bool {
 
 /// Shares memory with a program that has files.
 fn Open(gate usize, memory usize, size usize, address usize) Option<Tree> {
-    if !join(gate, memory, size) return .None
+    if !join(gate, memory, size, false) return .None
     .Some(Tree {
         Gate = gate
         Memory = address
@@ -108,13 +169,28 @@ methods Tree {
             message.Words = words
             const answer = ask(self.Gate, &message)
             if answer != Unknown return answer
-            if !join(self.Gate, self.shared, self.Size) return Broken
+            if !join(self.Gate, self.shared, self.Size, true) return Broken
         }
         Broken
     }
 
+    // For what has no answer but how it went.
+    fn tell(self, words [8]usize) Result<void, usize> {
+        var message = call.Empty()
+        const answer = self.request(words, &message)
+        if answer == Done { .Ok } else { .Err(answer) }
+    }
+
+    // The same with a number as its answer.
+    fn count(self, words [8]usize) Result<usize, usize> {
+        var message = call.Empty()
+        const answer = self.request(words, &message)
+        if answer == Done { .Ok(message.Words[1]) } else { .Err(answer) }
+    }
+
     /// Finds a file by the path that stands in the shared memory, from a folder or from `Root`, and reads
-    /// its first bytes to a place in that memory if there is room for some.
+    /// its first bytes to a place in that memory if there is room for some. Without a path it is the file of the
+    /// number itself. `how` has some of the bits `Stay` and `Hold`.
     fn Get(self, folder usize, path usize, size usize, how usize, into usize,
         room usize) Result<About, usize> {
         var message = call.Empty()
@@ -164,6 +240,75 @@ methods Tree {
     /// each, and then both.
     fn Attributes(self, number usize, &place usize, into usize, room usize) Result<usize, usize> {
         self.next(Attributes, number, &place, into, room)
+    }
+
+    /// Says that this program does not use a file any more, as often as it asked to hold it.
+    fn LetGo(self, number usize) Result<void, usize> {
+        self.tell([LetGo, number, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// Makes a file, folder, link or device and gives its number. The last part of the path is its name. A link gets
+    /// the text in the shared memory of where it leads. With `Hold` this program uses it at once.
+    fn Create(self, folder usize, path Place, about files.About, target Place, how usize) Result<usize, usize> {
+        self.count([Create, folder, path.Word(), about.Mode << 32 | about.Device, about.User << 32 | about.Group,
+            target.Word(), how, 0])
+    }
+
+    /// Writes bytes of the shared memory into a file, and gives how many. There are fewer only when the disk is full.
+    fn Write(self, number usize, at usize, from Place) Result<usize, usize> {
+        self.count([Write, number, at, from.At, from.Size, 0, 0, 0])
+    }
+
+    /// Gives a file another size.
+    fn Cut(self, number usize, size usize) Result<void, usize> {
+        self.tell([Cut, number, size, 0, 0, 0, 0, 0])
+    }
+
+    /// Gives a file another name.
+    fn Link(self, number usize, folder usize, path Place) Result<void, usize> {
+        self.tell([Link, number, folder, path.Word(), 0, 0, 0, 0])
+    }
+
+    /// Takes a name away, with `Folder` that of an empty folder, and gives the number of what it named.
+    fn Remove(self, folder usize, path Place, how usize) Result<usize, usize> {
+        self.count([Remove, folder, path.Word(), how, 0, 0, 0, 0])
+    }
+
+    /// Moves a file. When another one had the new name, the answer is its number, and 0 otherwise.
+    fn Rename(self, folder usize, path Place, other usize, newPath Place, meeting files.Meeting) Result<usize, usize> {
+        const how usize = match meeting {
+            Replace: 0
+            Stop: 1
+            Exchange: 2
+        }
+        self.count([Rename, folder, path.Word(), other, newPath.Word(), how, 0, 0])
+    }
+
+    /// Changes what the bits of `files.NewMode` and those next to it name.
+    fn Change(self, number usize, which usize, about files.About, seconds usize,
+        nanoseconds usize) Result<void, usize> {
+        self.tell([Change, number, which, about.Mode, about.User << 32 | about.Group, seconds, nanoseconds, 0])
+    }
+
+    /// Gives a file an attribute with a whole name, or takes it away with `Gone`. When there is one already or none,
+    /// `Replace` does not mind, `Stop` wants a new one, and `Exchange` one that is there.
+    fn Mark(self, number usize, name Place, value Place, meeting files.Meeting, how usize) Result<void, usize> {
+        const way usize = match meeting {
+            Replace: 0
+            Stop: 1
+            Exchange: 2
+        }
+        self.tell([Mark, number, name.Word(), value.Word(), way, how, 0, 0])
+    }
+
+    /// Waits until a file and all that was written into it stays there without power.
+    fn Keep(self, number usize) Result<void, usize> {
+        self.tell([Keep, number, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// The same for everything that anybody changed.
+    fn KeepAll(self) Result<void, usize> {
+        self.tell([KeepAll, 0, 0, 0, 0, 0, 0, 0])
     }
 
     fn next(self, what usize, number usize, &place usize, into usize, room usize) Result<usize, usize> {

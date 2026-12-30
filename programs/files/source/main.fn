@@ -5,6 +5,7 @@ import std.text
 import six.blocks
 import six.call
 import six.files
+import six.house
 import six.paths
 import six.store
 import six.tree
@@ -12,13 +13,19 @@ import six.verity
 
 // Gives other programs the files of a disk. What a client may see goes through memory that both share.
 //
-// It begins with a purse, a gate to a disk, a door, and perhaps memory with an anchor. Its first number
-// has a bit for the anchor, and above it the megabytes that it keeps in memory.
+// It begins with a purse, a gate to a disk, a door, and perhaps memory with an anchor or with the time of day. Its
+// first number has a bit for the anchor, one for files that can change, and from bit 8 on the megabytes that it
+// keeps in memory. A disk with an anchor never changes.
 
 const diskGate usize = 1
 const door usize = 2
 const anchorMemory usize = 3
 const none usize = 0
+const low usize = 0xffffffff
+const withAnchor usize = 1
+const withChanges usize = 2
+// The notes that this program leaves for itself.
+const late usize = 1
 const page usize = 4096
 
 const mostClients usize = 16
@@ -43,6 +50,8 @@ struct Client {
     Mark usize
     Size usize
     Memory usize
+    // Whether it does not know yet that changes may be gone.
+    IsBehind usize
 }
 
 // A file that lies in memory as a whole, so that programs can show it at addresses of theirs.
@@ -61,8 +70,15 @@ struct Server {
     mostPages usize
     now usize
     volume tree.Volume
+    // Two pages for paths.
     path usize
     room usize
+    // How many places for holds were ever used, and the first of those that are free again.
+    holds usize
+    freeHold usize
+    // The timer until changes are written, and whether it runs.
+    timer usize
+    isWaiting bool
 }
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
@@ -91,6 +107,10 @@ fn why(problem files.Problem) usize {
         Missing: paths.Missing
         Wrong: paths.Wrong
         Small: paths.Wrong
+        Full: paths.Full
+        Exists: paths.Exists
+        Filled: paths.Filled
+        Fixed: paths.Fixed
         _: paths.Broken
     }
 }
@@ -114,7 +134,7 @@ methods Server {
         self.clients[found - 1].Size = 0
     }
 
-    fn join(&self, mark usize, memory usize, size usize) usize {
+    fn join(&self, mark usize, memory usize, size usize, isAgain bool) usize {
         if memory == call.None return paths.Wrong
         self.forget(mark)
         var index = mostClients
@@ -145,6 +165,7 @@ methods Server {
             Mark = mark
             Size = size
             Memory = memory
+            IsBehind = if isAgain && self.volume.CanChange() { 1 } else { 0 }
         }
         paths.Done
     }
@@ -159,6 +180,7 @@ methods Server {
         const size = message.Words[3]
         const into = message.Words[5]
         const room = message.Words[6]
+        const how = message.Words[4]
         if !holds(client, path, size) || size > page || !holds(client, into, room) return paths.Wrong
         // The client could change the path while somebody follows it.
         const given = store.Piece {
@@ -174,8 +196,12 @@ methods Server {
         const folder = self.look(&disk, message.Words[1]) else error {
             return why(error)
         }
-        const node = tree.Walk(&disk, &self.volume, folder, wanted, (message.Words[4] & paths.Stay) != 0) else error {
-            return why(error)
+        var node = folder
+        if size != 0 {
+            const found = tree.Walk(&disk, &self.volume, folder, wanted, (how & paths.Stay) != 0) else error {
+                return why(error)
+            }
+            node = found
         }
         const kind = files.KindOf(node.Mode)
         var read usize = 0
@@ -187,7 +213,7 @@ methods Server {
         }
         // These have no bytes, so the number of the device takes that place.
         if kind == .Blocks || kind == .Characters { read = node.Device }
-        const low usize = 0xffffffff
+        if (how & paths.Hold) != 0 && !self.hold(client.Mark, node.Number) return paths.Full
         message.Words = [paths.Done, node.Number, node.Mode, node.Size, read,
             node.User << 32 | node.Group & low, node.Links << 32 | node.Nanoseconds & low,
             node.Seconds]
@@ -381,7 +407,7 @@ methods Server {
         const attached = call.Attached(&message)
         const what = message.Words[0]
         if what == paths.Join {
-            message.Words[0] = self.join(mark, attached, message.Words[1])
+            message.Words[0] = self.join(mark, attached, message.Words[1], message.Words[2] == 1)
             return
         }
         if attached != call.None { discard call.Drop(attached) }
@@ -392,6 +418,11 @@ methods Server {
         }
         const client = self.clients[found - 1]
         const from = clientsAt + (found - 1) * clientStep
+        if client.IsBehind != 0 {
+            self.clients[found - 1].IsBehind = 0
+            message.Words[0] = paths.Lost
+            return
+        }
         // A disk that failed once is asked again for the next one.
         disk.Failed = false
         message.Words[0] = match what {
@@ -400,7 +431,8 @@ methods Server {
             4: self.list(&disk, client, from, &message)
             6: self.whole(&disk, &message)
             5: self.attributes(&disk, client, from, &message)
-            _: paths.Wrong
+            7: self.free(&disk, mark, message.Words[1])
+            _: self.alter(&disk, client, from, what, &message)
         }
     }
 }
@@ -440,6 +472,20 @@ fn putText(at usize, value String) void {
 // The disk below, where a store and a guard find it. Its gate is its first number.
 export c var under blocks.Disk as six_files_under = blocks.Disk {}
 
+// Lets files change when the disk can. Otherwise they can still be read.
+fn allowChanges(&disk store.Store, &volume tree.Volume) void {
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = clockMemory Offset = 0 From = clockAt End = clockAt + page Rights = call.Read Private = false
+    }), "to show the time")
+    const size = volume.ChangeSize()
+    if size == 0 return
+    discard give(changesAt, size)
+    match tree.Allow(&disk, &volume, changesAt, house.Seconds(house.Now(clockAt))) {
+        Ok: { discard give(holdsAt, holdsSize) }
+        Err(error): { sayProblem("the files can only be read", error) }
+    }
+}
+
 fn start(given usize) void {
     const area = give(areaAt, blocks.PagesFor(1) * page)
     const opened = blocks.Open(diskGate, area, blocks.PagesFor(1), areaAt, 0) else {
@@ -455,7 +501,7 @@ fn start(given usize) void {
     const cache = (given >> 8) << 20
     discard give(cacheAt, cache)
     var disk = store.Cached(blocks.ReadPages, owner, size, cacheAt, cache)
-    if (given & 1) != 0 {
+    if (given & withAnchor) != 0 {
         discard must(call.Map(call.None, call.Stretch {
             Memory = anchorMemory Offset = 0 From = anchorAt End = anchorAt + page
             Rights = call.Read Private = false
@@ -471,7 +517,9 @@ fn start(given usize) void {
         const guard = verity.Guarded(blocks.ReadPages, owner, anchor, guardAt, guardRoom)
         disk = store.Cached(verity.ReadChecked, guard, anchor.Pages * page, cacheAt, cache)
     }
-    discard give(workAt, tree.WorkSize + page + files.AttributeRoom)
+    const isChanging = (given & withAnchor) == 0 && (given & withChanges) != 0
+    if isChanging && !disk.Allow(blocks.WritePages, blocks.KeepPages) { panic("changes need more memory") }
+    discard give(workAt, tree.WorkSize + 2 * page + files.AttributeRoom)
     const found = tree.Open(&disk, workAt) else error {
         panic(match error {
             Failed: "the disk could not be read, or a page of it is not the one that was signed"
@@ -480,17 +528,22 @@ fn start(given usize) void {
         })
     }
     var volume = found
+    if isChanging { allowChanges(&disk, &volume) }
     discard give(memoAt, tree.MemoSize(memoCount))
     tree.Remember(&volume, memoAt, memoCount)
     var server = Server {
-        clients = [Client { Mark = 0 Size = 0 Memory = 0 }; 16]
+        clients = [Client { Mark = 0 Size = 0 Memory = 0 IsBehind = 0 }; 16]
         kept = [Kept { Number = 0 Pages = 0 Memory = 0 Asked = 0 }; 64]
         keptPages = 0
         mostPages = cache / 4 / page
         now = 0
         volume = volume
         path = workAt + tree.WorkSize
-        room = workAt + tree.WorkSize + page
+        room = workAt + tree.WorkSize + 2 * page
+        holds = 0
+        freeHold = 0
+        timer = must(call.NewTimer(must(call.NewGate(door, none), "a gate"), late), "a timer")
+        isWaiting = false
     }
     var message = call.Empty()
     var isAnswer = false
@@ -503,8 +556,19 @@ fn start(given usize) void {
                 isAnswer = true
             }
             Err(error): match error {
-                Lost: { server.forget(message.Words[0]) }
-                Noted: {}
+                Lost: {
+                    const mark = message.Words[0]
+                    if mark == house.End {
+                        if server.volume.CanChange() { discard howWent(tree.Close(&disk, &server.volume)) }
+                        call.Leave()
+                    }
+                    server.forget(mark)
+                    server.letAll(&disk, mark)
+                }
+                Noted: {
+                    // Every client can leave a note here. The worst is that changes are written early.
+                    if (message.Words[0] & late) != 0 && server.isWaiting { discard server.save(&disk) }
+                }
                 _: { call.Leave() }
             }
         }

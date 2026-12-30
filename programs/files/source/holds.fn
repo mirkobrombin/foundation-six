@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.files
+import six.paths
+import six.store
+import six.tree
+
+// Which files the clients use. A file that loses its last name stays until nobody uses it.
+
+const holdsAt usize = 10 << 40
+const mostHolds usize = 8192
+const chains usize = 1024
+const holdSize usize = 32
+const holdsSize usize = chains * 8 + mostHolds * holdSize
+
+// One client that uses one file, perhaps several times. Places count from 1, so that 0 ends a chain.
+@layout(c)
+struct Hold {
+    Number usize
+    Mark usize
+    Count usize
+    Next usize
+}
+
+fn wordAt(at usize) usize {
+    // SAFETY: bounds: the callers stay within the memory of the holds.
+    unsafe { return *pointerFromAddress<*usize>(at) }
+}
+
+fn setWord(at usize, value usize) void {
+    // SAFETY: bounds: the callers stay within the memory of the holds.
+    unsafe { *pointerFromAddress<*usize>(at) = value }
+}
+
+fn chainOf(number usize) usize { holdsAt + number % chains * 8 }
+
+fn holdAt(place usize) usize { holdsAt + chains * 8 + (place - 1) * holdSize }
+
+fn holdOf(place usize) Hold {
+    // SAFETY: bounds: a place counts from 1 to the number of holds.
+    unsafe { return *pointerFromAddress<*Hold>(holdAt(place)) }
+}
+
+fn setHold(place usize, hold Hold) void {
+    // SAFETY: bounds: a place counts from 1 to the number of holds.
+    unsafe { *pointerFromAddress<*Hold>(holdAt(place)) = hold }
+}
+
+methods Server {
+    // Whether somebody uses a file.
+    fn isUsed(self, number usize) bool {
+        var place = wordAt(chainOf(number))
+        while place != 0 {
+            const hold = holdOf(place)
+            if hold.Number == number return true
+            place = hold.Next
+        }
+        false
+    }
+
+    // Counts one use more. It fails when the memory for this is full.
+    fn hold(&self, mark usize, number usize) bool {
+        // On a disk that never changes no file goes away.
+        if !self.volume.CanChange() return true
+        const chain = chainOf(number)
+        var place = wordAt(chain)
+        while place != 0 {
+            var hold = holdOf(place)
+            if hold.Number == number && hold.Mark == mark {
+                hold.Count += 1
+                setHold(place, hold)
+                return true
+            }
+            place = hold.Next
+        }
+        var free = self.freeHold
+        if free != 0 {
+            self.freeHold = holdOf(free).Next
+        } else if self.holds < mostHolds {
+            self.holds += 1
+            free = self.holds
+        } else {
+            return false
+        }
+        setHold(free, Hold {
+            Number = number
+            Mark = mark
+            Count = 1
+            Next = wordAt(chain)
+        })
+        setWord(chain, free)
+        true
+    }
+
+    // Takes back one use, or all that a client has of a file. Says whether there was one.
+    fn letGo(&self, &disk store.Store, mark usize, number usize, isAll bool) bool {
+        var link = chainOf(number)
+        while wordAt(link) != 0 {
+            const place = wordAt(link)
+            var hold = holdOf(place)
+            if hold.Number != number || hold.Mark != mark {
+                link = holdAt(place) + 24
+                continue
+            }
+            hold.Count -= 1
+            if hold.Count != 0 && !isAll {
+                setHold(place, hold)
+                return true
+            }
+            setWord(link, hold.Next)
+            hold.Number = none
+            hold.Count = 0
+            hold.Next = self.freeHold
+            setHold(place, hold)
+            self.freeHold = place
+            if !self.isUsed(number) { self.dropFile(&disk, number) }
+            return true
+        }
+        false
+    }
+
+    // One use less, as an answer.
+    fn free(&self, &disk store.Store, mark usize, number usize) usize {
+        if self.letGo(&disk, mark, number, false) || !self.volume.CanChange() { paths.Done } else { paths.Missing }
+    }
+
+    // Nobody uses the file any more.
+    fn dropFile(&self, &disk store.Store, number usize) void {
+        self.begin()
+        match tree.Drop(&disk, &self.volume, number) {
+            Ok: {}
+            Err(error): { if error != .Missing { sayProblem("a file without a name stays", error) } }
+        }
+        self.after()
+    }
+
+    // A client is gone, and with it all that it used.
+    fn letAll(&self, &disk store.Store, mark usize) void {
+        if !self.volume.CanChange() return
+        for place in 1..self.holds + 1 {
+            const hold = holdOf(place)
+            if hold.Count != 0 && hold.Mark == mark { discard self.letGo(&disk, mark, hold.Number, true) }
+        }
+    }
+}
+
+fn sayProblem(what String, problem files.Problem) void {
+    call.Say("files: ")
+    call.Say(what)
+    call.Say(match problem {
+        Missing: ", it is missing\n"
+        Broken: ", the disk contradicts itself\n"
+        Unknown: ", the disk has something unknown\n"
+        Failed: ", the disk failed\n"
+        Wrong: ", it is of another kind\n"
+        Small: ", the room is too small\n"
+        Full: ", the disk is full\n"
+        Exists: ", it is there already\n"
+        Filled: ", it is not empty\n"
+        Fixed: ", it cannot be changed\n"
+    })
+}

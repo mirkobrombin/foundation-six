@@ -79,7 +79,7 @@ fn MemoSize(count usize) usize {
     count * (nameStep + nodeStep)
 }
 
-/// Lets a volume remember names and files that it found, as long as nobody changes the disk.
+/// Lets a volume remember names and files that it found, as long as nobody else changes the disk.
 ///
 /// SAFETY: the memory of `MemoSize` bytes is all zeros and belongs to the volume alone.
 fn Remember(&volume Volume, memory usize, count usize) void {
@@ -116,10 +116,19 @@ fn put(at usize, value usize) void {
     unsafe { *pointerFromAddress<*usize>(at) = value }
 }
 
+// Where a file and a name have their place among what is remembered.
+fn fileAt(&volume Volume, number usize) usize {
+    volume.memo + (volume.memoMask + 1) * nameStep + (number & volume.memoMask) * nodeStep
+}
+
+fn nameAt(&volume Volume, folder usize, name store.Piece) usize {
+    volume.memo + (mark(folder, name) & volume.memoMask) * nameStep
+}
+
 /// Everything about the file of a number.
 fn Look(&disk store.Store, &volume Volume, number usize) Result<files.Node, files.Problem> {
     if volume.memo == 0 return lookOnDisk(&disk, &volume, number)
-    const place = volume.memo + (volume.memoMask + 1) * nameStep + (number & volume.memoMask) * nodeStep
+    const place = fileAt(&volume, number)
     // SAFETY: bounds: the place is one of the files that are remembered, and a node is smaller.
     unsafe {
         const kept = pointerFromAddress<*files.Node>(place + 8)
@@ -143,7 +152,7 @@ fn lookOnDisk(&disk store.Store, &volume Volume, number usize) Result<files.Node
 /// The number of the file with a name in a folder.
 fn Find(&disk store.Store, &volume Volume, folder files.Node, name store.Piece) Result<usize, files.Problem> {
     if volume.memo == 0 || name.Size > longestName return findOnDisk(&disk, &volume, folder, name)
-    const place = volume.memo + (mark(folder.Number, name) & volume.memoMask) * nameStep
+    const place = nameAt(&volume, folder.Number, name)
     const kept = store.Piece {
         From = place
         Size = nameStep
