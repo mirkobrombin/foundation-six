@@ -91,21 +91,34 @@ fn forget(mark usize) void {
     }
 }
 
-// Waits until a container is ready, and gives its number, or none when it does not have a device of this kind.
+// Says that a container does not answer, so that another one takes its place. Nothing happens when it is gone already.
+fn tellStuck(round usize) void {
+    // SAFETY: the gate is written before the first client comes.
+    unsafe { discard call.Note(here.Notes, stuck << (round & 1)) }
+}
+
+// Waits until a container is ready, and gives its number, or none when it does not have a device of this kind. Each
+// container gets its time to start. When too many fail this program ends, and so does the wait.
 fn awaitReady(kind usize) usize {
     // SAFETY: the numbers are atomic.
     unsafe {
-        const until = call.Ticks() + house.Pace() * patience
+        var waited = call.None
+        var until usize = 0
         while true {
             const round = usize.From(here.Round.Load(.SequentiallyConsistent))
+            if round != waited {
+                waited = round
+                until = call.Ticks() + house.Pace() * patience
+            }
             const state = (*word(deskAt)).Load(.SequentiallyConsistent)
             if state == cage.Ready {
                 return if load32(deskAt + cage.DeskKind) == kind { round } else { call.None }
             }
             // A container without a disk ends, and the next one may find it.
             if isLate(call.Wait(*word(deskAt), state, until)) {
-                discard call.Note(here.Notes, stuck)
-                return call.None
+                tellStuck(round)
+                // The state stays the same from one container to the next, so this looks again soon.
+                call.Sleep(call.Ticks() + house.Pace() * 100)
             }
         }
     }
@@ -194,7 +207,7 @@ fn ask(worker usize, move Move) usize {
             var seen = (*state).Load(.SequentiallyConsistent)
             while seen == cage.Asked || seen == cage.Taken {
                 if isLate(call.Wait(*state, seen, until)) {
-                    discard call.Note(here.Notes, stuck)
+                    tellStuck(round)
                     discard call.Wait(*state, seen, 0)
                 }
                 seen = (*state).Load(.SequentiallyConsistent)
