@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.pair
+
+import std.atomic
+import six.alone
+import six.call
+import six.chance
+import six.house
+import six.pairs
+import six.store
+
+// Tests `pairs`: threads that write and read streams and messages, and programs that share both ends and are ended at
+// any moment. The number that it begins with is how many rounds each part has.
+
+const purse usize = 0
+const none usize = 0
+const page usize = 4096
+const sharedAt usize = 1 << 40
+const sharedPages usize = 2048
+const firstAt usize = 2 << 40
+const secondAt usize = 3 << 40
+const stacksAt usize = 4 << 40
+const stackSize usize = 1 << 16
+const buffersAt usize = 5 << 40
+const bufferSize usize = 1 << 17
+const mineAt usize = 6 << 40
+const room usize = 16384
+const writers usize = 4
+const readers usize = 3
+const people usize = writers + readers
+const mostMessages usize = 2000000
+// Where the shared memory has what each program needs and did, and a byte for each message.
+const seenAt usize = sharedAt + page
+
+@layout(c)
+struct Person {
+    Program usize
+    Memory usize
+    Own usize
+    Token usize
+    // How many messages this writer wrote for certain, over all its lives.
+    Written atomic.Atomic<usize>
+}
+
+@layout(c)
+struct Board {
+    Persons [7]Person
+    Read atomic.Atomic<usize>
+    Ended atomic.Atomic<u32>
+}
+
+@layout(c)
+struct Work {
+    First pairs.End
+    Second pairs.End
+    Total usize
+    Done atomic.Atomic<u32>
+}
+
+export c var work Work as six_pair_work = Work {}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("pair: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn give(at usize, pages usize) usize {
+    const memory = must(call.NewMemory(pages), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = at End = at + pages * page Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+fn board() *Board {
+    // SAFETY: the memory is shown before anybody asks.
+    unsafe { return pointerFromAddress<*Board>(sharedAt) }
+}
+
+fn expect(isGood bool, what String) void { if !isGood { panic(what) } }
+
+fn piece(from usize, size usize) store.Piece {
+    store.Piece {
+        From = from
+        Size = size
+    }
+}
+
+// Every byte of a stream follows from its place, and sometimes a key goes along that says that place.
+fn letter(place usize) usize { (place * 31 + place / 251) & 255 }
+
+const keyMark usize = 1 << 60
+
+extern c fn writeStream(number usize) never as six_pair_write {
+    // SAFETY: the ends are written before the thread begins.
+    unsafe {
+        const end = if number == 0 { work.First } else { work.Second }
+        const total = work.Total
+        const buffer = buffersAt + number * bufferSize
+        var dice = number + 5
+        var done usize = 0
+        while done < total {
+            const most usize = if chance.Below(&dice, 3) == 0 { 40000 } else { 300 }
+            var size = chance.Below(&dice, most) + 1
+            if size > total - done { size = total - done }
+            for at in none..size { store.PutByte(buffer + at, letter(done + at)) }
+            const key = if chance.Below(&dice, 7) == 0 { keyMark | done } else { 0 }
+            const written = end.Write(piece(buffer, size), key, 0) else error {
+                discard error
+                panic("a stream cannot be written")
+            }
+            expect(written == size, "a part is missing")
+            done += size
+        }
+        end.EndWrites()
+        finish()
+    }
+}
+
+fn finish() never {
+    // SAFETY: the number is atomic.
+    unsafe {
+        discard work.Done.Add(1, .Release)
+        discard call.Wake(work.Done, 1 << 30)
+    }
+    call.LeaveThread()
+}
+
+extern c fn readStream(number usize) never as six_pair_read {
+    // SAFETY: the ends are written before the thread begins.
+    unsafe {
+        const end = if number == 0 { work.First } else { work.Second }
+        const buffer = buffersAt + (2 + number) * bufferSize
+        var dice = number + 11
+        var done usize = 0
+        while true {
+            const most usize = if chance.Below(&dice, 3) == 0 { 50000 } else { 200 }
+            const size = chance.Below(&dice, most) + 1
+            const got = end.Read(buffer, size, 0) else error {
+                expect(error == .Ended, "a stream ends in another way")
+                break
+            }
+            expect(got.Size != 0 && got.Size <= size, "a read gives nothing")
+            for at in none..got.Size {
+                if piece(buffer, got.Size).Byte(at) != letter(done + at) { panic("a byte is wrong") }
+            }
+            expect(got.Key == 0 || got.Key == (keyMark | done), "a key is at another place")
+            if got.Key != 0 { discard keys.Add(1, .Relaxed) }
+            done += got.Size
+        }
+        expect(done == work.Total, "a stream has another size")
+        finish()
+    }
+}
+
+export c var keys atomic.Atomic<u32> as six_pair_keys = atomic.New<u32>(0)
+
+fn startThread(first extern c fn(usize) never, index usize, number usize) void {
+    discard must(call.Start(first, stacksAt + (index + 1) * stackSize, number), "a thread")
+}
+
+fn openBoth(form pairs.Form) void {
+    const memory = must(pairs.NewPair(room), "a pair")
+    const first = must(pairs.NewToken(memory, pairs.First), "a token")
+    const second = must(pairs.NewToken(memory, pairs.Second), "a token")
+    const copy = must(call.Copy(memory, call.All), "a copy")
+    // SAFETY: no other thread runs now.
+    unsafe {
+        const one = pairs.Open(memory, call.None, first, pairs.First, form, firstAt) else { panic("no first end") }
+        const other = pairs.Open(copy, call.None, second, pairs.Second, form, secondAt) else { panic("no second end") }
+        work.First = one
+        work.Second = other
+    }
+}
+
+fn testStreams(rounds usize) void {
+    for round in none..3 {
+        openBoth(.Stream)
+        // SAFETY: the other threads begin afterwards, and the last ones end before.
+        unsafe {
+            work.Total = rounds * 20000 + round
+            work.Done.Store(0, .Release)
+            for side in none..2 {
+                startThread(writeStream, side, side)
+                startThread(readStream, 2 + side, side)
+            }
+            waitFor(work.Done, 4)
+            expect(!work.First.IsAlone(), "an end is gone too early")
+            work.Second.Close()
+            expect(work.First.IsAlone(), "nobody says that an end is gone")
+            match work.First.Write(piece(buffersAt, 1), 0, 0) {
+                Ok(size): {
+                    discard size
+                    panic("somebody writes to nobody")
+                }
+                Err(error): { expect(error == .Broken, "writing to nobody is something else") }
+            }
+            work.First.Close()
+        }
+    }
+    // SAFETY: the number is atomic.
+    unsafe { say("pair: streams are right, keys ", usize.From(keys.Load(.Acquire))) }
+}
+
+fn say(what String, number usize) void {
+    call.Say(what)
+    call.SayNumber(number)
+    call.Say("\n")
+}
+
+fn waitFor(number atomic.Atomic<u32>, least u32) void {
+    while true {
+        const seen = number.Load(.Acquire)
+        if seen >= least return
+        discard call.Wait(number, seen, 0)
+    }
+}
+
+// Things that come out in one way.
+fn testSmall() void {
+    openBoth(.Messages)
+    // SAFETY: only this thread runs.
+    unsafe {
+        const one = work.First
+        const other = work.Second
+        const into = buffersAt + bufferSize
+        for at in none..9000 { store.PutByte(buffersAt + at, letter(at)) }
+        for size in [none, 1, 7, 8, 9, 5000] {
+            expect(isSize(one.Put(piece(buffersAt, size), size + 1), size), "a message does not go")
+        }
+        expect(isTrouble(one.Put(piece(buffersAt, room), 0), .Large), "a message is too large")
+        expect(isTrouble(one.Put(piece(buffersAt, 12000), 0), .Nothing), "a message has no room")
+        expect(!one.CanWrite(12000) && one.CanWrite(100), "the room is another one")
+        for size in [none, 1, 7, 8, 9, 5000] {
+            const seen = need(other.Take(into, 100, true))
+            const got = need(other.Take(into, 100, false))
+            const wanted = if size < 100 { size } else { 100 }
+            expect(seen.Whole == size && got.Whole == size && got.Size == wanted, "a message has another size")
+            expect(got.Key == size + 1 && got.Sent != 0, "a message has another key")
+            expect(piece(buffersAt, wanted).Same(piece(into, wanted)), "a message is another one")
+        }
+        expect(!other.CanRead(), "there is something more")
+        const date = call.Ticks() + 5 * house.Pace()
+        match other.Read(into, 100, date) {
+            Ok(got): {
+                discard got
+                panic("a message out of nothing")
+            }
+            Err(error): { expect(error == .Late, "a date does not come") }
+        }
+        expect(call.Ticks() >= date, "a date came too early")
+        expect(isSize(one.Put(piece(buffersAt, 3), 0), 3), "a last message does not go")
+        one.EndWrites()
+        expect(need(other.Take(into, 100, false)).Size == 3, "the last message is gone")
+        match other.Take(into, 100, false) {
+            Ok(got): {
+                discard got
+                panic("a message after the end")
+            }
+            Err(error): { expect(error == .Ended, "an end is something else") }
+        }
+        expect(isSize(other.Put(piece(buffersAt, 3), 0), 3), "half an end is a whole one")
+        one.EndReads()
+        expect(isTrouble(other.Put(piece(buffersAt, 3), 0), .Broken), "nobody reads")
+        one.Close()
+        other.Close()
+    }
+    call.Say("pair: messages are right\n")
+}
+
+fn isSize(outcome Result<usize, pairs.Trouble>, wanted usize) bool {
+    match outcome {
+        Ok(size): size == wanted
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn isTrouble(outcome Result<usize, pairs.Trouble>, wanted pairs.Trouble) bool {
+    match outcome {
+        Ok(size): {
+            discard size
+            false
+        }
+        Err(error): error == wanted
+    }
+}
+
+fn need(outcome Result<pairs.Got, pairs.Trouble>) pairs.Got {
+    match outcome {
+        Ok(got): got
+        Err(error): {
+            discard error
+            panic("nothing came")
+        }
+    }
+}
+
+// Writes messages that say who wrote them and which one each is.
+extern c fn writeMessages(index usize) never as six_pair_writer {
+    const end = openShared(index, pairs.First)
+    // SAFETY: the board is shared memory.
+    unsafe {
+        const person = addressOf((*board()).Persons[index])
+        // The last life may have ended after a write and before the count.
+        var number = (*person).Written.Load(.Acquire) + 1
+        const buffer = buffersAt + index * bufferSize
+        var dice = number * 7 + index
+        while number * writers + index < mostMessages {
+            const size = chance.Below(&dice, 900) + 16
+            store.PutLong(buffer, number * writers + index)
+            store.PutLong(buffer + 8, size)
+            for at in none..size - 16 { store.PutByte(buffer + 16 + at, letter(number + at)) }
+            const written = end.Write(piece(buffer, size), number + 1, 0) else error {
+                discard error
+                panic("a message cannot be written")
+            }
+            expect(written == size, "a message is not whole")
+            (*person).Written.Store(number, .Release)
+            number += 1
+        }
+    }
+    call.Leave()
+}
+
+extern c fn readMessages(index usize) never as six_pair_reader {
+    const end = openShared(index, pairs.Second)
+    const buffer = buffersAt + index * bufferSize
+    while true {
+        const got = end.Read(buffer, bufferSize, 0) else error {
+            expect(error == .Ended, "messages end in another way")
+            break
+        }
+        const message = piece(buffer, got.Size)
+        expect(got.Size >= 16 && message.Long(8) == got.Size && got.Whole == got.Size, "a message is broken")
+        const name = message.Long(0)
+        expect(name < mostMessages && got.Key == name / writers + 1, "a message has a wrong name")
+        for at in none..got.Size - 16 {
+            if message.Byte(16 + at) != letter(name / writers + at) { panic("a byte of a message is wrong") }
+        }
+        // SAFETY: bounds: there is a number for each message.
+        unsafe {
+            const before = (*pointerFromAddress<*atomic.Atomic<u32>>(seenAt + name * 4)).Add(1, .AcquireRelease)
+            // A writer that ended before it counted a message wrote that one again.
+            expect(before < 40, "a message comes again and again")
+            discard (*board()).Read.Add(1, .Release)
+        }
+    }
+    // SAFETY: the board is shared memory.
+    unsafe { discard (*board()).Ended.Add(1, .Release) }
+    call.Leave()
+}
+
+fn openShared(index usize, side usize) pairs.End {
+    // SAFETY: the program that started this one wrote the numbers of the handles before.
+    unsafe {
+        const person = addressOf((*board()).Persons[index])
+        const end = pairs.Open((*person).Memory, (*person).Own, (*person).Token, side, .Messages, mineAt) else {
+            panic("a child has no end")
+        }
+        return end
+    }
+}
+
+fn startPerson(index usize) void {
+    // SAFETY: the child begins after the numbers are written.
+    unsafe {
+        const end = if index < writers { work.First } else { work.Second }
+        const child = must(call.NewProgram(purse, "person"), "a program")
+        discard must(call.Clone(child, call.AllMemory()), "to copy memory")
+        const person = addressOf((*board()).Persons[index])
+        (*person).Program = child
+        (*person).Memory = must(call.GiveTo(child, end.Memory, call.All), "to give memory")
+        (*person).Own = must(call.GiveTo(child, end.Own, call.All), "to give memory")
+        (*person).Token = must(call.GiveTo(child, end.Token, call.All), "to give a token")
+        const first extern c fn(usize) never = if index < writers { writeMessages } else { readMessages }
+        discard must(call.StartIn(child, pointerAddress(first), stacksAt + (index + 1) * stackSize, index), "to start")
+    }
+}
+
+// Programs with both ends, of which one after the other is ended and begins again.
+fn testPrograms(rounds usize) void {
+    openBoth(.Messages)
+    var dice usize = 77
+    var endedReaders usize = 0
+    // SAFETY: the board is shared memory.
+    unsafe {
+        for index in none..people { startPerson(index) }
+        for round in none..rounds {
+            discard round
+            call.Sleep(call.Ticks() + (1 + chance.Below(&dice, 2000)) * house.Pace() / 1000)
+            const index = chance.Below(&dice, people)
+            const old = (*board()).Persons[index].Program
+            discard must(call.End(old), "to end a program")
+            while must(call.Look(old), "to look at a program") != 0 { call.Sleep(call.Ticks() + house.Pace() / 100) }
+            discard call.Drop(old)
+            if index >= writers { endedReaders += 1 }
+            startPerson(index)
+        }
+        // The writers go one after the other, and then the readers find the end.
+        for index in none..writers {
+            const old = (*board()).Persons[index].Program
+            discard must(call.End(old), "to end a program")
+            discard call.Drop(old)
+        }
+        work.First.Close()
+        const date = call.Ticks() + 10000 * house.Pace()
+        while (*board()).Ended.Load(.Acquire) != 3 {
+            if call.Ticks() > date { panic("readers do not find the end") }
+            call.Sleep(call.Ticks() + house.Pace())
+        }
+        var lost usize = 0
+        var twice usize = 0
+        var total usize = 0
+        const one usize = 1
+        for index in none..writers {
+            const written = (*board()).Persons[index].Written.Load(.Acquire)
+            total += written
+            for number in one..written + 1 {
+                const at = seenAt + (number * writers + index) * 4
+                const count = usize.From((*pointerFromAddress<*atomic.Atomic<u32>>(at)).Load(.Acquire))
+                if count == 0 { lost += 1 }
+                if count > 1 { twice += count - 1 }
+            }
+        }
+        work.Second.Close()
+        call.Say("pair: programs ended ")
+        call.SayNumber(rounds)
+        call.Say(", messages ")
+        call.SayNumber(total)
+        call.Say(", gone with a reader ")
+        call.SayNumber(lost)
+        say(", written again by a new writer ", twice)
+        expect(total > rounds && lost <= endedReaders && twice <= rounds, "messages are missing or there twice")
+    }
+}
+
+extern c fn begin(rounds usize) never as _start {
+    discard give(sharedAt, sharedPages)
+    discard give(buffersAt, people * bufferSize / page)
+    // Each program has stacks of its own.
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = call.None Offset = 0 From = stacksAt End = stacksAt + people * stackSize
+        Rights = call.Read | call.Write Private = true
+    }), "stacks")
+    testSmall()
+    testStreams(rounds)
+    testPrograms(rounds)
+    call.Say("pair: all right\n")
+    call.Leave()
+}

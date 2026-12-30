@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.pairs
+
+import std.atomic
+import six.call
+
+// A lock between programs, of which each can end at any moment, also with the lock. Every program takes a place in the
+// same page, and a token of it says there when the program is gone. The lock names the place of whoever has it. A place
+// that is used again gets another turn, so nobody is mistaken for the one before it.
+
+/// So many programs can have the same end of a pair.
+const MostPrograms usize = 64
+/// How much of a page the lock and its places take. All of it is zeros in the beginning.
+const LockRoom usize = 64 + MostPrograms * 4
+
+const placesAt usize = 64
+const isTaken usize = 1
+const isLeft usize = 2
+const turnStep usize = 4
+const turns usize = 1 << 22
+const nameShift usize = 8
+const othersWait usize = 1 << 31
+
+fn wordAt(at usize) *atomic.Atomic<u32> {
+    // SAFETY: the callers stay within shared memory that this program shows.
+    unsafe { return pointerFromAddress<*atomic.Atomic<u32>>(at) }
+}
+
+fn load(at usize) usize {
+    // SAFETY: the callers stay within shared memory that this program shows.
+    unsafe { return usize.From((*wordAt(at)).Load(.SequentiallyConsistent)) }
+}
+
+fn small(value usize) u32 {
+    match u32.From(value) {
+        Ok(number): number
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn exchange(at usize, seen usize, wanted usize) bool {
+    // SAFETY: the callers stay within shared memory that this program shows.
+    unsafe {
+        const before = (*wordAt(at)).CompareExchange(small(seen), small(wanted), .SequentiallyConsistent)
+        return usize.From(before) == seen
+    }
+}
+
+fn wakeAll(at usize) void {
+    // SAFETY: the callers stay within shared memory that this program shows.
+    unsafe { discard call.Wake(*wordAt(at), 1 << 30) }
+}
+
+// What stands in a place while the program with a name has it.
+fn wordOf(name usize) usize { (name >> nameShift) * turnStep | isTaken }
+
+/// Takes a place for this program and gives its name, or 0 when none is left. The token has to live as long as the
+/// program uses the lock.
+fn TakePlace(page usize, memory usize, offset usize, &token usize) usize {
+    for index in none..MostPrograms {
+        const at = page + placesAt + index * 4
+        const seen = load(at)
+        if (seen & (isTaken | isLeft)) == isTaken { continue }
+        const turn = (seen / turnStep + 1) % turns
+        const taken = turn * turnStep | isTaken
+        if !exchange(at, seen, taken) { continue }
+        match call.NewToken(memory, offset + placesAt + index * 4, isLeft) {
+            Ok(made): {
+                token = made
+                return turn << nameShift | index + 1
+            }
+            Err(error): {
+                discard error
+                discard exchange(at, taken, taken - isTaken)
+                return 0
+            }
+        }
+    }
+    0
+}
+
+/// Takes the lock at the beginning of a page.
+fn Lock(page usize, name usize) void {
+    // Whoever waited once cannot know whether others still do.
+    var mark usize = 0
+    while true {
+        if exchange(page, 0, name | mark) return
+        const seen = load(page)
+        if seen == 0 { continue }
+        const owner = seen & (othersWait - 1)
+        const number = owner & 255
+        const isKnown = number != 0 && number <= MostPrograms
+        const place = if isKnown { page + placesAt + (number - 1) * 4 } else { page }
+        if !isKnown || load(place) != wordOf(owner) {
+            if exchange(page, seen, name | mark | seen & othersWait) return
+            continue
+        }
+        const marked = owner | othersWait
+        if seen != marked && !exchange(page, seen, marked) { continue }
+        mark = othersWait
+        var both = [call.Expected {
+            Address = page
+            Value = marked
+        }, call.Expected {
+            Address = place
+            Value = wordOf(owner)
+        }]
+        // SAFETY: the list lives as long as the call.
+        unsafe { discard call.WaitAny(pointerAddress(addressOf(both[0])), 2, 0) }
+    }
+}
+
+/// Gives it back. All who wait look again, since the only one that is woken could end just then.
+fn Unlock(page usize) void {
+    // SAFETY: the page is shown.
+    unsafe {
+        const before = usize.From((*wordAt(page)).Swap(0, .SequentiallyConsistent))
+        if (before & othersWait) != 0 { wakeAll(page) }
+    }
+}
