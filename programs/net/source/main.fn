@@ -95,6 +95,8 @@ struct Client {
     Memory usize
     Places usize
     Large usize
+    // So many packets may be sent and not told, so that the card does not interrupt for each.
+    Few usize
     // Bits come here while the client sleeps.
     Bell usize
     toSend ring.Ring
@@ -125,6 +127,7 @@ fn noClient() Client {
         Memory = call.None
         Places = 0
         Large = 0
+        Few = 0
         Bell = call.None
         toSend = nothing
         sent = nothing
@@ -253,6 +256,7 @@ methods Card {
             Memory = memory
             Places = places
             Large = large
+            Few = (if large != 0 && large < places / 2 { large } else { places / 2 }) / 4
             Bell = call.None
             toSend = links.RingIn(clientAt, links.ToSend, false)
             sent = links.RingIn(clientAt, links.Sent, true)
@@ -338,11 +342,15 @@ methods Card {
         }
         self.away.tell()
         self.home.tell()
-        if isForClient && self.client.Bell != call.None &&
-            links.DoesSleep(clientAt, links.ClientSleeps) {
-            discard call.Note(self.client.Bell, links.Awake)
-        }
         isNews || isForClient
+    }
+
+    // The gate to wake the client, or none when it is awake or has nothing to do. Places that come back can wait as
+    // long as they are few.
+    fn bell(&self) usize {
+        if !self.client.IsHere || self.client.Bell == call.None return call.None
+        const isNeeded = self.client.came.Waiting() != 0 || self.client.sent.Waiting() > self.client.Few
+        if isNeeded && links.DoesSleep(clientAt, links.ClientSleeps) { self.client.Bell } else { call.None }
     }
 
     // Whether nothing is left to do, so that this program can sleep until somebody wakes it.
@@ -350,7 +358,7 @@ methods Card {
         if !self.client.IsHere return true
         links.SetSleeps(clientAt, links.CardSleeps, 1)
         const isIn = self.home.queue.AskForNext()
-        const isOut = self.away.queue.Pending() != 0 && self.away.queue.AskForNext()
+        const isOut = self.away.queue.Pending() > self.client.Few && self.away.queue.AskForNext()
         const canSend = self.away.queue.Free() >= links.LargePages && self.client.toSend.Waiting() != 0
         const canLend = self.home.queue.Free() != 0 && self.client.empty.Waiting() != 0
         !isIn && !isOut && !canSend && !canLend
@@ -366,15 +374,25 @@ methods Card {
     fn run(&self) never {
         var message = call.Empty()
         var isAnswer = false
+        var isBusy = false
         while true {
             // Sleep only when nothing is left. A caller gets its answer at once, and then a note of this
             // program to itself brings it back.
             if self.pump() || !self.rest() {
                 self.rise()
+                // While there is more to do, the client begins with what it has.
+                const early = if isBusy || isAnswer { self.bell() } else { call.None }
+                if early != call.None { discard call.Note(early, links.Awake) }
+                isBusy = true
                 if !isAnswer { continue }
                 discard call.Note(self.gate, goesOn)
             }
-            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            isBusy = false
+            const last = self.bell()
+            if isAnswer && last != call.None { discard call.Note(last, links.Awake) }
+            const heard = if isAnswer { call.Answer(door, &message) } else if last != call.None {
+                call.NoteAndListen(last, links.Awake, door, &message)
+            } else { call.Listen(door, &message) }
             isAnswer = false
             self.rise()
             match heard {

@@ -364,16 +364,31 @@ methods Net {
     }
 
     /// Wakes the other side if it sleeps, after bytes were given or taken.
-    fn Wake(self) void {
-        if DoesSleep(self.Ground, ServerSleeps) { discard call.Note(self.Gate, Awake) }
+    fn Wake(&self) void {
+        const gate = self.Bell()
+        if gate != call.None { discard call.Note(gate, Awake) }
     }
 
-    /// Says that this program goes to sleep at its door. Gives false when something came meanwhile, so that it must
-    /// not. Call `Rise` afterwards in any case.
+    /// The gate where `Awake` has to be left to wake the other side, or none when it is awake or has nothing to do.
+    fn Bell(&self) usize {
+        if self.toServe.Waiting() != 0 && DoesSleep(self.Ground, ServerSleeps) { self.Gate } else { call.None }
+    }
+
+    /// Says that this program goes to sleep at its door, where it has to go on with `Sleep`. Gives false when
+    /// something came meanwhile, so that it must not. Call `Rise` afterwards in any case.
     fn Rest(&self) bool {
-        self.Wake()
         SetSleeps(self.Ground, ClientSleeps, 1)
-        self.toLook.Waiting() == 0
+        if self.toLook.Waiting() == 0 return true
+        self.Wake()
+        false
+    }
+
+    /// Wakes the other side if it sleeps, and waits at a door of this program, both in one request.
+    fn Sleep(&self, door usize, &message call.Message) Result<usize, call.Refusal> {
+        const gate = self.Bell()
+        if gate == call.None { call.Listen(door, &message) } else {
+            call.NoteAndListen(gate, Awake, door, &message)
+        }
     }
 
     fn Rise(self) void { SetSleeps(self.Ground, ClientSleeps, 0) }

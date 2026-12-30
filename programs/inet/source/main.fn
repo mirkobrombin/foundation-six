@@ -123,7 +123,6 @@ struct Client {
     Bell usize
     toServe ring.Ring
     toLook ring.Ring
-    hasNews bool
 }
 
 fn noClient() Client {
@@ -137,7 +136,6 @@ fn noClient() Client {
         Bell = call.None
         toServe = ring.Taker(linkAt, linkAt, 1)
         toLook = ring.Taker(linkAt, linkAt, 1)
-        hasNews = false
     }
 }
 
@@ -350,7 +348,6 @@ methods Server {
             talks.Write(ground, place, talks.State, talks.Free)
         }
         talks.Tell(ground, talks.ToLook, &self.clients[client].toLook, place)
-        self.clients[client].hasNews = true
     }
 
     fn setFree(&self, client usize, place usize) void {
@@ -534,13 +531,23 @@ methods Server {
             }
             ports = ports >> 1
         }
+    }
+
+    // Wakes everybody who sleeps and has something to do. The last one can be left for the request that waits, and
+    // this gives its gate, or none.
+    fn wakeAll(&self, keepsLast bool) usize {
+        var last = self.link.Bell()
         for client in none..self.clientCount {
-            if !self.clients[client].hasNews { continue }
-            self.clients[client].hasNews = false
-            if self.clients[client].Bell != call.None && talks.DoesSleep(groundOf(client), talks.ClientSleeps) {
-                discard call.Note(self.clients[client].Bell, talks.Awake)
-            }
+            const one = self.clients[client]
+            if !one.IsHere || one.Bell == call.None { continue }
+            if self.clients[client].toLook.Waiting() == 0 { continue }
+            if !talks.DoesSleep(groundOf(client), talks.ClientSleeps) { continue }
+            if last != call.None { discard call.Note(last, talks.Awake) }
+            last = one.Bell
         }
+        if keepsLast || last == call.None return last
+        discard call.Note(last, talks.Awake)
+        call.None
     }
 
     // Moves everything that can be moved. Gives whether there was something.
@@ -582,7 +589,6 @@ methods Server {
             if out.IsLarge { self.sendLarge(out) } else { self.send(out.Size) }
         }
         self.tellClients()
-        self.link.Wake()
         if self.link.IsBroken { panic("the card broke the rules") }
         isNews
     }
@@ -626,14 +632,22 @@ methods Server {
     fn run(&self) never {
         var message = call.Empty()
         var isAnswer = false
+        var isBusy = false
         while true {
+            // The others wait for the end of a round only when it is the last one before this program sleeps.
             if self.pump() || !self.rest() {
                 self.rise()
+                if isBusy { discard self.wakeAll(false) }
+                isBusy = true
                 if !isAnswer { continue }
                 discard call.Note(self.gate, goesOn)
             }
+            isBusy = false
             self.setTimer()
-            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            const last = self.wakeAll(!isAnswer)
+            const heard = if isAnswer { call.Answer(door, &message) } else if last != call.None {
+                call.NoteAndListen(last, talks.Awake, door, &message)
+            } else { call.Listen(door, &message) }
             isAnswer = false
             self.rise()
             match heard {

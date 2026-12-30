@@ -21,6 +21,8 @@ const none usize = 0
 const page usize = 4096
 const places usize = 64
 const streamSize usize = 1 << 18
+const fewPlaces usize = 4
+const largeStream usize = 1 << 21
 const groundAt usize = 1 << 40
 const mineAt usize = 2 << 40
 const scratchAt usize = 3 << 40
@@ -114,7 +116,7 @@ methods Test {
         if self.net.Rest() {
             discard must(call.SetTimer(self.timer, call.Ticks() + call.TicksPerMillisecond() * 1000, 0), "a timer")
             var message = call.Empty()
-            match call.Listen(self.door, &message) {
+            match self.net.Sleep(self.door, &message) {
                 Ok(value): { discard value }
                 Err(error): {
                     if error == .Lost && message.Words[0] >= bellMark {
@@ -401,11 +403,16 @@ methods Test {
 extern c fn begin(number usize) never as _start {
     const door = must(call.NewDoor(), "a door")
     const gate = must(call.NewGate(door, 1), "a gate")
-    const memory = give(groundAt, talks.PagesFor(places, streamSize))
-    discard give(mineAt, (talks.OwnSize(places) + page - 1) / page)
+    const what = number & 255
+    // One fast stream needs more room than each of many.
+    const isFast = what == 3
+    const count = if isFast { fewPlaces } else { places }
+    const size = if isFast { largeStream } else { streamSize }
+    const memory = give(groundAt, talks.PagesFor(count, size))
+    discard give(mineAt, (talks.OwnSize(count) + page - 1) / page)
     discard give(scratchAt, scratchSize / page)
     const bell = must(call.NewGate(door, bellMark), "a bell")
-    const way = talks.Begin(net, bell, memory, groundAt, places, streamSize, mineAt) else {
+    const way = talks.Begin(net, bell, memory, groundAt, count, size, mineAt) else {
         panic("the internet does not answer")
     }
     var test = Test {
@@ -419,7 +426,6 @@ extern c fn begin(number usize) never as _start {
         quiet = 0
     }
     if !test.wait() { panic("there is no address") }
-    const what = number & 255
     if what == 1 { test.serve() } else if what == 2 { test.callAll(number >> 8) } else { test.measure(number >> 8) }
     call.Say("talk: done\n")
     call.Leave()

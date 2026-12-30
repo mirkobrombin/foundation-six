@@ -626,6 +626,57 @@ fn checkNotes() void {
     call.Say("rules: a note lies in memory that is shared\n")
 }
 
+// The other side of the exchange: hears bits, and leaves them with one more.
+extern c fn returning(count usize) never as six_rules_returning {
+    var message = call.Empty()
+    // SAFETY: the numbers were there before this thread began.
+    unsafe {
+        expect(why(call.Listen(shared.Door, &message)) == 6, "no note came")
+        for turn in 1..count {
+            expect(message.Words[0] == turn * 2, "a note of another turn came")
+            const heard = call.NoteAndListen(shared.Gate, turn * 2 + 1, shared.Door, &message)
+            expect(why(heard) == 6, "no other note came")
+        }
+        discard must(call.Note(shared.Gate, count * 2 + 1), "a last note")
+    }
+    call.LeaveThread()
+}
+
+// Leaves bits and listens in one request.
+fn checkExchange() void {
+    const door = must(call.NewDoor(), "a door")
+    const other = must(call.NewDoor(), "another door")
+    const gate = must(call.NewGate(door, 1), "a gate")
+    const toOther = must(call.NewGate(other, 2), "another gate")
+    var message = call.Empty()
+    // To a door of its own, which hears it although it was not there before.
+    expect(why(call.NoteAndListen(gate, 5, door, &message)) == 6 && message.Words[0] == 5, "it heard not itself")
+    // Something is there already, so it does not wait, and the bits are left all the same.
+    discard must(call.Note(gate, 8), "a note")
+    expect(why(call.NoteAndListen(toOther, 3, door, &message)) == 6 && message.Words[0] == 8, "a note got lost")
+    waitForNote(other, 3)
+    expect(why(call.NoteAndListen(door, 1, door, &message)) == 2, "a door is a gate")
+    expect(why(call.NoteAndListen(gate, 1, gate, &message)) == 2, "a gate is a door")
+    waitForNote(door, 1)
+    // SAFETY: the other thread begins after this.
+    unsafe {
+        shared.Door = other
+        shared.Gate = gate
+    }
+    const count usize = 5000
+    const stack = newStack(9)
+    discard must(call.Start(returning, stack, count), "a thread")
+    for turn in 1..count + 1 {
+        expect(why(call.NoteAndListen(toOther, turn * 2, door, &message)) == 6, "no note came back")
+        expect(message.Words[0] == turn * 2 + 1, "a note of another turn came back")
+    }
+    discard must(call.Drop(gate), "to drop a gate")
+    discard must(call.Drop(toOther), "to drop a gate")
+    discard must(call.Drop(door), "to drop a door")
+    discard must(call.Drop(other), "to drop a door")
+    call.Say("rules: notes went back and forth, each in one request with the wait\n")
+}
+
 // Waits for many numbers at once, of which another thread changes one at a time.
 fn checkSeveral() void {
     const count usize = 200
@@ -933,6 +984,7 @@ extern c fn start() never as _start {
     checkFaults()
     checkMessages()
     checkDebts()
+    checkExchange()
     checkSeveral()
     checkNotes()
     checkEnds()

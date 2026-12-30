@@ -224,10 +224,19 @@ fn note(thread *Thread, asked usize) *Thread {
 }
 
 fn leaveNote(door *Door, bits usize) bool {
+    var open = false
+    const listener = putNote(door, bits, &open)
+    if !isNull(listener) { wake(listener) }
+    open
+}
+
+// Gives the thread that heard the bits. It waits no more, and only the caller reaches it. As soon as it runs, the
+// door may close, so this says whether it was open.
+fn putNote(door *Door, bits usize, &open bool) *Thread {
     // SAFETY: the lock guards the queues of the door.
     unsafe {
         memory.Take(addressOf((*door).Lock))
-        const open = (*door).Closed == 0
+        open = (*door).Closed == 0
         const listener = takeHearer(door)
         if isNull(listener) {
             (*door).Notes = (*door).Notes | bits
@@ -235,8 +244,7 @@ fn leaveNote(door *Door, bits usize) bool {
             tell(listener, Noted, bits)
         }
         memory.Drop(addressOf((*door).Lock))
-        if !isNull(listener) { wake(listener) }
-        return open
+        return listener
     }
 }
 
@@ -291,19 +299,50 @@ fn passAnswer(thread *Thread, caller *Thread) void {
 // Takes the next thing to do, or waits for one. A thread that was just answered runs at once if
 // this one waits. One that still owes an answer hears only of notes and lost gates.
 fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
+    if !waitAtDoor(thread, asked) {
+        if !isNull(answered) { wake(answered) }
+        return thread
+    }
+    if isNull(answered) { Next() } else { run(answered) }
+}
+
+// Leaves bits at one door and listens at another. When there is nothing to hear yet, whoever hears the bits can go
+// on right here, which is faster than to wake another processor.
+fn noteAndListen(thread *Thread, asked usize) *Thread {
+    // SAFETY: the epoch keeps the gate and its door.
+    unsafe {
+        const word = entryFor((*thread).Program, (*thread).Frame.Rdi, kindGate, 0)
+        if word == 0 return result(thread, refused(Wrong))
+        const door = (*pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))).Door
+        const bits = (*thread).Frame.Rsi
+        if !waitAtDoor(thread, asked) {
+            discard leaveNote(door, bits)
+            return thread
+        }
+        var open = false
+        const listener = putNote(door, bits, &open)
+        if isNull(listener) return Next()
+        if canFollow(listener) return run(listener)
+        wake(listener)
+    }
+    Next()
+}
+
+// Takes the next thing to do and gives false, or lets the thread wait for one. Then another one has to run.
+fn waitAtDoor(thread *Thread, asked usize) bool {
     // SAFETY: the epoch keeps the door, and its lock guards the queues.
     unsafe {
         const word = entryFor((*thread).Program, asked >> 32, kindDoor, RightServe)
         if word == 0 {
-            if !isNull(answered) { wake(answered) }
-            return result(thread, refused(Wrong))
+            (*thread).Frame.Rax = refused(Wrong)
+            return false
         }
         const door = pointerCast<*Door>(pointerCast<*void>(objectOf(word)))
         memory.Take(addressOf((*door).Lock))
         if (*door).Closed != 0 {
             memory.Drop(addressOf((*door).Lock))
-            if !isNull(answered) { wake(answered) }
-            return result(thread, refused(Gone))
+            (*thread).Frame.Rax = refused(Gone)
+            return false
         }
         const notes = (*door).Notes
         const lost = (*door).Lost
@@ -317,8 +356,7 @@ fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
             enqueue(if owes { addressOf((*door).Debtors) } else { addressOf((*door).Listeners) }, thread)
             memory.Drop(addressOf((*door).Lock))
             lastLook(thread)
-            if isNull(answered) return Next()
-            return run(answered)
+            return true
         }
         if notes != 0 {
             (*door).Notes = 0
@@ -333,9 +371,8 @@ fn listen(thread *Thread, asked usize, answered *Thread) *Thread {
         }
         memory.Drop(addressOf((*door).Lock))
         if notes == 0 && !quiet { buryGate(lost) }
-        if !isNull(answered) { wake(answered) }
     }
-    thread
+    false
 }
 
 fn answer(thread *Thread, asked usize) *Thread {

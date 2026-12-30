@@ -32,6 +32,9 @@ A door is the only object that threads wait at for other programs. It takes call
 answer, and notes, which are bits that add up and never wait. Interrupts and timers send notes, so one
 listener can wait for everything. The mark on a gate tells the listener who calls.
 
+A program can leave a note and wait at its own door in one request. When it really has to wait, whoever hears the
+note goes on at once on the same processor, as with a call, unless the processor where it was looks for work already.
+
 A timer leaves bits through a gate at a date, once or again and again. Its sleepers and the threads that
 give up at some time share one heap for each processor.
 

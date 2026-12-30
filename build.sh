@@ -73,8 +73,5 @@ image build/bundle/personality personality personality/personality.ld --kernel \
     --native personality/entry.S --native personality/shared.S &
 jobs="$jobs $!"
 image build/six core core/core.ld --kernel --native core/start.S
-shared="$shared blocks erofs f2fs files links lz4 paths pci queue release ring sign store sums tables tree
-    verity virtio"
-all disk files look sinit frail net wire
 for job in $jobs; do wait "$job"; done
 (cd build/bundle && printf '%s\n' $programs | cpio -o -H newc --quiet --reproducible) > build/bundle.cpio
