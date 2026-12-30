@@ -6,6 +6,7 @@
  */
 #include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
@@ -17,12 +18,17 @@
 #include <linux/reboot.h>
 #include <linux/rtnetlink.h>
 #include <linux/wait.h>
+#include <net/sch_generic.h>
 #include <irq_kern.h>
 #include <irq_user.h>
 #include <os.h>
 #include <sigio.h>
 
 #include "six.h"
+
+/* How long a card may look for its wire: 5 seconds. */
+#define SIX_WIRE_TRIES 250
+#define SIX_WIRE_PAUSE 20
 
 static DECLARE_WAIT_QUEUE_HEAD(six_work);
 static int six_desk = -1;
@@ -257,12 +263,19 @@ static int __init six_serve_net(void)
 	err = netdev_rx_handler_register(six_card, six_came, NULL);
 	if (!err)
 		err = dev_open(six_card, NULL);
+	/* A real card drops the groups that nobody asked for, and only the other side knows them. */
+	if (!err)
+		err = dev_set_allmulti(six_card, 1);
 	rtnl_unlock();
 	if (err)
 		return err;
 	err = six_listen(SIX_SET_BELL, six_interrupt);
 	if (err)
 		return err;
+
+	/* Some cards find their wire seconds after they begin, and packets are thrown away until then. */
+	for (i = 0; i < SIX_WIRE_TRIES && qdisc_tx_is_noop(six_card); i++)
+		msleep(SIX_WIRE_PAUSE);
 
 	six_head->kind = SIX_NET;
 	six_head->sectors = six_card->mtu;
