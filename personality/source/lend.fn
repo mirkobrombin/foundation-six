@@ -27,6 +27,11 @@ struct Lent {
     Tls usize
     Folder usize
     Mask usize
+    // The signals that wait for the parent and those that do nothing there, its alarms, and how many those are.
+    Signals usize
+    Quiet usize
+    AlarmsEnd usize
+    Alarms [259]Alarm
     // No number of the parent from here on was in use.
     End usize
     Numbers [1024]usize
@@ -84,6 +89,12 @@ fn lend(frame *Frame, flags usize, stack usize, parent usize, child usize, tls u
         (*mine).Tid = number
         (*mine).ClearTid = if (flags & cloneClearNumber) != 0 { child } else { 0 }
         (*mine).Pending.Store(0, .Relaxed)
+        lent.Signals = queue.All.Swap(0, .Relaxed)
+        lent.Quiet = signals.Quiet
+        lent.AlarmsEnd = alarms.End
+        for index in none..alarms.End { lent.Alarms[index] = alarms.List[index] }
+        dropAlarms()
+        (*mine).Robust = 0
         (*mine).HasOldMask = 0
         if stack != 0 { (*frame).Rsp = stack }
         if (flags & cloneTls) != 0 {
@@ -123,6 +134,7 @@ fn giveBack(ended bool, status usize) never {
         for index in none..260 { signals.Actions[index] = lent.Actions[index] }
         copy(pointerAddress(mine), pointerAddress(addressOf(lent.Area[0])), sizeOf<Area>())
         lent.Plays = playsNobody
+        forgetPlayed()
         var message = call.Empty()
         message.Words[0] = session.AskBack
         message.Words[1] = if ended { 1 } else { 0 }
@@ -134,6 +146,23 @@ fn giveBack(ended bool, status usize) never {
         asm("wrfsbase %0", "r", lent.Tls)
         giveVectors()
         goOn(frame)
+    }
+}
+
+// The signals and alarms of the child go, and those of the parent come back.
+fn forgetPlayed() void {
+    // SAFETY: bounds: no other thread runs. The desk is still that of the child.
+    unsafe {
+        for at in none..queue.End { if queue.List[at].Process == pid() { queue.List[at].Told.Number = 0 } }
+        while queue.End != 0 && queue.List[queue.End - 1].Told.Number == 0 { queue.End -= 1 }
+        queue.All.Store(lent.Signals, .Relaxed)
+        signals.MainMask = (*area()).Mask
+        signals.Quiet = lent.Quiet
+        const used = alarms.End != 0 || lent.AlarmsEnd != 0
+        dropAlarms()
+        for index in none..lent.AlarmsEnd { alarms.List[index] = lent.Alarms[index] }
+        alarms.End = lent.AlarmsEnd
+        if used { setNext() }
     }
 }
 

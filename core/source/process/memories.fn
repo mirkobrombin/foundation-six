@@ -293,6 +293,19 @@ fn fillOwn(program *Program, page usize, wanted usize) bool {
 }
 
 // Shows a page of shared memory, and those around it that are there already.
+// The first page of a memory that is not there any more for a stretch that asks for that: the memory says in its
+// first 8 bytes how many bytes follow after its first page. The caller holds its lock.
+fn endOf(shown *Memory) usize {
+    // SAFETY: the core reaches all frames. Programs may change the number at any time.
+    unsafe {
+        const frame = frameIn(shown, 0, false)
+        if frame == 0 return 1
+        const size = volatileRead(pointerFromAddress<*usize>(memory.Reach(frame)))
+        const most = (*shown).Size
+        return if size / memory.FrameSize >= most { most } else { 1 + (size + memory.FrameSize - 1) / memory.FrameSize }
+    }
+}
+
 fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
     const place = leafFor(program, page)
     if place == 0 return false
@@ -300,7 +313,7 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
     unsafe {
         const shown = (*region).Memory
         const first = offsetAt(region, page)
-        const count = aheadFor(region, page)
+        var count = aheadFor(region, page)
         const private = (*region).Private != 0
         const kind usize = if (*shown).Fixed == 0 { 0 } else { memory.Uncounted | deviceBits(shown) }
         const marks = kind | if private { memory.Borrowed } else { 0 }
@@ -309,6 +322,8 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
         // Whoever writes through memory in order gets a few new pages at once, too.
         const fresh = if writing && !private { count / 4 } else { 0 }
         memory.Take(addressOf((*shown).Lock))
+        const last usize = if (*region).Counted == 0 { ~none } else { endOf(shown) }
+        if first >= last { count = 0 } else { if count > last - first { count = last - first } }
         var used usize = 0
         while used < count && memory.EntryAt(place + used * 8) == 0 {
             const frame = frameIn(shown, first + used, used == 0 || used < fresh)
@@ -326,7 +341,7 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
             var at = low
             while at < high {
                 const entry = place + at / memory.FrameSize % 512 * 8 - page / memory.FrameSize % 512 * 8
-                const frame usize = if memory.EntryAt(entry) != 0 { 0 } else {
+                const frame usize = if memory.EntryAt(entry) != 0 || offsetAt(region, at) >= last { 0 } else {
                     frameIn(shown, offsetAt(region, at), false)
                 }
                 if frame != 0 {

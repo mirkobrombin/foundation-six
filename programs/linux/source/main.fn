@@ -38,6 +38,8 @@ struct Process {
     Guest usize
     Host usize
     Desk usize
+    // How many signals ever went to its desk.
+    Sent usize
     // Whether it has memory of its own after it wrote to that of its parent.
     Apart usize
     Status usize
@@ -188,7 +190,7 @@ fn newProcess(parent usize) usize {
         setWord(deskOf(slot) + session.DeskParent, parent)
         setWord(deskOf(slot) + session.DeskStatus, session.NoStatus)
         state.Processes[slot] = Process {
-            State = isNew Number = number Parent = parent Program = call.None Guest = 0 Host = 0 Desk = desk Apart = 0 Status = 0
+            State = isNew Number = number Parent = parent Program = call.None Guest = 0 Host = 0 Desk = desk Sent = 0 Apart = 0 Status = 0
             Group = number Session = number Stopped = 0 News = 0 Began = call.Ticks() Title = [0; 2] Ran = 0
             ChildrenRan = 0
         }
@@ -283,11 +285,22 @@ fn ended(slot usize) void {
             (*child).Parent = 1
             if (*child).State == isRunning {
                 setWord(deskOf(other) + session.DeskParent, 1)
+                const wish = word(deskOf(other) + session.DeskOrphaned)
+                if wish != 0 && wish <= 64 {
+                    var told = ownSignal(wish)
+                    told.Code = 0
+                    told.First = (*process).Number
+                    discard signal(other, told)
+                }
+                if (*child).Group != (*process).Group && (*child).Session == (*process).Session {
+                    leaveGroup((*child).Group, (*child).Session)
+                }
                 // Its parent ended before it could start it, so nobody else will.
                 if (*child).Program != call.None && valueOr(call.Look((*child).Program), 0) == 1 { discard call.End((*child).Program) }
             }
             if (*child).State == isEnded { childChanged(child) }
         }
+        leaveGroup((*process).Group, (*process).Session)
         dropPending(slot)
         if (*process).Session == (*process).Number { leaveSession((*process).Number) }
         if (*process).Number == 1 {
@@ -307,19 +320,77 @@ fn childChanged(child *Process) void {
     unsafe {
         const slot = slotOf((*child).Parent)
         const lives = slot != mostProcesses && state.Processes[slot].State == isRunning
+        const over = (*child).State == isEnded
+        const told = changeOf(child)
         // Nobody will ask, so nothing has to stay.
-        if (*child).State == isEnded && (!lives || word(deskOf(slot) + session.DeskNoWait) != 0) {
+        if (*child).State == isEnded && (!lives || (word(deskOf(slot) + session.DeskNoWait) & 1) != 0) {
             (*child).State = isFree
         }
         if !lives return
-        setWord(deskOf(slot) + session.DeskChild, (*child).Number)
-        signal(slot, 17)
+        const still = !over && (word(deskOf(slot) + session.DeskNoWait) & 2) != 0
+        if !still { discard signal(slot, told) }
         rouse(deskOf(slot) + session.DeskEvents)
     }
 }
 
-// Sends a signal to a process, which looks at it by itself.
-fn signal(slot usize, number usize) void {
+// What a parent hears about a child.
+fn changeOf(child *Process) session.Told {
+    // SAFETY: the child lies in the table.
+    unsafe {
+        const status = (*child).Status
+        const signal = status & 0x7f
+        var code usize = if signal == 0 { 1 } else { if (status & 0x80) != 0 { 3 } else { 2 } }
+        var value = if signal == 0 { status >> 8 } else { signal }
+        if (*child).State != isEnded {
+            code = if (*child).News == 1 { 5 } else { 6 }
+            value = if (*child).News == 1 { (*child).Stopped } else { 18 }
+        }
+        return session.Told {
+            Number = 17 Code = code First = (*child).Number Second = value
+            Third = (*child).Ran / call.TicksPerMillisecond() / 10 Fourth = 0 Thread = 0
+        }
+    }
+}
+
+// One that the core of Linux would send, which nobody can say of himself.
+fn ownSignal(number usize) session.Told {
+    session.Told { Number = number Code = 128 First = 0 Second = 0 Third = 0 Fourth = 0 Thread = 0 }
+}
+
+// What somebody who sends a signal says about it. Who does that is not for him to say.
+fn killOf(slot usize, &message call.Message) session.Told {
+    const code = message.Words[3] & 0xffffffff
+    const plain = code == 0 || code == 0xfffffffa
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe {
+        const first = if plain { state.Processes[slot].Number } else { message.Words[4] }
+        return session.Told {
+            Number = message.Words[2] Code = code First = first
+            Second = if plain { 0 } else { message.Words[5] } Third = 0 Fourth = 0 Thread = message.Words[6]
+        }
+    }
+}
+
+// Leaves a signal on the desk of a process. It may have written anything there, so the count is our own.
+fn leave(slot usize, told session.Told) bool {
+    const desk = deskOf(slot)
+    // SAFETY: bounds: the slot is that of a process, whose desk this program sees.
+    unsafe {
+        const process = addressOf(state.Processes[slot])
+        const read = word(desk + session.DeskRead)
+        const sent = (*process).Sent
+        if read > sent || sent - read >= session.RingLength return false
+        *pointerFromAddress<*session.Told>(session.RingPlace(desk, sent)) = told
+        (*process).Sent = sent + 1
+        (*pointerFromAddress<*const atomic.Atomic<usize>>(desk + session.DeskSent)).Store(sent + 1, .Release)
+    }
+    true
+}
+
+// Sends a signal to a process, which looks at it by itself. Gives false when it says something for which there
+// is no room.
+fn signal(slot usize, told session.Told) bool {
+    const number = told.Number
     const desk = deskOf(slot)
     const one usize = 1
     const bit = one << number - 1
@@ -331,7 +402,7 @@ fn signal(slot usize, number usize) void {
             // One without a program finds the signal itself, for its memory belongs to another one.
             if (*process).Program != call.None {
                 discard call.End((*process).Program)
-                return
+                return true
             }
         }
         if number == 18 && (*process).Stopped != 0 {
@@ -341,10 +412,54 @@ fn signal(slot usize, number usize) void {
             discard call.Wake(*pointerFromAddress<*atomic.Atomic<u32>>(desk + session.DeskStopped), 1 << 30)
             childChanged(process)
         }
-        if (word(desk + session.DeskIgnored) & bit) != 0 return
-        const signals = pointerFromAddress<*atomic.Atomic<usize>>(desk + session.DeskSignals)
-        discard (*signals).Or(bit, .SequentiallyConsistent)
+        if (word(desk + session.DeskIgnored) & bit) != 0 return true
+        if !leave(slot, told) {
+            if number >= 32 && told.Code != 0 return false
+            const signals = pointerFromAddress<*atomic.Atomic<usize>>(desk + session.DeskSignals)
+            discard (*signals).Or(bit, .SequentiallyConsistent)
+        }
         discard call.Alert(programOf(process), call.None)
+    }
+    true
+}
+
+// Whether somebody of a session outside of a group is the parent of one in it, and could let it go on.
+fn isKept(group usize, meeting usize) bool {
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        for slot in none..state.UsedSlots {
+            const process = addressOf(state.Processes[slot])
+            if (*process).State != isRunning || (*process).Group != group continue
+            const above = slotOf((*process).Parent)
+            if above == mostProcesses || state.Processes[above].State != isRunning continue
+            if state.Processes[above].Group != group && state.Processes[above].Session == meeting return true
+        }
+    }
+    false
+}
+
+fn isLeft(slot usize) bool {
+    // SAFETY: bounds: the slot is that of a process.
+    unsafe { return !isKept(state.Processes[slot].Group, state.Processes[slot].Session) }
+}
+
+// A group that lost the last one who could let it go on hears of that, if somebody in it is stopped.
+fn leaveGroup(group usize, meeting usize) void {
+    if isKept(group, meeting) return
+    // SAFETY: bounds: a slot is below the most.
+    unsafe {
+        var stopped = false
+        for slot in none..state.UsedSlots {
+            const process = addressOf(state.Processes[slot])
+            if (*process).State == isRunning && (*process).Group == group && (*process).Stopped != 0 { stopped = true }
+        }
+        if !stopped return
+        for slot in none..state.UsedSlots {
+            const process = addressOf(state.Processes[slot])
+            if (*process).State != isRunning || (*process).Group != group continue
+            discard signal(slot, ownSignal(1))
+            discard signal(slot, ownSignal(18))
+        }
     }
 }
 
@@ -364,9 +479,11 @@ fn isMeant(process *Process, which usize, caller *Process) bool {
     }
 }
 
-fn kill(slot usize, which usize, number usize) usize {
+fn kill(slot usize, which usize, told session.Told) usize {
+    const number = told.Number
     if number > 64 return session.Invalid
     var some = false
+    var full = false
     // SAFETY: bounds: a slot is below the most.
     unsafe {
         const caller = addressOf(state.Processes[slot])
@@ -376,13 +493,15 @@ fn kill(slot usize, which usize, number usize) usize {
             // Everybody means neither the first process nor the caller.
             if ~which == 0 && (other == slot || (*process).Number == 1) continue
             some = true
-            if number != 0 && (*process).State != isEnded { signal(other, number) }
+            if number != 0 && (*process).State != isEnded && !signal(other, told) { full = true }
         }
     }
+    if full return session.Again
     if some { 0 } else { session.NoProcess }
 }
 
 fn stop(slot usize, number usize) usize {
+    if number != 19 && isLeft(slot) return session.NoProcess
     // SAFETY: bounds: the slot is that of the caller.
     unsafe {
         const process = addressOf(state.Processes[slot])
@@ -849,7 +968,11 @@ fn answer(slot usize, &message call.Message) usize {
             session.AskApart: { return goApart(slot, first, &message) }
             session.AskGiveUp: { return giveUp(slot, first) }
             session.AskWait: { return wait(slot, first, second, &message) }
-            session.AskKill: { return kill(slot, first, second) }
+            session.AskKill: { return kill(slot, first, killOf(slot, &message)) }
+            session.AskLeft: {
+                message.Words[1] = if isLeft(slot) { 1 } else { 0 }
+                return 0
+            }
             session.AskStop: { return stop(slot, first) }
             session.AskSetProcessors: {
                 const process = processAt(slot, first)

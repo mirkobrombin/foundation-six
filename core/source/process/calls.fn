@@ -287,6 +287,9 @@ fn isStretch(from usize, end usize) bool {
         end <= memory.UserEnd - memory.FrameSize
 }
 
+// Among the rights of a stretch: only so much of the memory is there as that says itself.
+const countedStretch usize = 256
+
 fn map(thread *Thread, at usize) usize {
     // SAFETY: the registers of the running thread are saved in it, and the epoch keeps objects.
     unsafe {
@@ -294,9 +297,10 @@ fn map(thread *Thread, at usize) usize {
         const program = programFor(asker, at)
         const from = (*thread).Frame.Rdx
         const end = (*thread).Frame.R8
-        const rights = (*thread).Frame.R9 & 0xffffffff
+        const rights = (*thread).Frame.R9 & 0xffffffff & ~countedStretch
         const private = (*thread).Frame.R9 >> 32
         const every = RightRead | RightWrite | RightRun
+        const counted = (*thread).Frame.R9 & countedStretch
         if isNull(program) || !isStretch(from, end) || (rights & ~every) != 0 || private > 1 {
             return refused(Wrong)
         }
@@ -315,7 +319,8 @@ fn map(thread *Thread, at usize) usize {
         }
         const wanted = Region {
             Left = noRegion() Right = noRegion() Weight = 0 From = from End = end Rights = rights
-            Most = most Memory = shown Offset = offset Private = private Expected = 0 Ahead = 0
+            Most = most Memory = shown Offset = offset Private = private Counted = if isNull(shown) { 0 } else { counted }
+            Expected = 0 Ahead = 0
         }
         const said = if (rights & ~most) != 0 { refused(Wrong) } else { addRegion(program, wanted) }
         if said != 0 && !isNull(shown) { letGoLater(addressOf((*shown).Object)) }

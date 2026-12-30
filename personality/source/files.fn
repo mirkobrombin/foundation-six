@@ -26,6 +26,7 @@ const isClock usize = 9
 const isSet usize = 10
 const isRandom usize = 11
 const isFull usize = 12
+const isSignals usize = 14
 
 @layout(c)
 struct Open {
@@ -545,6 +546,7 @@ fn read(number usize, at usize, size usize) usize {
             isReader: { return readPipe(open, at, size) }
             isCounter: { return readCount(open, at, size) }
             isClock: { return readCount(open, at, size) }
+            isSignals: { return readSignals(open, at, size) }
             isZeros: {
                 clear(at, size)
                 return size
@@ -671,7 +673,10 @@ fn setSize(open *Open, size usize) usize {
         takeShared(addressOf((*head).Lock))
         const before = sizeOfOpen(open)
         (*head).Size.Store(size, .Release)
-        if before > size { clearFile(open, size, before) }
+        if before > size {
+            clearFile(open, size, before)
+            hideBehind((*open).Identity, pagesUp(size))
+        }
         (*head).Changed.Store(now(0), .Relaxed)
         dropShared(addressOf((*head).Lock))
     }
@@ -739,6 +744,9 @@ fn write(number usize, at usize, size usize) usize {
             isZeros: { return size }
             isRandom: { return size }
             isFull: { return fail(session.NoSpace) }
+            isSignals: { return fail(session.Invalid) }
+            isClock: { return fail(session.Invalid) }
+            isSet: { return fail(session.Invalid) }
             _: { return fail(session.BadNumber) }
         }
     }

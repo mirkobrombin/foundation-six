@@ -48,6 +48,8 @@ extern c fn abandoned(frame *Frame) usize as six_linux_abandoned {
         match asked {
             // The registers before a signal are gone.
             15: { endProcess(11) }
+            // It ends without the locks that it had.
+            231: { endProcess(((*frame).Rdi & 255) << 8) }
             60: {
                 (*mine).ClearTid = 0
                 endThread((*frame).Rdi)
@@ -80,8 +82,8 @@ fn answer(frame *Frame, asked usize) usize {
             10: protect(first, second, third)
             11: unmap(first, second)
             12: setBreak(first)
-            13: setAction(first, second, third)
-            14: setMask(first, second, third)
+            13: if fourth == 8 { setAction(first, second, third) } else { fail(session.Invalid) }
+            14: if fourth == 8 { setMask(first, second, third) } else { fail(session.Invalid) }
             15: comeBack(frame)
             16: controlDevice(first, second, third)
             17: readFrom(first, second, third, fourth)
@@ -108,8 +110,7 @@ fn answer(frame *Frame, asked usize) usize {
             60: endThread(first)
             61: waitFor(signed(first), second, third, fourth)
             247: waitKind(first, second, third, fourth, (*frame).R8)
-            62: send(signed(first), second)
-            63: nameSystem(first)
+            62: send(signed(first), plain(second, 0, pid()))
             72: control(first, second, third)
             74: synced(first)
             75: synced(first)
@@ -133,7 +134,6 @@ fn answer(frame *Frame, asked usize) usize {
             92: changeOwners(describe(here(), first, 0), second, third)
             93: changeOwners(describe(first, 0, statNoName), second, third)
             94: changeOwners(describe(here(), first, statNoFollow), second, third)
-            95: setNewMask(first)
             96: {
                 const time = now(0)
                 if first != 0 {
@@ -142,11 +142,6 @@ fn answer(frame *Frame, asked usize) usize {
                 }
                 0
             }
-            97: limit(0, first, 0, second)
-            160: limit(0, first, second, 0)
-            98: tellUsage(first, second)
-            99: tellSystem(first)
-            100: tellTimes(first)
             102: 0
             104: 0
             107: 0
@@ -159,18 +154,9 @@ fn answer(frame *Frame, asked usize) usize {
             120: putThree(first, second, third)
             121: groupOf(first, 1)
             124: groupOf(first, 2)
-            127: waiting(first)
             133: make(here(), first, second, third)
             162: 0
-            137: {
-                const found = look(here(), first, session.WishFollow, 0)
-                if found.Why != 0 { found.Why } else { statSystem(second, found.Identity) }
-            }
-            138: if isNull(openAt(first)) { fail(session.BadNumber) } else { statSystem(second, (*openAt(first)).Identity) }
             157: aboutSelf(first, second, third)
-            128: waitSignal(first, second, third)
-            130: suspend(first)
-            131: setStack(first, second)
             158: threadPlace(first, second)
             186: (*area()).Tid
             188: fail(session.NotSupported)
@@ -182,7 +168,6 @@ fn answer(frame *Frame, asked usize) usize {
             194: 0
             195: 0
             196: 0
-            200: raiseIn(first, second)
             201: {
                 const time = now(0) / 1000000000
                 if first != 0 { setWord(first, time) }
@@ -205,7 +190,6 @@ fn answer(frame *Frame, asked usize) usize {
             231: endProcess((first & 255) << 8)
             232: waitSet(first, second, third, dateIn(fourth))
             233: changeSet(first, second, third, fourth)
-            234: raiseIn(second, third)
             257: openFile(first, second, third, fourth)
             258: make(first, second, session.KindDirectory | third & 0xfff, 0)
             259: make(first, second, third, fourth)
@@ -233,7 +217,6 @@ fn answer(frame *Frame, asked usize) usize {
                 putLeft(third, until)
                 ready
             }
-            273: 0
             280: changeTime(first, second, third, fourth)
             281: {
                 changeMask((*frame).R8)
@@ -253,23 +236,69 @@ fn answer(frame *Frame, asked usize) usize {
             293: makePipe(first, second)
             295: pieces(first, second, third, false, fourth)
             296: pieces(first, second, third, true, fourth)
-            302: limit(first, second, third, fourth)
             316: rename(first, second, third, fourth, (*frame).R8)
-            318: {
-                fillRandom(first, second)
-                second
-            }
             326: copyRange(first, second, third, fourth, (*frame).R8)
-            309: {
-                if first != 0 { setHalf(first, processorNow()) }
-                if second != 0 { setHalf(second, 0) }
-                0
-            }
             334: fail(session.NoRequest)
             332: statWide(first, second, third, (*frame).R8)
             435: fail(session.NoRequest)
             439: access(first, second)
             452: changeMode(describe(first, second, fourth), third)
+            _: answerRare(frame, asked)
+        }
+    }
+}
+
+// Those that programs make less often: signals and alarms, limits, and what tells about the system.
+fn answerRare(frame *Frame, asked usize) usize {
+    // SAFETY: the registers lie on the stack of this thread.
+    unsafe {
+        const first = (*frame).Rdi
+        const second = (*frame).Rsi
+        const third = (*frame).Rdx
+        const fourth = (*frame).R10
+        return match asked {
+            36: lookOwn(first, second)
+            37: alarmIn(first)
+            38: setOwn(first, second, third)
+            129: sendQueued(first, 0, second, third)
+            297: if signed(second) >> 63 != 0 || second == 0 { fail(session.Invalid) } else { sendQueued(first, second, third, fourth) }
+            222: makeAlarm(first, second, third)
+            223: setMade(first, second, third, fourth)
+            224: lookMade(first, second)
+            225: lookOverrun(first)
+            226: endMade(first)
+            282: makeSignals(first, second, third, 0)
+            289: makeSignals(first, second, third, fourth)
+            127: if second <= 8 { waiting(first) } else { fail(session.Invalid) }
+            128: if fourth == 8 { waitSignal(first, second, third) } else { fail(session.Invalid) }
+            130: if second == 8 { suspend(first) } else { fail(session.Invalid) }
+            131: setStack(frame, first, second)
+            200: raiseIn(0, first, plain(second, codeKill, pid()))
+            234: if first == 0 { fail(session.Invalid) } else { raiseIn(first, second, plain(third, codeKill, pid())) }
+            273: noteRobust(first, second)
+            274: tellRobust(first, second, third)
+            99: tellSystem(first)
+            100: tellTimes(first)
+            97: limit(0, first, 0, second)
+            160: limit(0, first, second, 0)
+            302: limit(first, second, third, fourth)
+            98: tellUsage(first, second)
+            63: nameSystem(first)
+            318: {
+                fillRandom(first, second)
+                second
+            }
+            137: {
+                const found = look(here(), first, session.WishFollow, 0)
+                if found.Why != 0 { found.Why } else { statSystem(second, found.Identity) }
+            }
+            138: if isNull(openAt(first)) { fail(session.BadNumber) } else { statSystem(second, (*openAt(first)).Identity) }
+            95: setNewMask(first)
+            309: {
+                if first != 0 { setHalf(first, processorNow()) }
+                if second != 0 { setHalf(second, 0) }
+                0
+            }
             _: unknown(asked)
         }
     }
@@ -327,8 +356,13 @@ fn aboutSelf(what usize, first usize, second usize) usize {
     unsafe {
         const name = pointerAddress(addressOf((*area()).Name[0]))
         match what {
+            1: {
+                if first > signalCount return fail(session.Invalid)
+                setWord(session.DeskFrom + session.DeskOrphaned, first)
+                return 0
+            }
             2: {
-                setHalf(first, 0)
+                setHalf(first, word(session.DeskFrom + session.DeskOrphaned))
                 return 0
             }
             3: { return 1 }

@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Locks of a program whose owner may end while it has them. The thread keeps a list of those in its own memory
+// and tells once where that is. When it ends, each of them learns that its owner is gone.
+
+const robustSize usize = 24
+const mostRobust usize = 2048
+
+fn noteRobust(head usize, size usize) usize {
+    if size != robustSize return fail(session.Invalid)
+    // SAFETY: the area is that of this thread.
+    unsafe { (*area()).Robust = head }
+    0
+}
+
+fn tellRobust(thread usize, head usize, size usize) usize {
+    // SAFETY: the area of a used slot has its memory.
+    unsafe {
+        const slot = if thread == 0 { (*area()).Slot } else { threadWith(thread) }
+        if slot == mostThreads return fail(session.NoProcess)
+        setWord(size, robustSize)
+        setWord(head, (*pointerFromAddress<*Area>(areaAt(slot))).Robust)
+    }
+    0
+}
+
+// Lets go the locks of this thread, or of all. A list may be wrong anywhere, so it is forgotten first: whoever
+// ends here because of that does not come back to it.
+fn endRobust(all bool) void {
+    // SAFETY: the area of a used slot has its memory.
+    unsafe {
+        const self = (*area()).Slot
+        for slot in none..threadsEnd() {
+            if (slot != self && !all) || threads.Used[slot].Load(.Acquire) == 0 continue
+            const its = pointerFromAddress<*Area>(areaAt(slot))
+            const head = (*its).Robust
+            if head == 0 continue
+            (*its).Robust = 0
+            endList(head, (*its).Tid)
+        }
+    }
+}
+
+fn endList(head usize, thread usize) void {
+    const step = word(head + 8)
+    const pending = word(head + 16) / 2 * 2
+    var at = word(head) / 2 * 2
+    var left = mostRobust
+    while at != head && at != 0 && left != 0 {
+        const next = word(at) / 2 * 2
+        // The one that the thread was about to take or drop comes last.
+        if at != pending { leaveLock(aside(at, step), thread) }
+        at = next
+        left -= 1
+    }
+    if pending != 0 { leaveLock(aside(pending, step), thread) }
+}
+
+// An address some bytes further, or before it when the number is below 0.
+fn aside(at usize, step usize) usize {
+    if step >> 63 == 0 { at + step } else { at - (~step + 1) }
+}
+
+fn leaveLock(at usize, thread usize) void {
+    if at % 4 != 0 return
+    const lock = counter(at)
+    // SAFETY: the program named the number. A wrong one ends the process that ends anyway.
+    unsafe {
+        var value = (*lock).Load(.Relaxed)
+        while (usize.From(value) & 0x3fffffff) == thread {
+            const next = low(usize.From(value) & 0x80000000 | 0x40000000)
+            const found = (*lock).CompareExchange(value, next, .SequentiallyConsistent)
+            if found == value {
+                if usize.From(value) >> 31 != 0 { discard call.Wake(*lock, 1) }
+                return
+            }
+            value = found
+        }
+    }
+}

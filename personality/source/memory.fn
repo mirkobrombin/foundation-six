@@ -296,6 +296,7 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
     if fixed && isOurs(at, at + size) return fail(session.NoMemory)
     var memory = call.None
     var held usize = 0
+    var counts usize = 0
     var source usize = 0
     // The bytes of a file begin after its first page.
     var first usize = 0
@@ -313,9 +314,12 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
             return fail(session.Invalid)
         }
         first = 1
-        const whole = pagesUp(file.Size)
-        // A stretch that shares the file sees what comes to its end later.
-        if (flags & mapShared) != 0 && !file.Zeros { held = size } else { if offset < whole { held = if size < whole - offset { size } else { whole - offset } } }
+        // The core looks at the size of the file, so what comes to its end later is there, and what is behind it
+        // is a fault.
+        if !file.Zeros {
+            held = size
+            counts = call.Counted
+        }
     } else {
         // Anonymous memory that processes share after a fork is an object of its own.
         if (flags & mapShared) != 0 {
@@ -343,7 +347,7 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
         const alone = (flags & mapShared) == 0
         var good = held == 0 || fine(call.Map(call.None, call.Stretch {
             Memory = memory Offset = first + offset / page From = from End = from + held
-            Rights = rights Private = alone
+            Rights = rights | counts Private = alone
         }))
         if good && held < size {
             good = fine(call.Map(call.None, call.Stretch {

@@ -245,6 +245,40 @@ fn checkMoves() void {
     discard must(call.Drop(memory), "to drop memory")
 }
 
+// A stretch that asks for it ends where the memory says.
+fn checkCounted() void {
+    const size = call.PageSize
+    const some = must(call.NewMemory(20), "memory")
+    const from usize = 7 << 36
+    const plain = call.Stretch { Memory = some Offset = 0 From = from End = from + size Rights = call.Read | call.Write Private = false }
+    const files = call.Stretch {
+        Memory = some Offset = 1 From = from + size * 32 End = from + size * 51
+        Rights = call.Read | call.Write | call.Counted Private = false
+    }
+    discard must(call.Map(call.None, plain), "to show memory")
+    discard must(call.Map(call.None, files), "to show memory that counts")
+    var word usize = 0
+    // SAFETY: the stretches were shown a moment ago. The core copies, and says when an address is wrong.
+    unsafe {
+        var part = call.Part { Offset = 0 To = files.From Size = 8 }
+        const count = pointerFromAddress<*usize>(from)
+        expect(why(call.ReadMemory(some, addressOf(part), 1)) == 2, "memory that says nothing is there")
+        volatileWrite(count, size + 1)
+        volatileWrite(pointerFromAddress<*usize>(files.From + size + 8), 7)
+        part = call.Part { Offset = size * 2 + 8 To = pointerAddress(addressOf(word)) Size = 8 }
+        discard must(call.ReadMemory(some, addressOf(part), 1), "to read memory")
+        expect(word == 7, "a counted stretch shows something else")
+        part = call.Part { Offset = 0 To = files.From + size * 2 Size = 8 }
+        expect(why(call.ReadMemory(some, addressOf(part), 1)) == 2, "a page behind the end is there")
+        volatileWrite(count, ~none)
+        discard must(call.ReadMemory(some, addressOf(part), 1), "to write behind the old end")
+    }
+    discard must(call.TakeAway(call.None, from, from + size), "to take memory away")
+    discard must(call.TakeAway(call.None, files.From, files.End), "to take memory away")
+    discard must(call.Drop(some), "to drop memory")
+    call.Say("rules: memory ends where it says\n")
+}
+
 fn checkMemory() void {
     const memory = must(call.NewMemory(600), "memory")
     const both = call.Read | call.Write
@@ -893,6 +927,7 @@ fn checkTimers() void {
 
 extern c fn start() never as _start {
     checkHandles()
+    checkCounted()
     checkMemory()
     checkCopies()
     checkPurses()

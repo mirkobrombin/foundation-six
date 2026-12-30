@@ -293,6 +293,7 @@ fn putOpen(&text Text, open *Open) void {
             isCounter: { put(&text, "anon_inode:[eventfd]") }
             isClock: { put(&text, "anon_inode:[timerfd]") }
             isSet: { put(&text, "anon_inode:[eventpoll]") }
+            isSignals: { put(&text, "anon_inode:[signalfd]") }
             _: {
                 put(&text, "pipe:[")
                 putNumber(&text, (*open).Identity)
@@ -612,7 +613,7 @@ fn putSignals(&text Text) void {
             if work > 1 { caught = caught | bitOf(number) }
         }
         putBits(&text, "SigPnd:\t", (*area()).Pending.Load(.Relaxed))
-        putBits(&text, "ShdPnd:\t", (*processSignals()).Load(.Relaxed))
+        putBits(&text, "ShdPnd:\t", (*processSignals()).Load(.Relaxed) | queue.All.Load(.Relaxed))
         putBits(&text, "SigBlk:\t", (*area()).Mask)
         putBits(&text, "SigIgn:\t", ignored)
         putBits(&text, "SigCgt:\t", caught)
@@ -1048,6 +1049,21 @@ struct Shows {
 }
 
 export c var shows Shows as six_linux_shows = Shows {}
+
+// Lets go what this process shows of a file behind its new end, so that the next use is a fault.
+fn hideBehind(identity usize, end usize) void {
+    take(spaceLock())
+    // SAFETY: bounds: an index is below the count.
+    unsafe {
+        for at in none..shows.Count {
+            if shows.Identity[at] != identity continue
+            const size = shows.End[at] - shows.From[at]
+            const before usize = if end > shows.Offset[at] { end - shows.Offset[at] } else { 0 }
+            if before < size { discard call.Forget(call.None, shows.From[at] + before, shows.End[at]) }
+        }
+    }
+    drop(spaceLock())
+}
 
 // Notes which file a stretch shows, or that it shows none (0). The caller holds the lock of the space.
 fn noteSource(from usize, end usize, identity usize, offset usize) void {

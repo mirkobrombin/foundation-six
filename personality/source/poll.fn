@@ -120,6 +120,7 @@ fn readiness(open *Open) usize {
             isTerminal: { return terminalReady(open) }
             isMaster: { return terminalReady(open) }
             isSet: { return if anyReady(open) { readyIn | readyRead } else { 0 } }
+            isSignals: { return if (pendingHere() & (*open).Size) != 0 { readyIn | readyRead } else { 0 } }
             _: { return readyIn | readyOut | readyRead | readyWrite }
         }
     }
@@ -139,6 +140,7 @@ fn ageOf(open *Open) usize {
             isCounter: {}
             isTerminal: { return ageOfTerminal(open) }
             isMaster: { return ageOfTerminal(open) }
+            isSignals: { return usize.From(queue.News.Load(.Acquire)) + 1 }
             _: { return 1 }
         }
         const pipe = pipeAt(open)
@@ -226,6 +228,7 @@ fn bellOf(open *Open, events usize, writes bool) usize {
             isClock: { return if writes { 0 } else { (*open).At + slot } }
             isSet: { return if writes { 0 } else { (*open).At + slot } }
             isCounter: { return if wants { (*open).At + slot } else { 0 } }
+            isSignals: { return if writes { 0 } else { pointerAddress(addressOf(queue.News)) } }
             isTerminal: { return if wants || !writes { slot + if writes { shown } else { typed } } else { 0 } }
             isMaster: { return if wants || !writes { slot + if writes { typed } else { shown } } else { 0 } }
             _: {}
@@ -351,7 +354,7 @@ fn changeMask(mask usize) void {
         const mine = area()
         (*mine).OldMask = (*mine).Mask
         (*mine).HasOldMask = 1
-        (*mine).Mask = word(mask) & ~always()
+        setThreadMask(word(mask) & ~always())
     }
 }
 

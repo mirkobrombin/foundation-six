@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Alarms: a process hears of a date by a signal. All of them share one timer of the core, which alerts the
+// process at the earliest date. Whoever comes into our part then looks which of them are due.
+
+// The first three are those that each process has: for the time that passes, and twice for the time that it
+// uses, since nobody tells the time in requests apart. The others are made by the program.
+const firstMade usize = 3
+const mostAlarms usize = 259
+
+const codeKernel usize = 128
+const codeTimer usize = 0xfffffffe
+
+// Clocks that count time that passes, the time of the process, and that of a thread.
+const countsTime usize = 0
+const countsProcess usize = 2
+const countsThread usize = 3
+
+const tellsNobody usize = 1
+const tellsThread usize = 4
+
+@layout(c)
+struct Alarm {
+    Used usize
+    Clock usize
+    // Whether its dates are those of the day.
+    OfDay usize
+    // The time of its clock when it rings, or 0, and that from one ring to the next.
+    Date usize
+    Every usize
+    // The same as the program gave it, in nanoseconds.
+    Period usize
+    // Whom it tells, with which signal and value.
+    How usize
+    Number usize
+    Value usize
+    Thread usize
+    // Its signal waits. It counts the rings meanwhile, but only when somebody takes that.
+    Rang usize
+    Missed usize
+}
+
+@layout(c)
+struct Alarms {
+    Lock atomic.Atomic<u32>
+    // No alarm from here on is in use.
+    End usize
+    // One more than the handle of the timer, and the date that it is set to.
+    Timer usize
+    Next usize
+    // What the process had used at the last look, and how long to wait for more of that.
+    Seen usize
+    Pause usize
+    List [259]Alarm
+}
+
+export c var alarms Alarms as six_linux_alarms = Alarms {}
+
+fn alarmsLock() *const atomic.Atomic<u32> {
+    // SAFETY: the data of this part stays.
+    unsafe { return addressOf(alarms.Lock) }
+}
+
+// The time that the clock of an alarm shows.
+fn shownBy(alarm *Alarm) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        match (*alarm).Clock {
+            countsProcess: { return ranHere() }
+            countsThread: {
+                const slot = threadWith((*alarm).Thread)
+                return if slot == mostThreads { 0 } else { valueOr(call.LookThreadRan(areaAt(slot)), 0) }
+            }
+            _: { return call.Ticks() }
+        }
+    }
+}
+
+// Sets the timer of the core to the earliest alarm. The caller holds the lock.
+fn setNext() void {
+    var next usize = 0
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        const present = call.Ticks()
+        var ran usize = 0
+        for at in none..alarms.End {
+            const alarm = addressOf(alarms.List[at])
+            if (*alarm).Used == 0 || (*alarm).Date == 0 || (*alarm).Rang != 0 continue
+            var date = (*alarm).Date
+            if (*alarm).Clock != countsTime {
+                // It cannot ring before the threads used the rest, all at once. While none of them runs, it
+                // is enough to look now and then.
+                if ran == 0 {
+                    ran = ranHere() + 1
+                    const longest = rate() * 50
+                    const idle = ran < alarms.Seen + rate() / 10
+                    alarms.Pause = if idle { alarms.Pause * 2 + rate() / 4 } else { 0 }
+                    if alarms.Pause > longest { alarms.Pause = longest }
+                    alarms.Seen = ran
+                }
+                const shown = shownBy(alarm)
+                const count usize = if (*alarm).Clock == countsThread { 1 } else {
+                    usize.From(threads.Count.Load(.Relaxed))
+                }
+                const left = if date > shown { (date - shown) / count + 1 } else { 1 }
+                date = present + if left > alarms.Pause { left } else { alarms.Pause }
+            }
+            if next == 0 || date < next { next = date }
+        }
+        if next == alarms.Next return
+        if alarms.Timer == 0 {
+            const made = valueOr(call.NewTimer(call.None, 0), call.None)
+            if made == call.None return
+            alarms.Timer = made + 1
+        }
+        alarms.Next = next
+        discard call.SetTimer(alarms.Timer - 1, next, 0)
+    }
+}
+
+// Lets those ring whose date has come.
+fn lookAlarms() void {
+    // SAFETY: bounds: a place is below the end. An old date only makes a thread look.
+    unsafe {
+        const next = volatileRead(addressOf(alarms.Next))
+        if next == 0 || call.Ticks() < next return
+        take(alarmsLock())
+        alarms.Next = 0
+        for at in none..alarms.End {
+            const alarm = addressOf(alarms.List[at])
+            if (*alarm).Used == 0 || (*alarm).Date == 0 || (*alarm).Rang != 0 continue
+            if shownBy(alarm) >= (*alarm).Date { ringOne(at) }
+        }
+        setNext()
+        drop(alarmsLock())
+    }
+}
+
+fn ringOne(at usize) void {
+    // SAFETY: bounds: the caller holds the lock and found the place below the end.
+    unsafe {
+        const alarm = addressOf(alarms.List[at])
+        const number = (*alarm).Number
+        const wanted = (*alarm).How != tellsNobody && !isUnwanted(number)
+        if wanted {
+            var told = plain(number, codeKernel, 0)
+            if at >= firstMade { told = plain(number, codeTimer, at - firstMade) }
+            told.Second = (*alarm).Value
+            if (*alarm).How == tellsThread { told.Thread = (*alarm).Thread }
+            if addOne(told, at + 1) == wasQueued {
+                (*alarm).Rang = 1
+                return
+            }
+            (*alarm).Missed += 1
+        }
+        discard passRings(alarm)
+    }
+}
+
+// Goes to the first date that has not come yet. Gives how many came after the first one.
+fn passRings(alarm *Alarm) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        const every = (*alarm).Every
+        if every == 0 {
+            (*alarm).Date = 0
+            return 0
+        }
+        const shown = shownBy(alarm)
+        const more usize = if shown > (*alarm).Date { (shown - (*alarm).Date) / every } else { 0 }
+        (*alarm).Date += (more + 1) * every
+        return more
+    }
+}
+
+// Somebody took the signal of an alarm, which goes on now.
+fn goOnAfter(at usize, &told session.Told) void {
+    take(alarmsLock())
+    // SAFETY: bounds: the place came from an alarm.
+    unsafe {
+        const alarm = addressOf(alarms.List[at])
+        if (*alarm).Rang != 0 {
+            (*alarm).Rang = 0
+            const most usize = 0x7fffffff
+            const more = passRings(alarm) + (*alarm).Missed
+            (*alarm).Missed = if more < most { more } else { most }
+            if at >= firstMade { told.First = at - firstMade | (*alarm).Missed << 32 }
+            (*alarm).Missed = 0
+            overruns(at, told.First >> 32)
+            setNext()
+        }
+    }
+    drop(alarmsLock())
+}
+
+// How many rings the last signal of each alarm stands for besides the first.
+export c var overrun [259]u32 as six_linux_overrun = [0; 259]
+
+fn overruns(at usize, count usize) void {
+    // SAFETY: bounds: the caller holds the lock and names an alarm.
+    unsafe { overrun[at] = low(count) }
+}
+
+// Lets alarms go on whose signals the process forgot.
+fn freeAlarms() void {
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        if alarms.End == 0 return
+        take(alarmsLock())
+        for at in none..alarms.End {
+            const alarm = addressOf(alarms.List[at])
+            if (*alarm).Used == 0 || (*alarm).Rang == 0 || waitsFor(at) continue
+            (*alarm).Rang = 0
+            discard passRings(alarm)
+        }
+        setNext()
+        drop(alarmsLock())
+    }
+}
+
+// How long until an alarm rings. One that is due rings in a moment.
+fn leftOf(alarm *Alarm) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        const date = (*alarm).Date
+        if date == 0 return 0
+        const shown = shownBy(alarm)
+        if shown < date return fromTicks(date - shown)
+        const every = (*alarm).Every
+        if every != 0 return fromTicks(every - (shown - date) % every)
+        return if (*alarm).Rang != 0 || (*alarm).How == tellsNobody { 0 } else { 1 }
+    }
+}
+
+fn setAlarm(at usize, left usize, every usize) void {
+    // SAFETY: bounds: the caller holds the lock and names a place.
+    unsafe {
+        const alarm = addressOf(alarms.List[at])
+        (*alarm).Every = toTicks(every)
+        (*alarm).Period = every
+        (*alarm).Date = if left == 0 { 0 } else { shownBy(alarm) + toTicks(left) + 1 }
+    }
+}
+
+// The alarms that every process has.
+
+fn useOwn(at usize) void {
+    // SAFETY: bounds: the caller holds the lock and names one of the first.
+    unsafe {
+        const alarm = addressOf(alarms.List[at])
+        (*alarm).Used = 1
+        (*alarm).Clock = if at == 0 { countsTime } else { countsProcess }
+        (*alarm).How = 0
+        (*alarm).Number = match at {
+            0: signalAlarm
+            1: 26
+            _: 27
+        }
+        if alarms.End <= at { alarms.End = at + 1 }
+    }
+}
+
+fn putSpan(at usize, nanoseconds usize) void {
+    // An alarm that is still set never says that nothing is left.
+    const micro = (nanoseconds + 999) / 1000
+    setWord(at, micro / 1000000)
+    setWord(at + 8, micro % 1000000)
+}
+
+fn spanAt(at usize) usize {
+    const seconds = word(at)
+    if seconds > 1 << 32 return 1 << 62
+    seconds * second + word(at + 8) * 1000
+}
+
+fn lookOwn(which usize, at usize) usize {
+    if which >= firstMade return fail(session.Invalid)
+    take(alarmsLock())
+    // SAFETY: bounds: the number is one of the first.
+    unsafe {
+        const alarm = addressOf(alarms.List[which])
+        const every = (*alarm).Period
+        const left = leftOf(alarm)
+        drop(alarmsLock())
+        putSpan(at, every)
+        putSpan(at + 16, left)
+    }
+    0
+}
+
+fn setOwn(which usize, wish usize, old usize) usize {
+    if which >= firstMade return fail(session.Invalid)
+    var every usize = 0
+    var left usize = 0
+    if wish != 0 {
+        if word(wish + 8) >= 1000000 || word(wish + 24) >= 1000000 || word(wish) >> 63 != 0 ||
+            word(wish + 16) >> 63 != 0 return fail(session.Invalid)
+        every = spanAt(wish)
+        left = spanAt(wish + 16)
+    }
+    const before = changeOwn(which, left, every)
+    if old != 0 {
+        putSpan(old, before.Every)
+        putSpan(old + 16, before.Left)
+    }
+    0
+}
+
+struct Before {
+    Left usize
+    Every usize
+}
+
+fn changeOwn(which usize, left usize, every usize) Before {
+    var before = Before { Left = 0 Every = 0 }
+    take(alarmsLock())
+    // SAFETY: bounds: the number is one of the first.
+    unsafe {
+        const alarm = addressOf(alarms.List[which])
+        before.Left = leftOf(alarm)
+        before.Every = (*alarm).Period
+        useOwn(which)
+        // A signal that waits already stays, but it says nothing about the new date.
+        if (*alarm).Rang != 0 {
+            detach(which)
+            (*alarm).Rang = 0
+        }
+        (*alarm).Missed = 0
+        setAlarm(which, left, every)
+        setNext()
+    }
+    drop(alarmsLock())
+    before
+}
+
+// The signal of an alarm stays, but nobody counts it for the alarm any more.
+fn detach(alarm usize) void {
+    take(queueLock())
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        for at in none..queue.End { if queue.List[at].Alarm == alarm + 1 { queue.List[at].Alarm = 0 } }
+    }
+    drop(queueLock())
+}
+
+// Gives the seconds that were left, rounded as Linux does, but never 0 for one that was set.
+fn alarmIn(seconds usize) usize {
+    const before = changeOwn(0, (seconds & 0xffffffff) * second, 0)
+    const whole = before.Left / second
+    if before.Left % second >= second / 2 || (whole == 0 && before.Left != 0) { whole + 1 } else { whole }
+}
+
+// Alarms that the program makes.
+
+// The place of an alarm by its number, or the most.
+fn madeAt(number usize) usize {
+    const at = (number & 0xffffffff) + firstMade
+    // SAFETY: bounds: the place is below the most.
+    unsafe { return if at < mostAlarms && alarms.List[at].Used != 0 { at } else { mostAlarms } }
+}
+
+fn makeAlarm(clock usize, wish usize, number usize) usize {
+    var counts = countsTime
+    match clock {
+        0: {}
+        1: {}
+        7: {}
+        8: {}
+        9: {}
+        11: {}
+        2: { counts = countsProcess }
+        3: { counts = countsThread }
+        _: { return fail(session.Invalid) }
+    }
+    var how usize = 0
+    var sends usize = signalAlarm
+    var value usize = 0
+    var thread usize = 0
+    // SAFETY: the area is that of this thread.
+    unsafe { thread = (*area()).Tid }
+    if wish != 0 {
+        value = word(wish)
+        sends = half(wish + 8)
+        how = half(wish + 12)
+        if how == 2 { how = 0 }
+        if how == tellsThread {
+            thread = half(wish + 16)
+            if threadWith(thread) == mostThreads return fail(session.Invalid)
+        }
+        if (how != 0 && how != tellsNobody && how != tellsThread) || (how != tellsNobody && (sends == 0 || sends > signalCount)) {
+            return fail(session.Invalid)
+        }
+    }
+    take(alarmsLock())
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        var at = firstMade
+        while at < mostAlarms && alarms.List[at].Used != 0 { at += 1 }
+        if at == mostAlarms {
+            drop(alarmsLock())
+            return fail(session.Again)
+        }
+        if at >= alarms.End { alarms.End = at + 1 }
+        alarms.List[at] = Alarm {
+            Used = 1 Clock = counts OfDay = if isTimeOfDay(clock) || clock == 8 { 1 } else { 0 } Date = 0 Every = 0 Period = 0 How = how Number = sends
+            Value = if wish == 0 { at - firstMade } else { value } Thread = thread Rang = 0 Missed = 0
+        }
+        overruns(at, 0)
+        drop(alarmsLock())
+        setHalf(number, at - firstMade)
+    }
+    0
+}
+
+fn putAlarm(at usize, to usize) void {
+    var before = Before { Left = 0 Every = 0 }
+    take(alarmsLock())
+    // SAFETY: bounds: the place is that of an alarm.
+    unsafe {
+        const alarm = addressOf(alarms.List[at])
+        before.Every = (*alarm).Period
+        before.Left = leftOf(alarm)
+    }
+    drop(alarmsLock())
+    putTime(to, before.Every)
+    putTime(to + 16, before.Left)
+}
+
+fn lookMade(number usize, to usize) usize {
+    const at = madeAt(number)
+    if at == mostAlarms return fail(session.Invalid)
+    putAlarm(at, to)
+    0
+}
+
+fn setMade(number usize, flags usize, clockWish usize, old usize) usize {
+    const at = madeAt(number)
+    if at == mostAlarms || clockWish == 0 || word(clockWish + 8) >= second || word(clockWish + 24) >= second {
+        return fail(session.Invalid)
+    }
+    const every = lengthAt(clockWish)
+    const value = lengthAt(clockWish + 16)
+    if old != 0 { putAlarm(at, old) }
+    take(alarmsLock())
+    // SAFETY: bounds: the place is that of an alarm.
+    unsafe {
+        const alarm = addressOf(alarms.List[at])
+        if (*alarm).Rang != 0 {
+            takeBack(at)
+            (*alarm).Rang = 0
+        }
+        (*alarm).Missed = 0
+        overruns(at, 0)
+        setAlarm(at, value, every)
+        if (flags & 1) != 0 && value != 0 {
+            (*alarm).Date = if (*alarm).Clock != countsTime { toTicks(value) + 1 } else {
+                dateFrom(clockWish + 16, (*alarm).OfDay != 0)
+            }
+        }
+        setNext()
+    }
+    drop(alarmsLock())
+    lookAlarms()
+    0
+}
+
+fn lookOverrun(number usize) usize {
+    const at = madeAt(number)
+    if at == mostAlarms return fail(session.Invalid)
+    // SAFETY: bounds: the place is that of an alarm.
+    unsafe { return usize.From(overrun[at]) }
+}
+
+fn endMade(number usize) usize {
+    const at = madeAt(number)
+    if at == mostAlarms return fail(session.Invalid)
+    take(alarmsLock())
+    // SAFETY: bounds: the place is that of an alarm.
+    unsafe {
+        if alarms.List[at].Rang != 0 { takeBack(at) }
+        alarms.List[at].Used = 0
+        alarms.List[at].Rang = 0
+        while alarms.End != 0 && alarms.List[alarms.End - 1].Used == 0 { alarms.End -= 1 }
+        setNext()
+    }
+    drop(alarmsLock())
+    0
+}
+
+// The next program keeps only the alarms that every process has.
+fn endAllMade() void {
+    // SAFETY: bounds: only one thread exists.
+    unsafe {
+        for at in firstMade..alarms.End { if alarms.List[at].Used != 0 { discard endMade(at - firstMade) } }
+    }
+}
+
+// A new process has no alarms. One that already played keeps its own, but needs a timer in its new program.
+fn beginAlarms(played bool) void {
+    // SAFETY: only one thread exists.
+    unsafe {
+        alarms.Lock.Store(0, .Relaxed)
+        alarms.Timer = 0
+        alarms.Next = 0
+        if !played { dropAlarms() }
+        if alarms.End != 0 { setNext() }
+    }
+}
+
+fn noAlarm() Alarm {
+    Alarm { Used = 0 Clock = 0 OfDay = 0 Date = 0 Every = 0 Period = 0 How = 0 Number = 0 Value = 0 Thread = 0 Rang = 0 Missed = 0 }
+}
+
+fn dropAlarms() void {
+    // SAFETY: bounds: only one thread exists.
+    unsafe {
+        for at in none..alarms.End { alarms.List[at] = noAlarm() }
+        alarms.End = 0
+    }
+}

@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+
+// Signals that wait, each with what it says about itself. Those of other processes come from the service in
+// a ring on the desk, and go from there into the list here with those of this process. A bit for each number
+// says that at least one waits, so a thread sees with one look whether there is something for it.
+
+const mostQueued usize = 1024
+
+@layout(c)
+struct Queued {
+    // Number 0 marks a free place.
+    Told session.Told
+    // The process that it came to, because a child may play in the memory of its parent. The thread that alone
+    // may take it, or 0.
+    Process usize
+    Thread usize
+    // Those with the same number leave in the order in which they came.
+    Order usize
+    // One more than the place of the alarm that sent it, or 0.
+    Alarm usize
+}
+
+@layout(c)
+struct Queue {
+    // Goes up whenever a signal comes, for those who wait for a file of signals. How many do that stands
+    // where the bell of a pipe has it.
+    News atomic.Atomic<u32>
+    Unused [7]u32
+    Listeners atomic.Atomic<u32>
+    Lock atomic.Atomic<u32>
+    // The signals for the whole process.
+    All atomic.Atomic<usize>
+    // No place from here on is in use.
+    End usize
+    Order usize
+    List [1024]Queued
+}
+
+export c var queue Queue as six_linux_queue = Queue {}
+
+// What became of a signal.
+const wasQueued usize = 0
+const wasThere usize = 1
+const wasTooMany usize = 2
+
+// Those that the thread itself caused go first.
+const ownFaults usize = 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 30
+
+fn queueLock() *const atomic.Atomic<u32> {
+    // SAFETY: the data of this part stays.
+    unsafe { return addressOf(queue.Lock) }
+}
+
+// A signal that says nothing but its number, a code, and who sent it.
+fn plain(number usize, code usize, first usize) session.Told {
+    session.Told { Number = number Code = code First = first Second = 0 Third = 0 Fourth = 0 Thread = 0 }
+}
+
+// Whether the service left something on the desk.
+fn hasNews() bool {
+    word(session.DeskFrom + session.DeskSent) != word(session.DeskFrom + session.DeskRead)
+}
+
+// The signals for this whole process and for this thread.
+fn pendingHere() usize {
+    if hasNews() { drain() }
+    // SAFETY: the area is that of this thread.
+    unsafe { return queue.All.Load(.Acquire) | (*area()).Pending.Load(.Acquire) }
+}
+
+// Takes what the service sent into the list.
+fn drain() void {
+    take(queueLock())
+    // SAFETY: bounds: a place in the ring is below its length. The lock guards the end that is read.
+    unsafe {
+        const read = pointerFromAddress<*const atomic.Atomic<usize>>(session.DeskFrom + session.DeskRead)
+        const written = pointerFromAddress<*const atomic.Atomic<usize>>(session.DeskFrom + session.DeskSent)
+        while (*written).Load(.Acquire) != (*read).Load(.Relaxed) {
+            const at = (*read).Load(.Relaxed)
+            const told = *pointerFromAddress<*session.Told>(session.RingPlace(session.DeskFrom, at))
+            (*read).Store(at + 1, .Release)
+            discard add(told, 0)
+        }
+        // Those that found the ring full say nothing about themselves.
+        const rest = (*processSignals()).Swap(0, .AcquireRelease)
+        if rest != 0 { discard queue.All.Or(rest, .AcquireRelease) }
+    }
+    drop(queueLock())
+}
+
+// Puts a signal into the list. The caller holds the lock.
+fn add(told session.Told, alarm usize) usize {
+    const number = told.Number
+    if number == 0 || number > signalCount return wasQueued
+    // A process that goes on forgets that it was to stop, and the other way around.
+    if number == signalContinue { removeAll(15 << signalStop - 1) }
+    if stops(number) { removeAll(bitOf(signalContinue)) }
+    // SAFETY: bounds: a place is below the end, and that is at most the length.
+    unsafe {
+        var bits = addressOf(queue.All)
+        if told.Thread != 0 {
+            const slot = threadWith(told.Thread)
+            if slot == mostThreads return wasQueued
+            bits = addressOf((*pointerFromAddress<*Area>(areaAt(slot))).Pending)
+        }
+        const there = ((*bits).Load(.Relaxed) & bitOf(number)) != 0
+        if there && number < 32 return wasThere
+        var at usize = 0
+        while at < queue.End && queue.List[at].Told.Number != 0 { at += 1 }
+        if at >= mostQueued || at >= word(limitAt(limitSignals)) {
+            // The signal comes anyway, but one with a value would lose that.
+            if number >= 32 && told.Code != 0 return wasTooMany
+            discard (*bits).Or(bitOf(number), .Release)
+            return wasQueued
+        }
+        if at == queue.End { queue.End = at + 1 }
+        queue.Order += 1
+        queue.List[at] = Queued {
+            Told = told Process = pid() Thread = told.Thread Order = queue.Order Alarm = alarm
+        }
+        discard (*bits).Or(bitOf(number), .Release)
+        rouse(addressOf(queue.Listeners), addressOf(queue.News))
+    }
+    wasQueued
+}
+
+fn addOne(told session.Told, alarm usize) usize {
+    take(queueLock())
+    const became = add(told, alarm)
+    drop(queueLock())
+    became
+}
+
+fn free(at usize) void {
+    // SAFETY: bounds: the caller found the place below the end.
+    unsafe {
+        queue.List[at].Told.Number = 0
+        while queue.End != 0 && queue.List[queue.End - 1].Told.Number == 0 { queue.End -= 1 }
+    }
+}
+
+// Forgets all signals with some numbers. The caller holds the lock.
+fn removeAll(which usize) void {
+    // SAFETY: bounds: a place is below the end, and the area of a used slot has its memory.
+    unsafe {
+        var some = queue.All.And(~which, .AcquireRelease)
+        for slot in none..threadsEnd() {
+            if threads.Used[slot].Load(.Acquire) == 0 continue
+            some = some | (*pointerFromAddress<*Area>(areaAt(slot))).Pending.And(~which, .AcquireRelease)
+        }
+        if (some & which) == 0 return
+        for at in none..queue.End {
+            const number = queue.List[at].Told.Number
+            if number != 0 && (bitOf(number) & which) != 0 && queue.List[at].Process == pid() { queue.List[at].Told.Number = 0 }
+        }
+        while queue.End != 0 && queue.List[queue.End - 1].Told.Number == 0 { queue.End -= 1 }
+    }
+}
+
+fn forgetPending(which usize) void {
+    if (pendingHere() & which) == 0 && isAlone() return
+    take(queueLock())
+    removeAll(which)
+    drop(queueLock())
+    freeAlarms()
+}
+
+// Takes one of the wanted signals: first those for this thread, among them its own faults, then the lowest
+// number. Gives the number, or 0.
+fn takeOne(wanted usize, &told session.Told) usize {
+    if (pendingHere() & wanted) == 0 return 0
+    var number usize = 0
+    var alarm usize = 0
+    take(queueLock())
+    // SAFETY: bounds: a place is below the end. The area is that of this thread.
+    unsafe {
+        const mine = area()
+        var bits = addressOf((*mine).Pending)
+        var thread = (*mine).Tid
+        var some = (*bits).Load(.Acquire) & wanted
+        if some == 0 {
+            bits = addressOf(queue.All)
+            thread = 0
+            some = (*bits).Load(.Acquire) & wanted
+        }
+        if some != 0 {
+            number = lowestBit(if (some & ownFaults) != 0 { some & ownFaults } else { some }) + 1
+            var first = queue.End
+            var others usize = 0
+            for at in none..queue.End {
+                const one = addressOf(queue.List[at])
+                if (*one).Told.Number != number || (*one).Thread != thread || (*one).Process != pid() continue
+                others += 1
+                if first == queue.End || (*one).Order < queue.List[first].Order { first = at }
+            }
+            if others < 2 { discard (*bits).And(~bitOf(number), .AcquireRelease) }
+            if others == 0 { told = plain(number, 0, 0) } else {
+                told = queue.List[first].Told
+                alarm = queue.List[first].Alarm
+                free(first)
+            }
+        }
+    }
+    drop(queueLock())
+    if alarm != 0 { goOnAfter(alarm - 1, &told) }
+    number
+}
+
+// Whether the signal of an alarm still waits.
+fn waitsFor(alarm usize) bool {
+    var found = false
+    take(queueLock())
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        for at in none..queue.End {
+            const one = addressOf(queue.List[at])
+            if (*one).Told.Number != 0 && (*one).Alarm == alarm + 1 && (*one).Process == pid() { found = true }
+        }
+    }
+    drop(queueLock())
+    found
+}
+
+// Takes back the signal of an alarm that was set again or is gone.
+fn takeBack(alarm usize) void {
+    take(queueLock())
+    // SAFETY: bounds: a place is below the end.
+    unsafe {
+        for at in none..queue.End {
+            const one = addressOf(queue.List[at])
+            if (*one).Told.Number == 0 || (*one).Alarm != alarm + 1 || (*one).Process != pid() continue
+            const number = (*one).Told.Number
+            const thread = (*one).Thread
+            (*one).Told.Number = 0
+            var others = false
+            for other in none..queue.End {
+                const next = addressOf(queue.List[other])
+                if (*next).Told.Number == number && (*next).Thread == thread && (*next).Process == pid() { others = true }
+            }
+            if others break
+            if thread == 0 { discard queue.All.And(~bitOf(number), .AcquireRelease) } else {
+                const slot = threadWith(thread)
+                if slot != mostThreads {
+                    discard (*pointerFromAddress<*Area>(areaAt(slot))).Pending.And(~bitOf(number), .AcquireRelease)
+                }
+            }
+            break
+        }
+    }
+    drop(queueLock())
+}
+
+// A new process begins without signals, except for one that already had this number while it played.
+fn beginQueue(played bool) void {
+    // SAFETY: bounds: only one thread exists.
+    unsafe {
+        queue.Lock.Store(0, .Relaxed)
+        queue.Listeners.Store(0, .Relaxed)
+        for at in none..queue.End {
+            if !played || queue.List[at].Process != pid() { queue.List[at].Told.Number = 0 }
+        }
+        while queue.End != 0 && queue.List[queue.End - 1].Told.Number == 0 { queue.End -= 1 }
+        if !played {
+            queue.All.Store(0, .Relaxed)
+            (*area()).Pending.Store(0, .Relaxed)
+        }
+    }
+}
+
+// Lays out what a signal says, as Linux does.
+fn putInfo(at usize, told session.Told) void {
+    clear(at, 128)
+    setHalf(at, told.Number)
+    setHalf(at + 8, told.Code)
+    setWord(at + 16, told.First)
+    setWord(at + 24, told.Second)
+    setWord(at + 32, told.Third)
+    setWord(at + 40, told.Fourth)
+}
+
+// The other way around, from a program that says all of it by itself.
+fn infoAt(at usize, number usize) session.Told {
+    session.Told {
+        Number = number Code = half(at + 8) First = word(at + 16) Second = word(at + 24) Third = word(at + 32)
+        Fourth = word(at + 40) Thread = 0
+    }
+}
+
+// Files of signals. They give those of the process that reads, so they need no memory of their own.
+
+fn makeSignals(old usize, mask usize, size usize, flags usize) usize {
+    if size != 8 || (flags & ~(flagClose | flagNoWait)) != 0 return fail(session.Invalid)
+    const wanted = word(mask) & ~always()
+    if signed(old) != ~none {
+        const open = openAt(old)
+        // SAFETY: the program keeps its number open meanwhile.
+        unsafe {
+            if isNull(open) return fail(session.BadNumber)
+            if (*open).Kind != isSignals return fail(session.Invalid)
+            (*open).Size = wanted
+            rouse(addressOf(queue.Listeners), addressOf(queue.News))
+        }
+        return old
+    }
+    take(filesLock())
+    const made = number(0, Open {
+        Kind = isSignals Users = 1 Size = wanted Mode = 0x180 Identity = 0 Flags = flagBoth | flags & flagNoWait
+        Position = 0 Shared = 0 At = 0 End = 0 ChildEnd = 0 Copies = 0
+    }, (flags & flagClose) != 0)
+    drop(filesLock())
+    made
+}
+
+fn readSignals(open *Open, at usize, size usize) usize {
+    const step usize = 128
+    if size < step return fail(session.Invalid)
+    var part usize = 0
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        while part + step <= size {
+            const seen = queue.News.Load(.SequentiallyConsistent)
+            var told = plain(0, 0, 0)
+            if takeOne((*open).Size, &told) != 0 {
+                putRead(at + part, told)
+                part += step
+                continue
+            }
+            if part != 0 break
+            if ((*open).Flags & flagNoWait) != 0 return fail(session.Again)
+            discard queue.Listeners.Add(1, .SequentiallyConsistent)
+            const some = (pendingHere() & (*open).Size) != 0
+            const why usize = if some { 0 } else { pauseOn(addressOf(queue.News), seen, 0) }
+            discard queue.Listeners.Subtract(1, .Relaxed)
+            if why == session.Interrupted return fail(why)
+        }
+    }
+    part
+}
+
+// What a file of signals gives for one.
+fn putRead(at usize, told session.Told) void {
+    const upper = told.First >> 32
+    const lower = told.First & 0xffffffff
+    clear(at, 128)
+    setHalf(at, told.Number)
+    setHalf(at + 8, told.Code)
+    if told.Code == codeTimer {
+        setHalf(at + 24, lower)
+        setHalf(at + 32, upper)
+    } else {
+        setHalf(at + 12, lower)
+        setHalf(at + 16, upper)
+    }
+    if told.Number == signalChild && told.Code != 0 && told.Code < 8 {
+        setHalf(at + 40, told.Second)
+        setWord(at + 56, told.Third)
+        setWord(at + 64, told.Fourth)
+        return
+    }
+    setHalf(at + 44, told.Second)
+    setWord(at + 48, told.Second)
+}
