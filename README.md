@@ -22,6 +22,8 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `pairs` | Two programs that talk both ways through shared memory, as a stream or in messages, and hand each other files |
 | `inet`, `talks`, `links`, `echoes`, `names`, `address` | TCP, UDP, ICMP, ARP, DHCP and DNS, and how programs reach the network and its card |
 | `house` | What `sinit` and its services agree on, and the time of day |
+| `runtime`, `start` | What a program for SIX is linked with: files, memory, threads, pipes, other programs, text and numbers |
+| `userland` | The layer under `cat`, `ls`, `grep`, `sort` and other commands of the Foundation userland |
 | `boot`, `release`, `sign` | The UEFI loader and the check of signatures |
 | `linux` | Programs that run the same file system and network code on Linux, to test it there |
 | `docs` | [How the kernel works](docs/design.md) and [how the services work](docs/services.md) |
@@ -36,6 +38,7 @@ published version has yet:
 - inline assembly and `std.atomic` for such programs
 - moving values that contain an atomic
 - C data symbols with initial values, and large tables of them
+- the target `six`, for programs with the standard library
 
 Foundation 1.7.7 cannot build SIX.
 
@@ -54,6 +57,33 @@ and `tests/native/disk.sh` makes a disk for it with f2fs-tools:
 
 ```sh
 READONLY=off FENCE=none MEMORY=1024 system/run.sh build/native/bundle.cpio build/native/disk
+```
+
+## Commands
+
+`cat`, `ls`, `grep` and `sort` run on SIX with its own system calls. `userland/build.sh` builds them from the sources
+of the Foundation userland.
+
+`tests/commands` compares them with Linux: `record.py` runs the test cases of the userland on Linux and keeps the
+words, variables, input and files of each start, and SIX repeats them on a disk with F2FS. `judge.py` lists the
+differences.
+
+| Result on 30 December 2026 | Starts |
+| --- | --- |
+| Compared | 2511 |
+| Same output, messages, exit code and written files | 2264 |
+| Other numbers of files, sizes of folders or used blocks | 191 |
+| Other order of names that the command does not sort | 34 |
+| Files of the system, dates of the test, random order, `/proc`, a missing locale | 22 |
+
+Limits: the cases run as user 0 with the C locale, and those that need a terminal are left out.
+
+```sh
+python3 tests/commands/record.py USERLAND/compare/cases LINUX_COMMANDS cases cat ls grep sort
+tests/commands/build.sh KEYS USERLAND cat ls grep sort
+tests/commands/disk.sh cases
+READONLY=off FENCE=none MEMORY=1024 system/run.sh build/commands/bundle.cpio build/commands/disk > output
+python3 tests/commands/judge.py cases.json output
 ```
 
 ## License

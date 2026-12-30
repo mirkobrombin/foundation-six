@@ -28,6 +28,9 @@ number and one that something else ended.
 
 ## Memory and threads
 
+A program that does not give back all its blocks ends with a message about it: each thread counts what it took
+and gave back.
+
 Blocks up to 32 KB come from chunks of 64 KB with blocks of one size, larger ones are runs of chunks. Each thread keeps free
 blocks of its own. Every stack is 8 MB large and begins at a multiple of that, so a thread finds what belongs to it from
 the address of its stack. A thread that is done waits for the next work.
@@ -43,3 +46,19 @@ A pipe is memory that all programs with one of its ends share: counts of the wri
   lock, and what was half written was never counted.
 
 Writing to a pipe that nobody reads ends the program with 141, unless it asked for an error instead.
+
+## Files
+
+`six_open`, `six_read` and the other functions for files give a number below zero when something is wrong, with the
+numbers that Linux uses for its errors. Everything about a file comes in one message, and names in a folder come with
+their kind, so listing a folder needs no message for each file.
+
+Some names mean open files or devices and not files on the disk:
+
+| Name | What it opens |
+| --- | --- |
+| `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | the first three open files |
+| `/dev/fd/N`, `/proc/self/fd/N` | the open file N |
+| `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom` | the device |
+
+A device file on the disk opens the device with its number.
