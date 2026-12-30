@@ -42,7 +42,7 @@ struct Found {
     BundleSize usize
     Root usize
     Tables usize
-    Ranges [32]Entry
+    Ranges [48]Entry
     Count usize
     Counts usize
     CountsEnd usize
@@ -51,6 +51,9 @@ struct Found {
 export c var found Found as six_found = Found {}
 
 const early usize = 0x40000000
+// The places above these are for the parts of the archive.
+const mostFound usize = 32
+const mostRanges usize = 48
 
 /// Reads the start, builds the tables of the core, and fills the pool of frames. Gives an empty
 /// text, or what is wrong.
@@ -66,7 +69,7 @@ fn Begin(start usize) String {
         found.Tables = (*info).Tables
         const map = pointerFromAddress<*const Entry>(Reach((*info).Map))
         var at usize = 0
-        while at < usize.From((*info).MapCount) && found.Count < 32 {
+        while at < usize.From((*info).MapCount) && found.Count < mostFound {
             const entry = *(map + at)
             // The first kind is memory that anybody may use.
             if entry.Kind == 1 {
@@ -76,6 +79,7 @@ fn Begin(start usize) String {
             at += 1
         }
     }
+    if !addBundle() return "the first programs lie in too many parts"
     // The counts lie in the first gigabyte, so that the first tables reach them.
     if !placeCounts() return "too little memory for the counts of frames"
     giveRanges(0, early)
@@ -93,6 +97,38 @@ fn Begin(start usize) String {
         }
     }
 }
+
+// The firmware may keep memory for itself where the first programs lie, for example for its own list of disks. Those
+// pages are not free, but the core has to reach them, so each stretch of them becomes one more range.
+fn addBundle() bool {
+    // SAFETY: one processor runs, and the entries end before the count.
+    unsafe {
+        const end = pageAfter(found.Bundle + found.BundleSize)
+        var from = found.Bundle / FrameSize * FrameSize
+        while from < end {
+            var next = end
+            var covered = from
+            var at usize = 0
+            while at < found.Count {
+                const first = found.Ranges[at].Address / FrameSize * FrameSize
+                const last = pageAfter(found.Ranges[at].Address + found.Ranges[at].Size)
+                if first <= from { covered = larger(covered, last) } else { next = smaller(next, first) }
+                at += 1
+            }
+            if covered > from {
+                from = covered
+                continue
+            }
+            if found.Count == mostRanges return false
+            found.Ranges[found.Count] = Entry { Address = from Size = next - from Kind = 0 Reserved = 0 }
+            found.Count += 1
+            from = next
+        }
+    }
+    true
+}
+
+fn pageAfter(at usize) usize { (at + FrameSize - 1) / FrameSize * FrameSize }
 
 // Takes the end of the last stretch below the first gigabyte that has room.
 fn placeCounts() bool {
@@ -157,7 +193,7 @@ fn giveRanges(low usize, high usize) void {
     // SAFETY: one processor runs, and the entries end before the count.
     unsafe {
         const bundle = found.Bundle
-        const bundleEnd = (bundle + found.BundleSize + FrameSize - 1) / FrameSize * FrameSize
+        const bundleEnd = pageAfter(bundle + found.BundleSize)
         while at < found.Count {
             const from = larger(larger(found.Ranges[at].Address, low), CoreEnd())
             const end = smaller(found.Ranges[at].Address + found.Ranges[at].Size, high)
