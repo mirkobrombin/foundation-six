@@ -32,6 +32,7 @@ struct Seat {
 }
 
 const buttonLeft usize = 0x110
+const keyEscape usize = 1
 
 const modShift usize = 1
 const modLock usize = 2
@@ -171,10 +172,11 @@ methods Desktop {
         if self.seat.Active == surface + 1 return
         self.leaveKeys()
         self.seat.Active = surface + 1
+        self.tellSelected()
         const client = self.surfaces[surface].Client
         const keyboards = self.all(client, wayland.Keyboard)
         for at in none..len(keyboards) { self.enterKeys(client, keyboards[at]) }
-        if self.surfaces[surface].Window != 0 { self.tellAgain(self.surfaces[surface].Window - 1) }
+        self.tellActive()
     }
 
     fn leaveKeys(&self) void {
@@ -190,11 +192,10 @@ methods Desktop {
             self.word(client, self.surfaces[surface].Id)
             self.end(client)
         }
-        if self.surfaces[surface].Window != 0 { self.tellAgain(self.surfaces[surface].Window - 1) }
     }
 
     fn activateHighest(&self) void {
-        if self.seat.Active != 0 || len(self.stack) == 0 return
+        if self.seat.Active != 0 return
         var at = len(self.stack)
         while at > 0 {
             at -= 1
@@ -204,6 +205,7 @@ methods Desktop {
                 return
             }
         }
+        self.tellActive()
     }
 
     // A surface that goes away has no keys and no pointer any more.
@@ -211,6 +213,8 @@ methods Desktop {
         if self.seat.Active == surface + 1 { self.leaveKeys() }
         if self.seat.Under == surface + 1 { self.leaveSurface() }
         if self.seat.Moving == surface + 1 { self.seat.Moving = 0 }
+        if self.drag.Under == surface + 1 { self.leaveDrag() }
+        if self.drag.Picture == surface + 1 { self.drag.Picture = 0 }
         if self.seat.Pointer == surface + 1 {
             self.change(self.pointerArea())
             self.seat.Pointer = 0
@@ -250,6 +254,10 @@ methods Desktop {
     // Tells the surfaces where the pointer is now, after it or they moved.
     fn point(&self) void {
         if self.seat.Moving != 0 return
+        if self.drag.IsOn {
+            if self.surfaceAt(self.seat.X, self.seat.Y) != self.drag.Under { self.dragOn(0) }
+            return
+        }
         const isHeld = len(self.seat.Buttons) != 0 && self.seat.Under != 0
         const under = if isHeld { self.seat.Under } else { self.surfaceAt(self.seat.X, self.seat.Y) }
         if under == self.seat.Under return
@@ -301,7 +309,7 @@ methods Desktop {
     }
 
     fn beginMove(&self, surface usize, edge usize) void {
-        if len(self.seat.Buttons) == 0 return
+        if len(self.seat.Buttons) == 0 || self.drag.IsOn return
         const inner = self.innerOf(self.surfaces[surface].Window - 1)
         self.seat.Buttons.Clear()
         self.leaveSurface()
@@ -340,9 +348,15 @@ methods Desktop {
     /// The pointer is at another place of the screen. The time counts milliseconds.
     fn Point(&self, x usize, y usize, time usize) void {
         self.change(self.pointerArea())
+        self.change(self.dragPictureArea())
         self.seat.X = least(toSigned(x), toSigned(self.Width) - 1)
         self.seat.Y = least(toSigned(y), toSigned(self.Height) - 1)
         self.change(self.pointerArea())
+        self.change(self.dragPictureArea())
+        if self.drag.IsOn {
+            self.dragOn(time)
+            return
+        }
         if self.seat.Moving != 0 {
             self.moveOn()
             return
@@ -379,6 +393,10 @@ methods Desktop {
             if len(self.seat.Buttons) == 0 { self.choose() }
             self.seat.Buttons.Push(button)
         } else { discard self.seat.Buttons.Remove(place) }
+        if self.drag.IsOn {
+            if len(self.seat.Buttons) == 0 { self.letGo() }
+            return
+        }
         if self.seat.Under != 0 {
             const client = self.surfaces[self.seat.Under - 1].Client
             const pointers = self.all(client, wayland.Pointer)
@@ -406,6 +424,7 @@ methods Desktop {
         }
         if top == 0 {
             self.leaveKeys()
+            self.tellActive()
             return
         }
         const window = self.surfaces[top - 1].Window
@@ -463,6 +482,10 @@ methods Desktop {
         for at in none..len(self.seat.Keys) { held = held | modifierOf(self.seat.Keys[at]) }
         self.seat.Held = held
         if key == 58 && isDown { self.seat.Locked = self.seat.Locked ^ modLock }
+        if self.drag.IsOn && key == keyEscape && isDown {
+            self.cancelDrag()
+            return
+        }
         if self.seat.Active == 0 return
         const client = self.surfaces[self.seat.Active - 1].Client
         const keyboards = self.all(client, wayland.Keyboard)

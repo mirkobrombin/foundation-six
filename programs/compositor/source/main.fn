@@ -41,6 +41,8 @@ const lineStep usize = 1 << 30
 const memoryAt usize = 40 << 40
 const memoryStep usize = 1 << 32
 const mostMemories usize = 4096
+// The first one is the map of the keys, also when there is none.
+const keysPlace usize = 0
 
 struct Shown {
     Handle usize
@@ -51,6 +53,8 @@ struct Caller {
     IsHere bool = false
     Client usize = 0
     Line lines.Line
+    // Handles that are on their way to the program.
+    Lent array.Array<usize> = array.New<usize>()
 }
 
 struct House {
@@ -177,7 +181,7 @@ methods House {
     fn arrive(&self, client usize, gift lines.Gift) bool {
         const handle = gift.Handle
         var place = len(self.memories)
-        for at in none..len(self.memories) { if self.memories[at].Handle == call.None { place = at } }
+        for at in keysPlace + 1..len(self.memories) { if self.memories[at].Handle == call.None { place = at } }
         const pages = call.Look(handle) else error {
             discard error
             0
@@ -199,9 +203,25 @@ methods House {
     // Gives a program its events.
     fn answer(&self, at usize) void {
         const client = self.callers[at].Client
-        const gifts = self.desk.TakeGifts(client)
+        const names = self.desk.TakeGifts(client)
+        var gifts = array.New<usize>()
+        for index in none..len(names) {
+            // The desktop can forget memory before the line has room for it.
+            const lent = call.Copy(self.memories[names[index]].Handle, call.Read | call.Write | call.Give) else error {
+                discard error
+                call.None
+            }
+            gifts.Push(lent)
+            if lent != call.None { self.callers[at].Lent.Push(lent) }
+        }
         const data = self.desk.TakeEvents(client)
         self.callers[at].Line.Send(data, gifts)
+        if !self.callers[at].Line.HasWaiting() { self.giveBack(at) }
+    }
+
+    fn giveBack(&self, at usize) void {
+        for index in none..len(self.callers[at].Lent) { discard call.Drop(self.callers[at].Lent[index]) }
+        self.callers[at].Lent.Clear()
     }
 
     fn answerAll(&self) void {
@@ -213,6 +233,7 @@ methods House {
             if isOver || self.desk.IsOver(self.callers[at].Client) {
                 self.desk.Leave(self.callers[at].Client)
                 self.callers[at].Line.Close()
+                self.giveBack(at)
                 self.callers[at].IsHere = false
             }
         }
@@ -405,8 +426,10 @@ fn main(args [String]) i32 {
         return 1
     }
     var desk = desktop.New(screen.Width, screen.Height)
-    if len(args) > 1 { desk.Keys = readKeys(args[1]) }
     var house = House { desk = $desk screen = $screen meets = meets }
+    const keys = if len(args) > 1 { readKeys(args[1]) } else { desktop.Memory { Name = call.None From = 0 Size = 0 } }
+    house.memories.Push(Shown { Handle = keys.Name Size = 0 })
+    house.desk.Keys = desktop.Memory { Name = keysPlace From = keys.From Size = keys.Size }
     house.run()
     0
 }

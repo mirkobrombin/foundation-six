@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// What programs give to each other: the selection, which whoever has the keys can read, and things that are dragged with
+// the pointer. The desktop knows only the names of the kinds. The bytes go from one program to the other through a file
+// that the reader sends.
+
+const actionCopy usize = 1
+const actionMove usize = 2
+const actionAsk usize = 4
+const mostKinds usize = 256
+const mostKindBytes usize = 1024
+
+const sourceErrorActions usize = 0
+const sourceErrorUse usize = 1
+const offerErrorFinish usize = 0
+const offerErrorActions usize = 2
+const offerErrorUse usize = 3
+
+/// What a program has to give.
+struct Source {
+    IsUsed bool = false
+    Client usize = 0
+    Id usize = 0
+    Version usize = 0
+    Kinds array.Array<array.Array<u8>> = array.New<array.Array<u8>>()
+    Actions usize = 0
+    HasActions bool = false
+    // It is there for the selection or for one drag.
+    IsGiven bool = false
+}
+
+// What another program was told about a source.
+struct Offer {
+    IsUsed bool = false
+    Client usize = 0
+    Id usize = 0
+    Version usize = 0
+    // The source, one more than its place, or 0 when that is gone.
+    Source usize = 0
+    IsDrag bool = false
+    IsAccepted bool = false
+    IsDropped bool = false
+    IsFinished bool = false
+    Actions usize = 0
+    Wanted usize = 0
+    // What both sides want, or 0.
+    Action usize = 0
+}
+
+struct Drag {
+    IsOn bool = false
+    // The program where it began, and what it gives, one more than its place, or 0 when only that program knows.
+    Client usize = 0
+    Source usize = 0
+    // The picture that goes with the pointer, one more than its surface, and where it lies.
+    Picture usize = 0
+    X isize = 0
+    Y isize = 0
+    // The surface below, one more than its place.
+    Under usize = 0
+}
+
+methods Desktop {
+    fn askExchange(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.DataDeviceManager {
+            if request.Code == wayland.DataDeviceManagerCreateDataSource { self.makeSource(client, object, request) } else {
+                if self.find(client, request.Number(1)).Kind != wayland.Seat {
+                    self.fail(client, 1, wrongObject, "this is no seat")
+                    return
+                }
+                if !self.add(client, request.Number(0), wayland.DataDevice, object.Version, 0) return
+                if self.hasKeys(client) { self.tellSelection(client, request.Number(0)) }
+            }
+        } else if object.Kind == wayland.DataSource {
+            self.askSource(client, id, object, request)
+        } else if object.Kind == wayland.DataOffer {
+            self.askOffer(client, id, object, request)
+        } else if request.Code == wayland.DataDeviceRelease {
+            self.remove(client, id)
+        } else if request.Code == wayland.DataDeviceSetSelection {
+            self.setSelection(client, id, request)
+        } else { self.beginDrag(client, id, request) }
+    }
+
+    fn hasKeys(self, client usize) bool {
+        self.seat.Active != 0 && self.surfaces[self.seat.Active - 1].Client == client
+    }
+
+    fn makeSource(&self, client usize, object Object, request wayland.Request) void {
+        var place = len(self.sources)
+        for at in none..len(self.sources) { if !self.sources[at].IsUsed { place = at } }
+        if !self.add(client, request.Number(0), wayland.DataSource, object.Version, place) return
+        const source = Source { IsUsed = true Client = client Id = request.Number(0) Version = object.Version }
+        if place == len(self.sources) { self.sources.Push($source) } else { self.sources[place] = source }
+    }
+
+    fn askSource(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        if request.Code == wayland.DataSourceDestroy {
+            self.endSource(at)
+            self.remove(client, id)
+        } else if request.Code == wayland.DataSourceOffer {
+            const kind = request.Text(self.clients[client].Bytes, 0)
+            // More kinds than anybody has are left out.
+            if len(self.sources[at].Kinds) < mostKinds && len(kind) <= mostKindBytes { self.sources[at].Kinds.Push($kind) }
+        } else {
+            if request.Number(0) > 7 || self.sources[at].HasActions || self.sources[at].IsGiven {
+                self.fail(client, id, sourceErrorActions, "nobody knows these actions, or they come too late")
+                return
+            }
+            self.sources[at].Actions = request.Number(0)
+            self.sources[at].HasActions = true
+        }
+    }
+
+    // A source goes away, and with it what was said about it.
+    fn endSource(&self, at usize) void {
+        if self.drag.IsOn && self.drag.Source == at + 1 { self.endDrag() }
+        for offer in none..len(self.offers) { if self.offers[offer].Source == at + 1 { self.offers[offer].Source = 0 } }
+        self.sources[at] = Source {}
+        if self.selection == at + 1 {
+            self.selection = 0
+            self.tellSelected()
+        }
+    }
+
+    fn cancelSource(&self, at usize) void {
+        self.begin(self.sources[at].Client, self.sources[at].Id, wayland.OnDataSourceCancelled)
+        self.end(self.sources[at].Client)
+    }
+
+    // The source that a request names, one more than its place, or 0 for none. Nothing when that is wrong.
+    fn sourceOf(&self, client usize, id usize) Option<usize> {
+        if id == 0 return .Some(0)
+        const object = self.find(client, id)
+        if object.Kind != wayland.DataSource {
+            self.fail(client, 1, wrongObject, "this is no source")
+            return .None
+        }
+        if self.sources[object.At].IsGiven {
+            self.fail(client, id, sourceErrorUse, "a source is there for one thing")
+            return .None
+        }
+        self.sources[object.At].IsGiven = true
+        .Some(object.At + 1)
+    }
+
+    fn setSelection(&self, client usize, id usize, request wayland.Request) void {
+        const source = self.sourceOf(client, request.Number(0)) else { return }
+        if source != 0 && self.sources[source - 1].HasActions {
+            self.fail(client, id, sourceErrorUse, "a source with actions is there for a drag")
+            return
+        }
+        // Only whoever has the keys changes what others will read.
+        if !self.hasKeys(client) {
+            if source != 0 { self.cancelSource(source - 1) }
+            return
+        }
+        const before = self.selection
+        self.selection = source
+        if before != 0 { self.cancelSource(before - 1) }
+        self.tellSelected()
+    }
+
+    // Tells the program with the keys what is selected.
+    fn tellSelected(&self) void {
+        if self.seat.Active == 0 return
+        const client = self.surfaces[self.seat.Active - 1].Client
+        const devices = self.all(client, wayland.DataDevice)
+        for at in none..len(devices) { self.tellSelection(client, devices[at]) }
+    }
+
+    fn tellSelection(&self, client usize, id usize) void {
+        const offer = if self.selection == 0 { none } else { self.makeOffer(client, id, self.selection - 1, false) }
+        self.begin(client, id, wayland.OnDataDeviceSelection)
+        self.word(client, offer)
+        self.end(client)
+    }
+
+    // Tells a program about a source. Gives the number of the offer there.
+    fn makeOffer(&self, client usize, device usize, source usize, isDrag bool) usize {
+        var place = len(self.offers)
+        for at in none..len(self.offers) { if !self.offers[at].IsUsed { place = at } }
+        const version = self.versionOf(client, device)
+        const id = self.addOwn(client, wayland.DataOffer, version, place)
+        const offer = Offer { IsUsed = true Client = client Id = id Version = version Source = source + 1 IsDrag = isDrag }
+        if place == len(self.offers) { self.offers.Push(offer) } else { self.offers[place] = offer }
+        self.begin(client, device, wayland.OnDataDeviceDataOffer)
+        self.word(client, id)
+        self.end(client)
+        for kind in none..len(self.sources[source].Kinds) {
+            self.begin(client, id, wayland.OnDataOfferOffer)
+            var name = array.New<u8>()
+            for letter in none..len(self.sources[source].Kinds[kind]) { name.Push(self.sources[source].Kinds[kind][letter]) }
+            self.clients[client].Out.Letters(name)
+            self.end(client)
+        }
+        if isDrag && version >= 3 {
+            self.begin(client, id, wayland.OnDataOfferSourceActions)
+            self.word(client, self.sources[source].Actions)
+            self.end(client)
+        }
+        id
+    }
+
+    fn askOffer(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const at = object.At
+        const code = request.Code
+        const source = self.offers[at].Source
+        if code == wayland.DataOfferReceive {
+            const memory = self.clients[client].Memories.Remove(0)
+            if source != 0 {
+                const other = self.sources[source - 1].Client
+                const kind = request.Text(self.clients[client].Bytes, 0)
+                self.begin(other, self.sources[source - 1].Id, wayland.OnDataSourceSend)
+                self.clients[other].Out.Letters(kind)
+                self.end(other)
+                self.clients[other].Gives.Push(memory.Name)
+            }
+            self.Gone.Push(memory.Name)
+        } else if code == wayland.DataOfferAccept {
+            if !self.offers[at].IsDrag return
+            self.offers[at].IsAccepted = request.Sizes[1] != 0
+            if source == 0 || self.offers[at].IsDropped return
+            const other = self.sources[source - 1].Client
+            self.begin(other, self.sources[source - 1].Id, wayland.OnDataSourceTarget)
+            if request.Sizes[1] == 0 { self.word(other, 0) } else {
+                const kind = request.Text(self.clients[client].Bytes, 1)
+                self.clients[other].Out.Letters(kind)
+            }
+            self.end(other)
+        } else if code == wayland.DataOfferSetActions {
+            const wanted = request.Number(1)
+            if !self.offers[at].IsDrag || request.Number(0) > 7 || wanted != 0 && wanted != actionCopy && wanted != actionMove && wanted != actionAsk {
+                self.fail(client, id, if self.offers[at].IsDrag { offerErrorActions } else { offerErrorUse }, "nobody knows these actions")
+                return
+            }
+            self.offers[at].Actions = request.Number(0)
+            self.offers[at].Wanted = wanted
+            self.agree(at)
+        } else if code == wayland.DataOfferFinish {
+            if !self.offers[at].IsDropped || self.offers[at].IsFinished || !self.offers[at].IsAccepted || self.offers[at].Action == 0 {
+                self.fail(client, id, offerErrorFinish, "nothing was dropped here")
+                return
+            }
+            self.offers[at].IsFinished = true
+            self.tellFinished(source)
+        } else {
+            self.leaveOffer(at)
+            self.remove(client, id)
+        }
+    }
+
+    fn tellFinished(&self, source usize) void {
+        if source == 0 || self.sources[source - 1].Version < 3 return
+        self.begin(self.sources[source - 1].Client, self.sources[source - 1].Id, wayland.OnDataSourceDndFinished)
+        self.end(self.sources[source - 1].Client)
+    }
+
+    // Forgets an offer. Whoever took something without a word about its end is done, if its version knows no such word.
+    fn leaveOffer(&self, at usize) void {
+        const source = self.offers[at].Source
+        if source != 0 && self.offers[at].IsDropped && !self.offers[at].IsFinished {
+            if self.offers[at].Version < 3 { self.tellFinished(source) } else { self.cancelSource(source - 1) }
+        }
+        self.offers[at] = Offer {}
+    }
+
+    // Finds what both sides want to do.
+    fn agree(&self, at usize) void {
+        const source = self.offers[at].Source
+        if source == 0 return
+        const both = self.sources[source - 1].Actions & self.offers[at].Actions
+        var agreed usize = 0
+        for one in [actionAsk, actionMove, actionCopy] { if (both & one) != 0 { agreed = one } }
+        if (both & self.offers[at].Wanted) != 0 { agreed = self.offers[at].Wanted }
+        if agreed == self.offers[at].Action return
+        self.offers[at].Action = agreed
+        self.begin(self.offers[at].Client, self.offers[at].Id, wayland.OnDataOfferAction)
+        self.word(self.offers[at].Client, agreed)
+        self.end(self.offers[at].Client)
+        // After the drop only the side that asks its user hears of another action, and the source of the last one.
+        const other = self.sources[source - 1].Client
+        if self.sources[source - 1].Version >= 3 {
+            self.begin(other, self.sources[source - 1].Id, wayland.OnDataSourceAction)
+            self.word(other, agreed)
+            self.end(other)
+        }
+    }
+
+    fn beginDrag(&self, client usize, id usize, request wayland.Request) void {
+        const surface = self.find(client, request.Number(1))
+        const picture = self.find(client, request.Number(2))
+        if surface.Kind != wayland.Surface || request.Number(2) != 0 && picture.Kind != wayland.Surface {
+            self.fail(client, 1, wrongObject, "this is no surface")
+            return
+        }
+        if request.Number(2) != 0 && !self.setRole(client, id, picture.At, rolePicture) return
+        const source = self.sourceOf(client, request.Number(0)) else { return }
+        // The button is up again, or it went down elsewhere.
+        if self.drag.IsOn || len(self.seat.Buttons) == 0 || !self.hasPointer(client) {
+            if source != 0 { self.cancelSource(source - 1) }
+            return
+        }
+        self.leaveSurface()
+        self.drag = Drag { IsOn = true Client = client Source = source Picture = if request.Number(2) == 0 { 0 } else { picture.At + 1 } }
+        if self.drag.Picture != 0 { self.change(self.coveredBy(picture.At)) }
+        self.dragOn(0)
+    }
+
+    fn dragPictureArea(self) Area { if self.drag.Picture == 0 { Area {} } else { self.coveredBy(self.drag.Picture - 1) } }
+
+    // The offer of the drag to the program below the pointer, one more than its place, or 0.
+    fn dragOffer(self) usize {
+        if self.drag.Source == 0 || self.drag.Under == 0 return 0
+        const client = self.surfaces[self.drag.Under - 1].Client
+        for at in none..len(self.offers) {
+            const one = self.offers[at]
+            if one.IsUsed && one.IsDrag && !one.IsDropped && one.Client == client && one.Source == self.drag.Source return at + 1
+        }
+        0
+    }
+
+    // Tells the surfaces where the drag is now.
+    fn dragOn(&self, time usize) void {
+        var under = self.surfaceAt(self.seat.X, self.seat.Y)
+        // What has no source is only for the program itself.
+        if under != 0 && self.drag.Source == 0 && self.surfaces[under - 1].Client != self.drag.Client { under = 0 }
+        const isNew = under != self.drag.Under
+        if isNew { self.leaveDrag() }
+        self.drag.Under = under
+        if under == 0 return
+        const client = self.surfaces[under - 1].Client
+        const place = self.placeOf(under - 1)
+        const devices = self.all(client, wayland.DataDevice)
+        for at in none..len(devices) {
+            var offer usize = 0
+            if isNew && self.drag.Source != 0 { offer = self.makeOffer(client, devices[at], self.drag.Source - 1, true) }
+            self.begin(client, devices[at], if isNew { wayland.OnDataDeviceEnter } else { wayland.OnDataDeviceMotion })
+            if isNew {
+                const serial = self.nextSerial()
+                self.word(client, serial)
+                self.word(client, self.surfaces[under - 1].Id)
+            } else { self.word(client, time) }
+            self.signed(client, (self.seat.X - place.X) * wide)
+            self.signed(client, (self.seat.Y - place.Y) * wide)
+            if isNew { self.word(client, offer) }
+            self.end(client)
+        }
+    }
+
+    // The drag leaves the surface below it.
+    fn leaveDrag(&self) void {
+        if self.drag.Under == 0 return
+        const client = self.surfaces[self.drag.Under - 1].Client
+        self.tellDevices(client, wayland.OnDataDeviceLeave)
+        while true {
+            const offer = self.dragOffer()
+            if offer == 0 break
+            // The program takes the offer away itself.
+            self.offers[offer - 1].Source = 0
+        }
+        self.drag.Under = 0
+    }
+
+    fn tellDevices(&self, client usize, event usize) void {
+        const devices = self.all(client, wayland.DataDevice)
+        for at in none..len(devices) {
+            self.begin(client, devices[at], event)
+            self.end(client)
+        }
+    }
+
+    // The last button is up.
+    fn letGo(&self) void {
+        const source = self.drag.Source
+        const offer = self.dragOffer()
+        var isTaken = source == 0
+        if offer != 0 {
+            const one = self.offers[offer - 1]
+            isTaken = one.IsAccepted && (one.Action != 0 || one.Version < 3 || self.sources[source - 1].Version < 3)
+        }
+        if isTaken && self.drag.Under != 0 {
+            self.tellDevices(self.surfaces[self.drag.Under - 1].Client, wayland.OnDataDeviceDrop)
+            if source != 0 {
+                if self.sources[source - 1].Version >= 3 {
+                    self.begin(self.sources[source - 1].Client, self.sources[source - 1].Id, wayland.OnDataSourceDndDropPerformed)
+                    self.end(self.sources[source - 1].Client)
+                }
+                // The other offers of the same drag end with it.
+                while true {
+                    const next = self.dragOffer()
+                    if next == 0 break
+                    self.offers[next - 1].IsDropped = true
+                }
+            }
+        } else if source != 0 { self.cancelSource(source - 1) }
+        self.endDrag()
+    }
+
+    // Ends the drag, and gives the pointer back to the surfaces.
+    fn endDrag(&self) void {
+        self.change(self.dragPictureArea())
+        self.leaveDrag()
+        self.drag = Drag {}
+        self.point()
+    }
+
+    // The escape key ends a drag, and nobody gets anything.
+    fn cancelDrag(&self) void {
+        if self.drag.Source != 0 { self.cancelSource(self.drag.Source - 1) }
+        self.endDrag()
+    }
+
+    fn forgetExchange(&self, client usize) void {
+        if self.drag.IsOn && self.drag.Client == client { self.endDrag() }
+        for at in none..len(self.offers) { if self.offers[at].IsUsed && self.offers[at].Client == client { self.leaveOffer(at) } }
+        for at in none..len(self.sources) { if self.sources[at].IsUsed && self.sources[at].Client == client { self.endSource(at) } }
+    }
+}

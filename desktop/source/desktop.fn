@@ -28,6 +28,8 @@ struct Client {
     // A program that broke the rules hears why, and then it is over.
     IsOver bool = false
     Objects array.Array<Object> = array.New<Object>()
+    // Those that the desktop made itself, which have numbers of their own.
+    Own array.Array<Object> = array.New<Object>()
     Bytes array.Array<u8> = array.New<u8>()
     Memories array.Array<Memory> = array.New<Memory>()
     Out wayland.Events = wayland.Events {}
@@ -80,6 +82,11 @@ struct Desktop {
     changed Area = Area {}
     serial usize = 0
     seat Seat = Seat {}
+    sources array.Array<Source> = array.New<Source>()
+    offers array.Array<Offer> = array.New<Offer>()
+    // The source of the selection, one more than its place, or 0.
+    selection usize = 0
+    drag Drag = Drag {}
 }
 
 const mostObjects usize = 1 << 16
@@ -93,7 +100,9 @@ const wrongObject usize = 0
 const wrongMethod usize = 1
 const noMemory usize = 2
 
-fn globals() [9]Global {
+const globalCount usize = 10
+
+fn globals() [10]Global {
     [
         Global { Kind = wayland.Compositor Version = 5 },
         Global { Kind = wayland.Subcompositor Version = 1 },
@@ -103,7 +112,8 @@ fn globals() [9]Global {
         Global { Kind = wayland.XdgWmBase Version = 5 },
         Global { Kind = wayland.WpViewporter Version = 1 },
         Global { Kind = wayland.WpCursorShapeManager Version = 1 },
-        Global { Kind = wayland.XdgDecorationManager Version = 1 }
+        Global { Kind = wayland.XdgDecorationManager Version = 1 },
+        Global { Kind = wayland.DataDeviceManager Version = 3 }
     ]
 }
 
@@ -186,6 +196,10 @@ methods Desktop {
     }
 
     fn find(self, client usize, id usize) Object {
+        if id >= firstOwn {
+            const at = id - firstOwn
+            return if at < len(self.clients[client].Own) { self.clients[client].Own[at] } else { Object {} }
+        }
         if id == 0 || id > len(self.clients[client].Objects) return Object {}
         self.clients[client].Objects[id - 1]
     }
@@ -221,8 +235,25 @@ methods Desktop {
         true
     }
 
+    // Makes an object that the program did not ask for, and gives its number.
+    fn addOwn(&self, client usize, kind usize, version usize, at usize) usize {
+        const made = Object { Kind = kind Version = version At = at }
+        for place in none..len(self.clients[client].Own) {
+            if self.clients[client].Own[place].Kind == 0 {
+                self.clients[client].Own[place] = made
+                return firstOwn + place
+            }
+        }
+        self.clients[client].Own.Push(made)
+        firstOwn + len(self.clients[client].Own) - 1
+    }
+
     // Takes an object away, and tells the program that its number is free.
     fn remove(&self, client usize, id usize) void {
+        if id >= firstOwn {
+            if id - firstOwn < len(self.clients[client].Own) { self.clients[client].Own[id - firstOwn] = Object {} }
+            return
+        }
         if id == 0 || id > len(self.clients[client].Objects) return
         self.clients[client].Objects[id - 1] = Object {}
         self.begin(client, 1, wayland.OnDisplayDeleteId)
@@ -284,6 +315,9 @@ methods Desktop {
         } else if kind == wayland.Seat || kind == wayland.Pointer || kind == wayland.Keyboard ||
             kind == wayland.Touch || kind == wayland.WpCursorShapeManager || kind == wayland.WpCursorShapeDevice {
             self.askSeat(client, id, object, request)
+        } else if kind == wayland.DataDeviceManager || kind == wayland.DataDevice || kind == wayland.DataSource ||
+            kind == wayland.DataOffer {
+            self.askExchange(client, id, object, request)
         } else if kind == wayland.Output || kind == wayland.XdgToplevelDecoration ||
             kind == wayland.XdgDecorationManager {
             self.askSimple(client, id, object, request)
@@ -299,7 +333,7 @@ methods Desktop {
         }
         if !self.add(client, id, wayland.Registry, 1, 0) return
         const all = globals()
-        for at in none..9 {
+        for at in none..globalCount {
             self.begin(client, id, wayland.OnRegistryGlobal)
             self.word(client, at + 1)
             self.clients[client].Out.Text(wayland.NameOf(all[at].Kind))
@@ -320,7 +354,7 @@ methods Desktop {
         const name = request.Number(0)
         const version = request.Number(2)
         const all = globals()
-        if name == 0 || name > 9 || version == 0 {
+        if name == 0 || name > globalCount || version == 0 {
             self.fail(client, id, wrongObject, "nobody offers this")
             return
         }

@@ -19,6 +19,10 @@ struct Window {
     // The last size that was told, and whether the program agreed with one.
     Told usize = 0
     IsAgreed bool = false
+    // Whether it knows what the desktop can do.
+    IsTold bool = false
+    // Whether it knows that it has the keys, itself or one of its menus.
+    IsActive bool = false
     IsShown bool = false
     IsLarge bool = false
     IsWhole bool = false
@@ -56,6 +60,9 @@ const generalErrorNotMade usize = 1
 const generalErrorMade usize = 2
 const generalErrorPicture usize = 3
 
+// What `xdg_toplevel` calls making a window as large as the desktop, and as the whole screen.
+const ableLarge usize = 2
+const ableWhole usize = 3
 const stateLarge usize = 1
 const stateWhole usize = 2
 const stateActive usize = 4
@@ -268,8 +275,15 @@ methods Desktop {
             return
         }
         if self.windows[window].HasInner {
-            self.windows[window].Inner = self.windows[window].NextInner
+            // The corner of the window stays where it is when its shadow goes or comes.
+            const before = self.windows[window].Inner
+            const now = self.windows[window].NextInner
+            self.windows[window].Inner = now
             self.windows[window].HasInner = false
+            if self.windows[window].IsShown && (before.Left != now.Left || before.Top != now.Top) {
+                self.moveTo(at, self.surfaces[at].X + before.Left - now.Left, self.surfaces[at].Y + before.Top - now.Top)
+                self.point()
+            }
         }
         const hasPicture = self.surfaces[at].Width != 0
         if !hasPicture {
@@ -294,16 +308,42 @@ methods Desktop {
     fn tellSize(&self, window usize, width isize, height isize) void {
         const client = self.windows[window].Client
         const id = self.windows[window].Id
+        if !self.windows[window].IsTold && self.versionOf(client, id) >= 5 {
+            // What the desktop can do with a window: nobody would find one again that is put away.
+            var abilities = array.New<usize>()
+            for ability in [ableLarge, ableWhole] { abilities.Push(ability) }
+            self.begin(client, id, wayland.OnXdgToplevelWmCapabilities)
+            self.clients[client].Out.Words(abilities)
+            self.end(client)
+            self.windows[window].IsTold = true
+        }
         self.begin(client, id, wayland.OnXdgToplevelConfigure)
         self.signed(client, width)
         self.signed(client, height)
         var states = array.New<usize>()
         if self.windows[window].IsLarge { states.Push(stateLarge) }
         if self.windows[window].IsWhole { states.Push(stateWhole) }
-        if self.seat.Active == self.windows[window].Surface + 1 { states.Push(stateActive) }
+        const hasThem = self.isActive(window)
+        self.windows[window].IsActive = hasThem
+        if hasThem { states.Push(stateActive) }
         self.clients[client].Out.Words(states)
         self.end(client)
         self.tellSerial(window)
+    }
+
+    // Whether the keys go to a window or to a menu that belongs to it.
+    fn isActive(self, window usize) bool {
+        if self.seat.Active == 0 return false
+        var at = self.surfaces[self.seat.Active - 1].Window
+        while at != 0 && self.windows[at - 1].IsMenu { at = self.windows[at - 1].Parent }
+        at == window + 1
+    }
+
+    // Tells the windows that got the keys or lost them.
+    fn tellActive(&self) void {
+        for at in none..len(self.windows) {
+            if self.windows[at].IsUsed && self.windows[at].IsShown && self.windows[at].IsActive != self.isActive(at) { self.tellAgain(at) }
+        }
     }
 
     fn tellSerial(&self, window usize) void {
@@ -478,14 +518,15 @@ methods Desktop {
         const inner = self.innerOf(window)
         if self.isFixed(window) {
             if !was && self.windows[window].IsShown {
-                self.windows[window].Before = areaAt(self.surfaces[surface].X, self.surfaces[surface].Y, inner.Width(), inner.Height())
+                self.windows[window].Before = areaAt(self.surfaces[surface].X + inner.Left, self.surfaces[surface].Y + inner.Top,
+                    inner.Width(), inner.Height())
             }
             self.moveTo(surface, 0 - inner.Left, 0 - inner.Top)
             self.tellSize(window, toSigned(self.Width), toSigned(self.Height))
             return
         }
         const before = self.windows[window].Before
-        if was && !before.IsEmpty() { self.moveTo(surface, before.Left, before.Top) }
+        if was && !before.IsEmpty() { self.moveTo(surface, before.Left - inner.Left, before.Top - inner.Top) }
         self.tellSize(window, most(before.Width(), 0), most(before.Height(), 0))
     }
 
@@ -542,6 +583,7 @@ methods Desktop {
 
     // Everything that a program leaves behind.
     fn forgetClient(&self, client usize) void {
+        self.forgetExchange(client)
         for at in none..len(self.windows) {
             if self.windows[at].IsUsed && self.windows[at].Client == client {
                 self.endWindow(at)

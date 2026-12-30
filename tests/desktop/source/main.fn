@@ -26,6 +26,8 @@ struct Program {
     IsHere bool = false
     // The kind of each object, 0 for one that is gone.
     Kinds array.Array<usize> = array.New<usize>()
+    // The offers that the desktop made for it.
+    Offers array.Array<usize> = array.New<usize>()
 }
 
 struct Test {
@@ -78,9 +80,9 @@ methods Test {
         events.End()
         self.programs[index].Kinds.Push(wayland.Registry)
         const kinds = [wayland.Compositor, wayland.Subcompositor, wayland.Shm, wayland.Seat, wayland.Output, wayland.XdgWmBase,
-            wayland.WpViewporter, wayland.WpCursorShapeManager, wayland.XdgDecorationManager]
-        const versions = [none + 5, 1, 1, 7, 4, 5, 1, 1, 1]
-        for at in none..9 {
+            wayland.WpViewporter, wayland.WpCursorShapeManager, wayland.XdgDecorationManager, wayland.DataDeviceManager]
+        const versions = [none + 5, 1, 1, 7, 4, 5, 1, 1, 1, 3]
+        for at in none..10 {
             events.Begin(2, wayland.RegistryBind)
             events.Word(at + 1)
             events.Text(wayland.NameOf(kinds[at]))
@@ -99,7 +101,7 @@ methods Test {
 
     // The next number for an object of a kind.
     fn made(&self, index usize, kind usize) usize {
-        for at in 11..len(self.programs[index].Kinds) {
+        for at in 12..len(self.programs[index].Kinds) {
             if self.programs[index].Kinds[at] == 0 {
                 self.programs[index].Kinds[at] = kind
                 return at + 1
@@ -145,6 +147,11 @@ methods Test {
                 const id = usize.From(bytes[at + 8]) | usize.From(bytes[at + 9]) << 8
                 if id <= len(self.programs[index].Kinds) && id != 0 { self.programs[index].Kinds[id - 1] = 0 }
             }
+            const isKnown = head.Object <= len(self.programs[index].Kinds) && self.programs[index].Kinds[head.Object - 1] == wayland.DataDevice
+            if isKnown && head.Code == wayland.OnDataDeviceDataOffer {
+                self.programs[index].Offers.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
+                if len(self.programs[index].Offers) > 8 { discard self.programs[index].Offers.Remove(0) }
+            }
             at += head.Size
         }
         expect(at == len(bytes), "events are cut")
@@ -183,12 +190,18 @@ methods Test {
 
     // A whole window, as a program without mistakes makes it, or a menu of another window of the program.
     fn open(&self, index usize) void {
+        const parent = if self.chance(3) == 0 { self.some(index, wayland.XdgToplevel) } else { 0 }
+        const wide = self.chance(120) + 1
+        const tall = self.chance(100) + 1
+        self.openAs(index, wide, tall, parent)
+    }
+
+    fn openAs(&self, index usize, wide usize, tall usize, parent usize) void {
         var events = wayland.Events {}
         self.give(index)
         const pool = self.made(index, wayland.ShmPool)
         const surface = self.made(index, wayland.Surface)
         const general = self.made(index, wayland.XdgSurface)
-        const parent = if self.chance(3) == 0 { self.some(index, wayland.XdgToplevel) } else { 0 }
         events.Begin(5, wayland.ShmCreatePool)
         events.Word(pool)
         events.Word(poolSize)
@@ -201,7 +214,7 @@ methods Test {
         events.Word(surface)
         events.End()
         // The general part of a window has the number before its own.
-        if parent > 11 && self.programs[index].Kinds[parent - 2] == wayland.XdgSurface {
+        if parent > 12 && self.programs[index].Kinds[parent - 2] == wayland.XdgSurface {
             const place = self.made(index, wayland.XdgPositioner)
             events.Begin(8, wayland.XdgWmBaseCreatePositioner)
             events.Word(place)
@@ -236,9 +249,8 @@ methods Test {
         events.Word(1)
         events.End()
         const buffer = self.made(index, wayland.Buffer)
-        const wide = self.chance(120) + 1
         events.Begin(pool, wayland.ShmPoolCreateBuffer)
-        for value in [buffer, self.chance(200) * 4, wide, self.chance(100) + 1, wide * 4, self.chance(2)] { events.Word(value) }
+        for value in [buffer, self.chance(200) * 4, wide, tall, wide * 4, self.chance(2)] { events.Word(value) }
         events.End()
         events.Begin(surface, wayland.SurfaceAttach)
         for value in [buffer, none, none] { events.Word(value) }
@@ -252,8 +264,8 @@ methods Test {
     // What to ask for: something that hardly ever breaks a rule, or anything.
     fn choice(&self) usize {
         if self.chance(40) == 0 return self.chance(34)
-        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34]
-        good[self.chance(26)]
+        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39]
+        good[self.chance(31)]
     }
 
     // A request that is mostly right.
@@ -264,6 +276,10 @@ methods Test {
         self.last = "request " + shown(what)
         if what == 34 {
             self.open(index)
+            return
+        }
+        if what > 34 {
+            self.trade(index, what - 35)
             return
         }
         const small = self.chance(90)
@@ -400,7 +416,7 @@ methods Test {
             events.Word(self.chance(8))
         } else if what == 32 {
             // The first request of most objects takes them away.
-            const id = self.chance(len(self.programs[index].Kinds)) + 11
+            const id = self.chance(len(self.programs[index].Kinds)) + 12
             events.Begin(id, 0)
         } else {
             events.Begin(self.chance(len(self.programs[index].Kinds)) + 1, self.chance(12))
@@ -411,6 +427,60 @@ methods Test {
         }
         events.End()
         if self.chance(400) == 0 { events.Bytes[self.chance(len(events.Bytes))] = 77 }
+        self.send(index, &events)
+    }
+
+    // A request about what programs give to each other.
+    fn trade(&self, index usize, what usize) void {
+        var events = wayland.Events {}
+        const device = self.some(index, wayland.DataDevice)
+        const source = self.some(index, wayland.DataSource)
+        const offers = len(self.programs[index].Offers)
+        if what == 0 && device == 0 {
+            events.Begin(12, wayland.DataDeviceManagerGetDataDevice)
+            events.Word(self.made(index, wayland.DataDevice))
+            events.Word(6)
+        } else if what < 2 || device == 0 || what < 4 && source == 0 {
+            const made = self.made(index, wayland.DataSource)
+            events.Begin(12, wayland.DataDeviceManagerCreateDataSource)
+            events.Word(made)
+            events.End()
+            events.Begin(made, wayland.DataSourceOffer)
+            events.Text("text/plain")
+            if self.chance(2) == 0 {
+                events.End()
+                events.Begin(made, wayland.DataSourceSetActions)
+                events.Word(self.chance(8))
+            }
+        } else if what == 2 {
+            events.Begin(device, wayland.DataDeviceSetSelection)
+            events.Word(if self.chance(5) == 0 { 0 } else { source })
+            events.Word(1)
+        } else if what == 3 {
+            events.Begin(device, wayland.DataDeviceStartDrag)
+            events.Word(if self.chance(5) == 0 { 0 } else { source })
+            events.Word(self.some(index, wayland.Surface))
+            events.Word(if self.chance(2) == 0 { 0 } else { self.some(index, wayland.Surface) })
+            events.Word(1)
+        } else if offers == 0 { return } else {
+            const which = self.chance(offers)
+            const offer = self.programs[index].Offers[which]
+            const code = self.chance(7)
+            if code < 2 {
+                self.give(index)
+                events.Begin(offer, wayland.DataOfferReceive)
+                events.Text("text/plain")
+            } else if code < 4 {
+                events.Begin(offer, wayland.DataOfferAccept)
+                events.Word(1)
+                if self.chance(4) == 0 { events.Word(0) } else { events.Text("text/plain") }
+            } else if code == 4 {
+                events.Begin(offer, wayland.DataOfferSetActions)
+                events.Word(self.chance(8))
+                events.Word(self.chance(3))
+            } else { events.Begin(offer, if code == 5 { wayland.DataOfferDestroy } else { wayland.DataOfferFinish }) }
+        }
+        events.End()
         self.send(index, &events)
     }
 
@@ -449,8 +519,8 @@ methods Test {
         self.give(0)
         var events = wayland.Events {}
         const requests = [
-            [none + 3, wayland.CompositorCreateSurface, 12, 0], [5, wayland.ShmCreatePool, 13, poolSize],
-            [8, wayland.XdgWmBaseGetXdgSurface, 14, 12]
+            [none + 3, wayland.CompositorCreateSurface, 13, 0], [5, wayland.ShmCreatePool, 14, poolSize],
+            [8, wayland.XdgWmBaseGetXdgSurface, 15, 13]
         ]
         for at in none..3 {
             events.Begin(requests[at][0], requests[at][1])
@@ -458,26 +528,26 @@ methods Test {
             if requests[at][3] != 0 { events.Word(requests[at][3]) }
             events.End()
         }
-        events.Begin(14, wayland.XdgSurfaceGetToplevel)
-        events.Word(15)
+        events.Begin(15, wayland.XdgSurfaceGetToplevel)
+        events.Word(16)
         events.End()
-        events.Begin(12, wayland.SurfaceCommit)
+        events.Begin(13, wayland.SurfaceCommit)
         events.End()
         self.send(0, &events)
         expect(!self.desk.IsOver(0), "the window is refused")
         const told = self.desk.TakeEvents(0)
         discard self.desk.TakeGifts(0)
         expect(len(told) > 0, "nobody tells a size")
-        events.Begin(14, wayland.XdgSurfaceAckConfigure)
+        events.Begin(15, wayland.XdgSurfaceAckConfigure)
         events.Word(1)
         events.End()
-        events.Begin(13, wayland.ShmPoolCreateBuffer)
-        for value in [none + 16, none, 100, 60, 400, 1] { events.Word(value) }
+        events.Begin(14, wayland.ShmPoolCreateBuffer)
+        for value in [none + 17, none, 100, 60, 400, 1] { events.Word(value) }
         events.End()
-        events.Begin(12, wayland.SurfaceAttach)
-        for value in [none + 16, none, none] { events.Word(value) }
+        events.Begin(13, wayland.SurfaceAttach)
+        for value in [none + 17, none, none] { events.Word(value) }
         events.End()
-        events.Begin(12, wayland.SurfaceCommit)
+        events.Begin(13, wayland.SurfaceCommit)
         events.End()
         self.send(0, &events)
         expect(!self.desk.IsOver(0), "the picture is refused")
@@ -491,6 +561,218 @@ methods Test {
         expect(self.given == self.returned, "the memory of the window stays")
         print("one window comes and goes")
     }
+
+    // The shadow of a window goes while it fills the screen, and comes back. What counts as the window has to stay in its
+    // place, and fill the screen from its corner on.
+    fn shadow(&self) void {
+        self.join(0)
+        self.openAs(0, 100, 60, 0)
+        // Its arrow would cover the corner.
+        self.desk.Point(width - 1, height - 1, 1)
+        self.compare(0)
+        const first = self.firstPoint()
+        const surface = self.find(0, wayland.Surface)
+        const general = self.find(0, wayland.XdgSurface)
+        const window = self.find(0, wayland.XdgToplevel)
+        const inner = [none + 10, 6, 80, 48]
+        self.request(0, general, wayland.XdgSurfaceSetWindowGeometry, listOf(inner))
+        self.request(0, surface, wayland.SurfaceCommit, array.New<usize>())
+        self.compare(0)
+        const small = first - 6 * width - 10
+        expect(self.firstPoint() == small, "the shadow of a window moves it")
+        self.request(0, window, wayland.XdgToplevelSetMaximized, array.New<usize>())
+        self.request(0, general, wayland.XdgSurfaceSetWindowGeometry, listOf([none, none, 100, 60]))
+        self.request(0, surface, wayland.SurfaceCommit, array.New<usize>())
+        self.compare(0)
+        expect(self.firstPoint() == 0, "a large window does not begin in the corner")
+        self.request(0, window, wayland.XdgToplevelUnsetMaximized, array.New<usize>())
+        self.request(0, general, wayland.XdgSurfaceSetWindowGeometry, listOf(inner))
+        self.request(0, surface, wayland.SurfaceCommit, array.New<usize>())
+        self.compare(0)
+        expect(self.firstPoint() == small, "a window does not come back to its place")
+        self.close(0)
+        self.compare(0)
+        print("a window keeps its place without its shadow")
+    }
+
+    fn firstPoint(self) usize {
+        for at in none..width * height { if self.whole[at] == red return at }
+        stop("WRONG: no window is on the screen")
+    }
+
+    // A program with a window at the front, a pointer, and what it needs to give things.
+    fn holder(&self, index usize) void {
+        self.join(index)
+        // The one that comes last lies above, and the other one shows around it.
+        self.openAs(index, 40 + index * 80, 40 + index * 60, 0)
+        var events = wayland.Events {}
+        events.Begin(12, wayland.DataDeviceManagerGetDataDevice)
+        events.Word(self.made(index, wayland.DataDevice))
+        events.Word(6)
+        events.End()
+        events.Begin(6, wayland.SeatGetPointer)
+        events.Word(self.made(index, wayland.Pointer))
+        events.End()
+        events.Begin(12, wayland.DataDeviceManagerCreateDataSource)
+        events.Word(self.made(index, wayland.DataSource))
+        events.End()
+        events.Begin(self.find(index, wayland.DataSource), wayland.DataSourceOffer)
+        events.Text("text/plain")
+        events.End()
+        self.send(index, &events)
+    }
+
+    fn find(self, index usize, kind usize) usize {
+        for at in none..len(self.programs[index].Kinds) { if self.programs[index].Kinds[at] == kind return at + 1 }
+        0
+    }
+
+    // The first number of the last event of a kind that a program got, one more than it is, or 0. The events are gone afterwards.
+    fn heard(&self, index usize, wanted [2]usize) usize {
+        const bytes = self.desk.TakeEvents(self.programs[index].Place)
+        var at usize = 0
+        var found usize = 0
+        while true {
+            const head = wayland.Peek(bytes, at) else { break }
+            const isFrom = head.Object == wanted[0] || wanted[0] == 0
+            if isFrom && head.Code == wanted[1] {
+                found = 1
+                if head.Size > 8 {
+                    for part in none..4 { found += usize.From(bytes[at + 8 + part]) << part * 8 }
+                }
+            }
+            at += head.Size
+        }
+        found
+    }
+
+    // The place of a program's window on the screen, as the pointer finds it.
+    fn pointTo(&self, index usize) void {
+        const pointer = self.find(index, wayland.Pointer)
+        discard self.heard(index, [none, none])
+        for y in none..height / 8 {
+            for x in none..width / 8 {
+                self.desk.Point(x * 8, y * 8, 1)
+                if self.heard(index, [pointer, wayland.OnPointerEnter]) != 0 return
+            }
+        }
+        stop("WRONG: the pointer finds no window")
+    }
+
+    fn request(&self, index usize, id usize, code usize, words array.Array<usize>) void {
+        var events = wayland.Events {}
+        events.Begin(id, code)
+        for at in none..len(words) { events.Word(words[at]) }
+        events.End()
+        self.send(index, &events)
+        expect(!self.desk.IsOver(self.programs[index].Place), "a right request is refused")
+    }
+
+    fn read(&self, index usize, offer usize) void {
+        self.given += 1
+        self.desk.Arrive(self.programs[index].Place, desktop.Memory { Name = self.given From = self.poolAt() Size = 4096 })
+        var events = wayland.Events {}
+        events.Begin(offer, wayland.DataOfferReceive)
+        events.Text("text/plain")
+        events.End()
+        self.send(index, &events)
+    }
+
+    // The selection, and then a drag, go from one program to the other.
+    fn exchange(&self) void {
+        self.holder(0)
+        self.holder(1)
+        for index in none..2 { discard self.desk.TakeGifts(self.programs[index].Place) }
+        const device = self.find(0, wayland.DataDevice)
+        const source = self.find(0, wayland.DataSource)
+        // Only the second one has the keys.
+        self.request(0, device, wayland.DataDeviceSetSelection, listOf([source, 1]))
+        expect(self.heard(0, [source, wayland.OnDataSourceCancelled]) != 0, "a program without the keys changes the selection")
+        self.request(1, self.find(1, wayland.DataDevice), wayland.DataDeviceSetSelection, listOf([self.find(1, wayland.DataSource), 1]))
+        expect(self.heard(1, [device, wayland.OnDataDeviceSelection]) > 0xff000000, "a program does not hear of its own selection")
+        self.leave(1)
+        // Now the first one has the keys, and the selection went with its program.
+        expect(self.heard(0, [device, wayland.OnDataDeviceSelection]) == 1, "the selection stays without its program")
+        self.holder(1)
+        discard self.heard(1, [none, none])
+        self.request(1, self.find(1, wayland.DataDevice), wayland.DataDeviceSetSelection, listOf([self.find(1, wayland.DataSource), 1]))
+        discard self.heard(0, [none, none])
+        self.leave(2)
+        self.close(0)
+        self.holder(0)
+        const offer = self.heard(0, [device, wayland.OnDataDeviceSelection])
+        expect(offer > 0xff000000, "the next program does not hear of the selection")
+        discard self.desk.TakeGifts(self.programs[1].Place)
+        self.read(0, offer - 1)
+        const gifts = self.desk.TakeGifts(self.programs[1].Place)
+        expect(len(gifts) == 1 && gifts[0] == self.given, "the file of the reader does not arrive")
+        expect(self.heard(1, [source, wayland.OnDataSourceSend]) == 12, "nobody asks for what is selected")
+        self.request(0, offer - 1, wayland.DataOfferDestroy, array.New<usize>())
+        self.drag(source, device)
+        self.leave(0)
+        self.leave(1)
+        self.compare(0)
+        expect(self.given == self.returned, "the memory of an exchange stays")
+        print("a selection and a drag go from one program to another")
+    }
+
+    // Ends a program.
+    fn close(&self, index usize) void {
+        self.leave(index)
+        self.programs[index] = Program {}
+    }
+
+    fn drag(&self, source usize, device usize) void {
+        self.pointTo(0)
+        var events = wayland.Events {}
+        const thing = self.made(0, wayland.DataSource)
+        events.Begin(12, wayland.DataDeviceManagerCreateDataSource)
+        events.Word(thing)
+        events.End()
+        events.Begin(thing, wayland.DataSourceOffer)
+        events.Text("text/plain")
+        events.End()
+        events.Begin(thing, wayland.DataSourceSetActions)
+        events.Word(3)
+        events.End()
+        self.send(0, &events)
+        self.desk.Press(272, true, 1)
+        const surface = self.find(0, wayland.Surface)
+        self.request(0, device, wayland.DataDeviceStartDrag, listOf([thing, surface, 0, 1]))
+        discard self.heard(1, [none, none])
+        // The window of the other one is below somewhere.
+        var offer usize = 0
+        for place in none..width * height / 64 {
+            self.desk.Point(place % (width / 8) * 8, place / (width / 8) * 8, 2)
+            const mine = self.find(1, wayland.DataDevice)
+            offer = self.heard(1, [mine, wayland.OnDataDeviceDataOffer])
+            if offer != 0 break
+        }
+        expect(offer != 0, "the drag finds no other program")
+        self.request(1, offer - 1, wayland.DataOfferSetActions, listOf([none + 3, 2]))
+        events.Begin(offer - 1, wayland.DataOfferAccept)
+        events.Word(1)
+        events.Text("text/plain")
+        events.End()
+        self.send(1, &events)
+        expect(self.heard(0, [thing, wayland.OnDataSourceAction]) == 3, "both sides do not agree")
+        self.desk.Press(272, false, 3)
+        expect(self.heard(0, [thing, wayland.OnDataSourceDndDropPerformed]) != 0, "the drop does not happen")
+        expect(self.heard(1, [self.find(1, wayland.DataDevice), wayland.OnDataDeviceDrop]) != 0, "nobody hears of the drop")
+        self.read(1, offer - 1)
+        const gifts = self.desk.TakeGifts(self.programs[0].Place)
+        expect(len(gifts) != 0 && gifts[len(gifts) - 1] == self.given, "the file for what was dropped does not arrive")
+        discard self.heard(0, [none, none])
+        self.request(1, offer - 1, wayland.DataOfferFinish, array.New<usize>())
+        expect(self.heard(0, [thing, wayland.OnDataSourceDndFinished]) != 0, "the drag does not end")
+        discard source
+    }
+}
+
+fn listOf(words [usize]) array.Array<usize> {
+    var list = array.New<usize>()
+    for at in none..len(words) { list.Push(words[at]) }
+    list
 }
 
 fn numberFrom(arguments [String], at usize, other usize) usize {
@@ -520,6 +802,8 @@ fn main(arguments [String]) i32 {
         test.programs.Push(Program {})
     }
     test.window()
+    test.shadow()
+    test.exchange()
     // The pictures of the others have colors that show what is below.
     for at in none..poolSize / 4 {
         const covers = u32.From(at / 61 % 5 * 63) else { 0 }
