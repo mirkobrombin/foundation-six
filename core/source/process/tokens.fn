@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import std.atomic
+import six.memory
+
+// Tokens tell about the end of others through shared memory. When the last handle of one is gone, because
+// somebody dropped it or a program with it ended in any way, its bits go into a number in that memory, and
+// those who wait for the number wake up.
+
+@layout(c)
+struct Token {
+    Object Object
+    Memory *Memory
+    // Where the number lies, in bytes.
+    Offset usize
+    Bits u32
+}
+
+fn newToken(program *Program, at usize, offset usize, bits usize) usize {
+    const word = entryFor(program, at, kindMemory, RightWrite)
+    const wanted = u32.From(bits) else error {
+        discard error
+        return refused(Wrong)
+    }
+    // SAFETY: the epoch keeps the memory, and the object is new.
+    unsafe {
+        if word == 0 || offset % 4 != 0 || wanted == 0 return refused(Wrong)
+        const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+        if (*shown).Fixed != 0 || offset / memory.FrameSize >= (*shown).Size || !tryKeep(objectOf(word)) {
+            return refused(Wrong)
+        }
+        const token = pointerCast<*Token>(newObject((*program).Object.Purse, kindToken))
+        if isNull(token) {
+            letGoLater(objectOf(word))
+            return refused(Full)
+        }
+        (*token).Memory = shown
+        (*token).Offset = offset
+        (*token).Bits = wanted
+        return named(program, pointerCast<*void>(token), RightGive)
+    }
+}
+
+// Nobody has the token any more. A page that is missing gets no frame, because nobody can wait there: whoever
+// waits has used the page.
+fn endToken(token *Token) void {
+    // SAFETY: the last user of the token comes here, and the token keeps the memory. The lock keeps the frame
+    // while the bits go there. The place of a frame that goes away afterwards wakes at most somebody too early.
+    unsafe {
+        const shown = (*token).Memory
+        memory.Take(addressOf((*shown).Lock))
+        const frame = frameIn(shown, (*token).Offset / memory.FrameSize, true)
+        const at = frame + (*token).Offset % memory.FrameSize
+        if frame != 0 {
+            const number = pointerFromAddress<*atomic.Atomic<u32>>(memory.Reach(at))
+            discard (*number).Or((*token).Bits, .SequentiallyConsistent)
+        }
+        memory.Drop(addressOf((*shown).Lock))
+        if frame != 0 { discard wakeNumber(Number { Key = at Owner = null<*Program>() }, ~none) }
+        bury(addressOf((*token).Object))
+        letGo(addressOf((*shown).Object))
+    }
+}

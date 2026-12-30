@@ -9,7 +9,7 @@ compiler=${FOUNDATIONC:-foundationc}
 mkdir -p build/bundle
 
 # For each project its own folder and those of the packages that it needs, read once from all of them.
-closures=$(find . -name foundation.package -path './[!.b]*' | xargs awk '
+closures=$(find . -path ./build -prune -o -name foundation.package -print | xargs awk '
     function clean(path,  parts, count, i, kept, n, result) {
         count = split(path, parts, "/"); n = 0
         for (i = 1; i <= count; i++) {

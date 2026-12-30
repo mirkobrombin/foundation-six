@@ -306,6 +306,13 @@ fn TakeBack(loan usize) Result<usize, Refusal> {
     outcome(request(loan << 32 | 40, 0, 0, 0))
 }
 
+/// A token that sets bits of a number of 32 bits in shared memory when nobody has it any more, however its last
+/// owner ended, and wakes everybody who waits for the number. The number lies so many bytes behind the beginning
+/// of the memory.
+fn NewToken(memory usize, offset usize, bits usize) Result<usize, Refusal> {
+    outcome(request(memory << 32 | 59, offset, bits, 0))
+}
+
 /// A timer that leaves bits at the door behind a gate, or alerts all threads of the own program if the gate
 /// is `None`. Nobody else can get such a one.
 fn NewTimer(gate usize, bits usize) Result<usize, Refusal> {
@@ -693,39 +700,11 @@ fn Leave() never {
     panic("a program went on after its end")
 }
 
-// Text goes to the core line by line, so that lines of different programs do not mix.
-const lineSize usize = 128
+/// Sends bytes to the serial line of the machine, up to 128 at once.
+///
+/// SAFETY: the bytes belong to the caller.
+fn Send(from usize, size usize) void { discard request(1, from, size, 0) }
 
-@layout(c)
-struct Line {
-    Taken atomic.Atomic<u32>
-    Length usize
-    Bytes [128]u8
-}
-
-export c var line Line as six_call_line = Line {}
-
-extern c fn write(bytes *const u8, length usize) void as foundation_image_write {
-    var at usize = 0
-    // SAFETY: bounds: the line goes out when it is full, and one thread at a time adds to it.
-    unsafe {
-        while line.Taken.Swap(1, .Acquire) != 0 { discard Wait(line.Taken, 1, Ticks() + 100000) }
-        while at < length {
-            const byte = *(bytes + at)
-            line.Bytes[line.Length] = byte
-            line.Length += 1
-            if byte == 10 || line.Length == lineSize {
-                discard request(1, pointerAddress(addressOf(line.Bytes[0])), line.Length, 0)
-                line.Length = 0
-            }
-            at += 1
-        }
-        line.Taken.Store(0, .Release)
-        discard Wake(line.Taken, 1)
-    }
-}
-
-/// Writes a text without ending the line.
 /// A letter of a text as a number.
 fn Letter(value String, at usize) usize {
     match text.ByteAt(value, u64.From(at)) {
@@ -759,6 +738,7 @@ fn putLetter(at usize, value String, index usize) void {
     }
 }
 
+/// Writes a text without ending the line.
 fn Say(value String) void {
     bare.Write(value)
 }
@@ -778,34 +758,4 @@ fn SayNumber(value usize) void {
         8: "8"
         _: "9"
     })
-}
-
-// The programs of the start have no memory of their own beyond what the core gives at first use.
-extern c fn allocate(length usize, alignment usize) *void as foundation_image_allocate {
-    discard length
-    discard alignment
-    // SAFETY: a null pointer says that nothing is left.
-    unsafe { return null<*void>() }
-}
-
-extern c fn release(block *void) void as foundation_image_release {
-    discard block
-}
-
-extern c fn failed(failure *const bare.Failure) never as foundation_image_failed {
-    // SAFETY: lifetime: the failure and its place live until the program ends.
-    unsafe {
-        write((*failure).Message, (*failure).Length)
-        const place = (*failure).Place
-        if !isNull(place) {
-            Say(" in ")
-            write((*place).Source, bare.NameLength((*place).Source))
-            Say(":")
-            SayNumber(usize.From((*place).Line))
-        }
-        Say("\n")
-        // An instruction that no processor has ends the program without another word of it.
-        asm("ud2", "")
-    }
-    Leave()
 }

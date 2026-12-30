@@ -276,13 +276,19 @@ fn waitUntil(thread *Thread, why usize, until usize) void {
 
 // Wakes up to a count of those who wait for the number at an address.
 fn wakeAt(thread *Thread) *Thread {
-    var woken usize = 0
-    // SAFETY: the registers of the running thread are saved, and the lock guards the queue.
+    // SAFETY: the registers of the running thread are saved.
     unsafe {
-        const most = (*thread).Frame.Rsi
         const number = numberFor((*thread).Program, (*thread).Frame.Rdi) else {
             return result(thread, refused(Wrong))
         }
+        return result(thread, wakeNumber(number, (*thread).Frame.Rsi))
+    }
+}
+
+fn wakeNumber(number Number, most usize) usize {
+    var woken usize = 0
+    // SAFETY: the lock guards the queue.
+    unsafe {
         const place = placeFor(number)
         // Whoever comes after this look reads the changed number and does not wait. The queue comes
         // second, because a thread counts as coming until it is there.
@@ -290,7 +296,7 @@ fn wakeAt(thread *Thread) *Thread {
         const coming = (*place).Coming.Load(.Acquire)
         const others = !isNull(volatileRead(addressOf((*place).Several.First)))
         if coming == 0 && !others && isNull(volatileRead(addressOf((*place).Waiting.First))) {
-            return result(thread, 0)
+            return 0
         }
         memory.Take(addressOf((*place).Lock))
         var next = (*place).Waiting.First
@@ -309,7 +315,7 @@ fn wakeAt(thread *Thread) *Thread {
         memory.Drop(addressOf((*place).Lock))
         if more { woken += wakeSeveral(place, number, most - woken) }
     }
-    result(thread, woken)
+    woken
 }
 
 // Where the memory behind an address of a program lies for a use like that of a page fault, after

@@ -40,6 +40,13 @@ give up at some time share one heap for each processor.
 
 When a program ends, everybody who waits for it goes on with an error.
 
+## Tokens
+
+A token names a number of 32 bits in shared memory, and some of its bits. When the last handle of the token is
+gone, the core sets these bits and wakes whoever waits for the number. It does not matter how the handle went:
+a program dropped it, left, failed, or lost its purse. So a program that reads a pipe or waits for another one
+needs nothing but the memory that both share, and it can wait for many such numbers at once.
+
 ## Handles and rights
 
 A program names an object by a number in its own table. The entry is one word with the object, its

@@ -2,6 +2,7 @@
 package six.rules
 
 import std.atomic
+import six.alone
 import six.call
 
 // Checks what the core allows and what it refuses: handles, rights, purses, shared memory, copies
@@ -372,6 +373,103 @@ fn checkEnds() void {
     }
     discard must(call.Drop(last), "to drop the last purse")
     call.Say("rules: a hundred gates and a thousand purses ended at once\n")
+}
+
+// Another copy of this program waits here, or ends in some way.
+const askedToFail usize = 1
+const askedToStay usize = 2
+
+extern c fn withToken(asked usize) never as six_rules_with_token {
+    if asked == askedToFail {
+        // SAFETY: nothing is there, and that is wanted.
+        unsafe { volatileWrite(pointerFromAddress<*usize>(8), 1) }
+    }
+    if asked == askedToStay { call.Sleep(~none) }
+    call.Leave()
+}
+
+// The number that tokens change, on the second page.
+fn tokenBits() usize { read(place + page + 8) & 0xffffffff }
+
+extern c fn droppingTokens(number usize) never as six_rules_dropping_tokens {
+    discard number
+    // One after the other, while the other thread is on its way to wait or waits.
+    for index in none..2000 {
+        const next = read(place + 2 * page + index * 8)
+        while tokenBits() != 0 { call.Nothing() }
+        discard must(call.Drop(next), "to drop a token")
+    }
+    call.LeaveThread()
+}
+
+fn waitForBits(value usize, limit usize) usize {
+    const end = call.Ticks() + call.TicksPerMillisecond() * limit
+    while tokenBits() == value {
+        // SAFETY: the memory is there.
+        unsafe {
+            const number = pointerFromAddress<*atomic.Atomic<u32>>(place + page + 8)
+            const list = place + page + 64
+            write(list, place + page + 8)
+            write(list + 8, value)
+            const said = if value % 2 == 0 { call.Wait(*number, 0, end) } else { call.WaitAny(list, 1, end) }
+            expect(why(said) != 3, "nobody told about the end of a token")
+        }
+    }
+    tokenBits()
+}
+
+// Tokens tell when the last of their users is gone.
+fn checkTokens() void {
+    const both = call.Read | call.Write
+    const memory = must(call.NewMemory(2 + 4), "memory")
+    discard must(show(memory, place, 6, both, false), "to show memory")
+    expect(why(call.NewToken(memory, page + 2, 1)) == 2, "a number lies across two")
+    expect(why(call.NewToken(memory, 6 * page, 1)) == 2, "a token lies behind its memory")
+    expect(why(call.NewToken(memory, page, 0)) == 2 && why(call.NewToken(memory, page, 1 << 32)) == 2, "wrong bits are good")
+    const weak = must(call.Copy(memory, call.Read), "a weak copy")
+    expect(why(call.NewToken(weak, page, 1)) == 2, "a token writes where nobody may")
+    discard must(call.Drop(weak), "to drop a copy")
+    write(place + page + 8, 0)
+    const first = must(call.NewToken(memory, page + 8, 4), "a token")
+    const second = must(call.Copy(first, 255), "a copy of a token")
+    discard must(call.Drop(first), "to drop a token")
+    expect(tokenBits() == 0, "a token told too early")
+    discard must(call.Drop(second), "to drop a token")
+    expect(tokenBits() == 4, "a token did not tell")
+    // Programs that leave, that fail, and whose purse goes back.
+    const stack = newStack(40)
+    for how in none..3 {
+        write(place + page + 8, 0)
+        const from = must(call.NewPurse(purse, 4 << 20, 0), "a purse")
+        const program = newCopy(from)
+        const token = must(call.NewToken(memory, page + 8, 2), "a token")
+        discard must(call.GiveTo(program, token, 0), "to give a token")
+        discard must(call.Drop(token), "to drop a token")
+        discard must(call.StartIn(program, address(withToken), stack, how), "to start a program")
+        if how == askedToStay {
+            call.Sleep(call.Ticks() + call.TicksPerMillisecond())
+            expect(tokenBits() == 0, "a token told about a program that lives")
+            discard must(call.TakeBack(from), "to take a purse back")
+        }
+        expect(waitForBits(0, 1000) == 2, "a token of a dead program told something else")
+        discard call.Drop(program)
+        discard call.Drop(from)
+    }
+    // The end comes at any moment between the look at the number and the wait for it.
+    write(place + page + 8, 0)
+    for index in none..2000 { write(place + 2 * page + index * 8, must(call.NewToken(memory, page + 8, 1), "a token")) }
+    discard must(call.Start(droppingTokens, newStack(41), 0), "a thread")
+    for index in none..2000 {
+        discard index
+        expect(waitForBits(0, 1000) == 1, "a token told something else")
+        write(place + page + 8, 0)
+    }
+    // A token keeps its memory, and a page that nobody used costs one only then.
+    const last = must(call.NewToken(memory, 5 * page, 1), "a token")
+    hide(place, 6)
+    discard must(call.Drop(memory), "to drop memory")
+    discard must(call.Drop(last), "to drop the last token")
+    call.Say("rules: tokens told about every end\n")
 }
 
 fn waitForNote(door usize, wanted usize) void {
@@ -988,6 +1086,7 @@ extern c fn start() never as _start {
     checkSeveral()
     checkNotes()
     checkEnds()
+    checkTokens()
     checkLoans()
     checkReturn()
     checkTimers()
