@@ -121,15 +121,7 @@ extern c fn open(folder i32, name *const u8, size usize, flags u32, rights u32) 
     const from = folderOf(folder, at, size)
     if from > noFolder return fail(from - noFolder)
     const slot = takeSlot()
-    const place = putName(slot, 0, at, size)
-    var answer isize = fail(missing)
-    // Somebody else could make or remove the file between two looks, but not again and again.
-    for turn in none..16 {
-        discard turn
-        var why usize = 0
-        answer = openNamed(from, place, wishes, numberFrom(rights), &why)
-        if why != again break
-    }
+    const answer = openNamed(from, putName(slot, 0, at, size), wishes, numberFrom(rights))
     dropSlot(slot)
     answer
 }
@@ -144,53 +136,36 @@ fn openDevice(kind usize, wishes usize) isize {
 // SAFETY: the caller made the open file and gives it away.
 fn nameOpened(address usize) isize { name(address, 0) }
 
-fn openNamed(from usize, place paths.Place, wishes usize, rights usize, &why usize) isize {
+// One message finds the file, makes it when it is missing, and empties it.
+fn openNamed(from usize, place paths.Place, wishes usize, rights usize) isize {
     const writes = (wishes & (wantsWrite | wantsBoth)) != 0
+    const isMade = (wishes & wantsNew) != 0
+    const stay usize = if (wishes & wantsNoLink) != 0 { paths.Stay } else { 0 }
+    const make usize = if isMade { paths.Make } else { 0 }
+    const fresh usize = if isMade && (wishes & wantsOnlyNew) != 0 { paths.Fresh } else { 0 }
+    const empty usize = if writes && (wishes & wantsEmpty) != 0 { paths.Empty } else { 0 }
     // SAFETY: the tree stays as long as the program.
     unsafe {
-        const all = tree()
-        const stay usize = if (wishes & wantsNoLink) != 0 { paths.Stay } else { 0 }
-        const about = all.Get(from, place.At, place.Size, paths.Hold | stay, 0, 0) else error {
-            if error != paths.Missing || (wishes & wantsNew) == 0 return fail(nameError(error))
-            const made = all.Create(from, place, files.About {
-                Mode = fileKind | rights & 0xfff & ~hidden()
-                User = (*here.Block).User
-                Group = (*here.Block).Group
-                Device = 0
-            }, paths.NoPlace(), paths.Hold) else problem {
-                if problem == paths.Exists && (wishes & wantsOnlyNew) == 0 {
-                    why = again
-                    return fail(missing)
-                }
-                return fail(nameError(problem))
-            }
-            return openNumber(made, start.Disk, wishes)
-        }
+        const about = tree().Open(from, place, paths.Hold | stay | make | fresh | empty, files.About {
+            Mode = fileKind | rights & 0xfff & ~hidden()
+            User = (*here.Block).User
+            Group = (*here.Block).Group
+            Device = 0
+        }, paths.NoPlace()) else error { return fail(nameError(error)) }
         const kind = about.Mode & kindBits
-        var refused usize = 0
-        if (wishes & wantsNew) != 0 && (wishes & wantsOnlyNew) != 0 { refused = exists }
-        if refused == 0 && kind == linkKind { refused = 40 }
-        if refused == 0 && kind == folderKind && (writes || (wishes & wantsNew) != 0) { refused = isFolder }
-        if refused == 0 && kind != folderKind && (wishes & wantsFolder) != 0 { refused = notFolder }
-        if refused == 0 && kind != fileKind && kind != folderKind {
-            const device = if kind == deviceKind { deviceFor(about.Read) } else { start.Nothing }
-            if device != start.Nothing {
-                discard withoutValue(all.LetGo(about.Number))
-                return openDevice(device, wishes)
-            }
-            refused = noDevice
-        }
-        if refused == 0 && kind == fileKind && writes && (wishes & wantsEmpty) != 0 && about.Size != 0 {
-            const outcome = withoutValue(all.Cut(about.Number, 0))
-            if outcome != 0 { refused = errorOf(outcome) }
-        }
-        if refused != 0 {
-            discard withoutValue(all.LetGo(about.Number))
-            return fail(refused)
-        }
-        return openNumber(about.Number, start.Disk, wishes)
+        if kind == fileKind && (wishes & wantsFolder) == 0 return openNumber(about.Number, start.Disk, wishes)
+        if kind == folderKind && !writes && !isMade return openNumber(about.Number, start.Disk, wishes)
+        discard withoutValue(tree().LetGo(about.Number))
+        if kind == folderKind return fail(isFolder)
+        if (wishes & wantsFolder) != 0 return fail(notFolder)
+        // With `Stay` the last name was a link.
+        if kind == linkKind return fail(tooManyLinks)
+        const device = if kind == deviceKind { deviceFor(about.Read) } else { start.Nothing }
+        return if device == start.Nothing { fail(noDevice) } else { openDevice(device, wishes) }
     }
 }
+
+const tooManyLinks usize = 40
 
 fn openNumber(number usize, kind usize, wishes usize) isize {
     const address = newOpen(kind, flagsFor(wishes))
