@@ -135,6 +135,7 @@ fn checkLargeMemory() void {
     expect(read(other) == half + 6 && read(place) == 1 && read(place + 2 * page) == 701, "large memory lost a page")
     expect(why(call.HandleAt(0x1000, call.Read)) == 2, "memory that is not there has a handle")
     checkReads(again, half)
+    checkWrites()
     discard must(call.Drop(again), "to drop memory")
     discard must(call.Drop(large), "to drop memory")
     hide(other, 1)
@@ -175,6 +176,46 @@ fn checkReads(large usize, half usize) void {
         expect(why(call.ReadMemory(large, first, 1)) == 2, "a page that is only read was written")
         hide(pages, 3)
     }
+}
+
+// Writes to memory without showing it. A number that only grows stays when it is the larger one.
+fn checkWrites() void {
+    const there = other + 32 * page
+    const memory = must(call.NewMemory(4), "memory")
+    var numbers [4]usize = [7, 8, 9, 10]
+    var parts [4]call.Part = [call.Part { Offset = 0 To = 0 Size = 8 }; 4]
+    // SAFETY: bounds: all parts come from the numbers or from pages that are shown.
+    unsafe {
+        const from = pointerAddress(addressOf(numbers[0]))
+        const first = addressOf(parts[0])
+        parts[0].To = from
+        parts[1] = call.Part { Offset = page * 2 - 4 To = from + 8 Size = 16 }
+        parts[2] = call.Part { Offset = page * 3 To = from + 24 Size = 8 }
+        expect(must(call.WriteMemory(memory, first, 3, 1), "to write memory") == 0, "to write memory")
+        discard must(show(memory, there, 4, call.Read | call.Write, false), "to show memory")
+        expect(read(there) == 7 && read(there + 3 * page) == 10, "wrong numbers were written")
+        expect(read(there + 2 * page - 4) == 8 && read(there + 2 * page + 4) == 9, "a page lost its end")
+        numbers[3] = 5
+        discard must(call.WriteMemory(memory, addressOf(parts[2]), 1, 1), "to grow")
+        expect(read(there + 3 * page) == 10, "a number that only grows became smaller")
+        discard must(call.WriteMemory(memory, addressOf(parts[2]), 1, 0), "to write a number")
+        expect(read(there + 3 * page) == 5, "a number was not written")
+        expect(why(call.WriteMemory(memory, first, 1, 2)) == 2, "more numbers grow than there are")
+        parts[0].Offset = 4
+        expect(why(call.WriteMemory(memory, first, 1, 1)) == 2, "a number grows across two words")
+        parts[0].Offset = 4 * page - 4
+        expect(why(call.WriteMemory(memory, first, 1, 0)) == 2, "memory was written after its end")
+        parts[0] = call.Part { Offset = 0 To = 1 << 63 Size = 8 }
+        expect(why(call.WriteMemory(memory, first, 1, 0)) == 2, "the core was copied")
+        parts[0].To = 0x1000
+        expect(why(call.WriteMemory(memory, first, 1, 0)) == 2, "it was copied from where nothing is")
+        parts[0].To = from
+        const readable = must(call.Copy(memory, call.Read), "a handle to read")
+        expect(why(call.WriteMemory(readable, first, 1, 0)) == 2, "a reader wrote to memory")
+        discard must(call.Drop(readable), "to drop a handle")
+    }
+    hide(there, 4)
+    discard must(call.Drop(memory), "to drop memory")
 }
 
 // Moves memory of this program and shared memory, which lie side by side, and lets the end grow.

@@ -11,11 +11,11 @@ import six.session
 // is a node in a folder, and names a file. Processes see the memory of a file themselves, so this only
 // deals with names, and with files that nobody has opened yet.
 
+const mostCopied usize = 65536
 const largeFile usize = 1 << 16
 const mostNodes usize = session.MostNodes
 const mostFiles usize = session.MostFiles
 const mostName usize = session.MostName
-const headsFrom usize = session.HeadsFrom
 const nodeBits usize = 20
 
 /// Room for a name with the links in it.
@@ -66,9 +66,38 @@ fn fileAt(node usize) *session.Record {
     unsafe { return addressOf((*tree()).Files[(*tree()).Nodes[node].File]) }
 }
 
-fn headAt(file usize) *session.File {
-    // SAFETY: only the address is made here.
-    unsafe { return pointerFromAddress<*session.File>(headsFrom + file * page) }
+// What the first page of a file says, in the order of its fields. It lies in the memory of the file, which
+// whoever writes to the file changes as well.
+struct Head {
+    Words [7]usize
+}
+
+const headSize usize = 0
+const headChanged usize = 1
+const headAltered usize = 2
+const headMode usize = 3
+const headOwners usize = 4
+const headLinks usize = 5
+const headIdentity usize = 6
+
+fn headOf(file usize) Head {
+    var head = Head { Words = [0; 7] }
+    // SAFETY: bounds: the file is in use, and the part is as long as the words.
+    unsafe {
+        var part = call.Part { Offset = 0 To = pointerAddress(addressOf(head.Words[0])) Size = 56 }
+        discard call.ReadMemory((*tree()).Files[file].Memory - 1, addressOf(part), 1)
+    }
+    head
+}
+
+// Writes some of these numbers.
+fn tellSome(memory usize, head Head, first usize, count usize) void {
+    var words = head
+    // SAFETY: bounds: the callers name words that are there.
+    unsafe {
+        var part = call.Part { Offset = first * 8 To = pointerAddress(addressOf(words.Words[first])) Size = count * 8 }
+        discard call.WriteMemory(memory, addressOf(part), 1, 0)
+    }
 }
 
 fn indexOfFile(file *session.Record) usize {
@@ -88,11 +117,10 @@ fn isFolder(node usize) bool {
 }
 
 fn modeOf(file *session.Record) usize {
-    // SAFETY: the file is in use, and its first page is shown while it has memory. The kind of a file is
-    // never taken from there.
+    // SAFETY: the file is in use. Its kind is never taken from its memory.
     unsafe {
         if (*file).Memory == 0 return (*file).Mode
-        return (*file).Mode & session.KindMask | (*headAt(indexOfFile(file))).Mode & 0xfff
+        return (*file).Mode & session.KindMask | headOf(indexOfFile(file)).Words[headMode] & 0xfff
     }
 }
 
@@ -204,8 +232,7 @@ fn endName(index usize, time usize) void {
         if (*tree()).Files[file].Node == index { (*tree()).Files[file].Node = 0 }
         if (*tree()).Files[file].Links != 0 return
         if (*tree()).Files[file].Memory != 0 {
-            tellGone((*headAt(file)).Size.Load(.Relaxed))
-            discard call.TakeAway(call.None, headsFrom + file * page, headsFrom + file * page + page)
+            tellGone(headOf(file).Words[headSize])
             discard call.Drop((*tree()).Files[file].Memory - 1)
         }
         if (*tree()).Files[file].Data != 0 { dropText((*tree()).Files[file].Data, (*tree()).Files[file].Size) }
@@ -230,12 +257,15 @@ fn tellGone(size usize) void {
 
 // Tells those who have a file open how many names it has.
 fn tellHead(file usize, time usize) void {
-    // SAFETY: bounds: the file is in use, and its first page is shown while it has memory.
+    // SAFETY: bounds: the file is in use.
     unsafe {
         (*tree()).Files[file].Altered = time
         if (*tree()).Files[file].Memory == 0 return
-        (*headAt(file)).Links = (*tree()).Files[file].Links
-        (*headAt(file)).Altered.Store(time, .Relaxed)
+        var head = Head { Words = [0; 7] }
+        head.Words[headAltered] = time
+        head.Words[headLinks] = (*tree()).Files[file].Links
+        tellSome((*tree()).Files[file].Memory - 1, head, headAltered, 1)
+        tellSome((*tree()).Files[file].Memory - 1, head, headLinks, 1)
     }
 }
 
@@ -381,36 +411,18 @@ fn memoryOf(file usize) usize {
         if (*known).Memory != 0 return (*known).Memory - 1
         const memory = valueOr(call.NewMemory(session.FilePages), call.None)
         if memory == call.None return call.None
-        const from = headsFrom + file * page
-        const pages usize = 1 + ((*known).Size + page - 1) / page
-        const end = windowFrom + pages * page
-        if !fine(call.Map(call.None, call.Stretch {
-            Memory = memory Offset = 0 From = from End = from + page Rights = call.Read | call.Write
-            Private = false
-        })) {
-            discard call.Drop(memory)
-            return call.None
-        }
-        if (*known).Size != 0 {
-            if !fine(call.Map(call.None, call.Stretch {
-                Memory = memory Offset = 0 From = windowFrom End = end Rights = call.Read | call.Write
-                Private = false
-            })) {
-                discard call.TakeAway(call.None, from, from + page)
+        var done usize = 0
+        while done < (*known).Size {
+            var part = call.Part { Offset = page + done To = (*known).Data + done Size = (*known).Size - done }
+            if part.Size > mostCopied { part.Size = mostCopied }
+            if !fine(call.WriteMemory(memory, addressOf(part), 1, 0)) {
                 discard call.Drop(memory)
                 return call.None
             }
-            copy(windowFrom + page, (*known).Data, (*known).Size)
-            discard call.TakeAway(call.None, windowFrom, end)
+            done += part.Size
         }
-        const head = headAt(file)
-        (*head).Size.Store((*known).Size, .Relaxed)
-        (*head).Changed.Store((*known).Changed, .Relaxed)
-        (*head).Altered.Store((*known).Altered, .Relaxed)
-        (*head).Mode = (*known).Mode
-        (*head).Owners = (*known).Owners
-        (*head).Links = (*known).Links
-        (*head).Identity = identityOf(file)
+        tellSome(memory, Head { Words = [(*known).Size, (*known).Changed, (*known).Altered, (*known).Mode,
+            (*known).Owners, (*known).Links, identityOf(file)] }, headSize, 7)
         beginChange()
         (*known).Data = 0
         (*known).Memory = memory + 1
@@ -421,21 +433,22 @@ fn memoryOf(file usize) usize {
 
 // Tells about a file: size or number, mode, identity, links, time, and owners.
 fn tell(file usize, &message call.Message) void {
-    // SAFETY: bounds: the file is in use, and its first page is shown while it has memory.
+    // SAFETY: bounds: the file is in use.
     unsafe {
         const known = addressOf((*tree()).Files[file])
         message.Words[1] = (*known).Size
-        message.Words[2] = modeOf(known)
+        message.Words[2] = (*known).Mode
         message.Words[3] = identityOf(file)
         message.Words[4] = (*known).Links
         message.Words[5] = (*known).Changed
         message.Words[6] = (*known).Owners
         message.Words[7] = (*known).Altered
         if (*known).Memory == 0 return
-        const head = headAt(file)
-        message.Words[1] = (*head).Size.Load(.Acquire)
-        message.Words[5] = (*head).Changed.Load(.Relaxed)
-        message.Words[7] = (*head).Altered.Load(.Relaxed)
+        const head = headOf(file)
+        message.Words[1] = head.Words[headSize]
+        message.Words[2] = (*known).Mode & session.KindMask | head.Words[headMode] & 0xfff
+        message.Words[5] = head.Words[headChanged]
+        message.Words[7] = head.Words[headAltered]
     }
 }
 
@@ -622,7 +635,7 @@ fn swap(first usize, second usize, time usize) void {
 
 fn change(identity usize, what usize, mode usize, owners usize, time usize) usize {
     const known = fileWith(identity)
-    // SAFETY: the file is in use, and its first page is shown while it has memory.
+    // SAFETY: the file is in use.
     unsafe {
         if isNull(known) return session.NoFile
         const upper usize = 0xffffffff
@@ -636,10 +649,12 @@ fn change(identity usize, what usize, mode usize, owners usize, time usize) usiz
         } else { (*known).Mode = modeOf(known) }
         if (what & session.ChangeTime) != 0 { (*known).Changed = time }
         if (*known).Memory == 0 return 0
-        const head = headAt(indexOfFile(known))
-        (*head).Mode = (*known).Mode
-        (*head).Owners = (*known).Owners
-        if (what & session.ChangeTime) != 0 { (*head).Changed.Store(time, .Relaxed) }
+        var head = Head { Words = [0; 7] }
+        head.Words[headChanged] = time
+        head.Words[headMode] = (*known).Mode
+        head.Words[headOwners] = (*known).Owners
+        tellSome((*known).Memory - 1, head, headMode, 2)
+        if (what & session.ChangeTime) != 0 { tellSome((*known).Memory - 1, head, headChanged, 1) }
     }
     0
 }

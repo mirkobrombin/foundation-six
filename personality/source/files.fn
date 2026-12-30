@@ -595,10 +595,31 @@ fn isBoth(open *Open) bool {
     unsafe { return ((*open).Flags & (flagBoth | flagPath)) == flagBoth }
 }
 
+// Writes a few bytes to a file that is not shown, which pays as long as it does not happen often. Says whether
+// it did: when not, the bytes may be there, but the size and the time are not.
+fn copyDown(open *Open, at usize, size usize, from usize) bool {
+    var words [2]usize = [0, 0]
+    var parts [3]call.Part = [call.Part { Offset = 0 To = 0 Size = 8 }; 3]
+    // SAFETY: bounds: the core checks the parts. Two threads may count at once, which does no harm.
+    unsafe {
+        if (*open).At != 0 || (*open).End == 0 || (*open).Copies >= mostCopies || size > mostCopied ||
+            from > session.MostFile - mostCopied return false
+        (*open).Copies += 1
+        words[0] = now(0)
+        words[1] = from + size
+        // The bytes come first, so nobody who reads as far as the end sees less.
+        parts[0] = call.Part { Offset = page + from To = at Size = size }
+        parts[1] = call.Part { Offset = 8 To = pointerAddress(addressOf(words[0])) Size = 8 }
+        parts[2].To = pointerAddress(addressOf(words[1]))
+        return fine(call.WriteMemory((*open).End - 1, addressOf(parts[0]), 3, 1))
+    }
+}
+
 // Writes at a place of a file, or at its end. Gives how much.
 fn writeAt(open *Open, at usize, size usize, wanted usize, atEnd bool) usize {
     if !canWrite(open) return fail(session.BadNumber)
     if size == 0 return 0
+    if !atEnd && copyDown(open, at, size, wanted) return size
     const head = headOf(open)
     if isNull(head) return fail(session.NoMemory)
     // SAFETY: the file is shown as far as the largest one goes.
