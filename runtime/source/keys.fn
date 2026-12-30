@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import std.atomic
+import six.bytes
+import six.call
+import six.tty
+
+// What std.terminal asks for: the keys one by one instead of whole lines, and the size of the terminal whenever it
+// changes. One owner reads and the other one ends that, also while the first one waits.
+
+const noTerminalHere i32 = 2
+const didNotWork i32 = 3
+const wasEnded i32 = 4
+const cameData u32 = 1
+const cameSize u32 = 2
+const cameEnd u32 = 3
+
+// Settings of a terminal that hands over every key as it is and shows bytes as they are.
+const inputOff u32 = 0x532
+const outputOff u32 = 1
+const controlOn u32 = 0x30
+const localOff u32 = 0x800b
+
+@layout(c)
+struct Keyboard {
+    Lock atomic.Atomic<u32>
+    // Not 0 when it was ended. Whoever reads waits for that as well.
+    Ended atomic.Atomic<u32>
+    Shares usize
+    Size usize
+    Before Settings
+}
+
+@layout(c)
+struct Keyboards {
+    // Only one at a time, since the settings from before are to come back.
+    Taken atomic.Atomic<u32>
+}
+
+export c var keyboards Keyboards as six_runtime_keyboards = Keyboards {}
+
+fn keyboardAt(handle usize) *Keyboard {
+    // SAFETY: a handle is the address of a keyboard.
+    unsafe { return pointerFromAddress<*Keyboard>(handle) }
+}
+
+fn leaveKeyboard() void {
+    // SAFETY: the caller is the one that took it.
+    unsafe { keyboards.Taken.Store(0, .Release) }
+}
+
+// The rows and columns of the terminal behind the output, or 0 when one of them is not known.
+fn shownSize() usize {
+    var size usize = 0
+    // SAFETY: the place belongs to this function.
+    unsafe { if sizeOfTerminal(1, addressOf(size)) < 0 return 0 }
+    const seen = size & 0xffffffff
+    if (seen & 65535) == 0 || seen >> 16 == 0 { 0 } else { seen }
+}
+
+fn sayShown(size usize, &columns u16, &rows u16) void {
+    const wide = u16.From(size >> 16) else { 0 }
+    const high = u16.From(size & 65535) else { 0 }
+    columns = wide
+    rows = high
+}
+
+extern c fn openKeyboard(&reader usize, &controller usize, &columns u16, &rows u16) i32
+    as foundation_runtime_terminal_open {
+    reader = 0
+    controller = 0
+    columns = 0
+    rows = 0
+    // SAFETY: initialization: the block is new and has room for a keyboard.
+    unsafe {
+        if keyboards.Taken.Swap(1, .AcquireRelease) != 0 return noTerminalHere
+        const size = shownSize()
+        const at = needed(sizeOf<Keyboard>())
+        bytes.Clear(at, sizeOf<Keyboard>())
+        const keyboard = keyboardAt(at)
+        if size == 0 || terminalSettings(0, addressOf((*keyboard).Before)) < 0 {
+            giveBack(at)
+            leaveKeyboard()
+            return noTerminalHere
+        }
+        var settings = (*keyboard).Before
+        settings.Input = settings.Input & ~inputOff
+        settings.Output = settings.Output & ~outputOff
+        settings.Control = settings.Control | controlOn
+        settings.Local = settings.Local & ~localOff
+        settings.Letters[tty.LetterLeast] = 1
+        settings.Letters[tty.LetterTime] = 0
+        if changeSettings(0, addressOf(settings), false) < 0 {
+            giveBack(at)
+            leaveKeyboard()
+            return didNotWork
+        }
+        (*keyboard).Shares = 2
+        (*keyboard).Size = size
+        reader = at
+        controller = at
+        sayShown(size, &columns, &rows)
+    }
+    0
+}
+
+extern c fn endKeyboard(handle usize) void as foundation_runtime_terminal_abort {
+    if handle == 0 return
+    // SAFETY: the caller has a share.
+    unsafe {
+        const keyboard = keyboardAt(handle)
+        if (*keyboard).Ended.Swap(1, .AcquireRelease) != 0 return
+        discard changeSettings(0, addressOf((*keyboard).Before), false)
+        discard call.Wake((*keyboard).Ended, everybody)
+    }
+    leaveKeyboard()
+}
+
+fn closeKeyboard(handle usize) void {
+    if handle == 0 return
+    // SAFETY: ownership: the share is given up here, and the last one takes the block with it.
+    unsafe {
+        const keyboard = keyboardAt(handle)
+        take(addressOf((*keyboard).Lock))
+        (*keyboard).Shares -= 1
+        const isLast = (*keyboard).Shares == 0
+        drop(addressOf((*keyboard).Lock))
+        if isLast {
+            endKeyboard(handle)
+            giveBack(handle)
+        }
+    }
+}
+
+extern c fn closeKeyReader(handle usize) void as foundation_runtime_terminal_reader_close { closeKeyboard(handle) }
+
+extern c fn closeKeyControl(handle usize) void as foundation_runtime_terminal_controller_close {
+    endKeyboard(handle)
+    closeKeyboard(handle)
+}
+
+// An editor stops at the key that gives the line to a program, so that the program finds what was typed behind it.
+fn endsEditing(byte usize) bool { byte == 3 || byte == 4 || byte == 10 || byte == 13 }
+
+// Takes what is there. The caller has the lock of the terminal.
+fn takeKeys(open *Open, into usize, size usize, edits bool) usize {
+    // SAFETY: bounds: the caller has the room.
+    unsafe {
+        if !edits return tty.TakeTyped((*open).At, into, size)
+        var done usize = 0
+        while done < size && tty.TakeTyped((*open).At, into + done, 1) == 1 {
+            done += 1
+            if endsEditing(byteAt(into + done - 1)) break
+        }
+        return done
+    }
+}
+
+// Waits until there is something to say: that it was ended, another size, keys, or that nobody types any more.
+fn awaitKeys(open *Open, keyboard *Keyboard, into usize, room usize, edits bool, &got usize) u32 {
+    var list [7]call.Expected = [call.Expected { Address = 0 Value = 0 }; 7]
+    const settings = settingsOf(open)
+    // SAFETY: bounds: the list has room for four numbers and those of the orders. The memory stays while this program
+    // has the terminal open, and the keyboard while the caller has a share.
+    unsafe {
+        const typed = tty.TypedAt((*open).At)
+        const at = pointerAddress(addressOf(list[0]))
+        while true {
+            const front = (*frontOf(settings)).Load(.Acquire)
+            const seen = (*typed).ForReaders.Load(.SequentiallyConsistent)
+            const gone = lookAgain(addressOf((*settings).Gone))
+            if (*keyboard).Ended.Load(.Acquire) != 0 return 0
+            const size = shownSize()
+            if size != 0 && size != (*keyboard).Size {
+                (*keyboard).Size = size
+                return cameSize
+            }
+            if mayUse(open, front) {
+                takeSettings(open)
+                if tty.CanRead((*open).At) { got = takeKeys(open, into, room, edits) }
+                dropSettings(open)
+                if got != 0 {
+                    rouseWriters(typed)
+                    return cameData
+                }
+            }
+            if has(numberFrom(gone), tty.TypistGone) return cameEnd
+            var count = expect(at, 0, addressOf((*typed).ForReaders), numberFrom(seen))
+            count = expect(at, count, addressOf((*settings).Gone), numberFrom(gone))
+            count = expect(at, count, frontOf(settings), numberFrom(front))
+            count = expect(at, count, addressOf((*keyboard).Ended), 0)
+            pauseDeaf(at, count, 0)
+        }
+    }
+    0
+}
+
+fn readKeys(handle usize, limit usize, edits bool, &kind u32, &columns u16, &rows u16, &value usize) i32 {
+    kind = 0
+    columns = 0
+    rows = 0
+    value = 0
+    if handle == 0 return wasEnded
+    if limit == 0 || limit > mostPiece return 1
+    var why isize = 0
+    const address = useTerminal(0, &why)
+    if address == 0 return didNotWork
+    const room = if limit < tty.RingRoom { limit } else { tty.RingRoom }
+    const at = needed(room)
+    var got usize = 0
+    // SAFETY: the open file stays until `used`, and the caller has a share of the keyboard.
+    unsafe {
+        const open = openAt(address)
+        promiseTerminal(open)
+        const typed = tty.TypedAt((*open).At)
+        discard (*typed).ReadersWait.Add(1, .SequentiallyConsistent)
+        kind = awaitKeys(open, keyboardAt(handle), at, room, edits, &got)
+        discard (*typed).ReadersWait.Subtract(1, .Relaxed)
+        if kind == cameSize { sayShown((*keyboardAt(handle)).Size, &columns, &rows) }
+    }
+    if kind == cameData { value = copied(at, got) }
+    giveBack(at)
+    used(address)
+    if kind == 0 { wasEnded } else { 0 }
+}
+
+extern c fn readAll(handle usize, limit usize, &kind u32, &columns u16, &rows u16, &value usize) i32
+    as foundation_runtime_terminal_read { readKeys(handle, limit, false, &kind, &columns, &rows, &value) }
+
+extern c fn readForEditing(handle usize, limit usize, &kind u32, &columns u16, &rows u16, &value usize) i32
+    as foundation_runtime_terminal_read_edit { readKeys(handle, limit, true, &kind, &columns, &rows, &value) }

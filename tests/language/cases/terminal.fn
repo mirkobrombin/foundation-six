@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.tests.terminal
+
+import std.bytes
+import std.format
+import std.io
+import std.process
+import std.terminal
+import std.text
+
+// The program starts itself in a terminal, types, and shows what it did with the keys.
+
+fn lineFrom() String {
+    const reading = spawn io.ReadStdinLine()
+    match $reading.wait() {
+        Ok(found): {
+            match found {
+                Some(line): { return line }
+                None: { return "nothing" }
+            }
+        }
+        Err(error): {
+            discard error
+            return "failed"
+        }
+    }
+}
+
+fn showKeys(value bytes.Bytes) String {
+    var shown = ""
+    const size = value.Len() else { return "closed" }
+    for index in 0..size {
+        const key = value.At(index) else { return "short" }
+        shown = shown + " " + format.U64(key)
+    }
+    shown
+}
+
+fn showSize(size terminal.Size) String { format.U16(size.Columns) + "x" + format.U16(size.Rows) }
+
+// Tells what comes until the key q, and then leaves the terminal as it was.
+fn keys(edits bool) i32 {
+    const opened = terminal.Open() else { return 40 }
+    match terminal.Open() {
+        Ok(second): {
+            discard second
+            return 41
+        }
+        Err(error): { discard error }
+    }
+    const terminal.Terminal { Size Reader Controller } = opened
+    print("open " + showSize(Size) + "\r")
+    var reader = Reader
+    var controller = Controller
+    while true {
+        const reading = if edits { spawn terminal.ReadEdit($reader, 100) } else { spawn terminal.Read($reader, 100) }
+        const terminal.ReadOutcome { Reader as back Value } = $reading.wait()
+        reader = back
+        const event = Value else { return 42 }
+        match event {
+            Data(value): {
+                const shown = showKeys(value)
+                print("keys" + shown + "\r")
+                if text.EndsWith(shown, " 113") break
+            }
+            Resize(value): { print("size " + showSize(value) + "\r") }
+            EOF: {
+                print("end\r")
+                break
+            }
+        }
+    }
+    // A read that waits ends when the other owner closes.
+    const last = spawn terminal.Read($reader, 100)
+    discard controller.Close()
+    const terminal.ReadOutcome { Reader as back Value } = $last.wait()
+    discard back
+    match Value {
+        Ok(event): { discard event }
+        Err(error): {
+            match error {
+                Closed: { print("closed") }
+                _: { print("wrong") }
+            }
+        }
+    }
+    7
+}
+
+// Reads what the terminal shows until some words are there, or until its end, and prints it.
+fn until($reader own process.PTYReader, wanted String) own process.PTYReader {
+    var current = reader
+    var all = ""
+    var isEnd = false
+    while !isEnd {
+        const reading = spawn process.ReadPTY($current, 4096)
+        const process.PTYReadOutcome { Reader as back Value } = $reading.wait()
+        current = back
+        match Value {
+            Ok(piece): {
+                match piece {
+                    Some(some): {
+                        const more = some.Text() else { "?" }
+                        all = all + more
+                        isEnd = len(wanted) != 0 && text.Contains(all, wanted)
+                    }
+                    None: { isEnd = true }
+                }
+            }
+            Err(error): {
+                discard error
+                all = all + "?"
+                isEnd = true
+            }
+        }
+    }
+    print("shown [" + plain(all) + "]")
+    current
+}
+
+// The byte of a key such as Ctrl and C, which has the letter behind a caret here. ^? is the one that takes back.
+fn keyBytes(keys String) own bytes.Bytes {
+    const made = bytes.NewBuilder(100) else { panic("no room") }
+    var builder = made
+    var isControl = false
+    for index in 0..text.ByteLen(keys) {
+        const letter = text.ByteAt(keys, index) else { panic("no letter") }
+        if !isControl && letter == 94 {
+            isControl = true
+            continue
+        }
+        const key = if !isControl { letter } else if letter == 63 { 127 } else { letter - 64 }
+        builder.WriteByte(key) else { panic("no room") }
+        isControl = false
+    }
+    const value = builder.Finish() else { panic("no keys") }
+    value
+}
+
+fn typing($writer own process.PTYWriter, keys String) own process.PTYWriter {
+    const value = keyBytes(keys)
+    const writing = spawn process.WritePTY($writer, $value)
+    const process.PTYWriteOutcome { Writer Value } = $writing.wait()
+    Value else { panic("could not type") }
+    Writer
+}
+
+fn begin(word String) own process.PTY {
+    const program = process.Executable() else { panic("no path of its own") }
+    const none [0]String = []
+    const prepared = process.OpenPTY([program, text.Copy(word)], none, $process.DefaultPTYOptions()) else { panic("no command") }
+    const starting = spawn process.StartPTY($prepared)
+    const started = $starting.wait() else { panic("no terminal") }
+    started
+}
+
+fn left($waiter own process.PTYWaiter) void {
+    const waiting = spawn process.WaitPTY($waiter)
+    match $waiting.wait() {
+        Ok(code): { print("left " + format.I32(code)) }
+        Err(error): {
+            discard error
+            print("lost")
+        }
+    }
+}
+
+fn tryKeys(word String) void {
+    const process.PTY { Reader Writer Controller Waiter } = begin(word)
+    var controller = Controller
+    const first = until($Reader, "80x24\r\n")
+    controller.Resize(120, 40) else { panic("no size") }
+    const second = until($first, "120x40\r\n")
+    var writer = typing($Writer, "ab\r")
+    const third = until($second, " 13\r\n")
+    writer = typing($writer, "^C^Dq")
+    discard until($third, "")
+    discard writer
+    left($Waiter)
+    discard controller
+}
+
+// The text without returns, and with < for each step back of the cursor.
+fn plain(seen String) String {
+    var shown = ""
+    for index in 0..text.ByteLen(seen) {
+        const letter = text.Slice(seen, index, index + 1) else { "?" }
+        const byte = text.ByteAt(seen, index) else { 0 }
+        if byte != 13 { shown = shown + if byte == 8 { "<" } else { letter } }
+    }
+    shown
+}
+
+// Whole lines, with a letter that is taken back, and an end instead of the second one.
+fn tryLines() void {
+    const process.PTY { Reader Writer Controller Waiter } = begin("line")
+    var writer = typing($Writer, "ab^?c\n")
+    const first = until($Reader, "]\r\n")
+    writer = typing($writer, "de^D^D")
+    discard until($first, "")
+    discard writer
+    left($Waiter)
+    discard Controller
+}
+
+// The key for an interruption ends it, and so does whoever may end it.
+fn tryEnds() void {
+    const process.PTY { Reader Writer Controller Waiter } = begin("wait")
+    const writer = typing($Writer, "^C")
+    discard until($Reader, "")
+    discard writer
+    left($Waiter)
+    discard Controller
+    const process.PTY { Reader as reader Writer as other Controller as control Waiter as waiter } = begin("wait")
+    var controller = control
+    discard controller.Abort()
+    left($waiter)
+    discard reader
+    discard other
+}
+
+fn main(words [String]) i32 {
+    if len(words) != 0 {
+        if words[0] == "keys" return keys(false)
+        if words[0] == "edit" return keys(true)
+        if words[0] == "line" {
+            print("line [" + lineFrom() + "]")
+            print("then [" + lineFrom() + "]")
+            return 3
+        }
+        // Waits for a line that never comes.
+        discard lineFrom()
+        return 4
+    }
+    tryKeys("keys")
+    tryKeys("edit")
+    tryLines()
+    tryEnds()
+    0
+}

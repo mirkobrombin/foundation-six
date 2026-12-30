@@ -67,8 +67,9 @@ fn rouseWriters(ring *tty.Ring) void {
     unsafe { rouse(addressOf((*ring).WritersWait), addressOf((*ring).ForWriters)) }
 }
 
-// Waits until a ring changes, somebody goes away, or the job in front is another one. True when an order came first.
-fn pauseAtTerminal(open *Open, number *const atomic.Atomic<u32>, seen u32, gone u32, front u32, until usize) bool {
+// Waits until a ring changes, somebody goes away, or the job in front is another one. True when an order came first
+// and the caller hears those.
+fn pauseAtTerminal(open *Open, number *const atomic.Atomic<u32>, seen u32, gone u32, front u32, until usize, hears bool) bool {
     // SAFETY: bounds: the list has room for three numbers and those of the orders.
     unsafe {
         const settings = settingsOf(open)
@@ -76,7 +77,10 @@ fn pauseAtTerminal(open *Open, number *const atomic.Atomic<u32>, seen u32, gone 
         list[0] = call.Expected { Address = pointerAddress(number) Value = numberFrom(seen) }
         list[1] = call.Expected { Address = pointerAddress(addressOf((*settings).Gone)) Value = numberFrom(gone) }
         list[2] = call.Expected { Address = pointerAddress(frontOf(settings)) Value = numberFrom(front) }
-        return pauseOnAny(pointerAddress(addressOf(list[0])), 3, until)
+        const at = pointerAddress(addressOf(list[0]))
+        if hears return pauseOnAny(at, 3, until)
+        pauseDeaf(at, 3, until)
+        return false
     }
 }
 
@@ -117,7 +121,7 @@ fn readTerminal(open *Open, into usize, size usize) usize {
                 dropSettings(open)
                 if isDone break
             }
-            if pauseAtTerminal(open, addressOf((*typed).ForReaders), seen, gone, front, patience.Date) {
+            if pauseAtTerminal(open, addressOf((*typed).ForReaders), seen, gone, front, patience.Date, true) {
                 part = isError | interrupted
                 break
             }
@@ -185,7 +189,7 @@ fn writeTerminal(open *Open, from usize, size usize) usize {
                 discard (*shown).WritersWait.Add(1, .SequentiallyConsistent)
                 continue
             }
-            if pauseAtTerminal(open, addressOf((*shown).ForWriters), seen, gone, front, 0) {
+            if pauseAtTerminal(open, addressOf((*shown).ForWriters), seen, gone, front, 0, true) {
                 if done == 0 { done = isError | interrupted }
                 break
             }
@@ -196,7 +200,7 @@ fn writeTerminal(open *Open, from usize, size usize) usize {
 }
 
 // Takes what the terminal shows. Without any program that has it open this is an error at the end, as on Linux.
-fn readShown(open *Open, into usize, size usize) usize {
+fn readShown(open *Open, into usize, size usize, hears bool) usize {
     if size == 0 return 0
     promiseTerminal(open)
     const settings = settingsOf(open)
@@ -217,7 +221,7 @@ fn readShown(open *Open, into usize, size usize) usize {
                 part = isError | broken
                 break
             }
-            if pauseAtTerminal(open, addressOf((*shown).ForReaders), seen, gone, front, 0) {
+            if pauseAtTerminal(open, addressOf((*shown).ForReaders), seen, gone, front, 0, hears) {
                 part = isError | interrupted
             }
         }
@@ -227,8 +231,8 @@ fn readShown(open *Open, into usize, size usize) usize {
     part
 }
 
-// Types into the terminal.
-fn typeInto(open *Open, from usize, size usize) usize {
+// Types into the terminal. Without any program that has it open this is an error, as on Linux.
+fn typeInto(open *Open, from usize, size usize, hears bool) usize {
     promiseTerminal(open)
     const settings = settingsOf(open)
     var done usize = 0
@@ -241,6 +245,10 @@ fn typeInto(open *Open, from usize, size usize) usize {
             const front = (*frontOf(settings)).Load(.Acquire)
             const seen = (*typed).ForWriters.Load(.SequentiallyConsistent)
             const gone = lookAgain(addressOf((*settings).Gone))
+            if has(numberFrom(gone), tty.ProgramsGone) {
+                if done == 0 { done = isError | broken }
+                break
+            }
             takeSettings(open)
             const part = tty.Type((*open).At, from + done, size - done)
             dropSettings(open)
@@ -258,7 +266,7 @@ fn typeInto(open *Open, from usize, size usize) usize {
                 discard (*typed).WritersWait.Add(1, .SequentiallyConsistent)
                 continue
             }
-            if pauseAtTerminal(open, addressOf((*typed).ForWriters), seen, gone, front, 0) {
+            if pauseAtTerminal(open, addressOf((*typed).ForWriters), seen, gone, front, 0, hears) {
                 if done == 0 { done = isError | interrupted }
                 break
             }
@@ -280,14 +288,32 @@ fn sendKeys(open *Open, bits usize) void {
             return
         }
         if (*open).Drives == 0 return
+        take(addressOf(children.Lock))
         for number in one..32 {
+            if !has(bits, bitOf(number)) continue
             // Nobody would let a program go on that a key halts.
             const meaning = meaningOf(number)
             const orderly = match meaning {
                 Halt: call.Others.Nothing
                 _: meaning
             }
-            if has(bits, bitOf(number)) { discard call.Order((*open).Drives, bitOf(number), orderly) }
+            noteDriven(open, number)
+            discard call.Order((*open).Drives, bitOf(number), orderly)
+        }
+        drop(addressOf(children.Lock))
+    }
+}
+
+// Remembers which order ends the program that was started on a terminal. The caller has the lock of the children.
+fn noteDriven(open *Open, number usize) void {
+    match meaningOf(number) {
+        End: {}
+        _: { return }
+    }
+    // SAFETY: the lock guards the children.
+    unsafe {
+        for each in one..(children.Used + 1) {
+            if (*childAt(each)).IsUsed && (*childAt(each)).DrivenBy == pointerAddress(open) { noteOrder(each, number) }
         }
     }
 }
@@ -297,7 +323,14 @@ fn hangUp(open *Open) void {
     // SAFETY: the caller has the last share of the open file.
     unsafe {
         if (*open).Drives == 0 return
+        // A program that is about to begin can close the last share, and then this thread has the lock.
+        const isMine = takeIfFree(addressOf(children.Lock))
+        if isMine { noteDriven(open, 1) }
         discard call.Order((*open).Drives, 1, .End)
+        for each in one..(children.Used + 1) {
+            if isMine && (*childAt(each)).DrivenBy == pointerAddress(open) { (*childAt(each)).DrivenBy = 0 }
+        }
+        if isMine { drop(addressOf(children.Lock)) }
         discard call.Drop((*open).Drives)
         (*open).Drives = 0
     }
@@ -431,8 +464,9 @@ extern c fn driveProgram(file i32, child usize) isize as six_drive {
         take(addressOf(children.Lock))
         const isThere = isChild(child)
         const purse = if isThere { valueOr(call.Copy((*childAt(child)).Purse, call.All), call.None) } else { call.None }
-        drop(addressOf(children.Lock))
         const isGood = (*open).Kind == start.Typist && purse != call.None
+        if isGood { (*childAt(child)).DrivenBy = address }
+        drop(addressOf(children.Lock))
         if isGood {
             if (*open).Drives != 0 { discard call.Drop((*open).Drives) }
             (*open).Drives = purse
@@ -550,7 +584,11 @@ extern c fn changeSize(file i32, size usize) isize as six_change_terminal_size {
     // SAFETY: the open file stays until `used`.
     unsafe {
         const open = openAt(address)
-        if (*settingsOf(open)).Size.Swap(size, .AcquireRelease) != size { sendKeys(open, bitOf(28)) }
+        if (*settingsOf(open)).Size.Swap(size, .AcquireRelease) != size {
+            // Whoever waits for keys may want to know the size too.
+            rouseReaders(tty.TypedAt((*open).At))
+            sendKeys(open, bitOf(28))
+        }
     }
     used(address)
     0

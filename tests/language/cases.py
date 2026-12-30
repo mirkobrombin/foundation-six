@@ -16,7 +16,7 @@ WORDS = {
     "time-filesystem": ["fs/lines.jsonl"],
     "filesystem-directory": ["fs"],
     "plugin-wasm-discovery": ["wasm-discovery"],
-    "package-primitives": ["."],
+    "package-primitives": ["/work"],
     "cpio": ["fs", "cpio-output"],
 }
 VARIABLES = {"environment": ["FOUNDATION_ENV_TEST=foundation env value"]}

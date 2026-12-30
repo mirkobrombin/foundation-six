@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.runtime
+
+import six.start
+
+// A command with a terminal of its own, into which this program types. Four owners share it as they share a command
+// with pipes: who reads what it shows, who types, who sets the size and may end it, and who waits for its end. The
+// terminal goes away with the last one.
+
+const mostShown usize = 65536
+
+fn sizeFrom(columns u16, rows u16) usize { usize.From(rows) | usize.From(columns) << 16 }
+
+extern c fn startInTerminal(command usize, columns u16, rows u16, &reader usize, &writer usize, &controller usize,
+    &waiter usize) i32 as foundation_runtime_process_pty_start {
+    reader = 0
+    writer = 0
+    controller = 0
+    waiter = 0
+    if command == 0 return isShut
+    // SAFETY: the caller keeps the command for the call.
+    unsafe {
+        const given = commandAt(command)
+        if (*given).Input != 0 || (*given).Output != 0 || (*given).Errors != 0 || (*given).Merges return wrongWord
+    }
+    if columns == 0 || rows == 0 return wrongWord
+    var ends [2]i32 = [itsOwn, itsOwn]
+    // SAFETY: bounds: there is room for both numbers.
+    unsafe { if newTerminal(addressOf(ends[0]), sizeFrom(columns, rows)) < 0 return noRoomLeft }
+    var why i32 = 0
+    const inside = Streams { Input = ends[1] Output = ends[1] Errors = ends[1] Terminal = ends[1] }
+    const number = startCommand(command, inside, &why)
+    closeOwn(ends[1])
+    if why != 0 {
+        closeOwn(ends[0])
+        return why
+    }
+    // The keys that are orders reach it until something leads the terminal.
+    discard driveProgram(ends[0], number)
+    const at = newBeside(number, 4, [itsOwn, itsOwn, itsOwn], ends[0])
+    reader = newHold(at, toRead)
+    writer = newHold(at, toWrite)
+    controller = newHold(at, mayEnd)
+    waiter = newHold(at, mayWait)
+    0
+}
+
+// The terminal of a hold for the time of a call, or 0.
+fn useTerminalOf(handle usize, kind usize) usize {
+    if handle == 0 return 0
+    // SAFETY: the caller keeps the hold for the call.
+    unsafe { return if (*holdAt(handle)).Kind == kind { use((*besideOf(holdAt(handle))).Terminal) } else { 0 } }
+}
+
+extern c fn readTerminalOf(handle usize, limit usize, &result usize) i32 as foundation_runtime_process_pty_read {
+    result = 0
+    const address = useTerminalOf(handle, toRead)
+    if address == 0 return isShut
+    const isRight = limit != 0 && limit <= mostPiece
+    var status = wrongWord
+    if isRight {
+        const room = if limit < mostShown { limit } else { mostShown }
+        const at = needed(room)
+        // SAFETY: bounds: the block has the room, and the new sequence as many bytes as came.
+        unsafe {
+            const got = readShown(openAt(address), at, room, false)
+            // It ends when no program has the terminal any more.
+            status = if (got & isError) == 0 { 0 } else { atEnd }
+            if status == 0 { result = copied(at, got) }
+        }
+        giveBack(at)
+    }
+    used(address)
+    status
+}
+
+extern c fn typeForCommand(handle usize, value usize) i32 as foundation_runtime_process_pty_write {
+    const address = useTerminalOf(handle, toWrite)
+    if address == 0 return isShut
+    var status = wrongWord
+    if value != 0 {
+        // SAFETY: the caller keeps the bytes for the call.
+        unsafe {
+            const size = (*sequence(value)).Length
+            const done = typeInto(openAt(address), (*sequence(value)).Data, size, false)
+            status = if done == size { 0 } else { failedToDo }
+        }
+    }
+    used(address)
+    status
+}
+
+extern c fn resizeForCommand(handle usize, columns u16, rows u16) i32 as foundation_runtime_process_pty_resize {
+    if handle == 0 return isShut
+    if columns == 0 || rows == 0 return wrongWord
+    // SAFETY: the caller keeps the hold for the call.
+    unsafe {
+        if (*holdAt(handle)).Kind != mayEnd return isShut
+        return if changeSize((*besideOf(holdAt(handle))).Terminal, sizeFrom(columns, rows)) < 0 { failedToDo } else { 0 }
+    }
+}
+
+extern c fn waitInTerminal(handle usize, &code i32) i32 as foundation_runtime_process_pty_wait { waitForBeside(handle, &code) }
+
+extern c fn abortInTerminal(handle usize) void as foundation_runtime_process_pty_abort { abortBeside(handle) }
+
+extern c fn closeTerminalReader(handle usize) void as foundation_runtime_process_pty_reader_close { closeBeside(handle) }
+
+extern c fn closeTerminalWriter(handle usize) void as foundation_runtime_process_pty_writer_close { closeBeside(handle) }
+
+extern c fn closeTerminalControl(handle usize) void as foundation_runtime_process_pty_controller_close { closeBeside(handle) }
+
+extern c fn closeTerminalWaiter(handle usize) void as foundation_runtime_process_pty_waiter_close { closeBeside(handle) }

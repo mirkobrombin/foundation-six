@@ -61,11 +61,12 @@ struct Command {
     Timeout usize
 }
 
-// Which open files become the first three numbers of a command, and which of them belong to it alone.
+// Which open files become the first three numbers of a command, and the terminal that it belongs to.
 struct Streams {
     Input i32
     Output i32
     Errors i32
+    Terminal i32
 }
 
 const itsOwn i32 = -1
@@ -334,7 +335,7 @@ fn startWithFiles(handle usize, streams Streams, files Command, &why i32) usize 
         const toOutput = if output >= 0 { output } else { streams.Output }
         var toErrors = if errors >= 0 { errors } else { streams.Errors }
         if isShared || files.Merges { toErrors = if toOutput >= 0 { toOutput } else { 1 } }
-        number = startIn(handle, Streams { Input = toInput Output = toOutput Errors = toErrors }, &why)
+        number = startIn(handle, Streams { Input = toInput Output = toOutput Errors = toErrors Terminal = streams.Terminal }, &why)
     }
     closeOwn(input)
     closeOwn(output)
@@ -383,7 +384,7 @@ fn startFrom(command *Command, from Beginning, streams Streams, &why i32) usize 
             Folder = atHere Limit = 0 Name = pointerFromAddress<*const u8>(program) NameSize = length
             Words = pointerFromAddress<*const usize>((*command).Words.At)
             Variables = pointerFromAddress<*const usize>(list)
-            Opens = addressOf(pairs[0]) OpenCount = 3 Job = 0 Terminal = -1
+            Opens = addressOf(pairs[0]) OpenCount = 3 Job = 0 Terminal = streams.Terminal
         }
         var outcome = isError | missing
         if hasSlash(program, length) {
@@ -649,7 +650,7 @@ extern c fn runCaught(
         return noRoomLeft
     }
     var why i32 = 0
-    const number = startCommand(handle, Streams { Input = itsOwn Output = first[1] Errors = second[1] }, &why)
+    const number = startCommand(handle, Streams { Input = itsOwn Output = first[1] Errors = second[1] Terminal = itsOwn }, &why)
     closeOwn(first[1])
     closeOwn(second[1])
     if why == 0 { why = catchChild(number, first[0], second[0], limit, date, &code, &output, &errors) }
@@ -685,7 +686,7 @@ fn catchChild(number usize, fromOutput i32, fromErrors i32, limit usize, date us
 fn runWith(handle usize, files Command, &code i32) i32 {
     var why i32 = 0
     const date = deadlineOf(files.Timeout)
-    const number = startWithFiles(handle, Streams { Input = itsOwn Output = itsOwn Errors = itsOwn }, files, &why)
+    const number = startWithFiles(handle, Streams { Input = itsOwn Output = itsOwn Errors = itsOwn Terminal = itsOwn }, files, &why)
     if why != 0 return why
     var isLate = false
     code = finishChild(number, date, &isLate)
@@ -730,7 +731,7 @@ extern c fn giveWay(handle usize) i32 as foundation_runtime_process_replace {
         const command = commandAt(handle)
         if (*command).Home != 0 || !(*command).Inherits || (*command).Variables.Count != 0 return wrongWord
     }
-    const number = startCommand(handle, Streams { Input = itsOwn Output = itsOwn Errors = itsOwn }, &why)
+    const number = startCommand(handle, Streams { Input = itsOwn Output = itsOwn Errors = itsOwn Terminal = itsOwn }, &why)
     if why != 0 return why
     // Whoever reads or writes on the other side counts only the new program.
     for file in 0..3 { discard close(file) }
@@ -807,6 +808,7 @@ fn runStages(handle usize, output i32, errors i32) i32 {
             const stage = stageAt(handle, started)
             const streams = Streams {
                 Input = inbound Output = if isLast { output } else { between[1] } Errors = errors
+                Terminal = itsOwn
             }
             (*stage).Number = startCommand((*stage).Command, streams, &status)
             closeOwn(inbound)
