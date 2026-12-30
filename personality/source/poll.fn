@@ -3,6 +3,7 @@ package six.personality
 
 import std.atomic
 import six.call
+import six.pairs
 import six.session
 import six.tty
 
@@ -21,6 +22,8 @@ const readyHalfEnd usize = 0x2000
 
 const setOnce usize = 1 << 30
 const setEdge usize = 1 << 31
+// A file in a set about which the program wants to hear, if only of its end.
+const isWanted usize = 1 << 32
 
 /// A file and what somebody wants to know about it.
 @layout(c)
@@ -121,6 +124,7 @@ fn readiness(open *Open) usize {
             isTerminal: { return terminalReady(open) }
             isMaster: { return terminalReady(open) }
             isSet: { return if anyReady(open) { readyIn | readyRead } else { 0 } }
+            isSocket: { return socketReady(open) }
             isSignals: { return if (pendingHere() & (*open).Size) != 0 { readyIn | readyRead } else { 0 } }
             _: { return readyIn | readyOut | readyRead | readyWrite }
         }
@@ -141,6 +145,7 @@ fn ageOf(open *Open) usize {
             isCounter: {}
             isTerminal: { return ageOfTerminal(open) }
             isMaster: { return ageOfTerminal(open) }
+            isSocket: { return ageOfSocket(open) }
             isSignals: { return usize.From(queue.News.Load(.Acquire)) + 1 }
             _: { return 1 }
         }
@@ -223,6 +228,7 @@ fn bellOf(open *Open, events usize, writes bool) usize {
     // SAFETY: the memory of the opening stays while the number is open.
     unsafe {
         const kind = (*open).Kind
+        if kind == isSocket return bellOfSocket(open, events, writes)
         const wanted = if writes { readyOut | readyWrite } else { readyIn | readyRead }
         // Everybody hears of the other end's leaving, whatever they want.
         const wants = (events & wanted) != 0
@@ -257,6 +263,9 @@ fn waitReady(count usize, until usize, bell usize, heard usize) usize {
     const list = scratch() + mostNumbers * sizeOf<Interest>()
     var waits usize = 0
     var others = false
+    // The numbers in the list that belong to sockets, one bit each.
+    var talks [4]usize = [0; 4]
+    const one usize = 1
     // SAFETY: bounds: the list has room for the most waits.
     unsafe {
         if bell != 0 {
@@ -276,6 +285,7 @@ fn waitReady(count usize, until usize, bell usize, heard usize) usize {
                     continue
                 }
                 setWord(list + waits * 16, at)
+                if (*open).Kind == isSocket { talks[waits / 64] = talks[waits / 64] | one << waits % 64 }
                 waits += 1
             }
         }
@@ -286,8 +296,11 @@ fn waitReady(count usize, until usize, bell usize, heard usize) usize {
             // The alert that ended the last wait, or one for a lock before, may stand for an alarm.
             lookAlarms()
             for index in none..waits {
-                const seen = (*counter(word(list + index * 16))).Load(.SequentiallyConsistent)
-                setWord(list + index * 16 + 8, usize.From(seen))
+                const at = word(list + index * 16)
+                const talk = (talks[index / 64] >> index % 64 & 1) != 0
+                setWord(list + index * 16 + 8, if talk { pairs.Settle(at) } else {
+                    usize.From((*counter(at)).Load(.SequentiallyConsistent))
+                })
             }
             ready = lookAll(count)
             if ready != 0 break
@@ -455,6 +468,7 @@ fn newShared(kind usize, size usize, flags usize) usize {
     if memory == call.None return fail(session.NoMemory)
     take(filesLock())
     const from = showShared(memory, pagesUp(size))
+    if from != 0 && kind != isSet { keepShare(from, pagesUp(size), memory) }
     const made = if from == 0 { fail(session.NoMemory) } else {
         number(0, Open {
             Kind = kind Users = 1 Size = 0 Mode = 0x180 Identity = from Flags = flagBoth | flags & flagNoWait
@@ -462,7 +476,10 @@ fn newShared(kind usize, size usize, flags usize) usize {
             Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
         }, (flags & flagClose) != 0)
     }
-    if failed(made) && from != 0 { discard call.TakeAway(call.None, from, from + pagesUp(size)) }
+    if failed(made) && from != 0 {
+        forgetShare(from)
+        discard call.TakeAway(call.None, from, from + pagesUp(size))
+    }
     drop(filesLock())
     // Others may get the memory of a counter, so that they can add to it.
     if failed(made) || kind != isCounter { discard call.Drop(memory) }
@@ -498,7 +515,7 @@ fn changeSet(number usize, what usize, file usize, event usize) usize {
         }
         if why == 0 {
             if what == 2 { *member = Member { Used = 0 Events = 0 Data = 0 Told = 0 } } else {
-                *member = Member { Used = 1 Events = half(event) Data = half(event + 4) | half(event + 8) << 32
+                *member = Member { Used = 1 Events = half(event) | isWanted Data = half(event + 4) | half(event + 8) << 32
                     Told = 0 }
                 if file >= (*set).High.Load(.Relaxed) { (*set).High.Store(file + 1, .Release) }
             }

@@ -209,7 +209,8 @@ step the screen that was drawn in parts has to be the same as one that is drawn 
     tests/compositor/disk.sh DISK
     tests/compositor/watch.py panes.cpio DISK
 
-In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile.
+In `system/frailpanes.services` the screen fails every 1.1 seconds meanwhile. Programs for Linux can have windows too, see
+[linux.md](linux.md).
 
 ## Input
 

@@ -10,7 +10,7 @@ import six.store
 // programs with the runtime. Nobody waits here, `Await` gives the number to wait for.
 
 extern c fn makeParcel(pair usize, handles *const usize, count usize) usize as six_parcel
-extern c fn unpackOne(key usize, left *usize) usize as six_unpack
+extern c fn unpackOne(key usize, left *usize, words *usize) usize as six_unpack
 
 const none usize = 0
 const page usize = store.PageSize
@@ -26,6 +26,14 @@ enum State {
     Open
     /// The other side is gone, or did something that no program does.
     Over
+}
+
+/// Memory that came from the other side. Its bytes begin at a place within, and are as many as it says, or 0 for all.
+@layout(c)
+struct Gift {
+    Handle usize
+    From usize
+    Size usize
 }
 
 struct Line {
@@ -99,7 +107,7 @@ methods Line {
 
     /// Takes what came. The handles belong to the caller, and those of the memory for some bytes are never later than
     /// they are.
-    fn Take(&self, &handles array.Array<usize>) array.Array<u8> {
+    fn Take(&self, &gifts array.Array<Gift>) array.Array<u8> {
         var bytes = array.New<u8>()
         var room [4096]u8 = [0; 4096]
         // Not all at once, so that the others get their turn.
@@ -111,25 +119,26 @@ methods Line {
                     if trouble != .Nothing { self.isOver = true }
                     return bytes
                 }
-                if got.Key != 0 { self.open(got.Key, &handles) }
+                if got.Key != 0 { self.open(got.Key, &gifts) }
                 for at in none..got.Size { bytes.Push(room[at]) }
             }
         }
         bytes
     }
 
-    fn open(&self, key usize, &handles array.Array<usize>) void {
+    fn open(&self, key usize, &gifts array.Array<Gift>) void {
         var left usize = 1
         while left != 0 {
-            // SAFETY: the number lives as long as the call.
+            var words [2]usize = [0, 0]
+            // SAFETY: the numbers live as long as the call.
             unsafe {
-                const handle = unpackOne(key, addressOf(left))
-                if handle == call.None || len(handles) == mostHandles {
+                const handle = unpackOne(key, addressOf(left), addressOf(words[0]))
+                if handle == call.None || len(gifts) == mostHandles {
                     if handle != call.None { discard call.Drop(handle) }
                     self.isOver = true
                     return
                 }
-                handles.Push(handle)
+                gifts.Push(Gift { Handle = handle From = words[0] Size = words[1] })
             }
         }
     }

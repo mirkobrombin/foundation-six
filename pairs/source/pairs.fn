@@ -30,7 +30,8 @@ const Second usize = 1
 // number, what it said to end, how often it sent a key, how many bytes it wrote and read, and its keys.
 const sideRoom usize = 1024
 const eventAt usize = 0
-const waitsAt usize = 4
+/// How far the number of those who wait lies behind the one that they wait for.
+const WaitsAt usize = 32
 const shutAt usize = 8
 const keysAt usize = 12
 /// Where a service says to the first end that it has its turn, with 1.
@@ -40,6 +41,8 @@ const readAt usize = 128
 const marksAt usize = 512
 // No pair ever moves so many bytes. The other side can write such numbers all the same.
 const mostCount usize = 1 << 62
+// What the programs of a side want the other one to know. It means nothing here.
+const wishAt usize = 192
 /// So many keys can be on their way in one direction.
 const MostKeys usize = 32
 
@@ -54,6 +57,16 @@ const noMoreReads usize = 2
 
 // In front of each message: its size, its key, and when it was sent.
 const headSize usize = 24
+
+// In the place of a key: what was written with one ends here, so nothing behind it is read along.
+const border usize = 1
+
+/// Several stretches that are written or read as one: a list of `store.Piece` at an address.
+@layout(c)
+struct Pieces {
+    List usize
+    Count usize
+}
 
 /// How bytes go.
 enum Form {
@@ -84,16 +97,17 @@ struct End {
     At usize
     Room usize
     Side usize
-    /// Whether bytes go as messages.
-    HasBorders bool
+    /// 1 when bytes go as messages, and 0 when not.
+    HasBorders usize
     /// Memory of the pair, and that of the programs with this end.
     Memory usize
     Own usize
     /// Whoever has a copy of this token has this end as far as the other side knows.
     Token usize
-    name usize
-    placeToken usize
-    goneToken usize
+    /// The place of this program among those with this end, or 0, and what tells that it is gone.
+    Name usize
+    PlaceToken usize
+    GoneToken usize
 }
 
 /// What came.
@@ -154,6 +168,19 @@ fn NewPair(room usize) Result<usize, call.Refusal> {
     .Ok(memory)
 }
 
+/// Writes the number of a side for the other one, for whoever does not show the memory.
+fn LeaveWish(memory usize, side usize, wish usize) void {
+    // SAFETY: the part lives as long as the call.
+    unsafe {
+        const part = call.Part {
+            Offset = side * sideRoom + wishAt
+            To = pointerAddress(addressOf(wish))
+            Size = 8
+        }
+        discard call.WriteMemory(memory, addressOf(part), 1, 0)
+    }
+}
+
 /// A token for one end. When its last copy goes, the other side knows that nobody has this end any more.
 fn NewToken(memory usize, side usize) Result<usize, call.Refusal> {
     call.NewToken(memory, (1 - side) * sideRoom + eventAt, allGone)
@@ -165,13 +192,13 @@ fn NoEnd() End {
         At = 0
         Room = 0
         Side = 0
-        HasBorders = false
+        HasBorders = 0
         Memory = call.None
         Own = call.None
         Token = call.None
-        name = 0
-        placeToken = call.None
-        goneToken = call.None
+        Name = 0
+        PlaceToken = call.None
+        GoneToken = call.None
     }
 }
 
@@ -195,18 +222,16 @@ fn Open(memory usize, common usize, token usize, side usize, form Form, at usize
         At = at
         Room = room
         Side = side
-        HasBorders = form == .Messages
+        HasBorders = if form == .Messages { 1 } else { 0 }
         Memory = memory
         Own = mine
         Token = token
-        name = 0
-        placeToken = call.None
-        goneToken = numberOf(call.NewToken(memory, (1 - side) * sideRoom + eventAt, oneGone))
+        Name = 0
+        PlaceToken = call.None
+        GoneToken = call.None
     }
-    end.name = TakePlace(ownAt, mine, 0, &end.placeToken)
-    if end.name != 0 && end.goneToken != call.None return .Some(end)
+    if end.Enter() return .Some(end)
     discard call.TakeAway(call.None, at, ownAt + page)
-    for handle in [end.placeToken, end.goneToken] { if handle != call.None { discard call.Drop(handle) } }
     if common == call.None { discard call.Drop(mine) }
     .None
 }
@@ -260,12 +285,57 @@ fn count(at usize) usize {
     unsafe { return (*longAt(at)).Load(.SequentiallyConsistent) }
 }
 
+/// The number that somebody who counts himself among the waiting waits for, without the news that one program of the
+/// other side is gone: he looks again in any case. The number changes when the bit goes, so nobody else who waits takes
+/// it for the old one.
+fn Settle(event usize) usize {
+    var seen = load(event)
+    while (seen & oneGone) != 0 {
+        discard exchange(event, seen, (seen - oneGone + 4) & 0xffffffff)
+        seen = load(event)
+    }
+    seen
+}
+
 methods End {
+    /// Whether this program has its own place among those with this end, which it needs to write.
+    fn IsEntered(self) bool { self.Name != 0 }
+
+    /// Takes such a place. Gives false when none is left.
+    fn Enter(&self) bool {
+        var token = call.None
+        const gone = numberOf(call.NewToken(self.Memory, (1 - self.Side) * sideRoom + eventAt, oneGone))
+        if gone == call.None return false
+        const name = TakePlace(self.At + PagesFor(self.Room) * page, self.Own, 0, &token)
+        if name == 0 {
+            discard call.Drop(gone)
+            return false
+        }
+        self.PlaceToken = token
+        self.GoneToken = gone
+        self.Name = name
+        true
+    }
+
+    /// The same end in a program that began as a copy of this one, which shows the memory already and got other numbers
+    /// for the three handles. It has no place yet.
+    fn Inherit(&self, memory usize, common usize, token usize) void {
+        self.Memory = memory
+        self.Own = common
+        self.Token = token
+        self.PlaceToken = call.None
+        self.GoneToken = call.None
+        self.Name = 0
+    }
+
+    /// Where the lock of this side lies. A thread that cannot end its write gives it back there with `Unlock`.
+    fn LockAt(self) usize { self.At + PagesFor(self.Room) * page }
+
     /// Forgets the end in this program. No other thread uses it any more.
     fn Close(self) void {
         const pages = PagesFor(self.Room)
         discard call.TakeAway(call.None, self.At, self.At + (pages + 1) * page)
-        for handle in [self.Token, self.placeToken, self.goneToken, self.Memory, self.Own] {
+        for handle in [self.Token, self.PlaceToken, self.GoneToken, self.Memory, self.Own] {
             discard call.Drop(handle)
         }
     }
@@ -276,6 +346,21 @@ methods End {
 
     // The ring that a side writes to.
     fn ringOf(self, side usize) usize { self.At + page + side * self.Room }
+
+    // Copies between a ring and a list of stretches, up to a size.
+    fn turnAll(self, ring usize, position usize, pieces Pieces, size usize, writes bool) void {
+        var done usize = 0
+        for index in none..pieces.Count {
+            if done == size return
+            // SAFETY: bounds: the list has so many entries.
+            unsafe {
+                const piece = *pointerFromAddress<*const store.Piece>(pieces.List + index * sizeOf<store.Piece>())
+                const part = if piece.Size < size - done { piece.Size } else { size - done }
+                self.turn(ring, position + done, piece.From, part, writes)
+                done += part
+            }
+        }
+    }
 
     // Copies between a ring and the program, in one or two pieces.
     fn turn(self, ring usize, position usize, address usize, size usize, writes bool) void {
@@ -296,7 +381,7 @@ methods End {
 
     fn rouseSide(self, side usize) void {
         const from = self.At + side * sideRoom
-        if load(from + waitsAt) == 0 return
+        if load(from + WaitsAt) == 0 return
         const event = from + eventAt
         // SAFETY: the page is shown as long as the end is open.
         unsafe { discard (*wordAt(event)).Add(step, .SequentiallyConsistent) }
@@ -308,23 +393,20 @@ methods End {
     fn Await(self) call.Expected {
         const event = self.mine(eventAt)
         // SAFETY: the page is shown as long as the end is open.
-        unsafe { discard (*wordAt(self.mine(waitsAt))).Add(1, .SequentiallyConsistent) }
-        var seen = load(event)
-        while (seen & oneGone) != 0 {
-            // The number changes when the bit goes, so nobody else who waits takes it for the old one.
-            discard exchange(event, seen, (seen - oneGone + 4) & 0xffffffff)
-            seen = load(event)
-        }
+        unsafe { discard (*wordAt(self.mine(WaitsAt))).Add(1, .SequentiallyConsistent) }
         call.Expected {
             Address = event
-            Value = seen
+            Value = Settle(event)
         }
     }
+
+    /// The number that changes when something happens to this end, for those who count themselves among the waiting.
+    fn EventAt(self) usize { self.mine(eventAt) }
 
     /// Ends the wait of this thread.
     fn Rest(self) void {
         // SAFETY: the page is shown as long as the end is open.
-        unsafe { discard (*wordAt(self.mine(waitsAt))).Subtract(1, .SequentiallyConsistent) }
+        unsafe { discard (*wordAt(self.mine(WaitsAt))).Subtract(1, .SequentiallyConsistent) }
     }
 
     /// Waits until a service lets this first end have its turn. Gives false when nobody takes the other end, or when
@@ -352,6 +434,29 @@ methods End {
         }
         true
     }
+
+    /// Whether nothing more comes after what is there, and whether nothing can be written any more.
+    fn IsReadOver(self) bool {
+        self.IsAlone() || (load(self.other(shutAt)) & noMoreWrites) != 0 || (load(self.mine(shutAt)) & noMoreReads) != 0
+    }
+
+    fn IsWriteOver(self) bool { self.isUseless() }
+
+    /// A number of this side for the other one, and that of the other side.
+    fn SetWish(self, wish usize) void {
+        // SAFETY: the page is shown as long as the end is open.
+        unsafe { (*longAt(self.mine(wishAt))).Store(wish, .SequentiallyConsistent) }
+    }
+
+    fn Wish(self) usize { count(self.other(wishAt)) }
+
+    /// How many bytes this side wrote that nobody has read.
+    fn Unread(self) usize { self.heldFrom(count(self.mine(writtenAt)), count(self.other(readAt))) }
+
+    /// Numbers that are other ones after something came, and after the other side read something.
+    fn ReadAge(self) usize { count(self.other(writtenAt)) * 2 + (if self.IsReadOver() { 1 } else { 0 }) }
+
+    fn WriteAge(self) usize { count(self.other(readAt)) * 2 + (if self.isUseless() { 1 } else { 0 }) }
 
     /// Whether nobody has the other end any more.
     fn IsAlone(self) bool { (load(self.mine(eventAt)) & allGone) != 0 }
@@ -388,7 +493,7 @@ methods End {
 
     /// Whether a write of a size would go on now, also with the news that nobody reads.
     fn CanWrite(self, size usize) bool {
-        const wanted = if !self.HasBorders { size } else { headSize + (size + 7) / 8 * 8 }
+        const wanted = if self.HasBorders == 0 { size } else { headSize + (size + 7) / 8 * 8 }
         const room = self.Room - self.heldFrom(count(self.mine(writtenAt)), count(self.other(readAt)))
         room >= wanted || self.isUseless()
     }
@@ -402,37 +507,52 @@ methods End {
 
     // Writes a key down for the bytes from a place on. It counts when the bytes do. What a program left that ended
     // before that is taken away. Gives false when there is no place for one more.
-    fn putKey(self, written usize, read usize, key usize) bool {
+    fn putKey(self, written usize, read usize, part usize, key usize) bool {
         if key == 0 && load(self.mine(keysAt)) == 0 return true
+        // Room for the key and for the end of what comes with it.
+        var next = MostKeys
         var free = MostKeys
         // SAFETY: bounds: the marks lie in the first page, and only this program has the lock.
         unsafe {
             for index in none..MostKeys {
                 const at = self.markAt(self.Side, index)
                 const place = count(at)
-                if count(at + 8) != 0 && place >= read && place < written { continue }
+                const held = count(at + 8)
+                if held != 0 && place >= read && (place < written || place == written && held == border && key == 0) {
+                    continue
+                }
                 (*longAt(at + 8)).Store(0, .SequentiallyConsistent)
+                next = free
                 free = index
             }
             if key == 0 return true
-            if free == MostKeys return false
+            if next == MostKeys return false
             (*wordAt(self.mine(keysAt))).Store(1, .SequentiallyConsistent)
             const at = self.markAt(self.Side, free)
             (*longAt(at)).Store(written, .SequentiallyConsistent)
             (*longAt(at + 8)).Store(key, .SequentiallyConsistent)
+            const behind = self.markAt(self.Side, next)
+            (*longAt(behind)).Store(written + part, .SequentiallyConsistent)
+            (*longAt(behind + 8)).Store(border, .SequentiallyConsistent)
         }
         true
     }
 
     /// Writes as much as there is room for, or a whole message, without waiting. The key goes with the first byte.
     fn Put(self, piece store.Piece, key usize) Result<usize, Trouble> {
-        const isStream = !self.HasBorders
-        const whole = headSize + (piece.Size + 7) / 8 * 8
-        if !isStream && (piece.Size > self.Room || whole > self.Room) return .Err(.Large)
+        // SAFETY: the piece lives as long as the call.
+        unsafe { return self.PutAll(Pieces { List = pointerAddress(addressOf(piece)) Count = 1 }, piece.Size, key) }
+    }
+
+    /// The same for several stretches, which have so many bytes in all.
+    fn PutAll(self, pieces Pieces, size usize, key usize) Result<usize, Trouble> {
+        const isStream = self.HasBorders == 0
+        const whole = headSize + (size + 7) / 8 * 8
+        if !isStream && (size > self.Room || whole > self.Room) return .Err(.Large)
         if self.isUseless() return .Err(.Broken)
-        if isStream && piece.Size == 0 return .Ok(0)
+        if isStream && size == 0 return .Ok(0)
         const lock = self.At + PagesFor(self.Room) * page
-        Lock(lock, self.name)
+        Lock(lock, self.Name)
         const written = count(self.mine(writtenAt))
         const read = count(self.other(readAt))
         if written >= mostCount {
@@ -440,18 +560,18 @@ methods End {
             return .Err(.Broken)
         }
         const room = self.Room - self.heldFrom(written, read)
-        const wanted = if isStream { piece.Size } else { whole }
+        const wanted = if isStream { size } else { whole }
         const part = if wanted <= room { wanted } else if isStream { room } else { 0 }
         const ring = self.ringOf(self.Side)
         var isGood = part != 0
         if isGood && isStream {
-            isGood = self.putKey(written, read, key)
-            if isGood { self.turn(ring, written, piece.From, part, true) }
+            isGood = self.putKey(written, read, part, key)
+            if isGood { self.turnAll(ring, written, pieces, part, true) }
         } else if isGood {
-            const head = [piece.Size, key, call.TicksInOrder()]
+            const head = [size, key, call.TicksInOrder()]
             // SAFETY: the head lives as long as the copy.
             unsafe { self.turn(ring, written, pointerAddress(addressOf(head[0])), headSize, true) }
-            self.turn(ring, written + headSize, piece.From, piece.Size, true)
+            self.turnAll(ring, written + headSize, pieces, size, true)
         }
         if isGood {
             // SAFETY: the page is shown as long as the end is open.
@@ -460,18 +580,32 @@ methods End {
         Unlock(lock)
         if !isGood return .Err(.Nothing)
         self.rouse()
-        .Ok(if isStream { part } else { piece.Size })
+        .Ok(if isStream { part } else { size })
     }
 
     /// Reads what is there, up to a size, or one message, without waiting. A look leaves it there.
     ///
     /// SAFETY: the caller owns the memory where the bytes go.
     fn Take(self, into usize, most usize, isLook bool) Result<Got, Trouble> {
+        const piece = store.Piece {
+            From = into
+            Size = most
+        }
+        // SAFETY: the piece lives as long as the call.
+        unsafe { return self.TakeAll(Pieces { List = pointerAddress(addressOf(piece)) Count = 1 }, most, 0, isLook) }
+    }
+
+    /// The same into several stretches, which have room for `most` bytes in all. A look at a stream can pass over bytes
+    /// that are there.
+    ///
+    /// SAFETY: the caller owns the memory where the bytes go.
+    fn TakeAll(self, pieces Pieces, most usize, past usize, isLook bool) Result<Got, Trouble> {
         const from usize = 1 - self.Side
         const ring = self.ringOf(from)
         while true {
-            const read = count(self.mine(readAt))
-            if read >= mostCount return .Err(.Ended)
+            const first = count(self.mine(readAt))
+            if first >= mostCount return .Err(.Ended)
+            const read = first + past
             // Said before the count, because bytes that came before the end count as well.
             const isOver = self.IsAlone() || (load(self.other(shutAt)) & noMoreWrites) != 0 ||
                 (load(self.mine(shutAt)) & noMoreReads) != 0
@@ -484,17 +618,17 @@ methods End {
             }
             if held == 0 {
                 // Another thread may have read meanwhile.
-                if count(self.mine(readAt)) != read { continue }
+                if count(self.mine(readAt)) != first { continue }
                 return .Err(if isOver { .Ended } else { .Nothing })
             }
             var taken usize = 0
-            if !self.HasBorders {
+            if self.HasBorders == 0 {
                 if most == 0 return .Ok(got)
                 got.Size = if most < held { most } else { held }
                 if load(self.other(keysAt)) != 0 { self.findKey(from, read, &got) }
                 got.Whole = got.Size
                 taken = got.Size
-                self.turn(ring, read, into, got.Size, false)
+                self.turnAll(ring, read, pieces, got.Size, false)
             } else {
                 var head [3]usize = [0; 3]
                 // SAFETY: the head lives as long as the copy.
@@ -504,18 +638,18 @@ methods End {
                 got.Sent = head[2]
                 // Such a message is none. Nothing behind it makes sense either.
                 if held < headSize || got.Whole > held - headSize {
-                    if count(self.mine(readAt)) != read { continue }
+                    if count(self.mine(readAt)) != first { continue }
                     return .Err(.Ended)
                 }
                 got.Size = if most < got.Whole { most } else { got.Whole }
                 taken = headSize + (got.Whole + 7) / 8 * 8
-                self.turn(ring, read + headSize, into, got.Size, false)
+                self.turnAll(ring, read + headSize, pieces, got.Size, false)
             }
             // SAFETY: the page is shown as long as the end is open.
             unsafe {
                 const place = longAt(self.mine(readAt))
-                const wanted = if isLook { read } else { read + taken }
-                if (*place).CompareExchange(read, wanted, .SequentiallyConsistent) != read { continue }
+                const wanted = if isLook { first } else { read + taken }
+                if (*place).CompareExchange(first, wanted, .SequentiallyConsistent) != first { continue }
             }
             if !isLook { self.rouse() }
             return .Ok(got)
@@ -530,7 +664,7 @@ methods End {
             const key = count(at + 8)
             const place = count(at)
             if key == 0 || place < read { continue }
-            if place == read { got.Key = key } else if place - read < got.Size { got.Size = place - read }
+            if place == read && key != border { got.Key = key } else if place != read && place - read < got.Size { got.Size = place - read }
         }
     }
 

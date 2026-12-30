@@ -6,8 +6,10 @@ set -eu
 cd "$(dirname "$0")/../.."
 name=${1:-filters}
 work=build/drivers/$name
+source=tests/drivers/$name.c
+[ -e "$source" ] || source=tests/linux/$name.c
 mkdir -p $work/root/tmp $work/box
-cc -O1 -static -pthread -o $work/root/$name tests/drivers/$name.c
+cc -O1 -static -pthread -o $work/root/$name "$source"
 (cd $work/root && ./$name) > $work/linux
 (cd $work/root && find . | sort | cpio -o -H newc --quiet) > $work/box/root.cpio
 cp build/bundle/personality $work/box/

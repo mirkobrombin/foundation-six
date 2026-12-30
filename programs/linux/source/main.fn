@@ -7,6 +7,7 @@ import std.atomic
 import six.archive
 import six.cage
 import six.call
+import six.house
 import six.load
 import six.session
 import six.tty
@@ -584,6 +585,10 @@ fn lost(mark usize) void {
         lostOwner(mark)
         return
     }
+    if mark >= socketMark {
+        lostSocket(mark)
+        return
+    }
     if mark >= terminalMark {
         lostTerminal(mark)
         return
@@ -949,7 +954,8 @@ fn answer(slot usize, &message call.Message) usize {
                 // SAFETY: the file is in use.
                 unsafe {
                     if isNull(known) || (*known).Memory == 0 return session.NoFile
-                    call.Attach(&message, (*known).Memory - 1, call.Read)
+                    const rights = call.Read | call.Write | call.Run | call.Give
+                    call.Attach(&message, (*known).Memory - 1, if second == 1 { rights } else { call.Read })
                 }
                 return 0
             }
@@ -1033,6 +1039,7 @@ fn answer(slot usize, &message call.Message) usize {
                 message.Words[2] = (*process).Session
                 return 0
             }
+            session.AskSocket: { return makeSocket(slot, &message) }
             session.AskPipe: { return newPipe(&message) }
             session.AskTerminal: { return openTerminal(slot, first, second, third != 0, &message) }
             session.AskTerminalEnd: { return endOfTerminal(slot, &message) }
@@ -1054,9 +1061,9 @@ fn answer(slot usize, &message call.Message) usize {
     }
 }
 
-// Writes what the first process runs to its desk: each line of the file is one text. They lie after the
-// room for names, which the process needs to open the program.
-fn layStart(words archive.Bytes) void {
+// Writes what the first process runs to its desk: each line of the file is one text, and each of the second one is one
+// more variable. They lie after the room for names, which the process needs to open the program.
+fn layStart(words archive.Bytes, more archive.Bytes) void {
     const seen = session.DeskFrom + session.DeskData + 0x8000
     const here = deskOf(0) + session.DeskData + 0x8000
     var text usize = 0x1000
@@ -1083,7 +1090,20 @@ fn layStart(words archive.Bytes) void {
     discard call.PutText(here + text, home)
     setByte(here + text + len(home), 0)
     setWord(variables + 8, seen + text)
-    setWord(variables + 16, 0)
+    text += len(home) + 1
+    count = 2
+    from = 0
+    while from < more.Size && count < 60 {
+        var end = from
+        while end < more.Size && byte(more.From + end) != 10 { end += 1 }
+        copy(here + text, more.From + from, end - from)
+        setByte(here + text + end - from, 0)
+        setWord(variables + count * 8, seen + text)
+        text += end - from + 1
+        count += 1
+        from = end + 1
+    }
+    setWord(variables + count * 8, 0)
     // SAFETY: only one thread exists.
     unsafe {
         state.Name = word(here)
@@ -1092,7 +1112,10 @@ fn layStart(words archive.Bytes) void {
     }
 }
 
-extern c fn start(size usize) never as _start {
+// The number is the size of the archive. With 0 this program is not the first one: its archive ends with zeros, and
+// a page with the time of day has the place of the board, with the files of the machine behind it.
+extern c fn start(given usize) never as _start {
+    const size = if given == 0 { valueOr(call.Look(bundle), 0) * page } else { given }
     const end = archiveFrom + (size + page - 1) / page * page
     if !fine(call.Map(call.None, call.Stretch {
         Memory = bundle Offset = 0 From = archiveFrom End = end Rights = call.Read Private = false
@@ -1104,8 +1127,9 @@ extern c fn start(size usize) never as _start {
         state.Door = valueOr(call.NewDoor(), call.None)
         state.NextNumber = 1
     }
-    beginConsole()
-    const began = timeOfDay(board)
+    if given == 0 { beginOutside(archive.Find(all, "outside")) }
+    beginConsole(given != 0)
+    const began = if given == 0 { timeOf(board) } else { house.TimeOfDay(board) }
     const program = valueOr(call.NewProgram(purse, "linux"), call.None)
     const loaded = load.FillCopied(program, archive.Find(all, "personality")) else error {
         discard error
@@ -1120,7 +1144,7 @@ extern c fn start(size usize) never as _start {
         state.Processes[0].State = isRunning
         setWord(deskOf(0) + session.DeskClock, began)
     }
-    layStart(archive.Find(all, "start"))
+    layStart(archive.Find(all, "start"), archive.Find(all, "variables"))
     if !load.Run(loaded, session.FirstThread) { panic("the first process could not run") }
     serve()
 }
@@ -1140,12 +1164,12 @@ fn serve() never {
                     if mark >= ownerMark {
                         if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
                         message.Words[0] = answerOwner(mark, &message)
-                    } else { if mark == 0 || mark > mostProcesses {
-                        message.Words[0] = session.NoRequest
-                    } else {
+                    } else if mark >= socketMark { message.Words[0] = answerSocket(mark, &message) } else if mark >= pipeMark {
+                        message.Words[0] = answerEnd(mark, &message)
+                    } else if mark == 0 || mark > mostProcesses { message.Words[0] = session.NoRequest } else {
                         if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
                         message.Words[0] = answer(speaker(mark - 1), &message)
-                    } }
+                    }
                     owes = true
                 }
                 Err(error): {

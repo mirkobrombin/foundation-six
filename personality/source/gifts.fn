@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import six.call
+import six.pairs
+import six.session
+
+// What goes along with bytes through a socket: open files, and who sends them. The service keeps the
+// handles until the other side reads the bytes. An open file has its first part with what is known about
+// it, and one more for each further thing that both sides share from then on.
+
+const levelSocket usize = 1
+const alongFiles usize = 1
+const alongWho usize = 2
+const alongHead usize = 16
+const mostFiles usize = 253
+// Behind the room for a list of stretches.
+const giftsAt usize = 20480
+
+const morePart usize = 256
+const partPosition usize = session.PartPosition
+const partOwner usize = session.PartOwner
+const partSocket usize = 258
+const partToken usize = 259
+
+fn packPart(gate usize, key usize, words [5]usize, handle usize) bool {
+    var message = call.Empty()
+    message.Words[0] = session.AskPack
+    message.Words[1] = key
+    // SAFETY: bounds: a message has room for the words behind the first two.
+    for index in none..5 { message.Words[2 + index] = words[index] }
+    if handle != call.None { call.Attach(&message, handle, call.All) }
+    askSocket(gate, &message) == 0
+}
+
+// Lets the position and the flags of an opening lie where others find them. The caller holds the lock of the files.
+fn sharePosition(open *Open) bool {
+    // SAFETY: the lock guards the opening.
+    unsafe {
+        if (*open).Shared != 0 return true
+        const memory = valueOr(call.NewMemory(1), call.None)
+        if memory == call.None return false
+        const from = showShared(memory, page)
+        if from != 0 { keepShare(from, page, memory) }
+        discard call.Drop(memory)
+        if from == 0 return false
+        setWord(from, (*open).Position)
+        setWord(from + 8, (*open).Flags)
+        (*open).Shared = from
+    }
+    true
+}
+
+// Puts an open file into a parcel. The caller holds the lock of the files.
+fn packOpen(gate usize, key usize, open *Open) usize {
+    // SAFETY: the lock guards the opening.
+    unsafe {
+        const kind = (*open).Kind
+        // These belong to the process with their numbers.
+        if kind == isSet || kind == isMachine || kind == isProcessor || isOfContainer(kind) return session.Invalid
+        if hasPosition(open) && ownerOf(open) == 0 return session.NoMemory
+        if !sharePosition(open) return session.NoMemory
+        const share = shareAt((*open).Shared)
+        if isNull(share) return session.NoMemory
+        var handle = call.None
+        var made = call.None
+        if kind == isFile {
+            handle = if (*open).End != 0 { (*open).End - 1 } else { memoryWith((*open).Identity, &made) }
+            if handle == call.None return session.NoMemory
+        }
+        if hasEnd(open) { handle = (*open).End }
+        if kind == isCounter || kind == isClock {
+            const held = shareAt((*open).At)
+            if isNull(held) return session.NoMemory
+            handle = (*held).Handle
+        }
+        var good = packPart(gate, key, [kind, (*open).Flags, (*open).Size, (*open).Mode, (*open).Identity], handle) &&
+            packPart(gate, key, [partPosition, (*open).Shared - (*share).From, 0, 0, 0], (*share).Handle)
+        if (*open).Owner != 0 { good = good && packPart(gate, key, [partOwner, (*open).Mark, 0, 0, 0], (*open).Owner - 1) }
+        if kind == isSocket {
+            const socket = socketOf(open)
+            const line = (*socket).Line
+            const some = line.At != 0
+            good = good && packPart(gate, key, [partSocket, (*socket).Type, (*socket).State | line.Side << 8,
+                (*socket).PeerNumber, (*socket).WantsWho], if some { line.Own } else { call.None })
+            if some { good = good && packPart(gate, key, [partToken, 0, 0, 0, 0], line.Token) }
+        }
+        dropSome(made)
+        return if good { 0 } else { session.TooManyLinks }
+    }
+}
+
+// The memory of a file that this process only shows, from the service.
+fn memoryWith(identity usize, &made usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskHead
+    message.Words[1] = identity
+    message.Words[2] = 1
+    const memory = if ask(&message) == 0 { call.Attached(&message) } else { call.None }
+    made = memory
+    memory
+}
+
+// Makes a parcel of what a program wants to send along. Gives its key, 0 when there is nothing, or an error.
+fn packAlong(open *Open, target usize, along Along, wantsWho bool) usize {
+    var who = [pid(), none, none]
+    const list = scratch() + giftsAt
+    var count usize = 0
+    var at usize = 0
+    while along.Room >= at + alongHead {
+        const from = along.Control + at
+        const size = word(from)
+        if size < alongHead || size > along.Room - at return fail(session.Invalid)
+        at += (size + 7) / 8 * 8
+        if half(from + 8) != levelSocket continue
+        match half(from + 12) {
+            alongFiles: {
+                const more = (size - alongHead) / 4
+                if count + more > mostFiles return fail(session.Invalid)
+                for index in none..more { setHalf(list + (count + index) * 4, half(from + alongHead + index * 4)) }
+                count += more
+            }
+            alongWho: {
+                if size != alongHead + 12 return fail(session.Invalid)
+                for index in none..3 { who[index] = half(from + alongHead + index * 4) }
+                if who[0] != pid() && !lives(who[0]) return fail(session.NoProcess)
+            }
+            _: { return fail(session.Invalid) }
+        }
+    }
+    for index in none..count { if isNull(openAt(half(list + index * 4))) return fail(session.BadNumber) }
+    if count == 0 && !wantsWho return 0
+    var message = call.Empty()
+    message.Words[0] = session.AskPack
+    message.Words[2] = target
+    for index in none..3 { message.Words[3 + index] = who[index] }
+    message.Words[6] = count
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const gate = (*open).End
+        const said = askSocket(gate, &message)
+        // Nobody is there any more, which the write finds out as well.
+        if said == session.Refused return 0
+        if said != 0 return fail(said)
+        const key = message.Words[1]
+        for index in none..count {
+            take(filesLock())
+            const file = openAt(half(list + index * 4))
+            const why = if isNull(file) { session.BadNumber } else { packOpen(gate, key, file) }
+            drop(filesLock())
+            if why != 0 {
+                endPacked(open, key)
+                return fail(why)
+            }
+        }
+        return key
+    }
+}
+
+// Ends a parcel, with all that nobody took.
+fn endPacked(open *Open, key usize) void {
+    if key == 0 return
+    var message = call.Empty()
+    message.Words[0] = session.AskUnpack
+    message.Words[1] = key
+    message.Words[2] = call.None
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe { discard askSocket((*open).End, &message) }
+}
+
+fn packedPart(open *Open, key usize, place usize, &message call.Message) bool {
+    message = call.Empty()
+    message.Words[0] = session.AskUnpack
+    message.Words[1] = key
+    message.Words[2] = place
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe { return askSocket((*open).End, &message) == 0 }
+}
+
+// Whether the same process sent what comes next in a stream as what came before.
+fn isSameWho(open *Open, key usize) bool {
+    var message = call.Empty()
+    if !packedPart(open, key, 0, &message) return false
+    // SAFETY: bounds: the socket lies in the table.
+    unsafe {
+        for index in none..3 { if (*socketOf(open)).Who[index] != message.Words[2 + index] return false }
+    }
+    true
+}
+
+// Writes one thing of so many bytes for the program behind the others, as far as there is room. Gives where its bytes
+// go, or 0.
+fn putAlong(&along Along, kind usize, size usize, &fits usize) usize {
+    fits = 0
+    if along.Room < alongHead {
+        along.Flags = along.Flags | lostSome
+        return 0
+    }
+    const whole = alongHead + size
+    const part = if whole <= along.Room { whole } else { along.Room }
+    if part < whole { along.Flags = along.Flags | lostSome }
+    const at = along.Control + along.Used
+    setWord(at, part)
+    setHalf(at + 8, levelSocket)
+    setHalf(at + 12, kind)
+    const step = if (part + 7) / 8 * 8 < along.Room { (part + 7) / 8 * 8 } else { along.Room }
+    along.Used += step
+    along.Room -= step
+    fits = part - alongHead
+    at + alongHead
+}
+
+// Tells the program who sent what it reads, if it wants to know.
+fn tellWho(open *Open, &along Along) void {
+    // SAFETY: bounds: the socket lies in the table.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).WantsWho == 0 || along.ToldWho return
+        along.ToldWho = true
+        var fits usize = 0
+        const at = putAlong(&along, alongWho, 12, &fits)
+        for index in none..fits / 4 { setHalf(at + index * 4, (*socket).Who[index]) }
+    }
+}
+
+// Gives the program what came along. Says whether there were files.
+fn unpackAlong(open *Open, key usize, ends bool, &along Along, closes bool) bool {
+    if key == 0 {
+        tellWho(open, &along)
+        return false
+    }
+    var message = call.Empty()
+    if !packedPart(open, key, 0, &message) return false
+    const count = message.Words[1]
+    // SAFETY: bounds: the socket lies in the table.
+    unsafe { for index in none..3 { (*socketOf(open)).Who[index] = message.Words[2 + index] } }
+    tellWho(open, &along)
+    if count != 0 {
+        const list = scratch() + giftsAt
+        const most usize = if along.Room <= alongHead { 0 } else { (along.Room - alongHead) / 4 }
+        var made usize = 0
+        var place usize = 1
+        var lost = false
+        while place <= count {
+            if made == most {
+                lost = true
+                break
+            }
+            const at = unpackOpen(open, key, &place, count, closes)
+            if failed(at) {
+                lost = true
+                break
+            }
+            setHalf(list + made * 4, at)
+            made += 1
+        }
+        if made != 0 {
+            var fits usize = 0
+            const at = putAlong(&along, alongFiles, made * 4, &fits)
+            copy(at, list, made * 4)
+        }
+        if lost { along.Flags = along.Flags | lostSome }
+    }
+    if ends { endPacked(open, key) }
+    count != 0
+}
+
+// Opens the next file of a parcel, whose first part lies at a place. Gives its number.
+fn unpackOpen(open *Open, key usize, &place usize, count usize, closes bool) usize {
+    var message = call.Empty()
+    if !packedPart(open, key, place, &message) return fail(session.NoFile)
+    place += 1
+    const kind = message.Words[2]
+    const handle = call.Attached(&message)
+    var file = Open {
+        Kind = kind Users = 1 Size = message.Words[4] Mode = message.Words[5] Identity = message.Words[6]
+        Flags = message.Words[3] Position = 0 Shared = 0 At = 0 End = 0 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0
+        Copies = 0 Teller = 0
+    }
+    var position = call.None
+    var offset usize = 0
+    var common = call.None
+    var token = call.None
+    var about [4]usize = [0; 4]
+    while place <= count {
+        if !packedPart(open, key, place, &message) || message.Words[2] < morePart {
+            dropSome(call.Attached(&message))
+            break
+        }
+        place += 1
+        const other = call.Attached(&message)
+        match message.Words[2] {
+            partPosition: {
+                position = other
+                offset = message.Words[3]
+            }
+            partOwner: {
+                file.Owner = if other == call.None { 0 } else { other + 1 }
+                file.Mark = message.Words[3]
+            }
+            partSocket: {
+                common = other
+                // SAFETY: bounds: a message has room for the words behind the first three.
+                for index in none..4 { about[index] = message.Words[3 + index] }
+            }
+            partToken: { token = other }
+            _: { dropSome(other) }
+        }
+    }
+    const at = settleOpen(file, handle, position, offset, closes)
+    if failed(at) {
+        dropSome(common)
+        dropSome(token)
+        if file.Owner != 0 { discard call.Drop(file.Owner - 1) }
+        return at
+    }
+    if kind == isSocket && !settleSocket(openAt(at), about, common, token) {
+        discard closeNumber(at)
+        return fail(session.NoMemory)
+    }
+    at
+}
+
+// Gives a file from somebody else a number. The two handles belong to it, or are dropped.
+fn settleOpen(wanted Open, handle usize, position usize, offset usize, closes bool) usize {
+    var file = wanted
+    const kind = file.Kind
+    var size usize = 0
+    var memory = call.None
+    if kind == isReader || kind == isWriter { size = pipeRoom + page }
+    if kind == isTerminal || kind == isMaster { size = terminalShown }
+    if size != 0 {
+        memory = if handle == call.None { call.None } else { pieceFrom(handle, session.PieceMemory, 0) }
+        file.End = handle
+    } else if kind == isCounter || kind == isClock {
+        size = page
+        memory = handle
+    } else if kind == isSocket { file.End = handle } else if handle != call.None { file.End = handle + 1 }
+    take(filesLock())
+    var good = position != call.None && offset <= page * 16
+    if good {
+        const from = showShared(position, pagesUp(offset + 16))
+        good = from != 0
+        if good {
+            keepShare(from, pagesUp(offset + 16), position)
+            file.Shared = from + offset
+            file.Position = word(file.Shared)
+        }
+    }
+    if good && size != 0 {
+        file.At = if memory == call.None { 0 } else { showShared(memory, size) }
+        good = file.At != 0
+        if kind == isCounter || kind == isClock {
+            if good { keepShare(file.At, size, memory) }
+            file.End = if kind == isCounter { memory + 1 } else { 0 }
+        }
+    }
+    const at = if good { number(0, file, closes) } else { fail(session.NoMemory) }
+    if failed(at) && file.At != 0 { discard call.TakeAway(call.None, file.At, file.At + size) }
+    drop(filesLock())
+    dropSome(position)
+    if failed(at) { dropSome(handle) }
+    if memory != call.None && memory != handle || kind == isClock && !failed(at) { discard call.Drop(memory) }
+    at
+}
+
+fn settleSocket(open *Open, about [4]usize, common usize, token usize) bool {
+    // SAFETY: the number was given a moment ago.
+    unsafe {
+        const socket = socketOf(open)
+        beginSocket(socket, about[0])
+        (*socket).WantsWho = about[3]
+        (*socket).IsKnown = 1
+        const state = about[1] & 255
+        if state == socketHeard return showBell(open, pieceFrom((*open).End, session.PieceBell, 0))
+        if common == call.None return true
+        const memory = pieceFrom((*open).End, session.PieceMemory, 0)
+        if !openLine(memory, common, token, about[1] >> 8, about[0] != socketStream, &(*socket).Line) return false
+        (*socket).State = state
+        return about[2] == 0 || openPeer(open, about[2])
+    }
+}
+
+const optionWho usize = 16
+const plainOptions usize = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 9 | 1 << 10 | 1 << 29 | 1 << 34 | 1 << 35
+
+fn setOption(number usize, level usize, option usize, at usize, size usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    if (level & 0xffffffff) != levelSocket return fail(session.NotSupported)
+    if (size & 0xffffffff) < 4 return fail(session.Invalid)
+    const value = half(at)
+    // SAFETY: bounds: the socket lies in the table.
+    unsafe {
+        const socket = socketOf(open)
+        const wide usize = if value > 212992 { 425984 } else { value * 2 }
+        match option {
+            7: { (*socket).OutRoom = if wide < 4608 { 4608 } else { wide } }
+            8: { (*socket).InRoom = if wide < 2304 { 2304 } else { wide } }
+            optionWho: {
+                (*socket).WantsWho = if value != 0 { 1 } else { 0 }
+                tellWish(socket)
+            }
+            20: {
+                if (size & 0xffffffff) < 16 return fail(session.Invalid)
+                (*socket).InTime = partAt(at)
+            }
+            21: {
+                if (size & 0xffffffff) < 16 return fail(session.Invalid)
+                (*socket).OutTime = partAt(at)
+            }
+            13: {}
+            12: {}
+            _: {
+                const one usize = 1
+                if option > 63 || (plainOptions >> option & 1) == 0 return fail(session.NoOption)
+                const bit = one << option
+                (*socket).Options = (*socket).Options & ~bit | if value != 0 { bit } else { 0 }
+            }
+        }
+    }
+    0
+}
+
+fn tellOption(number usize, level usize, option usize, at usize, sizeAt usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    if (level & 0xffffffff) != levelSocket return fail(session.NotSupported)
+    const room = half(sizeAt)
+    if room >> 31 != 0 return fail(session.Invalid)
+    var words [2]usize = [0, 0]
+    var size usize = 4
+    // SAFETY: bounds: the socket lies in the table, and the words are longer than each answer.
+    unsafe {
+        const socket = socketOf(open)
+        const to = pointerAddress(addressOf(words[0]))
+        match option {
+            3: { words[0] = (*socket).Type }
+            4: {
+                if wasReset(socket) {
+                    (*socket).ToldReset = 1
+                    words[0] = session.Reset
+                }
+            }
+            7: { words[0] = (*socket).OutRoom }
+            8: { words[0] = (*socket).InRoom }
+            12: {}
+            13: { size = 8 }
+            optionWho: { words[0] = (*socket).WantsWho }
+            17: {
+                size = 12
+                var address = noAddress()
+                const hasPeer = (*socket).State == socketJoined || (*socket).PeerNumber != 0 && (*socket).Type == socketLoose
+                const process = if (*socket).State == socketHeard { pid() } else { nameOfSocket(open, 1, &address) }
+                const known = process != 0 && (hasPeer || (*socket).State == socketHeard)
+                setHalf(to, if known { process } else { 0 })
+                setHalf(to + 4, if known { 0 } else { 0xffffffff })
+                setHalf(to + 8, if known { 0 } else { 0xffffffff })
+            }
+            20: {
+                size = 16
+                putPart(to, (*socket).InTime)
+            }
+            21: {
+                size = 16
+                putPart(to, (*socket).OutTime)
+            }
+            30: { words[0] = if (*socket).State == socketHeard { 1 } else { 0 } }
+            38: {}
+            39: { words[0] = 1 }
+            _: {
+                if option > 63 || (plainOptions >> option & 1) == 0 return fail(session.NoOption)
+                words[0] = (*socket).Options >> option & 1
+            }
+        }
+        const part = if room < size { room } else { size }
+        copy(at, to, part)
+        setHalf(sizeAt, part)
+    }
+    0
+}
+
+// A length of time as seconds and millionths of them.
+fn putPart(at usize, time usize) void {
+    setWord(at, time / second)
+    setWord(at + 8, time % second / 1000)
+}
+
+fn partAt(at usize) usize { word(at) * second + word(at + 8) * 1000 }

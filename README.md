@@ -31,7 +31,7 @@ It runs in QEMU so far. It has not been tried on a real PC, so do not use it for
 | `userland` | The layer under `cat`, `ls`, `grep`, `sort` and other commands of the Foundation userland |
 | `boot`, `release`, `sign` | The UEFI loader and the check of signatures |
 | `linux` | Programs that run the same file system and network code on Linux, to test it there |
-| `docs` | [How the kernel works](docs/design.md) and [how the services work](docs/services.md), and [how drivers of Linux run](docs/drivers.md) |
+| `docs` | [How the kernel works](docs/design.md) and [how the services work](docs/services.md), [how programs for Linux run](docs/linux.md), and [how drivers of Linux run](docs/drivers.md) |
 
 ## Build and run
 

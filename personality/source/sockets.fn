@@ -1,0 +1,1173 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.pairs
+import six.session
+import six.tty
+
+// Sockets between the processes of this system. The service knows who they are and brings two together;
+// the bytes go through memory that both sides show (`pairs`). One without connection has memory of its own
+// where everybody writes who sends something to it, each message with the name of its sender in front.
+
+const socketStream usize = session.SocketStream
+const socketLoose usize = session.SocketLoose
+const socketMessages usize = session.SocketMessages
+
+const socketNew usize = 0
+const socketHeard usize = 1
+const socketJoined usize = 2
+
+const sendQuiet usize = 0x4000
+const moveNow usize = 0x40
+const moveUrgent usize = 1
+const receiveLook usize = 2
+const receiveWhole usize = 0x20
+const receiveAll usize = 0x100
+const receiveCloses usize = 0x40000000
+const lostSome usize = 8
+
+const largestMessage usize = 212960
+const mostPieces usize = 1024
+const pieceSize usize = 16
+
+@layout(c)
+struct Socket {
+    Type usize
+    State usize
+    // Where its own bytes come and go, once it has some, and the memory of the one to which a socket without
+    // connection sends. Both are none as long as their memory is none.
+    Line pairs.End
+    Peer pairs.End
+    PeerNumber usize
+    // The page that tells who came.
+    Bell usize
+    // Whether others can find it, so that they have to hear at once when it goes.
+    IsKnown usize
+    // Whether the program wants to know who sent something, and what it was told last.
+    WantsWho usize
+    Who [3]usize
+    // How long a request may take, in nanoseconds, or 0.
+    InTime usize
+    OutTime usize
+    // What was set and only is told again: the sizes, and one bit for each number of an option.
+    InRoom usize
+    OutRoom usize
+    Options usize
+    ToldReset usize
+    // What a new process got.
+    Child [5]usize
+}
+
+@layout(c)
+struct Talks {
+    All [1024]Socket
+}
+
+export c var talks Talks as six_linux_sockets = Talks {}
+
+/// A name of a socket. Of one that is no file the text begins behind the first byte, which is 0.
+@layout(c)
+struct Address {
+    Kind usize
+    Length usize
+    Text [16]usize
+}
+
+fn noAddress() Address {
+    Address { Kind = session.NameNone Length = 0 Text = [0; 16] }
+}
+
+fn socketOf(open *Open) *Socket {
+    // SAFETY: bounds: the opening lies in a table of the same length.
+    unsafe { return addressOf(talks.All[indexOf(open)]) }
+}
+
+// Asks the service through the gate of a socket.
+fn askSocket(gate usize, &message call.Message) usize {
+    message.Words[7] = pid()
+    match call.Call(gate, &message) {
+        Ok(value): {
+            discard value
+            message.Words[0]
+        }
+        Err(error): {
+            discard error
+            session.NoRequest
+        }
+    }
+}
+
+fn hasLine(socket *Socket) bool {
+    // SAFETY: the socket lies in the table.
+    unsafe { return (*socket).Line.At != 0 }
+}
+
+fn reserveShown(size usize) usize {
+    take(filesLock())
+    // SAFETY: the lock guards the next address.
+    unsafe {
+        const from = files.NextShared
+        const fits = from + size <= sharedEnd
+        if fits { files.NextShared = from + size + page }
+        drop(filesLock())
+        return if fits { from } else { 0 }
+    }
+}
+
+fn pieceFrom(gate usize, which usize, number usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskPiece
+    message.Words[1] = which
+    message.Words[2] = number
+    if askSocket(gate, &message) == 0 { call.Attached(&message) } else { call.None }
+}
+
+fn endLine(&line pairs.End) void {
+    if line.At != 0 { line.Close() }
+    line = pairs.NoEnd()
+}
+
+fn dropSome(handle usize) void {
+    if handle != call.None { discard call.Drop(handle) }
+}
+
+// Shows the memory of a socket. The handles belong to the line afterwards, or are dropped.
+fn openLine(memory usize, common usize, token usize, side usize, borders bool, &line pairs.End) bool {
+    const room usize = if memory == call.None { 0 } else { pairs.RoomOf(memory) }
+    const from usize = if room == 0 { 0 } else { reserveShown(pairs.ShownSize(room)) }
+    if from != 0 {
+        const form = if borders { pairs.Form.Messages } else { pairs.Form.Stream }
+        match pairs.Open(memory, common, token, side, form, from) {
+            Some(made): {
+                line = made
+                return true
+            }
+            None: {}
+        }
+    }
+    for handle in [memory, common, token] { dropSome(handle) }
+    false
+}
+
+fn beginSocket(socket *Socket, kind usize) void {
+    // SAFETY: the socket lies in the table.
+    unsafe {
+        clear(pointerAddress(socket), sizeOf<Socket>())
+        (*socket).Type = kind
+        (*socket).Line = pairs.NoEnd()
+        (*socket).Peer = pairs.NoEnd()
+        (*socket).InRoom = 212992
+        (*socket).OutRoom = 212992
+        // Nobody in particular.
+        (*socket).Who = [none, 65534, 65534]
+    }
+}
+
+fn addSocket(gate usize, identity usize, kind usize, flags usize) usize {
+    take(filesLock())
+    const at = number(0, Open {
+        Kind = isSocket Users = 1 Size = 0 Mode = session.KindSocket | 0x1ff Identity = identity
+        Flags = flagBoth | flags & flagNoWait Position = 0 Shared = 0 At = 0 End = gate ChildEnd = 0 Owner = 0 Mark = 0
+        ChildOwner = 0 Copies = 0 Teller = 0
+    }, (flags & flagClose) != 0)
+    if failed(at) { discard call.Drop(gate) } else {
+        // SAFETY: the lock guards the opening.
+        unsafe {
+            beginSocket(socketOf(openAt(at)), kind)
+        }
+    }
+    drop(filesLock())
+    at
+}
+
+fn newSocket(kind usize, flags usize) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskSocket
+    message.Words[1] = kind
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const gate = call.Attached(&message)
+    const at = addSocket(gate, message.Words[1], kind, flags)
+    if failed(at) || kind != socketLoose return at
+    const memory = pieceFrom(gate, session.PieceMemory, 0)
+    const token = pieceFrom(gate, session.PieceToken, 0)
+    // SAFETY: the number was given a moment ago.
+    unsafe {
+        const socket = socketOf(openAt(at))
+        if !openLine(memory, call.None, token, 0, true, &(*socket).Line) {
+            discard closeNumber(at)
+            return fail(session.NoMemory)
+        }
+    }
+    at
+}
+
+// The type without its flags, or an error.
+fn typeOf(family usize, kind usize, protocol usize) usize {
+    if (kind & ~(flagClose | flagNoWait | 15)) != 0 return fail(session.Invalid)
+    if (family & 0xffffffff) != 1 return fail(session.NoFamily)
+    if protocol > 1 return fail(session.NoProtocol)
+    match kind & 15 {
+        1: socketStream
+        2: socketLoose
+        3: socketLoose
+        5: socketMessages
+        _: fail(session.NoSocketType)
+    }
+}
+
+fn makeSocket(family usize, kind usize, protocol usize) usize {
+    const known = typeOf(family, kind, protocol)
+    if failed(known) { known } else { newSocket(known, kind) }
+}
+
+// Tells the other side whether this one wants to know who sends something, and one without connection from whom alone it
+// takes anything.
+fn tellWish(socket *Socket) void {
+    // SAFETY: the socket lies in the table.
+    unsafe { if hasLine(socket) { (*socket).Line.SetWish((*socket).PeerNumber * 2 + (*socket).WantsWho) } }
+}
+
+// After the service joined a socket: shows the memory.
+fn joined(open *Open, side usize) usize {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        const memory = pieceFrom((*open).End, session.PieceMemory, 0)
+        const token = pieceFrom((*open).End, session.PieceToken, 0)
+        var line = pairs.NoEnd()
+        if !openLine(memory, call.None, token, side, (*socket).Type != socketStream, &line) return fail(session.NoMemory)
+        (*socket).Line = line
+        (*socket).State = socketJoined
+        tellWish(socket)
+    }
+    0
+}
+
+fn makePair(family usize, kind usize, protocol usize, at usize) usize {
+    const known = typeOf(family, kind, protocol)
+    if failed(known) return known
+    const first = newSocket(known, kind)
+    if failed(first) return first
+    const second = newSocket(known, kind)
+    var why = second
+    // SAFETY: the numbers were given a moment ago.
+    unsafe {
+        if !failed(second) {
+            const one = openAt(first)
+            const other = openAt(second)
+            var message = call.Empty()
+            message.Words[0] = session.AskJoin
+            message.Words[1] = (*other).Identity
+            const said = askSocket((*one).End, &message)
+            why = if said != 0 { fail(said) } else { 0 }
+            if why == 0 && known == socketLoose {
+                if !openPeer(one, (*other).Identity) || !openPeer(other, (*one).Identity) { why = fail(session.NoMemory) }
+                tellWish(socketOf(one))
+                tellWish(socketOf(other))
+            } else if why == 0 {
+                why = joined(one, 0)
+                if why == 0 { why = joined(other, 1) }
+            }
+        }
+    }
+    if failed(why) {
+        discard closeNumber(first)
+        if !failed(second) { discard closeNumber(second) }
+        return why
+    }
+    setHalf(at, first)
+    setHalf(at + 4, second)
+    0
+}
+
+// The end where one writes to a socket without connection.
+fn openWriter(gate usize, number usize, &line pairs.End) bool {
+    const memory = pieceFrom(gate, session.PieceOther, number)
+    const common = pieceFrom(gate, session.PieceWriters, number)
+    if common == call.None {
+        dropSome(memory)
+        return false
+    }
+    openLine(memory, common, call.None, 1, true, &line)
+}
+
+fn openPeer(open *Open, number usize) bool {
+    var line = pairs.NoEnd()
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if !openWriter((*open).End, number, &line) return false
+        const socket = socketOf(open)
+        endLine(&(*socket).Peer)
+        (*socket).Peer = line
+        (*socket).PeerNumber = number
+    }
+    true
+}
+
+// Ends an opening. The caller holds the lock of the files.
+fn leaveSocket(open *Open) void {
+    // SAFETY: the lock guards the opening, which no number names.
+    unsafe {
+        const socket = socketOf(open)
+        endLine(&(*socket).Line)
+        endLine(&(*socket).Peer)
+        if (*socket).Bell != 0 { discard call.TakeAway(call.None, (*socket).Bell, (*socket).Bell + page) }
+        (*socket).Bell = 0
+        dropSome((*open).End)
+        // The service hears of the loss before it answers anything after that.
+        if (*socket).IsKnown != 0 { discard lives(pid()) }
+    }
+}
+
+// Before a fork: gives the new program what stands for the ends.
+fn giveSocket(program usize, open *Open) bool {
+    // SAFETY: bounds: the lock guards the opening.
+    unsafe {
+        const socket = socketOf(open)
+        const line = (*socket).Line
+        const peer = (*socket).Peer
+        const handles = [line.Memory, line.Own, line.Token, peer.Memory, peer.Own]
+        for index in none..5 {
+            (*socket).Child[index] = call.None
+            if handles[index] == call.None continue
+            (*socket).Child[index] = valueOr(call.GiveTo(program, handles[index], call.All), call.None)
+            if (*socket).Child[index] == call.None return false
+        }
+    }
+    true
+}
+
+fn inheritSocket(open *Open) void {
+    // SAFETY: bounds: only one thread exists.
+    unsafe {
+        const socket = socketOf(open)
+        const child = (*socket).Child
+        // One that no number of this process names got nothing.
+        const some = (*open).ChildEnd != call.None
+        if (*socket).Line.At != 0 {
+            (*socket).Line.Inherit(if some { child[0] } else { call.None }, if some { child[1] } else { call.None },
+                if some { child[2] } else { call.None })
+        }
+        if (*socket).Peer.At != 0 {
+            (*socket).Peer.Inherit(if some { child[3] } else { call.None }, if some { child[4] } else { call.None }, call.None)
+        }
+    }
+}
+
+// Reads a name as programs write it. Gives 0 or an error.
+fn readAddress(at usize, length usize, &address Address) usize {
+    address = noAddress()
+    if length < 2 || length > 110 || (half(at) & 0xffff) != 1 return session.Invalid
+    if length == 2 {
+        address.Kind = session.NameAny
+        return 0
+    }
+    const isFile = byte(at + 2) != 0
+    address.Kind = if isFile { session.NameFile } else { session.NameAlone }
+    // SAFETY: bounds: the text has room for more than the longest name.
+    unsafe {
+        const text = pointerAddress(addressOf(address.Text[0]))
+        if isFile { copy(text, at + 2, length - 2) } else { copy(text, at + 3, length - 3) }
+        address.Length = if isFile { textLength(text) } else { length - 3 }
+    }
+    0
+}
+
+// Writes a name for the program, as much of it as there is room for, and how long it is.
+fn putAddress(at usize, lengthAt usize, address Address) void {
+    if lengthAt == 0 return
+    var text [16]usize = [0; 16]
+    const length usize = match address.Kind {
+        session.NameNone: 2
+        session.NameAlone: 3 + address.Length
+        _: 3 + address.Length
+    }
+    // SAFETY: bounds: the longest name has 111 bytes with its kind.
+    unsafe {
+        const from = pointerAddress(addressOf(text[0]))
+        setByte(from, 1)
+        const to = from + if address.Kind == session.NameAlone { 3 } else { 2 }
+        copy(to, pointerAddress(addressOf(address.Text[0])), address.Length)
+        const room = half(lengthAt)
+        if at != 0 { copy(at, from, if room < length { room } else { length }) }
+    }
+    setHalf(lengthAt, length)
+}
+
+// Puts a name on the desk, whose lock the caller holds, and into a message.
+fn layAddress(address Address, &message call.Message) usize {
+    const desk = session.DeskFrom + session.DeskData
+    // SAFETY: bounds: the text ends with a 0.
+    unsafe {
+        const text = pointerAddress(addressOf(address.Text[0]))
+        copy(desk + session.DeskRoom / 2, text, address.Length)
+        message.Words[2] = address.Kind
+        message.Words[6] = address.Length
+        if address.Kind != session.NameFile return 0
+        const laid = layNameAt(here(), text, desk)
+        if failed(laid.Length) return laid.Length
+        message.Words[1] = laid.Length
+        message.Words[5] = laid.Folder
+    }
+    0
+}
+
+fn askName(open *Open, address Address, &message call.Message) usize {
+    take(deskLock())
+    var why = layAddress(address, &message)
+    if why == 0 {
+        // SAFETY: the program keeps its number open meanwhile.
+        unsafe {
+            const said = askSocket((*open).End, &message)
+            if said != 0 { why = fail(said) }
+        }
+    }
+    drop(deskLock())
+    why
+}
+
+// The name of a socket (0) or of its other side (1), with the process of that.
+fn nameOfSocket(open *Open, which usize, &address Address) usize {
+    var message = call.Empty()
+    message.Words[0] = session.AskTitle
+    message.Words[1] = which
+    address = noAddress()
+    take(deskLock())
+    // SAFETY: bounds: the service names at most as many bytes as the text has.
+    unsafe {
+        if askSocket((*open).End, &message) == 0 {
+            address.Kind = message.Words[2]
+            address.Length = message.Words[1]
+            copy(pointerAddress(addressOf(address.Text[0])), session.DeskFrom + session.DeskData, message.Words[1])
+        }
+    }
+    drop(deskLock())
+    message.Words[3]
+}
+
+// The opening of a socket by its number, or null with an error in `why`.
+fn socketAt(number usize, &why usize) *Open {
+    const open = openAt(number)
+    why = 0
+    if isNull(open) {
+        why = fail(session.BadNumber)
+        return open
+    }
+    if kindOf(open) != isSocket {
+        why = fail(session.NotSocket)
+        // SAFETY: nobody uses it.
+        unsafe { return null<*Open>() }
+    }
+    open
+}
+
+fn bind(number usize, at usize, length usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    var address = noAddress()
+    const wrong = readAddress(at, length, &address)
+    if wrong != 0 return fail(wrong)
+    var message = call.Empty()
+    message.Words[0] = session.AskBind
+    message.Words[3] = masked(0x1ff)
+    message.Words[4] = now(0)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe { (*socketOf(open)).IsKnown = 1 }
+    askName(open, address, &message)
+}
+
+fn hear(number usize, most usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    var message = call.Empty()
+    message.Words[0] = session.AskHear
+    message.Words[1] = if (most & 0xffffffff) > 4096 { 4096 } else { most }
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const said = askSocket((*open).End, &message)
+        if said != 0 return fail(said)
+        const shown = showBell(open, call.Attached(&message))
+        return if shown { 0 } else { fail(session.NoMemory) }
+    }
+}
+
+fn showBell(open *Open, memory usize) bool {
+    if memory == call.None return false
+    take(filesLock())
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).Bell == 0 { (*socket).Bell = showShared(memory, page) }
+        if (*socket).Bell != 0 { (*socket).State = socketHeard }
+        drop(filesLock())
+        discard call.Drop(memory)
+        return (*socket).Bell != 0
+    }
+}
+
+// The date for a request that may take so long, or 0.
+fn dateOf(time usize) usize {
+    if time == 0 { 0 } else { call.Ticks() + toTicks(time) + 1 }
+}
+
+fn connect(number usize, at usize, length usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    var address = noAddress()
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        const loose = (*socket).Type == socketLoose
+        var message = call.Empty()
+        if loose && length >= 2 && (half(at) & 0xffff) == 0 {
+            message.Words[0] = session.AskReach
+            message.Words[3] = session.ToNobody
+            discard askSocket((*open).End, &message)
+            endLine(&(*socket).Peer)
+            (*socket).PeerNumber = 0
+            tellWish(socket)
+            return 0
+        }
+        const wrong = readAddress(at, length, &address)
+        if wrong != 0 || address.Kind == session.NameAny return fail(session.Invalid)
+        const until = dateOf((*socket).OutTime)
+        while true {
+            message = call.Empty()
+            message.Words[0] = session.AskReach
+            message.Words[3] = session.ToConnect
+            why = askName(open, address, &message)
+            if why != fail(session.Again) || !mayWait(open) break
+            // So many wait already that this one has to try again.
+            const present = call.Ticks()
+            if until != 0 && present >= until break
+            if pauseUntil(present + rate() * 5) == session.Interrupted return fail(session.Interrupted)
+        }
+        if why != 0 return why
+        if !loose return joined(open, 0)
+        if !openPeer(open, message.Words[1]) return fail(session.Refused)
+        tellWish(socket)
+        return 0
+    }
+}
+
+fn accept(number usize, at usize, lengthAt usize, flags usize) usize {
+    if (flags & ~(flagClose | flagNoWait)) != 0 return fail(session.Invalid)
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    var message = call.Empty()
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).Type == socketLoose return fail(session.NotSupported)
+        if (*socket).State != socketHeard return fail(session.Invalid)
+        const bell = pointerFromAddress<*tty.Ring>((*socket).Bell)
+        const until = dateOf((*socket).InTime)
+        discard (*bell).ReadersWait.Add(1, .SequentiallyConsistent)
+        while true {
+            const seen = (*bell).ForReaders.Load(.SequentiallyConsistent)
+            message = call.Empty()
+            message.Words[0] = session.AskTake
+            why = askSocket((*open).End, &message)
+            if why == session.Again && (*bell).NoWriters.Load(.Acquire) != 0 { why = session.Invalid }
+            if why != session.Again || !mayWait(open) break
+            const said = pauseOn(addressOf((*bell).ForReaders), seen, until)
+            if said == session.Interrupted {
+                why = said
+                break
+            }
+            if said == session.LateDate break
+        }
+        discard (*bell).ReadersWait.Subtract(1, .Relaxed)
+        if why != 0 return fail(why)
+        const made = addSocket(call.Attached(&message), message.Words[1], message.Words[2], flags)
+        if failed(made) return made
+        const taken = openAt(made)
+        (*socketOf(taken)).WantsWho = (*socket).WantsWho
+        why = joined(taken, 1)
+        if failed(why) {
+            discard closeNumber(made)
+            return why
+        }
+        if at != 0 {
+            var address = noAddress()
+            discard nameOfSocket(taken, 1, &address)
+            putAddress(at, lengthAt, address)
+        }
+        return made
+    }
+}
+
+fn tellName(number usize, which usize, at usize, lengthAt usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        if which == 1 && (*socket).State != socketJoined && (*socket).PeerNumber == 0 return fail(session.NotConnected)
+        if half(lengthAt) >> 31 != 0 return fail(session.Invalid)
+    }
+    var address = noAddress()
+    discard nameOfSocket(open, which, &address)
+    putAddress(at, lengthAt, address)
+    0
+}
+
+fn shut(number usize, how usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    if how > 2 return fail(session.Invalid)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).State == socketHeard && how != 1 {
+            const bell = pointerFromAddress<*tty.Ring>((*socket).Bell)
+            (*bell).NoWriters.Store(1, .SequentiallyConsistent)
+            rouse(addressOf((*bell).ReadersWait), addressOf((*bell).ForReaders))
+        }
+        if !hasLine(socket) return 0
+        if how != 0 { (*socket).Line.EndWrites() }
+        if how != 1 { (*socket).Line.EndReads() }
+    }
+    0
+}
+
+// Whether the other side left without reading all that this one wrote, which one request is told.
+fn wasReset(socket *Socket) bool {
+    // SAFETY: the socket lies in the table.
+    unsafe {
+        if (*socket).State != socketJoined || (*socket).ToldReset != 0 return false
+        return (*socket).Line.IsAlone() && ((*socket).Line.Unread() != 0 || (*socket).Line.Wish() == session.NeverTaken)
+    }
+}
+
+// What a socket is ready for, in the numbers of poll.
+fn socketReady(open *Open) usize {
+    const coming = readyIn | readyRead
+    const going = readyOut | readyWrite | 0x200
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).State == socketHeard {
+            const bell = pointerFromAddress<*tty.Ring>((*socket).Bell)
+            return if (*bell).Written.Load(.Acquire) != (*bell).Read.Load(.Acquire) { coming } else { 0 }
+        }
+        if !hasLine(socket) return going | readyEnd
+        const line = (*socket).Line
+        const loose = (*socket).Type == socketLoose
+        var ready usize = if line.Waiting() != 0 { coming } else { 0 }
+        const reads = line.IsReadOver()
+        const writes = line.IsWriteOver()
+        if reads { ready = ready | coming | readyHalfEnd }
+        if reads && writes { ready = ready | readyEnd }
+        if wasReset(socket) { ready = ready | readyError }
+        const out = if loose { (*socket).Peer } else { line }
+        const free = out.At == 0 || writes || out.Unread() <= out.Room / 4
+        return ready | if free { going } else { 0 }
+    }
+}
+
+fn ageOfSocket(open *Open) usize {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).State == socketHeard return (*pointerFromAddress<*tty.Ring>((*socket).Bell)).Written.Load(.Acquire) + 1
+        if !hasLine(socket) return 1
+        const out = if (*socket).Type == socketLoose { (*socket).Peer } else { (*socket).Line }
+        return (*socket).Line.ReadAge() + (if out.At == 0 { 0 } else { out.WriteAge() }) + 2
+    }
+}
+
+fn bellOfSocket(open *Open, events usize, writes bool) usize {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).State == socketHeard return if writes { 0 } else { (*socket).Bell + tty.ForReadersAt }
+        if !hasLine(socket) return 0
+        if !writes return (*socket).Line.EventAt()
+        const wants = (events & (readyOut | readyWrite)) != 0 && (*socket).Peer.At != 0
+        return if wants { (*socket).Peer.EventAt() } else { 0 }
+    }
+}
+
+fn waitingInSocket(open *Open) usize {
+    // SAFETY: the memory stays while the number is open.
+    unsafe {
+        const socket = socketOf(open)
+        if (*socket).State == socketHeard return fail(session.Invalid)
+        if !hasLine(socket) return 0
+        if (*socket).Type == socketStream return (*socket).Line.Waiting()
+        const nothing = pairs.Pieces { List = 0 Count = 0 }
+        match (*socket).Line.TakeAll(nothing, 0, 0, true) {
+            Ok(got): { return if (*socket).Type == socketLoose { got.Whole - session.MessageHead } else { got.Whole } }
+            Err(error): {
+                discard error
+                return 0
+            }
+        }
+    }
+}
+
+/// The stretches of a request, in memory of this thread, and how many bytes they have in all.
+struct Moved {
+    List usize
+    Count usize
+    Size usize
+}
+
+// Copies the list of a program behind room for one more stretch. Gives a size that failed when the list is wrong.
+fn listPieces(at usize, count usize) Moved {
+    const list = scratch() + pieceSize
+    var size usize = 0
+    if count > mostPieces return Moved { List = list Count = 0 Size = fail(session.MessageSize) }
+    for index in none..count {
+        const from = word(at + index * pieceSize)
+        const part = word(at + index * pieceSize + 8)
+        if part > highest || size + part > highest return Moved { List = list Count = 0 Size = fail(session.Invalid) }
+        setWord(list + index * pieceSize, from)
+        setWord(list + index * pieceSize + 8, part)
+        size += part
+    }
+    Moved { List = list Count = count Size = size }
+}
+
+fn onePiece(at usize, size usize) Moved {
+    const list = scratch() + pieceSize
+    setWord(list, at)
+    setWord(list + 8, size)
+    Moved { List = list Count = 1 Size = size }
+}
+
+// Leaves so many bytes at the beginning out.
+fn passPieces(&moved Moved, size usize) void {
+    var left = size
+    moved.Size -= size
+    while left != 0 && moved.Count != 0 {
+        const part = word(moved.List + 8)
+        if left < part {
+            setWord(moved.List, word(moved.List) + left)
+            setWord(moved.List + 8, part - left)
+            return
+        }
+        left -= part
+        moved.List += pieceSize
+        moved.Count -= 1
+    }
+}
+
+// Tries to write once. A program that ends in the middle of this, because it named memory that it does not have, gives
+// the lock back.
+fn putOnce(&line pairs.End, moved Moved, key usize) Result<usize, pairs.Trouble> {
+    if !line.IsEntered() && !line.Enter() return .Err(.Nothing)
+    const lock = line.LockAt() | 2
+    holds(lock)
+    const said = line.PutAll(pairs.Pieces { List = moved.List Count = moved.Count }, moved.Size, key)
+    holdsNot(lock)
+    said
+}
+
+/// What goes along with bytes: the names of a program for them, and where the result lies.
+struct Along {
+    Control usize
+    Room usize
+    Flags usize
+    // The name of the other side.
+    Name usize
+    NameLength usize
+    // How many bytes of the room are used now, and whether they say who sent the bytes.
+    Used usize
+    ToldWho bool
+}
+
+fn noAlong() Along {
+    Along { Control = 0 Room = 0 Flags = 0 Name = 0 NameLength = 0 Used = 0 ToldWho = false }
+}
+
+fn readSocket(open *Open, at usize, size usize) usize {
+    var along = noAlong()
+    receive(open, onePiece(at, size), 0, &along)
+}
+
+fn writeSocket(open *Open, at usize, size usize) usize {
+    transmit(open, onePiece(at, size), 0, noAlong())
+}
+
+fn movePieces(open *Open, at usize, count usize, writes bool) usize {
+    const moved = listPieces(at, count)
+    if failed(moved.Size) return if moved.Size == fail(session.MessageSize) { fail(session.Invalid) } else { moved.Size }
+    var along = noAlong()
+    if writes { transmit(open, moved, 0, along) } else { receive(open, moved, 0, &along) }
+}
+
+fn sendTo(number usize, at usize, size usize, flags usize, name usize, length usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    var along = noAlong()
+    along.Name = name
+    along.NameLength = if name == 0 { 0 } else { length & 0xffffffff }
+    transmit(open, onePiece(at, size), flags, along)
+}
+
+fn receiveFrom(number usize, at usize, size usize, flags usize, name usize, lengthAt usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    var along = noAlong()
+    along.Name = name
+    along.NameLength = lengthAt
+    const said = receive(open, onePiece(at, size), flags, &along)
+    if name != 0 && lengthAt != 0 && !failed(said) && along.NameLength == lengthAt { setHalf(lengthAt, 0) }
+    said
+}
+
+fn sendMessage(number usize, at usize, flags usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    const moved = listPieces(word(at + 16), word(at + 24))
+    if failed(moved.Size) return moved.Size
+    const name = word(at)
+    transmit(open, moved, flags, Along {
+        Control = word(at + 32) Room = word(at + 40) Flags = 0 Name = name
+        NameLength = if name == 0 { 0 } else { half(at + 8) } Used = 0 ToldWho = false
+    })
+}
+
+fn receiveMessage(number usize, at usize, flags usize) usize {
+    var why usize = 0
+    const open = socketAt(number, &why)
+    if why != 0 return why
+    const moved = listPieces(word(at + 16), word(at + 24))
+    if failed(moved.Size) return moved.Size
+    const name = word(at)
+    var along = Along {
+        Control = word(at + 32) Room = if word(at + 32) == 0 { 0 } else { word(at + 40) } Flags = flags & receiveCloses
+        Name = name NameLength = if name == 0 { 0 } else { at + 8 } Used = 0 ToldWho = false
+    }
+    const said = receive(open, moved, flags, &along)
+    if failed(said) return said
+    if name == 0 || along.NameLength != 0 { setHalf(at + 8, 0) }
+    setWord(at + 40, along.Used)
+    setHalf(at + 48, along.Flags)
+    said
+}
+
+const manySize usize = 64
+
+fn sendSome(number usize, at usize, count usize, flags usize) usize {
+    const most usize = if count > 1024 { 1024 } else { count }
+    var done usize = 0
+    while done < most {
+        const said = sendMessage(number, at + done * manySize, flags)
+        if failed(said) return if done == 0 { said } else { done }
+        setHalf(at + done * manySize + 56, said)
+        done += 1
+    }
+    done
+}
+
+fn receiveSome(number usize, at usize, count usize, flags usize, time usize) usize {
+    const most usize = if count > 1024 { 1024 } else { count }
+    const until usize = if time == 0 { 0 } else { dateFor(time) }
+    const first usize = 1 << 16
+    var how = flags & ~first
+    var done usize = 0
+    while done < most {
+        const said = receiveMessage(number, at + done * manySize, how)
+        if failed(said) return if done == 0 { said } else { done }
+        setHalf(at + done * manySize + 56, said)
+        done += 1
+        // With MSG_WAITFORONE only the first one may take time.
+        if (flags & first) != 0 { how = how | moveNow }
+        if until != 0 && call.Ticks() >= until break
+    }
+    done
+}
+
+// Sends bytes, or one message, with what goes along. Gives how many.
+fn transmit(open *Open, wanted Moved, flags usize, along Along) usize {
+    if (flags & moveUrgent) != 0 return fail(session.NotSupported)
+    var moved = wanted
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        const waits = mayWait(open) && (flags & moveNow) == 0
+        const kind = (*socket).Type
+        if kind == socketLoose return transmitLoose(open, moved, waits, along)
+        if kind == socketStream && along.NameLength != 0 {
+            return fail(if (*socket).State == socketJoined { session.IsConnected } else { session.NotSupported })
+        }
+        if (*socket).State != socketJoined return fail(session.NotConnected)
+        if kind == socketMessages && moved.Size > largestMessage return fail(session.MessageSize)
+        var said usize = 0
+        var key usize = 0
+        if !(*socket).Line.IsWriteOver() {
+            key = packAlong(open, 0, along, (*socket).Line.Wish() % 2 != 0 || (*socket).WantsWho != 0)
+            if failed(key) return key
+            if kind == socketStream && moved.Size == 0 {
+                endPacked(open, key)
+                return 0
+            }
+        }
+        const until = dateOf((*socket).OutTime)
+        said = putRest(&(*socket).Line, moved, key, waits, until)
+        if failed(said) { endPacked(open, key) }
+        if said == fail(session.BrokenPipe) && kind == socketStream && (flags & sendQuiet) == 0 { raiseOwn(signalPipe) }
+        return said
+    }
+}
+
+// Writes all, and waits for room if it may.
+fn putRest(&line pairs.End, wanted Moved, first usize, waits bool, until usize) usize {
+    var moved = wanted
+    var done usize = 0
+    var key = first
+    var waiting = false
+    var why usize = 0
+    var seen = call.Expected { Address = 0 Value = 0 }
+    while true {
+        var stuck = false
+        match putOnce(&line, moved, key) {
+            Ok(part): {
+                done += part
+                key = 0
+                passPieces(&moved, part)
+                if moved.Size == 0 break
+            }
+            Err(trouble): {
+                match trouble {
+                    Nothing: { stuck = true }
+                    Large: { why = session.MessageSize }
+                    _: { why = session.BrokenPipe }
+                }
+            }
+        }
+        if why != 0 break
+        if !stuck continue
+        if !waits {
+            why = session.Again
+            break
+        }
+        if waiting {
+            const said = pauseOn(counter(seen.Address), low(seen.Value), until)
+            line.Rest()
+            waiting = false
+            if said == session.Interrupted || said == session.LateDate {
+                why = if said == session.Interrupted { said } else { session.Again }
+                break
+            }
+        }
+        seen = line.Await()
+        waiting = true
+    }
+    if waiting { line.Rest() }
+    if done != 0 || why == 0 { done } else { fail(why) }
+}
+
+fn transmitLoose(open *Open, wanted Moved, waits bool, along Along) usize {
+    // SAFETY: the program keeps its number open meanwhile, and the head lives as long as the request.
+    unsafe {
+        const socket = socketOf(open)
+        var moved = wanted
+        if moved.Size > largestMessage return fail(session.MessageSize)
+        if (*socket).Line.IsWriteOver() return fail(session.BrokenPipe)
+        const size = moved.Size
+        var target usize = 0
+        var line = (*socket).Peer
+        if along.NameLength != 0 {
+            var address = noAddress()
+            const wrong = readAddress(along.Name, along.NameLength, &address)
+            if wrong != 0 || address.Kind == session.NameAny return fail(session.Invalid)
+            var message = call.Empty()
+            message.Words[0] = session.AskReach
+            message.Words[3] = session.ToSend
+            const why = askName(open, address, &message)
+            if why != 0 return why
+            target = message.Words[1]
+            if target != (*socket).PeerNumber {
+                line = pairs.NoEnd()
+                if !openWriter((*open).End, target, &line) return fail(session.Refused)
+            }
+        } else if (*socket).PeerNumber == 0 return fail(session.NotConnected)
+        const other = line.At != (*socket).Peer.At
+        const alone = line.Wish() / 2
+        if alone != 0 && alone != (*open).Identity && !line.IsAlone() {
+            if other { endLine(&line) }
+            return fail(session.NotAllowed)
+        }
+        var head [17]usize = [0; 17]
+        var name = noAddress()
+        discard nameOfSocket(open, 0, &name)
+        head[0] = name.Length
+        head[1] = name.Kind
+        head[2] = (*open).Identity
+        for word in none..14 { head[3 + word] = name.Text[word] }
+        moved.List -= pieceSize
+        moved.Count += 1
+        moved.Size += session.MessageHead
+        setWord(moved.List, pointerAddress(addressOf(head[0])))
+        setWord(moved.List + 8, session.MessageHead)
+        var said usize = 0
+        const key usize = if line.IsWriteOver() { 0 } else {
+            packAlong(open, target, along, line.Wish() % 2 != 0 || (*socket).WantsWho != 0)
+        }
+        if failed(key) { said = key } else {
+            said = putRest(&line, moved, key, waits, dateOf((*socket).OutTime))
+            if failed(said) { endPacked(open, key) }
+        }
+        const gone = line.IsAlone()
+        if other { endLine(&line) } else { (*socket).Peer = line }
+        if said == fail(session.BrokenPipe) && gone {
+            if !other {
+                endLine(&(*socket).Peer)
+                (*socket).PeerNumber = 0
+            }
+            return fail(session.Refused)
+        }
+        return if failed(said) { said } else { size }
+    }
+}
+
+// Receives bytes, or one message, with what came along. Gives how many.
+fn receive(open *Open, wanted Moved, flags usize, &along Along) usize {
+    if (flags & moveUrgent) != 0 return fail(session.Invalid)
+    var moved = wanted
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        const kind = (*socket).Type
+        if kind != socketLoose && (*socket).State != socketJoined {
+            return fail(if kind == socketStream { session.Invalid } else { session.NotConnected })
+        }
+        const waits = mayWait(open) && (flags & moveNow) == 0
+        const until = dateOf((*socket).InTime)
+        const looks = (flags & receiveLook) != 0
+        if kind == socketStream return receiveStream(open, moved, flags, waits, until, &along)
+        var head [17]usize = [0; 17]
+        const before usize = if kind == socketLoose { session.MessageHead } else { 0 }
+        if before != 0 {
+            moved.List -= pieceSize
+            moved.Count += 1
+            moved.Size += before
+            setWord(moved.List, pointerAddress(addressOf(head[0])))
+            setWord(moved.List + 8, before)
+        }
+        var got = pairs.Got { Size = 0 Whole = 0 Key = 0 Sent = 0 }
+        const why = takeOnce(open, moved, 0, looks, waits, until, &got)
+        if why == session.NoFile return 0
+        if why == session.Reset { (*socket).ToldReset = 1 }
+        if why != 0 return fail(why)
+        if before != 0 && along.NameLength != 0 {
+            var address = Address { Kind = head[1] Length = if head[0] < session.MostTitle { head[0] } else { session.MostTitle }
+                Text = [0; 16] }
+            for word in none..14 { address.Text[word] = head[3 + word] }
+            if address.Kind != session.NameNone {
+                putAddress(along.Name, along.NameLength, address)
+                along.NameLength = 0
+            }
+        }
+        unpackAlong(open, got.Key, !looks, &along, (flags & receiveCloses) != 0)
+        const size usize = if got.Size < before { 0 } else { got.Size - before }
+        const whole usize = if got.Whole < before { 0 } else { got.Whole - before }
+        if whole > size { along.Flags = along.Flags | receiveWhole }
+        return if (flags & receiveWhole) != 0 { whole } else { size }
+    }
+}
+
+// Takes what is there, and waits for it if it may. Gives 0, an error, or `NoFile` when nothing comes any more.
+fn takeOnce(open *Open, moved Moved, past usize, looks bool, waits bool, until usize, &got pairs.Got) usize {
+    // SAFETY: the program keeps its number open meanwhile, and gets what it asked for.
+    unsafe {
+        const socket = socketOf(open)
+        const line = (*socket).Line
+        const pieces = pairs.Pieces { List = moved.List Count = moved.Count }
+        var waiting = false
+        var why usize = 0
+        var seen = call.Expected { Address = 0 Value = 0 }
+        while true {
+            var ended = false
+            match line.TakeAll(pieces, moved.Size, past, looks) {
+                Ok(some): {
+                    got = some
+                    break
+                }
+                Err(trouble): { ended = trouble != .Nothing }
+            }
+            if ended {
+                why = if wasReset(socket) { session.Reset } else { session.NoFile }
+                break
+            }
+            if !waits {
+                why = session.Again
+                break
+            }
+            if waiting {
+                const said = pauseOn(counter(seen.Address), low(seen.Value), until)
+                line.Rest()
+                waiting = false
+                if said == session.Interrupted || said == session.LateDate {
+                    why = if said == session.Interrupted { said } else { session.Again }
+                    break
+                }
+            }
+            seen = line.Await()
+            waiting = true
+        }
+        if waiting { line.Rest() }
+        return why
+    }
+}
+
+// Reads bytes of a stream. Those of several writes come together, unless something came along with one of them, or
+// others wrote them and the program wants to know who.
+fn receiveStream(open *Open, wanted Moved, flags usize, waits bool, until usize, &along Along) usize {
+    const looks = (flags & receiveLook) != 0
+    var moved = wanted
+    var done usize = 0
+    var told = false
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const socket = socketOf(open)
+        if moved.Size == 0 return 0
+        while moved.Size != 0 {
+            const goesOn = waits && (done == 0 || (flags & receiveAll) != 0)
+            const past = if looks { done } else { 0 }
+            var got = pairs.Got { Size = 0 Whole = 0 Key = 0 Sent = 0 }
+            if done != 0 && (*socket).WantsWho != 0 {
+                // Whether the same process wrote what comes next.
+                if takeOnce(open, moved, past, true, goesOn, until, &got) != 0 break
+                if got.Key != 0 && !isSameWho(open, got.Key) break
+            }
+            const why = takeOnce(open, moved, past, looks, goesOn, until, &got)
+            if why != 0 {
+                if done != 0 || why == session.NoFile break
+                if why == session.Reset { (*socket).ToldReset = 1 }
+                return fail(why)
+            }
+            done += got.Size
+            passPieces(&moved, got.Size)
+            if got.Key == 0 continue
+            told = true
+            if unpackAlong(open, got.Key, !looks, &along, (flags & receiveCloses) != 0) break
+        }
+        if done != 0 && along.NameLength != 0 {
+            var address = noAddress()
+            discard nameOfSocket(open, 1, &address)
+            if address.Kind != session.NameNone {
+                putAddress(along.Name, along.NameLength, address)
+                along.NameLength = 0
+            }
+        }
+        if !told && done != 0 { tellWho(open, &along) }
+    }
+    done
+}

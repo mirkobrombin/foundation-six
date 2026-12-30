@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import six.archive
+import six.call
+import six.pairs
+import six.paths
+import six.session
+
+// Sockets of programs outside of this system, such as the desktop. The file `outside` in the archive names them: each
+// line has a path here and, behind a space, the path of the socket among the files of the machine. Whoever connects
+// to the first one talks to the program behind the second one, through memory that only those two show. What goes along
+// passes through here, because each side has memory of files in its own form.
+
+// Behind the archive and the time of day, when this program was not the first one: the way to the files of the machine.
+const filesGate usize = 3
+const treeFrom usize = 10 << 40
+const treeSize usize = 65536
+const clockFrom usize = treeFrom + treeSize * 2
+const copiedFrom usize = clockFrom + page * 2
+const mostOutside usize = 16
+const outsideRoom usize = 65536
+// More than this nobody sends with one handle to a program for Linux.
+const largestGift usize = 1 << 24
+// A program outside that is not there yet, or failed and begins anew, gets so many milliseconds until its callers hear
+// that nobody is there.
+const patience usize = 5000
+
+/// A socket with a name here that stands for another one.
+@layout(c)
+struct Door {
+    File usize
+    Path usize
+    Size usize
+    // The tick at which nobody listened there first, or 0 after somebody did.
+    Since usize
+}
+
+@layout(c)
+struct Outside {
+    All [16]Door
+    Count usize
+    Memory usize
+}
+
+export c var outsides Outside as six_linux_outside = Outside {}
+
+// The files of the machine, once `beginOutside` found them.
+fn machineFiles() paths.Tree {
+    // SAFETY: the memory was joined at the beginning.
+    unsafe { return paths.Joined(filesGate, outsides.Memory, treeSize, treeFrom) }
+}
+
+// The nanoseconds from the beginning of 1970 to the start of the machine, which `house.PutTime` wrote.
+fn timeOf(clock usize) usize {
+    if !fine(call.Map(call.None, call.Stretch {
+        Memory = clock Offset = 0 From = clockFrom End = clockFrom + page Rights = call.Read Private = false
+    })) return 0
+    word(clockFrom)
+}
+
+fn beginOutside(names archive.Bytes) void {
+    if names.Size == 0 return
+    const memory = valueOr(call.NewMemory(treeSize / page), call.None)
+    if memory == call.None || !show(memory, treeFrom, treeSize) { panic("no memory to talk about files") }
+    const begun = paths.Begin(filesGate, memory, treeSize, treeFrom) else { panic("nobody has the files of the machine") }
+    discard begun
+    // SAFETY: only one thread exists.
+    unsafe { outsides.Memory = memory }
+    var from usize = 0
+    while from < names.Size {
+        var gap = from
+        while gap < names.Size && byte(names.From + gap) != 32 && byte(names.From + gap) != 10 { gap += 1 }
+        var end = gap
+        while end < names.Size && byte(names.From + end) != 10 { end += 1 }
+        if end > gap + 1 { addOutside(names.From + from, gap - from, names.From + gap + 1, end - gap - 1) }
+        from = end + 1
+    }
+}
+
+fn addOutside(name usize, length usize, path usize, size usize) void {
+    // All folders on the way, and the name in the last one.
+    var node usize = 1
+    var from usize = 0
+    while from < length {
+        var end = from
+        while end < length && byte(name + end) != 47 { end += 1 }
+        if end != from { node = folderIn(node, name + from, end - from) }
+        from = end + 1
+    }
+    // SAFETY: bounds: the count stays below the most.
+    unsafe {
+        if outsides.Count == mostOutside || size > session.MostTitle || node == 1 { panic("a socket outside has a wrong name") }
+        const file = (*tree()).Nodes[node].File
+        (*tree()).Files[file].Mode = session.KindSocket | 0x1ff
+        outsides.All[outsides.Count] = Door { File = identityOf(file) Path = path Size = size Since = 0 }
+        outsides.Count += 1
+    }
+}
+
+// Which socket outside a file stands for, or the most.
+fn outsideOf(identity usize) usize {
+    // SAFETY: bounds: the count is at most the most.
+    unsafe { for at in none..outsides.Count { if outsides.All[at].File == identity return at } }
+    mostOutside
+}
+
+fn reachOutside(index usize, which usize) usize {
+    // SAFETY: bounds: the socket is in use, and the name fits into the shared memory.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        const door = outsides.All[which]
+        if (*one).State == isJoined return session.IsConnected
+        if (*one).State == isHeard return session.Invalid
+        if (*one).Type != session.SocketStream return session.WrongType
+        const memory = valueOr(pairs.NewPair(outsideRoom), call.None)
+        if memory == call.None return session.NoMemory
+        const token = valueOr(pairs.NewToken(memory, pairs.First), call.None)
+        if token == call.None {
+            discard call.Drop(memory)
+            return session.NoMemory
+        }
+        copy(treeFrom, door.Path, door.Size)
+        var isLate = false
+        match machineFiles().Reach(paths.Root, paths.Place { At = 0 Size = door.Size }, paths.NoWait, memory, 0, &isLate) {
+            Ok(who): {
+                discard who
+                outsides.All[which].Since = 0
+            }
+            Err(why): {
+                discard call.Drop(token)
+                discard call.Drop(memory)
+                if why == paths.Full return session.Again
+                if door.Since == 0 { outsides.All[which].Since = call.Ticks() }
+                const isLost = door.Since != 0 && call.Ticks() - door.Since > patience * call.TicksPerMillisecond()
+                return if isLost { session.Refused } else { session.Again }
+            }
+        }
+        (*one).Memory = memory
+        (*one).Token = token
+        (*one).State = isJoined
+        (*one).IsOutside = 1
+        (*one).PeerName = Title { Kind = session.NameFile Length = door.Size Text = [0; 14] }
+        copy(pointerAddress(addressOf((*one).PeerName.Text[0])), door.Path, door.Size)
+    }
+    0
+}
+
+// Packs something for a program outside, which only understands memory. It hears where the bytes begin and how many
+// there are.
+fn packOutside(index usize, handle usize, &message call.Message) usize {
+    const key = message.Words[1]
+    const kind = message.Words[2]
+    // SAFETY: bounds: the socket is in use.
+    unsafe {
+        if key == 0 {
+            dropSome(handle)
+            if message.Words[6] == 0 return session.Refused
+            const made = machineFiles().NewParcel(sockets.All[index].Memory) else why {
+                discard why
+                return session.TooManyLinks
+            }
+            message.Words[1] = made
+            return 0
+        }
+        // What only programs for Linux share.
+        if kind == session.PartPosition || kind == session.PartOwner {
+            dropSome(handle)
+            return 0
+        }
+        if kind != session.PartFile || handle == call.None {
+            dropSome(handle)
+            return session.Invalid
+        }
+        const writes usize = if (message.Words[3] & 3) != 0 { call.Write } else { 0 }
+        // What the file says about itself, since others can have changed its size.
+        var size usize = 0
+        const head = call.Part { Offset = 0 To = pointerAddress(addressOf(size)) Size = 8 }
+        discard call.ReadMemory(handle, addressOf(head), 1)
+        const lent = valueOr(call.Copy(handle, call.Read | call.Give | writes), call.None)
+        discard call.Drop(handle)
+        if lent == call.None return session.NoMemory
+        const isPacked = machineFiles().Pack(key, paths.Part {
+            Words = [page, size, 0, 0] File = paths.Root Rights = 0 Handle = lent
+        })
+        discard call.Drop(lent)
+        match isPacked {
+            Ok: { return 0 }
+            Err(why): {
+                discard why
+                return session.TooManyLinks
+            }
+        }
+    }
+}
+
+// The parcel for a socket that is here already, by the key that it has outside, or 0.
+fn parcelCalled(to usize, key usize) usize {
+    // SAFETY: bounds: the places are below the most.
+    unsafe {
+        if sockets.ParcelCount == 0 return 0
+        for at in none..mostParcels {
+            const one = addressOf(sockets.Parcels[at])
+            if (*one).Key != 0 && (*one).To == to && (*one).Outside == key return (*one).Key
+        }
+    }
+    0
+}
+
+// The parcel here with what a program outside sent with a key, or 0. The first one who asks brings it in.
+fn parcelFrom(index usize, key usize) usize {
+    // SAFETY: bounds: the places are below the most.
+    unsafe {
+        const mine = sockets.All[index].Number
+        const known = parcelCalled(mine, key)
+        if known != 0 return known
+        const made = newParcel(mine, [0, 65534, 65534])
+        if made == 0 return 0
+        sockets.Parcels[made % mostParcels].Outside = key
+        var left usize = 1
+        while left != 0 {
+            const part = machineFiles().Unpack(key, &left) else why {
+                discard why
+                return made
+            }
+            if part.File != paths.Root { discard machineFiles().LetGo(part.File) }
+            if part.Handle == call.None continue
+            // What makes no file here is missing, and the program finds that out by the count.
+            discard takeGift(made, part)
+            discard call.Drop(part.Handle)
+        }
+        return made
+    }
+}
+
+// Makes a file with the bytes of memory from outside, and puts it into a parcel.
+fn takeGift(parcel usize, part paths.Part) bool {
+    const from = part.Words[0]
+    const pages = valueOr(call.Look(part.Handle), 0)
+    if pages > largestGift / page || from >= pages * page || part.Words[1] > pages * page - from return false
+    const size = if part.Words[1] == 0 { pages * page - from } else { part.Words[1] }
+    if !fine(call.Map(call.None, call.Stretch {
+        Memory = part.Handle Offset = 0 From = copiedFrom End = copiedFrom + pages * page Rights = call.Read Private = false
+    })) return false
+    var good = false
+    const file = newFile(session.KindFile | 0x180, copiedFrom + from, size, 0)
+    if file != 0 {
+        const memory = memoryOf(file)
+        const position = valueOr(call.NewMemory(1), call.None)
+        if memory != call.None && position != call.None {
+            var flags usize = 2
+            // SAFETY: the number lives as long as the call.
+            unsafe {
+                const word = call.Part { Offset = 8 To = pointerAddress(addressOf(flags)) Size = 8 }
+                good = fine(call.WriteMemory(position, addressOf(word), 1, 0))
+            }
+            good = good && addPart(parcel, [session.PartFile, flags, size, session.KindFile | 0x180, identityOf(file)], memory) &&
+                addPart(parcel, [session.PartPosition, 0, 0, 0, 0], position)
+        } else {
+            dropSome(memory)
+            dropSome(position)
+        }
+        endFile(file)
+    }
+    discard call.TakeAway(call.None, copiedFrom, copiedFrom + pages * page)
+    good
+}

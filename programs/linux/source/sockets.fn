@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import std.atomic
+import six.call
+import six.pairs
+import six.session
+import six.tty
+
+// Sockets between processes. Their bytes go through memory that both sides show, so this only knows who
+// they are: their names, who waits to be taken, and the handles that go along with bytes. A socket lives as
+// long as somebody has the gate that stands for it.
+
+const mostSockets usize = 4096
+const mostParcels usize = 1024
+const mostParts usize = 4096
+const socketMark usize = 1 << 22
+const bellsFrom usize = 9 << 40
+
+const isAlone usize = 0
+const isHeard usize = 1
+const isJoined usize = 2
+// Somebody connected to a socket that others can reach, and nobody took this end yet.
+const isWaiting usize = 3
+
+@layout(c)
+struct Title {
+    Kind usize
+    Length usize
+    Text [14]usize
+}
+
+@layout(c)
+struct Socket {
+    // Its place, and above it how often a place was used. 0 when it is free.
+    Number usize
+    Type usize
+    State usize
+    Name Title
+    PeerName Title
+    // The file with its name.
+    File usize
+    // Who made it or listens there, and who has the other side.
+    Process usize
+    PeerProcess usize
+    // Whether the other side is a program outside of this system.
+    IsOutside usize
+    // The number of the other side.
+    Peer usize
+    // The memory of its bytes, what those share who write to one without connection, its token until somebody fetches
+    // that, and the one that lets it seem that there always is a writer.
+    Memory usize
+    Common usize
+    Token usize
+    Writer usize
+    // One more than the handle of the page that tells who came. Then come how many may wait, and one more than the places
+    // of the first and the last of them.
+    Bell usize
+    Most usize
+    Count usize
+    First usize
+    Last usize
+    Next usize
+}
+
+@layout(c)
+struct Parcel {
+    Key usize
+    // The number of the socket that gets it.
+    To usize
+    Who [3]usize
+    // What a program outside calls it, or 0.
+    Outside usize
+    // The parts count from 1.
+    First usize
+    Last usize
+    Count usize
+}
+
+@layout(c)
+struct Part {
+    Words [5]usize
+    Handle usize
+    Next usize
+}
+
+@layout(c)
+struct Sockets {
+    All [4096]Socket
+    Used usize
+    Turn usize
+    Parcels [1024]Parcel
+    ParcelCount usize
+    Parts [4096]Part
+    PartsUsed usize
+    FreePart usize
+    // The last name that was chosen for somebody.
+    Chosen usize
+}
+
+export c var sockets Sockets as six_linux_sockets = Sockets {}
+
+// The place of a socket with a number, or the most.
+fn socketWith(number usize) usize {
+    const index = number % mostSockets
+    // SAFETY: bounds: the rest is below the most.
+    unsafe { return if number != 0 && sockets.All[index].Number == number { index } else { mostSockets } }
+}
+
+fn newSocket(kind usize, process usize) usize {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        var index usize = 0
+        while index < mostSockets && sockets.All[index].Number != 0 { index += 1 }
+        if index == mostSockets return index
+        if index >= sockets.Used { sockets.Used = index + 1 }
+        sockets.Turn += 1
+        const one = addressOf(sockets.All[index])
+        clear(pointerAddress(one), sizeOf<Socket>())
+        (*one).Number = sockets.Turn * mostSockets + index
+        (*one).Type = kind
+        (*one).Process = process
+        (*one).Memory = call.None
+        (*one).Common = call.None
+        (*one).Token = call.None
+        (*one).Writer = call.None
+        return index
+    }
+}
+
+fn dropSome(handle usize) void {
+    if handle != call.None { discard call.Drop(handle) }
+}
+
+fn endSocket(index usize) void {
+    // SAFETY: bounds: the callers name a socket in use.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        const number = (*one).Number
+        (*one).Number = 0
+        dropSome((*one).Token)
+        dropSome((*one).Writer)
+        dropSome((*one).Memory)
+        dropSome((*one).Common)
+        if (*one).Bell != 0 {
+            discard call.TakeAway(call.None, bellOf(index), bellOf(index) + page)
+            discard call.Drop((*one).Bell - 1)
+        }
+        var next = (*one).First
+        while next != 0 {
+            const waiting = next - 1
+            next = sockets.All[waiting].Next
+            pairs.LeaveWish(sockets.All[waiting].Memory, 1, session.NeverTaken)
+            endSocket(waiting)
+        }
+        if sockets.ParcelCount == 0 return
+        for at in none..mostParcels {
+            if sockets.Parcels[at].Key != 0 && sockets.Parcels[at].To == number { endParcel(at) }
+        }
+    }
+}
+
+fn bellOf(index usize) usize {
+    bellsFrom + index * page * 2
+}
+
+fn lostSocket(mark usize) void {
+    const index = mark - socketMark
+    if index < mostSockets { endSocket(index) }
+}
+
+// Gives out the gate that stands for a socket.
+fn giveGate(index usize, &message call.Message) usize {
+    var gate = call.None
+    // SAFETY: bounds: the socket is in use.
+    unsafe {
+        gate = valueOr(call.NewGate(state.Door, socketMark + index), call.None)
+        if gate == call.None {
+            endSocket(index)
+            return session.NoMemory
+        }
+        message.Words[1] = sockets.All[index].Number
+        message.Words[2] = sockets.All[index].Type
+    }
+    call.Hand(&message, gate, call.All)
+    0
+}
+
+fn makeSocket(slot usize, &message call.Message) usize {
+    const kind = message.Words[1]
+    var process usize = 0
+    // SAFETY: bounds: the slot is that of the caller.
+    unsafe { process = state.Processes[slot].Number }
+    const index = newSocket(kind, process)
+    if index == mostSockets return session.TooMany
+    // SAFETY: bounds: the socket is a new one.
+    unsafe {
+        if kind == session.SocketLoose {
+            const one = addressOf(sockets.All[index])
+            (*one).Memory = valueOr(pairs.NewPair(session.SocketRoom), call.None)
+            (*one).Common = valueOr(call.NewMemory(1), call.None)
+            if (*one).Memory != call.None {
+                (*one).Token = valueOr(pairs.NewToken((*one).Memory, 0), call.None)
+                (*one).Writer = valueOr(pairs.NewToken((*one).Memory, 1), call.None)
+            }
+            if (*one).Common == call.None || (*one).Token == call.None || (*one).Writer == call.None {
+                endSocket(index)
+                return session.NoMemory
+            }
+        }
+    }
+    giveGate(index, &message)
+}
+
+// Joins two sockets with new memory. The first one is the first end.
+fn joinSockets(first usize, second usize) bool {
+    // SAFETY: bounds: both are in use.
+    unsafe {
+        const one = addressOf(sockets.All[first])
+        const other = addressOf(sockets.All[second])
+        const memory = valueOr(pairs.NewPair(session.SocketRoom), call.None)
+        if memory == call.None return false
+        const near = valueOr(pairs.NewToken(memory, 0), call.None)
+        const far = valueOr(pairs.NewToken(memory, 1), call.None)
+        const copied = valueOr(call.Copy(memory, call.All), call.None)
+        if near == call.None || far == call.None || copied == call.None {
+            for handle in [memory, near, far, copied] { dropSome(handle) }
+            return false
+        }
+        (*one).Memory = memory
+        (*one).Token = near
+        (*other).Memory = copied
+        (*other).Token = far
+        (*one).State = isJoined
+        (*other).State = isJoined
+        (*one).Peer = (*other).Number
+        (*other).Peer = (*one).Number
+    }
+    true
+}
+
+fn sameText(first *Title, second *Title) bool {
+    // SAFETY: bounds: both titles are whole.
+    unsafe {
+        if (*first).Kind != (*second).Kind || (*first).Length != (*second).Length return false
+        for word in none..14 { if (*first).Text[word] != (*second).Text[word] return false }
+    }
+    true
+}
+
+// The title that lies half a room behind the name on a desk.
+fn titleOn(desk usize, kind usize, length usize) Title {
+    var title = Title { Kind = kind Length = if length < session.MostTitle { length } else { session.MostTitle } Text = [0; 14] }
+    // SAFETY: bounds: the text has room for the most.
+    unsafe { copy(pointerAddress(addressOf(title.Text[0])), desk + session.DeskRoom / 2, title.Length) }
+    title
+}
+
+// The socket with a name that is no file.
+fn socketNamed(title *Title) usize {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        for index in none..sockets.Used {
+            const one = addressOf(sockets.All[index])
+            if (*one).Number != 0 && (*one).State != isWaiting && (*one).File == 0 && sameText(addressOf((*one).Name), title) return index
+        }
+    }
+    mostSockets
+}
+
+// A socket that was taken has the name of the one where it came, and is not meant by that.
+fn socketOfFile(identity usize) usize {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        for index in none..sockets.Used {
+            if sockets.All[index].Number != 0 && sockets.All[index].File == identity return index
+        }
+    }
+    mostSockets
+}
+
+fn bindSocket(index usize, data usize, &message call.Message) usize {
+    // SAFETY: bounds: the socket is in use, and the titles are whole.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        var title = titleOn(data, message.Words[2], message.Words[6])
+        if (*one).Name.Kind != session.NameNone {
+            if title.Kind == session.NameAny return 0
+            const taken = title.Kind == session.NameFile && find(message.Words[5], data, message.Words[1], false).Why == 0
+            return if taken { session.InUse } else { session.Invalid }
+        }
+        match title.Kind {
+            session.NameAny: {
+                title.Kind = session.NameAlone
+                title.Length = 5
+                var tries usize = 0
+                while tries < 1 << 20 {
+                    sockets.Chosen = (sockets.Chosen + 1) % (1 << 20)
+                    const at = pointerAddress(addressOf(title.Text[0]))
+                    for digit in none..5 {
+                        const value = sockets.Chosen >> (4 - digit) * 4 & 15
+                        setByte(at + digit, if value < 10 { 48 + value } else { 87 + value })
+                    }
+                    if socketNamed(addressOf(title)) == mostSockets break
+                    tries += 1
+                }
+                if tries == 1 << 20 return session.NoSpace
+            }
+            session.NameAlone: { if socketNamed(addressOf(title)) != mostSockets return session.InUse }
+            session.NameFile: {
+                const mode = session.KindSocket | message.Words[3] & 0xfff
+                beginChange()
+                const why = make(message.Words[5], data, message.Words[1], mode, 0, message.Words[4])
+                endChange()
+                if why == session.Exists return session.InUse
+                if why != 0 return why
+                const found = find(message.Words[5], data, message.Words[1], false)
+                if found.Why != 0 return found.Why
+                (*one).File = identityOf((*tree()).Nodes[found.Node].File)
+            }
+            _: { return session.Invalid }
+        }
+        (*one).Name = title
+    }
+    0
+}
+
+fn hearSocket(index usize, &message call.Message) usize {
+    // SAFETY: bounds: the socket is in use.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        if (*one).Type == session.SocketLoose return session.NotSupported
+        if (*one).Name.Kind == session.NameNone || (*one).State == isJoined return session.Invalid
+        if (*one).Bell == 0 {
+            const memory = valueOr(call.NewMemory(1), call.None)
+            if memory == call.None return session.NoMemory
+            if !show(memory, bellOf(index), page) {
+                discard call.Drop(memory)
+                return session.NoMemory
+            }
+            (*one).Bell = memory + 1
+        }
+        (*one).State = isHeard
+        (*one).Most = message.Words[1]
+        (*one).Process = message.Words[7]
+        call.Attach(&message, (*one).Bell - 1, call.All)
+    }
+    0
+}
+
+fn bellAt(index usize) *tty.Ring {
+    // SAFETY: the socket is heard, so its page is shown.
+    unsafe { return pointerFromAddress<*tty.Ring>(bellOf(index)) }
+}
+
+fn reachSocket(index usize, data usize, &message call.Message) usize {
+    // SAFETY: bounds: both sockets are in use.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        if message.Words[3] == session.ToNobody {
+            (*one).Peer = 0
+            (*one).PeerName.Kind = session.NameNone
+            return 0
+        }
+        var at = mostSockets
+        if message.Words[2] == session.NameFile {
+            const found = find(message.Words[5], data, message.Words[1], true)
+            if found.Why != 0 return if found.Why == session.NotHere { session.Refused } else { found.Why }
+            const identity = identityOf((*tree()).Nodes[found.Node].File)
+            const which = outsideOf(identity)
+            if which != mostOutside {
+                message.Words[1] = 0
+                return reachOutside(index, which)
+            }
+            at = socketOfFile(identity)
+        } else {
+            var title = titleOn(data, message.Words[2], message.Words[6])
+            at = socketNamed(addressOf(title))
+        }
+        if at == mostSockets return session.Refused
+        const other = addressOf(sockets.All[at])
+        message.Words[1] = (*other).Number
+        message.Words[2] = (*other).Process
+        if (*one).Type == session.SocketLoose {
+            if (*other).Type != (*one).Type return session.WrongType
+            if (*other).Peer != 0 && (*other).Peer != (*one).Number return session.NotAllowed
+            if message.Words[3] == session.ToConnect {
+                (*one).Peer = (*other).Number
+                (*one).PeerName = (*other).Name
+                (*one).PeerProcess = (*other).Process
+            }
+            return 0
+        }
+        if (*one).State == isJoined return session.IsConnected
+        if (*one).State == isHeard return session.Invalid
+        if (*other).State != isHeard return session.Refused
+        if (*other).Type != (*one).Type return session.WrongType
+        if (*other).Count > (*other).Most return session.Again
+        const made = newSocket((*one).Type, (*other).Process)
+        if made == mostSockets return session.TooMany
+        if !joinSockets(index, made) {
+            endSocket(made)
+            return session.NoMemory
+        }
+        const next = addressOf(sockets.All[made])
+        (*next).State = isWaiting
+        (*next).Name = (*other).Name
+        (*next).PeerName = (*one).Name
+        (*next).PeerProcess = message.Words[7]
+        (*one).PeerName = (*other).Name
+        (*one).PeerProcess = (*other).Process
+        if (*other).Last == 0 { (*other).First = made + 1 } else { sockets.All[(*other).Last - 1].Next = made + 1 }
+        (*other).Last = made + 1
+        (*other).Count += 1
+        discard (*bellAt(at)).Written.Add(1, .SequentiallyConsistent)
+        rouse(bellOf(at) + tty.ForReadersAt)
+    }
+    0
+}
+
+fn takeSocket(index usize, &message call.Message) usize {
+    // SAFETY: bounds: the one that waits is in use.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        if (*one).State != isHeard return session.Invalid
+        if (*one).First == 0 return session.Again
+        const taken = (*one).First - 1
+        (*one).First = sockets.All[taken].Next
+        if (*one).First == 0 { (*one).Last = 0 }
+        (*one).Count -= 1
+        sockets.All[taken].State = isJoined
+        discard (*bellAt(index)).Read.Add(1, .SequentiallyConsistent)
+        return giveGate(taken, &message)
+    }
+}
+
+fn pairSockets(index usize, number usize) usize {
+    const second = socketWith(number)
+    // SAFETY: bounds: both sockets are in use.
+    unsafe {
+        if second == mostSockets || second == index return session.Invalid
+        const one = addressOf(sockets.All[index])
+        const other = addressOf(sockets.All[second])
+        if (*one).Process != (*other).Process || (*one).Type != (*other).Type || (*one).Peer != 0 || (*other).Peer != 0 ||
+            (*one).State != isAlone || (*other).State != isAlone return session.Invalid
+        (*one).PeerProcess = (*one).Process
+        (*other).PeerProcess = (*one).Process
+        if (*one).Type == session.SocketLoose {
+            (*one).Peer = (*other).Number
+            (*other).Peer = (*one).Number
+            return 0
+        }
+        return if joinSockets(index, second) { 0 } else { session.NoMemory }
+    }
+}
+
+fn pieceOf(index usize, &message call.Message) usize {
+    // SAFETY: bounds: the sockets are in use.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        const which = message.Words[1]
+        if which == session.PieceToken {
+            if (*one).Token == call.None return session.NotAllowed
+            const token = (*one).Token
+            (*one).Token = call.None
+            call.Hand(&message, token, call.All)
+            return 0
+        }
+        if which == session.PieceBell {
+            if (*one).Bell == 0 return session.Invalid
+            call.Attach(&message, (*one).Bell - 1, call.All)
+            return 0
+        }
+        const from = if which == session.PieceMemory { index } else { socketWith(message.Words[2]) }
+        if from == mostSockets return session.Refused
+        const handle = if which == session.PieceWriters { sockets.All[from].Common } else { sockets.All[from].Memory }
+        if handle == call.None return session.NotConnected
+        call.Attach(&message, handle, call.All)
+    }
+    0
+}
+
+fn tellTitle(index usize, data usize, &message call.Message) usize {
+    // SAFETY: bounds: the socket is in use, and the text is as long as the most.
+    unsafe {
+        const one = addressOf(sockets.All[index])
+        const title = if message.Words[1] == 0 { addressOf((*one).Name) } else { addressOf((*one).PeerName) }
+        copy(data, pointerAddress(addressOf((*title).Text[0])), session.MostTitle)
+        message.Words[1] = (*title).Length
+        message.Words[2] = (*title).Kind
+        message.Words[3] = (*one).PeerProcess
+    }
+    0
+}
+
+fn endParcel(at usize) void {
+    // SAFETY: bounds: the parcel is in use, and its parts are.
+    unsafe {
+        const parcel = addressOf(sockets.Parcels[at])
+        var place = (*parcel).First
+        while place != 0 {
+            const part = addressOf(sockets.Parts[place - 1])
+            const next = (*part).Next
+            dropSome((*part).Handle)
+            (*part).Next = sockets.FreePart
+            sockets.FreePart = place
+            place = next
+        }
+        (*parcel).Key = 0
+        sockets.ParcelCount -= 1
+    }
+}
+
+// A new parcel for a socket. Gives its key, or 0.
+fn newParcel(to usize, who [3]usize) usize {
+    // SAFETY: bounds: the places are below the most.
+    unsafe {
+        var at usize = 0
+        while at < mostParcels && sockets.Parcels[at].Key != 0 { at += 1 }
+        if at == mostParcels return 0
+        sockets.Turn += 1
+        const made = sockets.Turn * mostParcels + at
+        sockets.Parcels[at] = Parcel { Key = made To = to Who = who Outside = 0 First = 0 Last = 0 Count = 0 }
+        sockets.ParcelCount += 1
+        return made
+    }
+}
+
+// Puts one part into a parcel, which has the handle afterwards.
+fn addPart(key usize, words [5]usize, handle usize) bool {
+    // SAFETY: bounds: the places are below the most.
+    unsafe {
+        const parcel = addressOf(sockets.Parcels[key % mostParcels])
+        var place = sockets.FreePart
+        if (*parcel).Key != key || (place == 0 && sockets.PartsUsed == mostParts) {
+            dropSome(handle)
+            return false
+        }
+        if place != 0 { sockets.FreePart = sockets.Parts[place - 1].Next } else {
+            sockets.PartsUsed += 1
+            place = sockets.PartsUsed
+        }
+        sockets.Parts[place - 1] = Part { Words = words Handle = handle Next = 0 }
+        if (*parcel).Last == 0 { (*parcel).First = place } else { sockets.Parts[(*parcel).Last - 1].Next = place }
+        (*parcel).Last = place
+        (*parcel).Count += 1
+    }
+    true
+}
+
+fn pack(index usize, handle usize, &message call.Message) usize {
+    const key = message.Words[1]
+    // SAFETY: bounds: the places are below the most.
+    unsafe {
+        if sockets.All[index].IsOutside != 0 return packOutside(index, handle, &message)
+        if key == 0 {
+            dropSome(handle)
+            const to = if message.Words[2] == 0 { sockets.All[index].Peer } else { message.Words[2] }
+            if socketWith(to) == mostSockets return session.Refused
+            message.Words[1] = newParcel(to, [message.Words[3], message.Words[4], message.Words[5]])
+            return if message.Words[1] == 0 { session.TooManyLinks } else { 0 }
+        }
+        var words [5]usize = [0; 5]
+        for word in none..5 { words[word] = message.Words[2 + word] }
+        return if addPart(key, words, handle) { 0 } else { session.TooManyLinks }
+    }
+}
+
+fn unpack(index usize, &message call.Message) usize {
+    var key = message.Words[1]
+    const which = message.Words[2]
+    // SAFETY: bounds: the places are below the most.
+    unsafe {
+        if sockets.All[index].IsOutside != 0 && key != 0 {
+            // One that this side packed and could not send.
+            if which == call.None && parcelCalled(sockets.All[index].Number, key) == 0 {
+                machineFiles().DropParcel(key)
+                return 0
+            }
+            key = parcelFrom(index, key)
+        }
+        const at = key % mostParcels
+        const parcel = addressOf(sockets.Parcels[at])
+        const mine = sockets.All[index].Number
+        // Whoever packed it can end it as well, when it did not go.
+        if key == 0 || (*parcel).Key != key || ((*parcel).To != mine && which != call.None) return session.NoFile
+        if which == call.None {
+            endParcel(at)
+            return 0
+        }
+        if which == 0 {
+            message.Words[1] = (*parcel).Count
+            for word in none..3 { message.Words[2 + word] = (*parcel).Who[word] }
+            return 0
+        }
+        if which > (*parcel).Count return session.NoFile
+        var place = (*parcel).First
+        for step in 1..which { place = sockets.Parts[place - 1].Next }
+        const part = addressOf(sockets.Parts[place - 1])
+        for word in none..5 { message.Words[2 + word] = (*part).Words[word] }
+        if (*part).Handle != call.None { call.Attach(&message, (*part).Handle, call.All) }
+    }
+    0
+}
+
+// A request through the gate of a socket.
+fn answerSocket(mark usize, &message call.Message) usize {
+    const index = mark - socketMark
+    const handle = call.Attached(&message)
+    // SAFETY: bounds: the mark is one that this program gave.
+    unsafe {
+        if index >= mostSockets || sockets.All[index].Number == 0 {
+            dropSome(handle)
+            return session.NoRequest
+        }
+        if message.Words[0] == session.AskPack return pack(index, handle, &message)
+        dropSome(handle)
+        const slot = slotOf(message.Words[7])
+        if slot == mostProcesses || state.Processes[slot].State != isRunning return session.NoProcess
+        const data = deskOf(slot) + session.DeskData
+        match message.Words[0] {
+            session.AskBind: { return bindSocket(index, data, &message) }
+            session.AskHear: { return hearSocket(index, &message) }
+            session.AskReach: { return reachSocket(index, data, &message) }
+            session.AskTake: { return takeSocket(index, &message) }
+            session.AskJoin: { return pairSockets(index, message.Words[1]) }
+            session.AskPiece: { return pieceOf(index, &message) }
+            session.AskTitle: { return tellTitle(index, data, &message) }
+            session.AskUnpack: { return unpack(index, &message) }
+            _: { return session.NoRequest }
+        }
+    }
+}
+
+// A request through the gate of a pipe or a terminal, by somebody who got it from another process.
+fn answerEnd(mark usize, &message call.Message) usize {
+    if call.Attached(&message) != call.None { discard call.Drop(call.Attached(&message)) }
+    if message.Words[0] != session.AskPiece return session.NoRequest
+    // SAFETY: bounds: the mark is one that this program gave.
+    unsafe {
+        const memory = if mark >= terminalMark { (*slotAt((mark - terminalMark) / 2)).Memory } else {
+            state.Pipes[(mark - pipeMark) / 2 % mostPipes].Memory
+        }
+        if memory == 0 return session.NoFile
+        call.Attach(&message, memory - 1, call.Read | call.Write)
+    }
+    0
+}

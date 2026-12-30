@@ -224,6 +224,107 @@ fn writePipe(open *Open, at usize, size usize) usize {
     if done != 0 || why == 0 { done } else { fail(why) }
 }
 
+// Memory that this process shows and may have to give to another one, by the address where it lies.
+@layout(c)
+struct Share {
+    From usize
+    End usize
+    Handle usize
+    // The handle that a new process got.
+    Child usize
+}
+
+@layout(c)
+struct Shares {
+    All [1024]Share
+    // No place from here on is in use.
+    Count usize
+}
+
+export c var shares Shares as six_linux_shares = Shares {}
+
+// Remembers memory that lies at an address. When there is no room it cannot be given to others, and all else works. The
+// caller holds the lock of the files.
+fn keepShare(from usize, size usize, memory usize) void {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        if shares.Count == mostOpen { sweepShares() }
+        var at usize = 0
+        while at < shares.Count && shares.All[at].From != 0 { at += 1 }
+        if at == mostOpen return
+        const handle = valueOr(call.Copy(memory, call.All), call.None)
+        if handle == call.None return
+        shares.All[at] = Share { From = from End = from + size Handle = handle Child = call.None }
+        if at == shares.Count { shares.Count += 1 }
+    }
+}
+
+// The memory at an address, or null.
+fn shareAt(address usize) *Share {
+    // SAFETY: bounds: a place is below the count.
+    unsafe {
+        for at in none..shares.Count {
+            const share = addressOf(shares.All[at])
+            if (*share).From != 0 && address >= (*share).From && address < (*share).End return share
+        }
+        return null<*Share>()
+    }
+}
+
+fn endShare(share *Share) void {
+    // SAFETY: bounds: the share lies in the table.
+    unsafe {
+        discard call.Drop((*share).Handle)
+        (*share).From = 0
+        while shares.Count != 0 && shares.All[shares.Count - 1].From == 0 { shares.Count -= 1 }
+    }
+}
+
+fn forgetShare(address usize) void {
+    const share = shareAt(address)
+    if !isNull(share) { endShare(share) }
+}
+
+// Forgets those that no opening uses any more.
+fn sweepShares() void {
+    // SAFETY: bounds: the places are below their counts.
+    unsafe {
+        for at in none..shares.Count {
+            const share = addressOf(shares.All[at])
+            if (*share).From == 0 continue
+            var used = false
+            for index in none..files.End {
+                const open = addressOf(files.All[index])
+                if (*open).Kind == isNone continue
+                if (*open).At == (*share).From || (*open).Shared >= (*share).From && (*open).Shared < (*share).End {
+                    used = true
+                    break
+                }
+            }
+            if !used { endShare(share) }
+        }
+    }
+}
+
+fn giveShares(program usize) bool {
+    sweepShares()
+    // SAFETY: bounds: a place is below the count.
+    unsafe {
+        for at in none..shares.Count {
+            const share = addressOf(shares.All[at])
+            if (*share).From == 0 continue
+            (*share).Child = valueOr(call.GiveTo(program, (*share).Handle, call.All), call.None)
+            if (*share).Child == call.None return false
+        }
+    }
+    true
+}
+
+fn takeShares() void {
+    // SAFETY: bounds: a place is below the count, and only one thread exists.
+    unsafe { for at in none..shares.Count { shares.All[at].Handle = shares.All[at].Child } }
+}
+
 // Before a fork: the positions of open files go to memory that both processes will have, and the new
 // program gets each end of a pipe. The caller holds the lock of the files.
 fn shareFiles(program usize, some bool) bool {
@@ -246,16 +347,21 @@ fn shareFiles(program usize, some bool) bool {
                 if gate == call.None return false
                 (*open).ChildOwner = gate + 1
             }
-            if hasEnd(open) {
-                (*open).ChildEnd = valueOr(call.GiveTo(program, (*open).End, call.All), call.None)
+            if (*open).Kind == isFile && (*open).End != 0 {
+                (*open).ChildEnd = valueOr(call.GiveTo(program, (*open).End - 1, call.All), call.None)
                 if (*open).ChildEnd == call.None return false
             }
+            if hasEnd(open) {
+                (*open).ChildEnd = valueOr(call.GiveTo(program, (*open).End, call.All), call.None)
+                if (*open).ChildEnd == call.None || (*open).Kind == isSocket && !giveSocket(program, open) return false
+            }
         }
-        if wanted == 0 return true
+        if wanted == 0 return giveShares(program)
         const size = pagesUp(wanted * 16)
         const memory = valueOr(call.NewMemory(size / page), call.None)
         if memory == call.None return false
         const from = showShared(memory, size)
+        if from != 0 { keepShare(from, size, memory) }
         discard call.Drop(memory)
         if from == 0 return false
         var at = from
@@ -270,7 +376,7 @@ fn shareFiles(program usize, some bool) bool {
             }
         }
     }
-    true
+    giveShares(program)
 }
 
 // Shows every open file, since a new process begins with the memory of this one, and with no handles.
@@ -305,11 +411,15 @@ fn takeEnds() void {
             const open = addressOf(files.All[index])
             if hasEnd(open) { (*open).End = (*open).ChildEnd }
             (*open).Owner = (*open).ChildOwner
-            if hasOwnHandle((*open).Kind) { (*open).End = 0 }
+            if (*open).Kind == isSocket { inheritSocket(open) }
+            if hasOwnHandle((*open).Kind) {
+                (*open).End = if (*open).Kind == isFile && (*open).ChildEnd != call.None { (*open).ChildEnd + 1 } else { 0 }
+            }
             // A machine stays with the process that made it.
             if (*open).Kind == isMachine || (*open).Kind == isProcessor { (*open).At = 0 }
         }
     }
+    takeShares()
     takeKeptAlong()
     forgetHolds()
 }

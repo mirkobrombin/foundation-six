@@ -15,7 +15,7 @@ const showStep usize = 1 << 36
 
 const isNone usize = 0
 const isTerminal usize = 1
-const isFile usize = 2
+const isFile usize = session.PartFile
 const isDirectory usize = 3
 const isReader usize = 4
 const isWriter usize = 5
@@ -27,6 +27,7 @@ const isSet usize = 10
 const isRandom usize = 11
 const isFull usize = 12
 const isSignals usize = 14
+const isSocket usize = 15
 // Virtual machines: the way to make one, a machine, and a processor of it.
 const isMaker usize = 20
 const isMachine usize = 21
@@ -379,6 +380,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     if (flags & flagDirectory) != 0 && !directory { why = session.NoDirectory }
     if directory && (writes || makes != 0) { why = session.IsDirectory }
     if kind == session.KindLink && (flags & flagPath) == 0 { why = session.TooDeep }
+    if kind == session.KindSocket && (flags & flagPath) == 0 { why = session.NoDevice }
     if why != 0 {
         refuseFound(found)
         return fail(why)
@@ -650,6 +652,7 @@ fn endOpen(open *Open) void {
             return
         }
         if hasEnd(open) { leaveEnd(open) }
+        if (*open).Kind == isCounter || (*open).Kind == isClock { forgetShare((*open).At) }
         if hasOwnHandle((*open).Kind) && (*open).End != 0 { discard call.Drop((*open).End - 1) }
         if (*open).Kind == isMachine || (*open).Kind == isProcessor { leaveMachine(open) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
@@ -711,6 +714,7 @@ fn read(number usize, at usize, size usize) usize {
             }
             isDirectory: { return fail(session.IsDirectory) }
             isReader: { return readPipe(open, at, size) }
+            isSocket: { return readSocket(open, at, size) }
             isCounter: { return readCount(open, at, size) }
             isClock: { return readCount(open, at, size) }
             isSignals: { return readSignals(open, at, size) }
@@ -918,6 +922,7 @@ fn write(number usize, at usize, size usize) usize {
             isTerminal: { return writeTerminal(open, at, size) }
             isMaster: { return writeMaster(open, at, size) }
             isWriter: { return writePipe(open, at, size) }
+            isSocket: { return writeSocket(open, at, size) }
             isCounter: { return addCount(open, at, size) }
             isNothing: { return size }
             isZeros: { return size }
@@ -937,6 +942,8 @@ fn pieces(number usize, at usize, count usize, writes bool, place usize) usize {
     if count > 1024 return fail(session.Invalid)
     const placed = place != ~none
     var done usize = 0
+    const open = openAt(number)
+    if !isNull(open) && !placed && kindOf(open) == isSocket return movePieces(open, at, count, writes)
     for index in none..count {
         const size = word(at + index * 16 + 8)
         if size == 0 continue
