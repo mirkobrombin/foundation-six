@@ -9,7 +9,7 @@ import pathlib
 import re
 import sys
 
-FUNCTION = re.compile(r"extern\s+c\s+fn\s+\w+\s*\((.*?)\)\s*([\w<>*.\s]*?)\s+as\s+(\w+)(\s*\{)?", re.S)
+FUNCTION = re.compile(r"(@callback\([^()]*\)\s*)?extern\s+c\s+fn\s+\w+\s*\((.*?)\)\s*([\w<>*.\s]*?)\s+as\s+(\w+)(\s*\{)?", re.S)
 SIZES = {
     "u64": "64", "usize": "64", "i64": "64", "isize": "64", "u32": "32", "i32": "32", "u16": "16", "i16": "16",
     "u8": "8", "i8": "8", "bool": "bit", "f64": "double", "f32": "float", "void": "nothing", "never": "nothing",
@@ -53,8 +53,12 @@ def functions(folder, defined):
         # A function as a parameter has parentheses of its own.
         source = re.sub(r"extern c fn\([^()]*\)\s*\*?\w+", "*void", source)
         for match in FUNCTION.finditer(source):
-            if bool(match[4]) == defined:
-                found.setdefault(match[3], set()).add((*parameters(match[1]), "gives " + given(match[2])))
+            if bool(match[5]) == defined:
+                takes, gives = parameters(match[2]), "gives " + given(match[3])
+                if match[1]:
+                    # The compiler adds the operation, and the result comes when the operation is finished.
+                    takes, gives = [*takes, "address"], "gives nothing"
+                found.setdefault(match[4], set()).add((*takes, gives))
     return found
 
 
