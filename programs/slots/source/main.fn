@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.plug
+
+import six.alone
+import six.call
+import six.house
+import six.pci
+import six.slots
+import six.store
+
+// Looks after the slots of the machine whose devices can be changed while the system runs, for all drivers.
+//
+// It begins with a purse, the board, and a door. One thread does everything: drivers, interrupts, and the timer wake it
+// at the same door.
+
+const board usize = 1
+const door usize = 2
+
+const late usize = 1
+const goesOn usize = 2
+const firstRang usize = 16
+
+const page usize = store.PageSize
+const portsAt usize = 2 << 40
+const tableAt usize = 3 << 40
+const portSize usize = 128
+
+@layout(c)
+struct Driver {
+    Mark usize
+    Gate usize
+    Bits usize
+    Seen usize
+}
+
+struct Slots {
+    bus pci.Bus
+    count usize
+    gate usize
+    timer usize
+    date usize
+    // Drivers of a program before this one had no time to join until then.
+    early usize
+    // How often anything changed.
+    turn usize
+    drivers [16]Driver
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("slots: refused, ")
+            panic(what)
+        }
+    }
+}
+
+fn nobody() Driver {
+    Driver {
+        Mark = 0
+        Gate = call.None
+        Bits = 0
+        Seen = 0
+    }
+}
+
+fn portAt(index usize) *Port {
+    // SAFETY: the callers name a port that is there, or one that is just made.
+    unsafe { return pointerFromAddress<*Port>(portsAt + index * portSize) }
+}
+
+fn put32(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: bounds: the callers stay within the table of a port.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(at), number) }
+}
+
+methods Slots {
+    // Finds the ports. Buses behind a slot are not searched, because their devices come and go.
+    fn open(&self) void {
+        const memory = must(call.NewMemory(1), "memory")
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = portsAt End = portsAt + page
+            Rights = call.Read | call.Write Private = false
+        }), "to show memory")
+        if sizeOf<Port>() > portSize { panic("a port does not fit") }
+        var device = self.bus.NextAny(call.Any)
+        while device != call.Any && self.count < slots.MostSlots {
+            match findPort(self.bus, device) {
+                Some(found): {
+                    if self.bus.Show(found.bus) {
+                        // SAFETY: bounds: the page has room for all ports.
+                        unsafe { *portAt(self.count) = found }
+                        self.count += 1
+                    }
+                }
+                None: {}
+            }
+            device = self.bus.NextAny(device)
+        }
+        for index in none..self.count {
+            // SAFETY: the port was just made.
+            unsafe {
+                const port = portAt(index)
+                (*port).line = self.newLine((*port).device, (*port).part, index)
+                (*port).begin(self.bus)
+            }
+        }
+    }
+
+    // Lets the interrupts of a port come here. A port without them is looked at once in a second.
+    fn newLine(self, device usize, part usize, index usize) usize {
+        const bus = self.bus
+        const few = bus.NextPart(device, messages, pci.NoPlace)
+        const many = bus.NextPart(device, manyMessages, pci.NoPlace)
+        if few == pci.NoPlace && many == pci.NoPlace return call.None
+        const line = call.NewLine(board, device, call.Any, 0, self.gate, one << firstRang + index) else error {
+            discard error
+            return call.None
+        }
+        const address = must(call.LookLine(line, false), "to look at a line")
+        const value = must(call.LookLine(line, true), "to look at a line")
+        // The port writes to memory in order to ring.
+        bus.TurnOn(device)
+        if many != pci.NoPlace {
+            const which = bus.Read(device, part) >> 25 & 31
+            const table = bus.Read(device, many + 4)
+            const place = bus.Window(device, table & 7) + (table & 0xfffffff8) + which * 16
+            if bus.Window(device, table & 7) == 0 return call.None
+            const memory = must(call.NewDeviceMemory(board, place / page * page, 1, false), "the table of a port")
+            discard must(call.Map(call.None, call.Stretch {
+                Memory = memory Offset = 0 From = tableAt End = tableAt + page
+                Rights = call.Read | call.Write Private = false
+            }), "to show the table of a port")
+            const at = tableAt + place % page
+            put32(at + 12, 1)
+            put32(at, address & 0xffffffff)
+            put32(at + 4, address >> 32)
+            put32(at + 8, value)
+            put32(at + 12, 0)
+            discard must(call.TakeAway(call.None, tableAt, tableAt + page), "to hide a table")
+            discard must(call.Drop(memory), "to forget a table")
+            bus.WriteHalf(device, many + 2, bus.Read(device, many) >> 16 & 0x3fff | 0x8000)
+            return line
+        }
+        const control = bus.Read(device, few) >> 16
+        const isWide = (control & 128) != 0
+        bus.Write(device, few + 4, address & 0xffffffff)
+        if isWide { bus.Write(device, few + 8, address >> 32) }
+        bus.WriteHalf(device, few + if isWide { 12 } else { 8 }, value)
+        bus.WriteHalf(device, few + 2, control & 0xff8f | 1)
+        line
+    }
+
+    // Whether all drivers saw a change.
+    fn isSeen(self, turn usize) bool {
+        if house.Elapsed() < self.early return false
+        for index in none..slots.MostDrivers {
+            if self.drivers[index].Gate != call.None && self.drivers[index].Seen < turn return false
+        }
+        true
+    }
+
+    fn pump(&self) void {
+        var isNews = false
+        for index in none..self.count {
+            // SAFETY: bounds: the port is there.
+            unsafe {
+                const port = portAt(index)
+                if !(*port).pump(self.bus, self.isSeen((*port).turn)) { continue }
+                if !isNews { self.turn += 1 }
+                isNews = true
+                (*port).turn = self.turn
+                call.Say("slots: ")
+                call.SayNumber(index)
+                call.Say(if (*port).State == slots.Ready { " is ready\n" } else { " gets empty\n" })
+            }
+        }
+        if !isNews return
+        for index in none..slots.MostDrivers {
+            const driver = self.drivers[index]
+            if driver.Gate != call.None { discard call.Note(driver.Gate, driver.Bits) }
+        }
+    }
+
+    // The timer rings for the first port that waits for a date, or once in a second for those that cannot ring.
+    fn setTimer(&self) void {
+        var date usize = 0
+        for index in none..self.count {
+            // SAFETY: bounds: the port is there.
+            unsafe {
+                const port = portAt(index)
+                var next = (*port).Date
+                if next == 0 && ((*port).line == call.None || (*port).State == slots.Rising) { next = soon(1000) }
+                if (*port).State == slots.Rising && !(*port).isLinked { next = soon(10) }
+                if (*port).State == slots.Leaving { next = soon(100) }
+                if next != 0 && (date == 0 || next < date) { date = next }
+            }
+        }
+        if date == self.date return
+        self.date = date
+        discard must(call.SetTimer(self.timer, if date == 0 { 0 } else { house.TicksAt(date) }, 0), "to set a timer")
+    }
+
+    fn forget(&self, mark usize) void {
+        for index in none..slots.MostDrivers {
+            if self.drivers[index].Gate == call.None || self.drivers[index].Mark != mark { continue }
+            discard call.Drop(self.drivers[index].Gate)
+            self.drivers[index] = nobody()
+        }
+    }
+
+    fn join(&self, mark usize, gate usize, bits usize) bool {
+        if gate == call.None return false
+        self.forget(mark)
+        for index in none..slots.MostDrivers {
+            if self.drivers[index].Gate != call.None { continue }
+            self.drivers[index] = Driver {
+                Mark = mark
+                Gate = gate
+                Bits = bits
+                // It has to see all changes that are not over.
+                Seen = 0
+            }
+            return true
+        }
+        false
+    }
+
+    fn serve(&self, mark usize, &message call.Message) void {
+        const what = message.Words[0] + 0
+        const first = message.Words[1] + 0
+        const attached = call.Attached(&message)
+        message = call.Empty()
+        if what == slots.Join {
+            const isIn = self.join(mark, attached, first)
+            if !isIn && attached != call.None { discard call.Drop(attached) }
+            message.Words[0] = if isIn { slots.Done } else { slots.Refused }
+            message.Words[1] = self.count
+            return
+        }
+        if attached != call.None { discard call.Drop(attached) }
+        message.Words[0] = slots.Refused
+        if what == slots.Look {
+            message.Words[0] = slots.Done
+            message.Words[3] = self.turn
+            if first >= self.count return
+            // SAFETY: bounds: the port is there.
+            unsafe {
+                message.Words[1] = (*portAt(first)).bus
+                message.Words[2] = (*portAt(first)).State
+            }
+            return
+        }
+        if what != slots.Seen return
+        message.Words[0] = slots.Unknown
+        for index in none..slots.MostDrivers {
+            if self.drivers[index].Gate == call.None || self.drivers[index].Mark != mark { continue }
+            self.drivers[index].Seen = first
+            message.Words[0] = slots.Done
+        }
+    }
+
+    fn hear(&self, error call.Refusal, what usize) void {
+        if error == .Lost {
+            if what == house.End { call.Leave() }
+            self.forget(what)
+            return
+        }
+        if error != .Noted { call.Leave() }
+        for index in none..self.count {
+            // SAFETY: bounds: the port is there.
+            unsafe {
+                const line = (*portAt(index)).line
+                if (what >> firstRang + index & 1) != 0 && line != call.None { discard call.Arm(line) }
+            }
+        }
+    }
+
+    fn run(&self) never {
+        var message = call.Empty()
+        var isAnswer = false
+        while true {
+            // A driver that called gets its answer first, because the others may wait for it.
+            if !isAnswer {
+                self.pump()
+                self.setTimer()
+            } else { discard call.Note(self.gate, goesOn) }
+            const heard = if isAnswer { call.Answer(door, &message) } else { call.Listen(door, &message) }
+            isAnswer = false
+            match heard {
+                Ok(mark): {
+                    self.serve(mark, &message)
+                    isAnswer = true
+                }
+                Err(error): {
+                    self.date = 0
+                    self.hear(error, message.Words[0])
+                }
+            }
+        }
+        call.Leave()
+    }
+}
+
+extern c fn begin(number usize) never as _start {
+    discard number
+    const gate = must(call.NewGate(door, 0), "a gate")
+    var all = Slots {
+        bus = pci.Open(board)
+        count = 0
+        gate = gate
+        timer = must(call.NewTimer(gate, late), "a timer")
+        date = 0
+        early = soon(300)
+        turn = 0
+        drivers = [nobody(); 16]
+    }
+    all.open()
+    call.Say("slots: ")
+    call.SayNumber(all.count)
+    call.Say("\n")
+    all.run()
+}

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.plug
+
+import six.call
+import six.house
+import six.pci
+import six.slots
+
+// One slot: a port of PCI Express that tells when a device comes or wants to go (PCI Express Base, chapters 6.7 and
+// 7.5.3).
+
+const express usize = 16
+const messages usize = 5
+const manyMessages usize = 17
+
+// Places in that part of the settings.
+const linkAbilitiesAt usize = 12
+const linkAt usize = 16
+const slotAbilitiesAt usize = 20
+const controlAt usize = 24
+const stateAt usize = 26
+
+// What happened, as bits of the state. Writing one takes it back.
+const pressed usize = 1
+const tripped usize = 2
+const moved usize = 8
+const obeyed usize = 16
+const linked usize = 256
+const isFilled usize = 64
+const news usize = pressed | tripped | moved | linked
+
+// The control: interrupts for the button, a coming or going device, and the link, and one bit that turns them on.
+const wanted usize = 1 | 8 | 32 | 4096
+const lampOn usize = 1 << 8
+const lampBlinks usize = 2 << 8
+const lampOff usize = 3 << 8
+const powerOff usize = 1 << 10
+
+// How long things may take, in milliseconds.
+const mostRising usize = 2000
+const mostLeaving usize = 5000
+const afterLink usize = 100
+const mostObeying usize = 1000
+
+struct Port {
+    device usize
+    part usize
+    bus usize
+    line usize
+    // Numbers of the package `slots`.
+    State usize
+    // The change that all drivers have to see before the power goes.
+    turn usize
+    // When the time is over, or 0.
+    Date usize
+    isLinked bool
+    hasButton bool
+    hasSwitch bool
+    tellsLink bool
+    tellsOrders bool
+}
+
+fn soon(milliseconds usize) usize { house.Elapsed() + milliseconds * 1000000 }
+
+// A port with a slot whose devices can be changed while the system runs, or nothing.
+fn findPort(bus pci.Bus, device usize) Option<Port> {
+    const behind = bus.BusBehind(device)
+    const part = bus.NextPart(device, express, pci.NoPlace)
+    if behind == 0 || part == pci.NoPlace return .None
+    if (bus.Read(device, part) >> 24 & 1) == 0 return .None
+    const able = bus.Read(device, part + slotAbilitiesAt)
+    if (able & 64) == 0 return .None
+    .Some(Port {
+        device = device
+        part = part
+        bus = behind
+        line = call.None
+        State = slots.Empty
+        turn = 0
+        Date = 0
+        isLinked = false
+        hasButton = (able & 1) != 0
+        hasSwitch = (able & 2) != 0
+        tellsLink = (bus.Read(device, part + linkAbilitiesAt) >> 20 & 1) != 0
+        tellsOrders = (able >> 18 & 1) == 0
+    })
+}
+
+methods Port {
+    fn state(self, bus pci.Bus) usize { bus.Read(self.device, self.part + controlAt) >> 16 }
+
+    // Changes the control, and waits until the port did it.
+    fn order(self, bus pci.Bus, what usize) void {
+        if self.tellsOrders { bus.WriteHalf(self.device, self.part + stateAt, obeyed) }
+        bus.WriteHalf(self.device, self.part + controlAt, what | wanted)
+        if !self.tellsOrders return
+        const end = soon(mostObeying)
+        while (self.state(bus) & obeyed) == 0 && house.Elapsed() < end { call.Pause() }
+        bus.WriteHalf(self.device, self.part + stateAt, obeyed)
+    }
+
+    // Begins with what the firmware left, or the program before this one when it failed. A lamp that blinks at a device
+    // with a driver says that somebody wants to take it out. A button that was pressed meanwhile is heard later.
+    fn begin(&self, bus pci.Bus) void {
+        const control = bus.Read(self.device, self.part + controlAt) & 0xffff
+        const isOn = !self.hasSwitch || (control & powerOff) == 0
+        const isThere = (self.state(bus) & isFilled) != 0
+        bus.WriteHalf(self.device, self.part + stateAt, news ^ pressed)
+        if isThere && isOn && bus.IsThere(self.bus << 8) && hasRoom(bus, self.bus << 8) {
+            const isDriven = (bus.Read(self.bus << 8, commandAt) & 2) != 0
+            if isDriven && (control & lampOff) == lampBlinks { self.leave(bus) } else {
+                self.State = slots.Ready
+                self.order(bus, lampOn)
+            }
+        } else if isThere { self.rise(bus) } else { self.turnOff(bus, slots.Empty) }
+    }
+
+    fn rise(&self, bus pci.Bus) void {
+        self.State = slots.Rising
+        self.isLinked = false
+        self.Date = soon(mostRising)
+        self.order(bus, lampBlinks)
+    }
+
+    fn leave(&self, bus pci.Bus) void {
+        self.State = slots.Leaving
+        self.Date = soon(mostLeaving)
+        self.order(bus, lampBlinks)
+    }
+
+    fn turnOff(&self, bus pci.Bus, state usize) void {
+        self.State = state
+        self.Date = 0
+        self.order(bus, lampOff | if self.hasSwitch { powerOff } else { 0 })
+    }
+
+    // Does what has to be done now. Gives whether drivers have to look. `isSeen` says that all of them know the last
+    // change of this slot.
+    fn pump(&self, bus pci.Bus, isSeen bool) bool {
+        const state = self.state(bus)
+        if (state & news) != 0 { bus.WriteHalf(self.device, self.part + stateAt, state & news) }
+        const isThere = (state & isFilled) != 0
+        const isPressed = (state & pressed) != 0 && self.hasButton
+        const isLate = self.Date != 0 && house.Elapsed() >= self.Date
+        if (state & tripped) != 0 && self.State != slots.Empty && self.State != slots.Off {
+            const wasReady = self.State == slots.Ready || self.State == slots.Leaving
+            self.turnOff(bus, slots.Off)
+            return wasReady
+        }
+        if self.State == slots.Empty {
+            if isThere { self.rise(bus) }
+            return false
+        }
+        if self.State == slots.Off {
+            if !isThere { self.State = slots.Empty } else if isPressed { self.rise(bus) }
+            return false
+        }
+        if self.State == slots.Rising {
+            if !isThere {
+                self.turnOff(bus, slots.Empty)
+                return false
+            }
+            return self.goOn(bus, isLate)
+        }
+        if !isThere {
+            // Pulled out without asking.
+            self.turnOff(bus, slots.Empty)
+            return true
+        }
+        if self.State == slots.Ready {
+            if !isPressed return false
+            self.leave(bus)
+            return true
+        }
+        if isSeen || isLate { self.turnOff(bus, slots.Off) }
+        false
+    }
+
+    // The device has power. It answers some time after the link stands.
+    fn goOn(&self, bus pci.Bus, isLate bool) bool {
+        const hasLink = !self.tellsLink || (bus.Read(self.device, self.part + linkAt) >> 29 & 1) != 0
+        if hasLink && !self.isLinked {
+            self.isLinked = true
+            self.Date = soon(afterLink)
+            return false
+        }
+        if !isLate return false
+        if !self.isLinked || !bus.IsThere(self.bus << 8) {
+            call.Say("slots: a device does not answer\n")
+            self.turnOff(bus, slots.Off)
+            return false
+        }
+        if !giveRoom(bus, self.device, self.bus << 8) {
+            call.Say("slots: there are no addresses for a device\n")
+            self.turnOff(bus, slots.Off)
+            return false
+        }
+        self.State = slots.Ready
+        self.Date = 0
+        self.order(bus, lampOn)
+        true
+    }
+}
+
+// Whether the firmware gave a device addresses.
+fn hasRoom(bus pci.Bus, device usize) bool {
+    for index in none..windowsOfOne { if bus.Window(device, index) != 0 return true }
+    false
+}

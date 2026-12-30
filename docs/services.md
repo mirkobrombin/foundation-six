@@ -179,7 +179,11 @@ the input layer of Linux, which virtio devices send too.
 - The client waits for one number in shared memory, as with `screen`. After `input` failed, `Again` begins with the new
   one, and the client releases everything that was down.
 
-Limits: 768 keys, 64 axes, and 32 fingers for each device. Devices that are plugged in later are not found.
+- With a gate to `slots`, devices can come and go. A new one is told with the kind `Came`, and its state follows. One
+  that left is told with `Gone`, and the client lets go everything that was held on it. `Count` grows with new devices,
+  and `IsThere` says whether a number belongs to one.
+
+Limits: 768 keys, 64 axes, and 32 fingers for each device.
 
 `tests/inputs/press.py` starts a system, presses keys and moves mice and fingers by chance, and compares every event
 with what `hear` says:
@@ -189,3 +193,24 @@ with what `hear` says:
 
 In `system/frailhear.services` the service fails every 0.9 seconds. With FRAIL=1 the test then compares what is down. In
 `system/losthear.services`, with LOST=3, three clients fail while all lights are on.
+
+## Devices that come and go
+
+`slots` looks after the ports of PCI Express whose devices can be changed while the system runs. When a device is
+plugged in, it turns the power on, waits for the link, and gives the device addresses from the stretch that the
+firmware kept for the port. When somebody wants to take one out, it tells all drivers and turns the power off after
+each of them has let go of the device, or after five seconds.
+
+A driver uses the package `slots`: `Begin` with a gate to its own door, `StateOf` for each device, and `Seen` when it has
+done what a change asks for. It may begin with a device only while its slot is `Ready`. `input` does this. `disk`, `net`,
+and `screen` find their devices only when they start.
+
+Limits: 32 slots and 16 drivers. A switch with more ports behind a slot gets no power. The firmware has to leave the
+ports to the system. In QEMU that takes `-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`.
+
+`tests/inputs/plug.py` plugs keyboards and mice in and pulls them out again, also with buttons held down:
+
+    system/make.sh plug.cpio KEYS system/plug.services
+    tests/inputs/plug.py plug.cpio DISK SEED COUNT
+
+In `system/frailplug.services` the program that looks after the slots fails every 0.7 seconds.

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.slots
+
+import six.call
+
+// How drivers hear of devices that are plugged in or pulled out while the system runs. One program looks after the
+// slots. It gives a new device its power and its addresses, and then tells all drivers. Before a device loses its
+// power, each driver says that it let go of it.
+//
+// A driver joins with a gate to its own door. Whenever something changed, the gate gets some bits. The driver then
+// looks at each slot, begins or ends what has to be, and says with `Seen` how far it is.
+
+/// The most slots and drivers.
+const MostSlots usize = 32
+const MostDrivers usize = 16
+
+/// What a driver asks, in the first number of a message.
+const Join usize = 1
+const Look usize = 2
+const Seen usize = 3
+
+/// The answers.
+const Done usize = 1
+const Refused usize = 2
+/// The caller has not joined, or not this program that looks after the slots.
+const Unknown usize = 3
+
+/// How a slot is. A driver may only begin with a device whose slot is `Ready`.
+const Empty usize = 0
+const Rising usize = 1
+const Ready usize = 2
+/// The device goes away as soon as all drivers have seen this.
+const Leaving usize = 3
+/// Something is there that does not work, or it has no power any more and can be taken out.
+const Off usize = 4
+
+/// The slots as a driver sees them.
+struct Slots {
+    gate usize
+    /// How many there are.
+    Count usize
+}
+
+/// No slots, for a driver without a gate to them.
+fn NoSlots() Slots {
+    Slots {
+        gate = call.None
+        Count = 0
+    }
+}
+
+fn ask(gate usize, &message call.Message) bool {
+    const mark = call.Call(gate, &message) else error {
+        discard error
+        return false
+    }
+    discard mark
+    message.Words[0] == Done
+}
+
+/// Joins with a gate to the own door, which gets the bits after each change. When the other side fails, the door hears
+/// `Lost` with the mark of that gate, and the driver joins again with a new one.
+fn Begin(gate usize, bell usize, bits usize) Option<Slots> {
+    var message = call.Empty()
+    message.Words[0] = Join
+    message.Words[1] = bits
+    call.Hand(&message, bell, 0)
+    if !ask(gate, &message) return .None
+    .Some(Slots {
+        gate = gate
+        Count = if message.Words[1] > MostSlots { MostSlots } else { message.Words[1] }
+    })
+}
+
+methods Slots {
+    /// How the slot of a device is. What stands in no slot is always `Ready`.
+    fn StateOf(self, device usize) usize {
+        for index in none..self.Count {
+            var message = call.Empty()
+            message.Words[0] = Look
+            message.Words[1] = index
+            if !ask(self.gate, &message) return Ready
+            if message.Words[1] == device >> 8 return message.Words[2]
+        }
+        Ready
+    }
+
+    /// Remembers how far the changes are. What comes later rings again.
+    fn Turn(self) usize {
+        if self.Count == 0 return 0
+        var message = call.Empty()
+        message.Words[0] = Look
+        if ask(self.gate, &message) { message.Words[3] } else { 0 }
+    }
+
+    /// Says that this driver did what all changes up to a turn asked for.
+    fn Seen(self, turn usize) void {
+        if self.Count == 0 return
+        var message = call.Empty()
+        message.Words[0] = Seen
+        message.Words[1] = turn
+        discard ask(self.gate, &message)
+    }
+}
+
+const none usize = 0

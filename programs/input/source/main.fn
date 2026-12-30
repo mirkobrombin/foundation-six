@@ -7,20 +7,26 @@ import six.events
 import six.house
 import six.inputs
 import six.pci
+import six.slots
 import six.store
 import six.virtio
 
 // The keyboards, mice, and touch screens of a virtual machine (virtio-input), for one client: the program that decides
 // which window hears what. Nobody else gets to know which keys are pressed.
 //
-// It begins with a purse, the board, and a door. One thread does everything: notes of the client and interrupts wake
-// it at the same door.
+// It begins with a purse, the board, a door, and perhaps a gate to the slots of the machine, through which it hears of
+// devices that come and go. One thread does everything: notes of the client, of the slots, and interrupts wake it at
+// the same door.
 
 const board usize = 1
 const door usize = 2
+const slotsGate usize = 3
 
 const goesOn usize = 2
 const strayed usize = 4
+const changed usize = 8
+// The mark of the gate that the slots ring at. Marks of clients are smaller.
+const slotsMark usize = 1 << 40
 const firstRang usize = 16
 
 const clientAt usize = 3 << 40
@@ -31,7 +37,10 @@ const aboutAt usize = 4 << 40
 const listAt usize = 5 << 40
 
 struct Drive {
+    // All devices are in places before this one.
     count usize
+    slots slots.Slots
+    bus pci.Bus
     gate usize
     guest events.Guest
 }
@@ -50,22 +59,82 @@ fn describedAt(index usize) usize {
 }
 
 methods Drive {
-    // Finds the devices and starts them.
-    fn open(&self, first pci.Bus) void {
-        var bus = first
-        var number = virtio.Find(&bus, virtio.Input, call.Any)
-        while number != call.Any && self.count < inputs.MostDevices {
-            const index = self.count
-            discard give(listAt + index * page, 1)
-            const line = must(call.NewLine(board, number, call.Any, 0, self.gate, bitOf(index)), "a line")
-            // SAFETY: bounds: the page of this device was just made.
+    // The place of a device, or `inputs.MostDevices`.
+    fn placeOf(self, number usize) usize {
+        for index in none..self.count {
+            // SAFETY: bounds: the place is one of the list.
+            unsafe { if (*toolAt(index)).IsHere && (*toolAt(index)).Number == number return index }
+        }
+        inputs.MostDevices
+    }
+
+    fn freePlace(self) usize {
+        for index in none..self.count {
+            // SAFETY: bounds: the place is one of the list.
+            unsafe { if !(*toolAt(index)).IsHere && (*toolAt(index)).Tidings == nothing return index }
+        }
+        self.count
+    }
+
+    // Finds the devices and starts those that are new. Those whose slot gets empty end.
+    fn search(&self) void {
+        const turn = self.slots.Turn()
+        for index in none..self.count {
+            // SAFETY: bounds: the place is one of the list.
             unsafe {
-                *toolAt(index) = newTool(index, first, number, self.gate, line)
-                (*toolAt(index)).describe(describedAt(index))
-                (*toolAt(index)).begin()
+                const tool = toolAt(index)
+                if !(*tool).IsHere { continue }
+                const isThere = self.bus.Show((*tool).Number >> 8) && self.bus.IsThere((*tool).Number)
+                if isThere && self.slots.StateOf((*tool).Number) == slots.Ready { continue }
+                (*tool).close(index)
+                store.Clear(describedAt(index), page / 2)
+                if self.guest.IsHere { store.Clear(inputs.DeviceAt(clientAt, index), page / 2) }
             }
-            self.count += 1
-            number = virtio.Find(&bus, virtio.Input, number)
+        }
+        var number = virtio.Find(&self.bus, virtio.Input, call.Any)
+        while number != call.Any {
+            if self.placeOf(number) == inputs.MostDevices && self.slots.StateOf(number) == slots.Ready {
+                const index = self.freePlace()
+                if index == inputs.MostDevices { break }
+                self.start(index, number)
+            }
+            number = virtio.Find(&self.bus, virtio.Input, number)
+        }
+        self.slots.Seen(turn)
+    }
+
+    fn start(&self, index usize, number usize) void {
+        const line = must(call.NewLine(board, number, call.Any, 0, self.gate, bitOf(index)), "a line")
+        // SAFETY: bounds: the list has room for all devices.
+        unsafe {
+            *toolAt(index) = newTool(index, self.bus, number, self.gate, line)
+            (*toolAt(index)).describe(describedAt(index))
+            (*toolAt(index)).begin()
+        }
+        if index == self.count { self.count += 1 }
+        if self.guest.IsHere { self.show(index) }
+    }
+
+    // Tells the client what a device can do.
+    fn show(self, index usize) void {
+        const about = store.Piece {
+            From = describedAt(index)
+            Size = page / 2
+        }
+        about.CopyTo(inputs.DeviceAt(clientAt, index))
+        // SAFETY: bounds: the device is there.
+        unsafe { (*toolAt(index)).isBehind = true }
+    }
+
+    // Asks to hear of devices that come and go. When those who look after the slots failed, the next one is asked.
+    fn askSlots(&self) void {
+        const bell = must(call.NewGate(door, slotsMark), "a gate")
+        match slots.Begin(slotsGate, bell, changed) {
+            Some(found): { self.slots = found }
+            None: {
+                self.slots = slots.NoSlots()
+                discard call.Drop(bell)
+            }
         }
     }
 
@@ -74,13 +143,12 @@ methods Drive {
         self.guest.Leave()
         if !self.guest.Join(mark, memory) return events.Refused
         for index in none..self.count {
-            const about = store.Piece {
-                From = describedAt(index)
-                Size = page / 2
+            // SAFETY: bounds: the place is one of the list.
+            unsafe {
+                // It sees who is there, and hears only of later changes.
+                (*toolAt(index)).Tidings = nothing
+                if (*toolAt(index)).IsHere { self.show(index) }
             }
-            about.CopyTo(inputs.DeviceAt(clientAt, index))
-            // SAFETY: bounds: the device is there.
-            unsafe { (*toolAt(index)).isBehind = true }
         }
         events.Done
     }
@@ -114,6 +182,8 @@ methods Drive {
             // SAFETY: bounds: the device is there.
             unsafe {
                 const tool = toolAt(index)
+                if (*tool).tellTidings(index, &self.guest) { isNews = true }
+                if !(*tool).IsHere { continue }
                 if (*tool).take(index, &self.guest) { isNews = true }
                 if (*tool).catchUp(index, &self.guest) { isNews = true }
                 if (*tool).light(wanted) { isNews = true }
@@ -134,6 +204,8 @@ methods Drive {
         for index in none..self.count {
             // SAFETY: bounds: the device is there.
             unsafe {
+                if (*toolAt(index)).Tidings != nothing { isWaiting = true }
+                if !(*toolAt(index)).IsHere { continue }
                 if !(*toolAt(index)).rest() { isQuiet = false }
                 if (*toolAt(index)).waits() { isWaiting = true }
             }
@@ -146,6 +218,7 @@ methods Drive {
             // SAFETY: bounds: the device is there.
             unsafe {
                 const tool = toolAt(index)
+                if !(*tool).IsHere { continue }
                 if (wanted & (*tool).known) != (*tool).shown && (*tool).lights.Queue.Pending() == 0 return false
             }
         }
@@ -156,7 +229,7 @@ methods Drive {
         if self.guest.IsHere { events.SetSleeps(clientAt + inputs.SleepsAt, 0) }
         for index in none..self.count {
             // SAFETY: bounds: the device is there.
-            unsafe { (*toolAt(index)).rise() }
+            unsafe { if (*toolAt(index)).IsHere { (*toolAt(index)).rise() } }
         }
     }
 
@@ -165,14 +238,20 @@ methods Drive {
         if error == .Lost {
             if what == house.End { call.Leave() }
             if self.guest.Is(what) { self.guest.Leave() }
+            if what == slotsMark {
+                self.askSlots()
+                self.search()
+            }
             return
         }
         if error != .Noted { call.Leave() }
         // A client can leave these bits as well, so they only say where to look.
+        if (what & changed) != 0 { self.search() }
         for index in none..self.count {
             // SAFETY: bounds: the device is there.
             unsafe {
                 const tool = toolAt(index)
+                if !(*tool).IsHere { continue }
                 if (what & strayed) != 0 && (*tool).device.HasStrayed() {
                     panic("a device reached for memory of others")
                 }
@@ -212,10 +291,22 @@ extern c fn begin(number usize) never as _start {
     discard give(aboutAt, inputs.Pages)
     var drive = Drive {
         count = 0
+        slots = slots.NoSlots()
+        bus = pci.Open(board)
         gate = must(call.NewGate(door, 0), "a gate")
         guest = events.NoGuest(clientAt, inputs.Pages, inputs.MostEvents)
     }
-    drive.open(pci.Open(board))
+    discard give(listAt, inputs.MostDevices)
+    store.Clear(listAt, inputs.MostDevices * page)
+    // A gate that is not there cannot be rung.
+    match call.Note(slotsGate, 0) {
+        Ok(value): {
+            discard value
+            drive.askSlots()
+        }
+        Err(error): { discard error }
+    }
+    drive.search()
     call.Say("input: ")
     call.SayNumber(drive.count)
     call.Say(if drive.count == 1 { " device\n" } else { " devices\n" })

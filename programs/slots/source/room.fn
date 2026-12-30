@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.plug
+
+import six.pci
+
+// Gives a device that was just plugged in its addresses. The firmware left each slot two stretches of addresses for
+// what may come: one below 4 GB, and one for memory that can be read ahead (PCI Express Base, chapter 7.5).
+
+const none usize = 0
+const one usize = 1
+const functions usize = 8
+const windowsOfOne usize = 6
+const mostWindows usize = functions * windowsOfOne
+const commandAt usize = 4
+const firstWindowAt usize = 16
+const firmwareAt usize = 48
+
+// A stretch of addresses, of which the first part is used.
+struct Stretch {
+    from usize
+    end usize
+}
+
+// A window that a device wants. The size is a power of two, and 0 when it has its place.
+struct Window {
+    device usize
+    at usize
+    size usize
+    isWide bool
+    isPlain bool
+}
+
+fn noWindow() Window {
+    Window {
+        device = none
+        at = none
+        size = none
+        isWide = false
+        isPlain = true
+    }
+}
+
+fn lowStretch(bus pci.Bus, port usize) Stretch {
+    const word = bus.Read(port, 0x20)
+    stretch((word & 0xfff0) << 16, (word >> 16 & 0xfff0) << 16)
+}
+
+fn aheadStretch(bus pci.Bus, port usize) Stretch {
+    const word = bus.Read(port, 0x24)
+    var from = (word & 0xfff0) << 16
+    var last = (word >> 16 & 0xfff0) << 16
+    if (word & 15) == 1 {
+        from = from | bus.Read(port, 0x28) << 32
+        last = last | bus.Read(port, 0x2c) << 32
+    }
+    stretch(from, last)
+}
+
+// The last megabyte belongs to it. A stretch that ends before it begins is none.
+fn stretch(from usize, last usize) Stretch {
+    Stretch {
+        from = from
+        end = if from == 0 || last < from { from } else { last + (one << 20) }
+    }
+}
+
+methods Stretch {
+    // A place for a window, at a multiple of its size, or 0.
+    fn take(&self, size usize) usize {
+        const at = (self.from + size - 1) / size * size
+        if at + size > self.end return 0
+        self.from = at + size
+        at
+    }
+}
+
+// Asks a device for its windows, while it answers at none of them.
+fn askWindows(bus pci.Bus, device usize, &windows [48]Window, &count usize) void {
+    bus.WriteHalf(device, commandAt, bus.Read(device, commandAt) & 0xfff8)
+    bus.Write(device, firmwareAt, 0)
+    var index usize = 0
+    while index < windowsOfOne {
+        const at = firstWindowAt + index * 4
+        index += 1
+        bus.Write(device, at, 0xffffffff)
+        const answer = bus.Read(device, at)
+        bus.Write(device, at, 0)
+        // Ports are for old drivers, and every device works without them.
+        if answer == 0 || (answer & 1) != 0 { continue }
+        const isWide = (answer >> 1 & 3) == 2
+        var high usize = 0xffffffff
+        if isWide {
+            bus.Write(device, at + 4, 0xffffffff)
+            high = bus.Read(device, at + 4)
+            bus.Write(device, at + 4, 0)
+            index += 1
+        }
+        const mask = high << 32 | answer & 0xfffffff0
+        windows[count] = Window {
+            device = device
+            at = at
+            size = (mask ^ (0xffffffff << 32 | 0xffffffff)) + 1
+            isWide = isWide
+            isPlain = (answer & 8) == 0
+        }
+        count += 1
+    }
+}
+
+// Gives all functions of the device behind a port their addresses. Gives false when there is not enough room.
+fn giveRoom(bus pci.Bus, port usize, first usize) bool {
+    var windows [48]Window = [noWindow(); 48]
+    var count usize = 0
+    const isAlone = (bus.Read(first, 12) >> 23 & 1) == 0
+    for function in none..if isAlone { 1 } else { functions } {
+        // A bridge would need numbers of buses that nobody kept for it.
+        if !bus.IsThere(first + function) { continue }
+        if (bus.Read(first + function, 12) >> 16 & 0x7f) != 0 return false
+        askWindows(bus, first + function, &windows, &count)
+        agreeOnSize(bus, port, first + function)
+    }
+    var low = lowStretch(bus, port)
+    var ahead = aheadStretch(bus, port)
+    // The largest ones first, so that nothing between them is lost.
+    for turn in none..count {
+        discard turn
+        var largest usize = 0
+        for index in none..count { if windows[index].size > windows[largest].size { largest = index } }
+        const window = windows[largest]
+        windows[largest].size = 0
+        var place usize = 0
+        if !window.isPlain && window.isWide { place = ahead.take(window.size) }
+        if place == 0 { place = low.take(window.size) }
+        if place == 0 return false
+        bus.Write(window.device, window.at, place & 0xffffffff)
+        if window.isWide { bus.Write(window.device, window.at + 4, place >> 32) }
+    }
+    true
+}
+
+// The port must not send larger packets than the device takes, and the other way round.
+fn agreeOnSize(bus pci.Bus, port usize, device usize) void {
+    const here = bus.NextPart(port, express, pci.NoPlace)
+    const there = bus.NextPart(device, express, pci.NoPlace)
+    if here == pci.NoPlace || there == pci.NoPlace return
+    const most = bus.Read(device, there + 4) & 7
+    const now = bus.Read(port, here + 8)
+    var size = now >> 5 & 7
+    if most < size {
+        size = most
+        bus.WriteHalf(port, here + 8, now & 0xff1f | size << 5)
+    }
+    bus.WriteHalf(device, there + 8, bus.Read(device, there + 8) & 0xff1f | size << 5)
+}

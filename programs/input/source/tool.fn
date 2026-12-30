@@ -21,7 +21,18 @@ const answerSizeAt usize = 2
 const answerAt usize = 8
 const mostAnswer usize = 128
 
+// What the client has to hear about the device itself, before its state.
+const nothing usize = 0
+const isNew usize = 1
+const isGone usize = 2
+
 struct Tool {
+    // False when nothing is in this place.
+    IsHere bool
+    // Where it is on the bus.
+    Number usize
+    Tidings usize
+    memories [3]usize
     device virtio.Device
     from usize
     line usize
@@ -42,7 +53,7 @@ fn newTool(place usize, bus pci.Bus, number usize, gate usize, line usize) Tool 
     const first = give(from + eventWayAt, virtio.WayPages)
     const second = give(from + lightWayAt, virtio.WayPages)
     const shared = give(from + placesAt, 1)
-    discard give(from + seenAt, toolPages - 17)
+    dropAll([give(from + seenAt, toolPages - 17), call.None, call.None])
     var device = virtio.OpenBeside(place, board, bus, number, virtio.Events, gate, strayed)
     if device.Vectors == 0 || device.Queues < 2 { panic("a device is too small") }
     const isShown = virtio.ShowWay(&device, first, from + eventWayAt) &&
@@ -51,6 +62,10 @@ fn newTool(place usize, bus pci.Bus, number usize, gate usize, line usize) Tool 
     if !isShown { panic("a device sees no memory") }
     device.SetVector(0, line)
     Tool {
+        IsHere = true
+        Number = number
+        Tidings = isNew
+        memories = [first, second, shared]
         device = device
         from = from
         line = line
@@ -64,7 +79,33 @@ fn newTool(place usize, bus pci.Bus, number usize, gate usize, line usize) Tool 
     }
 }
 
+fn dropAll(handles [3]usize) void {
+    for index in none..3 { if handles[index] != call.None { discard call.Drop(handles[index]) } }
+}
+
 methods Tool {
+    // The device goes away. Its place is free as soon as the client knows.
+    fn close(&self, index usize) void {
+        self.device.Close()
+        discard call.Drop(self.line)
+        dropAll(self.memories)
+        const from = toolsAt + index * toolStep
+        discard call.TakeAway(call.None, from, from + toolPages * page)
+        self.IsHere = false
+        self.Tidings = isGone
+    }
+
+    // Tells the client that the device came or went. Gives whether it did.
+    fn tellTidings(&self, index usize, &guest events.Guest) bool {
+        if self.Tidings == nothing || !guest.IsHere || guest.Teller.Room() < 2 return false
+        const kind usize = if self.Tidings == isNew { inputs.Came } else { inputs.Gone }
+        self.Tidings = nothing
+        const time = call.Ticks()
+        discard guest.Teller.Send(time, inputs.Pack(index, kind, 0, 0))
+        discard guest.Teller.Send(time, inputs.Pack(index, inputs.End, 0, 0))
+        true
+    }
+
     // Asks a device about itself. The answer goes to a place with room for `mostAnswer` bytes. Gives its size.
     fn ask(self, what usize, which usize, into usize) usize {
         self.device.SetSetting(0, 1, what)
@@ -198,7 +239,7 @@ methods Tool {
 
     // Tells the client everything that is held down, between two groups. Gives whether it did.
     fn catchUp(&self, index usize, &guest events.Guest) bool {
-        if !self.waits() || !guest.IsHere || guest.Teller.Room() < mostHeld return false
+        if !self.waits() || self.Tidings != nothing || !guest.IsHere || guest.Teller.Room() < mostHeld return false
         self.isBehind = false
         const time = call.Ticks()
         discard guest.Teller.Send(time, inputs.Pack(index, inputs.Anew, 0, 0))

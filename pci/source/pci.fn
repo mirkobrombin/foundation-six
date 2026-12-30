@@ -85,7 +85,7 @@ methods Bus {
         true
     }
 
-    /// Four bytes of the settings of a device, which `Next` found. The place is a multiple of 4.
+    /// Four bytes of the settings of a device, which a search found. The place is a multiple of 4.
     fn Read(self, device usize, at usize) usize {
         // SAFETY: bounds: the settings of a device are one page, and its bus is shown.
         unsafe {
@@ -106,33 +106,69 @@ methods Bus {
         }
     }
 
-    /// The device behind another one that has one of two names, or `call.Any`. The search begins with
-    /// `call.Any`, and goes on with the last device. A device is its bus, slot, and function in one
-    /// number, and its name has the maker in the lower half.
-    fn Next(&self, last usize, one usize, other usize) usize {
-        var device = if last == call.Any { none } else { last + 1 }
+    /// The device behind another one, whatever it is. The search begins with `call.Any`, and goes on with the last
+    /// device. A device is its bus, slot, and function in one number.
+    fn NextAny(&self, last usize) usize {
+        var device = if last == call.Any { none } else { last + self.stepBehind(last) }
         while device >> 8 <= self.last {
             // A bus is there when a bridge on one before leads to it.
             if (device & 0xff) == 0 && !self.isKnown(device >> 8) || !self.reach(device) {
                 device = (device >> 8) + 1 << 8
                 continue
             }
-            const name = self.Read(device, 0)
-            if (name & 0xffff) != 0xffff && (self.Read(device, 12) >> 16 & 0x7f) == 1 {
-                const behind = self.Read(device, 24) >> 8 & 255
-                self.known[behind / 64] = self.known[behind / 64] | 1 << behind % 64
+            if self.IsThere(device) {
+                const behind = self.BusBehind(device)
+                if behind != none { self.known[behind / 64] = self.known[behind / 64] | 1 << behind % 64 }
+                return device
             }
-            if name == one || name == other return device
-            // A slot whose first function is empty has no others.
-            const isMissing = (name & 0xffff) == 0xffff
-            const isWhole = (device & 7) == 0 && (isMissing || (self.Read(device, 12) >> 23 & 1) == 0)
-            device += if isWhole { 8 } else { 1 }
+            device += self.stepBehind(device)
         }
         call.Any
     }
 
+    /// The same for one that has one of two names. A name has the maker in the lower half.
+    fn Next(&self, last usize, one usize, other usize) usize {
+        var device = self.NextAny(last)
+        while device != call.Any {
+            const name = self.Read(device, 0)
+            if name == one || name == other return device
+            device = self.NextAny(device)
+        }
+        call.Any
+    }
+
+    /// Whether something answers at a place whose bus `NextAny` or `Show` reached.
+    fn IsThere(self, device usize) bool { (self.Read(device, 0) & 0xffff) != 0xffff }
+
+    /// Shows the settings of a bus whose bridge just got something behind it.
+    fn Show(&self, bus usize) bool { bus <= self.last && self.reach(bus << 8) }
+
+    /// The bus that a bridge leads to, or 0 when the device is none.
+    fn BusBehind(self, device usize) usize {
+        if (self.Read(device, 12) >> 16 & 0x7f) != 1 return 0
+        self.Read(device, 24) >> 8 & 255
+    }
+
+    // How far the next device may be: a slot whose first function is empty, or the only one, has no others.
+    fn stepBehind(self, device usize) usize {
+        if (device & 7) != 0 return 1
+        if !self.IsThere(device) || (self.Read(device, 12) >> 23 & 1) == 0 { 8 } else { 1 }
+    }
+
     fn isKnown(self, bus usize) bool {
         (self.known[bus / 64] >> bus % 64 & 1) != 0
+    }
+
+    /// Changes two bytes of the settings of a device. The place is even.
+    fn WriteHalf(self, device usize, at usize, value usize) void {
+        const number = u16.From(value & 0xffff) else error {
+            discard error
+            return
+        }
+        // SAFETY: bounds: the settings of a device are one page, and its bus is shown.
+        unsafe {
+            volatileWrite(pointerFromAddress<*u16>(settingsAt + device * page + at % page), number)
+        }
     }
 
     /// The next part of the settings with a number, behind another one or from the start.
