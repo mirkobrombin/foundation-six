@@ -36,6 +36,9 @@ const linkAt usize = 1 << 40
 const listAt usize = linkAt + (16 << 20)
 const ownAt usize = listAt + (1 << 20)
 const stackAt usize = 2 << 40
+// Streams whose program is gone.
+const orphansAt usize = 3 << 40
+const orphanStep usize = 1 << 27
 const clientsAt usize = 16 << 40
 const clientStep usize = 1 << 36
 const mostClients usize = 64
@@ -59,6 +62,29 @@ fn give(from usize, pages usize) usize {
         Rights = call.Read | call.Write Private = false
     }), "to show memory")
     memory
+}
+
+// The same without a name for the memory, which goes away as soon as nobody shows it. It can fail.
+fn tryGive(from usize, pages usize) bool {
+    const memory = call.NewMemory(pages) else error {
+        discard error
+        return false
+    }
+    const shown = call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = from End = from + pages * page
+        Rights = call.Read | call.Write Private = false
+    })
+    discard call.Drop(memory)
+    match shown {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
 }
 
 fn wordAt(at usize) usize {
@@ -86,7 +112,7 @@ fn ticksOf(time usize) usize {
 
 struct Client {
     IsHere bool
-    // Its gate is gone. Bytes that it gave still go out.
+    // Its gate is gone, and what it has goes away.
     IsLeaving bool
     Mark usize
     Memory usize
@@ -119,6 +145,9 @@ const isTalk usize = 1
 const isPort usize = 2
 // The program does not need it any more.
 const isLetGo usize = 4
+
+// The program of a connection is gone. The lower bits say how much memory its streams have now.
+const isOrphan usize = 1 << 62
 
 fn placeAt(client usize, place usize) usize { ownAt + (client * talks.MostPlaces + place) * 8 }
 
@@ -193,23 +222,36 @@ methods Server {
             self.stack.Unlisten(at)
             setWord(listenerOwnerAt(at), 0)
         }
-        for place in none..self.clients[client].Places { self.letGo(client, place) }
-        self.tryForget(client)
-    }
-
-    // Forgets a client that left when nothing of it is on the way any more.
-    fn tryForget(&self, client usize) void {
-        if !self.clients[client].IsLeaving return
         for place in none..self.clients[client].Places {
-            if wordAt(placeAt(client, place)) != isNothing {
-                return
-            }
+            self.letGo(client, place)
+            self.adopt(client, place)
         }
         const pages = talks.PagesFor(self.clients[client].Places, self.clients[client].Size)
         discard call.TakeAway(call.None, groundOf(client), groundOf(client) + pages * page)
         discard call.Drop(self.clients[client].Memory)
         self.clients[client] = noClient()
         while self.clientCount != 0 && !self.clients[self.clientCount - 1].IsHere { self.clientCount -= 1 }
+    }
+
+    // Keeps what a program gave before it ended, so that its memory can go at once.
+    fn adopt(&self, client usize, place usize) void {
+        const what = wordAt(placeAt(client, place))
+        if what == isNothing return
+        const index = what >> 8
+        const size = self.stack.MovedSize(index)
+        const from = orphansAt + index * orphanStep
+        if tryGive(from, size / page) {
+            self.stack.MoveStreams(index, from)
+            setWord(ownerAt(index), isOrphan | size)
+        } else {
+            // Without memory for its bytes the connection breaks.
+            const at = self.room()
+            const time = now()
+            const answer = self.stack.Release(index, at, time)
+            self.send(answer)
+            setWord(ownerAt(index), 0)
+        }
+        setWord(placeAt(client, place), isNothing)
     }
 
     fn join(&self, mark usize, memory usize, count usize, size usize) usize {
@@ -279,7 +321,7 @@ methods Server {
 
     fn setFree(&self, client usize, place usize) void {
         setWord(placeAt(client, place), isNothing)
-        if self.clients[client].IsLeaving { self.tryForget(client) } else { self.tell(client, place) }
+        if !self.clients[client].IsLeaving { self.tell(client, place) }
     }
 
     // The program does not need a place any more. What it gave still goes out if the other side takes it.
@@ -299,17 +341,23 @@ methods Server {
 
     // Ends a connection that was let go, as soon as it can.
     fn finish(&self, client usize, place usize, index usize) void {
+        if self.end(index) { self.setFree(client, place) }
+    }
+
+    // Gives whether the streams of a connection are not needed any more.
+    fn end(&self, index usize) bool {
         const state = self.stack.Look(index).State
         // Nobody takes bytes that still come, and the other side has to know that.
-        const isDone = state == inet.Over || state == inet.Resting || state == inet.Posted ||
-            self.stack.Unread(index) != 0 || self.stack.IsSpoilt(index)
-        if !isDone return
+        const isQuiet = state == inet.Over || state == inet.Resting || state == inet.Posted
+        const isDone = isQuiet || self.stack.IsSent(index) || self.stack.Unread(index) != 0 ||
+            self.stack.IsSpoilt(index)
+        if !isDone return false
         const at = self.room()
         const time = now()
         const size = self.stack.Release(index, at, time)
         self.send(size)
         setWord(ownerAt(index), 0)
-        self.setFree(client, place)
+        true
     }
 
     fn open(&self, client usize, what usize, words [8]usize) usize {
@@ -428,6 +476,13 @@ methods Server {
             const index = self.stack.NextChanged() else { break }
             const owner = wordAt(ownerAt(index))
             if owner == 0 { continue }
+            if (owner & isOrphan) != 0 {
+                if self.end(index) {
+                    const from = orphansAt + index * orphanStep
+                    discard call.TakeAway(call.None, from, from + (owner ^ isOrphan))
+                }
+                continue
+            }
             const client = owner >> 32
             const place = (owner & 0xffffffff) - 1
             if (wordAt(placeAt(client, place)) & isLetGo) != 0 {

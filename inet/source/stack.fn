@@ -952,6 +952,30 @@ methods Stack {
         }
     }
 
+    /// Whether the other side has all bytes and knows that there are no more, so that `Release` breaks nothing.
+    fn IsSent(self, index usize) bool {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe { return (*self.here(index)).hasSentAll() }
+    }
+
+    /// Gives a connection other memory for its streams, because its program is gone. What it gave is copied, and
+    /// nothing of what still comes is kept. `MovedSize` says how many bytes this takes, all zeros.
+    ///
+    /// SAFETY: the memory belongs to the caller until `Release`.
+    fn MoveStreams(&self, index usize, memory usize) void {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe {
+            const one = self.here(index)
+            (*one).into = (*one).into.Moved(memory + store.PageSize, store.PageSize, memory + flow.CounterRoom)
+            (*one).out = (*one).out.Moved(memory + 2 * store.PageSize, (*one).out.Size, memory)
+        }
+    }
+
+    fn MovedSize(self, index usize) usize {
+        // SAFETY: bounds: the index is below the number of connections.
+        unsafe { return (*self.here(index)).out.Size + 2 * store.PageSize }
+    }
+
     /// Whether a side wrote counts into its streams that cannot be.
     fn IsSpoilt(self, index usize) bool {
         // SAFETY: bounds: the index is below the number of connections.
@@ -978,11 +1002,13 @@ methods Stack {
         // SAFETY: bounds: the index is below the number of connections.
         unsafe {
             const one = self.here(index)
-            if state == Resting {
-                // It goes on alone until late packets are gone.
+            if state == Resting || state == Open && (*one).hasSentAll() && self.Unread(index) == 0 {
+                // It goes on alone until late packets are gone, or until the other side ended as well.
+                if state == Open { (*one).restDate = now + restTime }
                 (*one).out = noFlow()
                 (*one).into = noFlow()
                 (*one).isAlone = true
+                self.setDate(index)
                 return 0
             }
             self.takeOffWheel(index)

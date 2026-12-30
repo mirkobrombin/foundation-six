@@ -108,6 +108,29 @@ methods Flow {
         bytes.Copy(self.bytes, into + near, size - near)
     }
 
+    /// The same end of the stream in other memory, with the bytes that are in it now. The other side is not told, so it
+    /// must be gone. The new size is a power of two and has room for these bytes.
+    ///
+    /// SAFETY: the caller owns the memory.
+    fn Moved(&self, to usize, size usize, counters usize) Flow {
+        const waiting = if self.isGiver { self.Size - self.Room() } else { self.Waiting() }
+        const from = if self.isGiver { self.Count - waiting } else { self.Count }
+        var other = end(to, size, counters, self.isGiver)
+        other.Count = self.Count
+        const mask = size - 1
+        var done usize = 0
+        while done < waiting {
+            const at = from + done & mask
+            const left = waiting - done
+            const part = if left < size - at { left } else { size - at }
+            self.Read(from + done, to + at, part)
+            done += part
+        }
+        keep(counters, from + waiting)
+        keep(counters + tookAt, from)
+        other
+    }
+
     /// Tells the other side that so many bytes more were put in or taken out.
     fn Advance(&self, size usize) void {
         atomic.Fence(.Release)

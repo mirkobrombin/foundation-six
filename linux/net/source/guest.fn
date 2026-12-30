@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.nettool
+
+import six.store
+import six.system
+
+// The first program of a Linux in a virtual machine: measures its network with the same steps as the program `talk`
+// of SIX, against the same other end.
+
+const guestAddress usize = 0x0200090a
+const hostAddress usize = 0x0100090a
+const megabytes usize = 50
+const chunk usize = 65536
+
+fn ask(number usize, first usize, second usize, third usize, fourth usize, fifth usize, what String) usize {
+    const answer = system.Ask(number, first, second, third, fourth, fifth)
+    if system.Failed(answer) { fail(what, number, answer ^ ~none, none) }
+    answer
+}
+
+// An address with its port, as Linux wants it.
+fn nameOf(at usize, address usize, port usize) void {
+    store.Clear(at, 16)
+    store.PutHalf(at, 2)
+    store.PutByte(at + 2, port >> 8)
+    store.PutByte(at + 3, port)
+    store.PutWord(at + 4, address)
+}
+
+fn setCard(scratch usize) void {
+    const socket = ask(41, 2, 2, 0, 0, 0, "a socket")
+    const requests [3]usize = [0x8916, 0x891c, 0x8914]
+    for which in none..3 {
+        store.Clear(scratch, 40)
+        // The name of the card is eth0.
+        store.PutWord(scratch, 0x30687465)
+        if which == 0 {
+            nameOf(scratch + 16, guestAddress, 0)
+        } else if which == 1 {
+            nameOf(scratch + 16, 0x00ffffff, 0)
+        } else {
+            store.PutHalf(scratch + 16, 0x1043)
+        }
+        discard ask(16, socket, requests[which], scratch, 0, 0, "to set the card")
+    }
+    system.CloseFile(socket)
+}
+
+fn open(port usize, scratch usize) usize {
+    const socket = ask(41, 2, 1, 0, 0, 0, "a socket")
+    nameOf(scratch, hostAddress, port)
+    discard ask(42, socket, scratch, 16, 0, 0, "to call")
+    socket
+}
+
+fn tellTime(what String, from usize, count usize) void {
+    system.Say("talk: ")
+    system.Say(what)
+    system.Say(" ")
+    system.SayNumber((system.Clock() - from) / count)
+    system.Say("\n")
+    system.Flush()
+}
+
+fn measureGuest() void {
+    discard system.Ask(165, system.Name("dev"), system.Name("/dev"), system.Name("devtmpfs"), 0, 0)
+    const line = ask(257, ~none - 99, system.Name("/dev/ttyS0"), 1, 0, 0, "the line")
+    discard ask(33, line, 1, 0, 0, 0, "the line")
+    const scratch = system.Memory(chunk)
+    setCard(scratch)
+    system.Say("talk: Linux\n")
+    const all = megabytes << 20
+    // The first question for an address takes longer, on both systems.
+    system.CloseFile(open(echoPort, scratch))
+    var socket = open(sinkPort, scratch)
+    var from = system.Clock()
+    var done usize = 0
+    while done < all { done += ask(1, socket, scratch, chunk, 0, 0, "to write") }
+    discard ask(48, socket, 1, 0, 0, 0, "to end")
+    while ask(0, socket, scratch, chunk, 0, 0, "to read") != 0 {}
+    tellTime("ns for 1024 bytes out", from, all / 1024)
+    system.CloseFile(socket)
+    socket = open(sourcePort, scratch)
+    from = system.Clock()
+    done = 0
+    while done < all { done += ask(0, socket, scratch, chunk, 0, 0, "to read") }
+    tellTime("ns for 1024 bytes in", from, all / 1024)
+    system.CloseFile(socket)
+    socket = open(echoPort, scratch)
+    store.PutWord(scratch, 1)
+    discard ask(54, socket, 6, 1, scratch, 4, "to hurry")
+    from = system.Clock()
+    const count usize = 5000
+    for turn in none..count {
+        discard turn
+        discard ask(1, socket, scratch, 64, 0, 0, "to write")
+        var got usize = 0
+        while got < 64 { got += ask(0, socket, scratch, 64 - got, 0, 0, "to read") }
+    }
+    tellTime("ns for 64 bytes there and back", from, count)
+    system.CloseFile(socket)
+    from = system.Clock()
+    for turn in none..count / 5 {
+        discard turn
+        socket = open(echoPort, scratch)
+        discard ask(1, socket, scratch, 1, 0, 0, "to write")
+        discard ask(0, socket, scratch, 1, 0, 0, "to read")
+        system.CloseFile(socket)
+    }
+    tellTime("ns for a call with one byte", from, count / 5)
+    discard system.Ask(169, 0xfee1dead, 672274793, 0x01234567, 0, 0)
+}
