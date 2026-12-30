@@ -257,19 +257,25 @@ extern c fn writePair(number usize) never as six_talk_write {
     call.LeaveThread()
 }
 
-// Waits for something that never comes, until another thread closes it.
-extern c fn waitForNobody(socket usize) never as six_talk_nobody {
+// Waits for something that never comes, until another thread closes it. When the socket at the other end was closed
+// before, the news of that can be first.
+fn waitUntilClosed(socket usize, buffer usize, isLast bool) never {
     const sockets = crowdNet()
-    match sockets.Read(socket, buffersAt + 15 * bufferSize, 1, 0) {
-        Ok(size): {
-            discard size
-            panic("something came from nobody")
-        }
+    match sockets.Read(socket, buffer, 1, 0) {
+        Ok(size): { if size != 0 || !isLast { panic("something came from nobody") } }
         Err(error): { if error != .Closed { panic("a closed socket has another answer") } }
     }
     // SAFETY: the number is atomic.
     unsafe { arrive(crowd.Others) }
     call.LeaveThread()
+}
+
+extern c fn waitForNobody(socket usize) never as six_talk_nobody {
+    waitUntilClosed(socket, buffersAt + 15 * bufferSize, false)
+}
+
+extern c fn waitForEnd(socket usize) never as six_talk_end {
+    waitUntilClosed(socket, buffersAt + 15 * bufferSize + 8, true)
 }
 
 fn startThread(work extern c fn(usize) never, index usize, number usize) void {
@@ -320,7 +326,7 @@ fn testWaits(sockets talks.Sockets) void {
     hasTrouble(sockets.Read(caller, buffer, 1, soon(30)), .Late, "nothing came, and a byte is there")
     if house.Elapsed() - from < 30000000 { panic("a date came too early") }
     startThread(waitForNobody, 14, caller)
-    startThread(waitForNobody, 15, called)
+    startThread(waitForEnd, 15, called)
     call.Sleep(house.TicksAt(soon(20)))
     sockets.Close(caller)
     sockets.Close(called)
