@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 package six.serve
 
-import std.atomic
 import std.text
 import six.alone
 import six.blocks
@@ -47,8 +46,6 @@ const mostHelpers usize = 4
 const clientsAt usize = 8 << 40
 const wholeAt usize = 9 << 40
 const mostKept usize = 64
-// Where the last pages of kept files are seen, which say whether they are still right.
-const marksAt usize = 16 << 40
 const chunk usize = 1 << 20
 
 // A file that lies in memory as a whole, so that programs can show it at addresses of theirs.
@@ -57,6 +54,8 @@ struct Kept {
     Number usize
     Pages usize
     Memory usize
+    // The mark in the last page changes when this goes away, also with this program.
+    Token usize
     Asked usize
 }
 
@@ -212,11 +211,7 @@ methods Server {
 
     // Whoever still shows the memory hears by the mark in it that it is not kept up to date any more.
     fn dropKept(&self, at usize) void {
-        const place = marksAt + at * page
-        // SAFETY: the number is atomic, and its page is shown here as long as the place is used.
-        unsafe { (*pointerFromAddress<*atomic.Atomic<u32>>(place)).Store(1, .Release) }
-        atomic.Fence(.SequentiallyConsistent)
-        discard call.TakeAway(call.None, place, place + page)
+        discard call.Drop(self.kept[at].Token)
         discard call.Drop(self.kept[at].Memory)
         self.keptPages -= self.kept[at].Pages
         self.kept[at].Pages = 0
@@ -288,22 +283,15 @@ methods Server {
             discard call.Drop(memory)
             return answer
         }
-        const mark = marksAt + place * page
-        match call.Map(call.None, call.Stretch {
-            Memory = memory Offset = pages From = mark End = mark + page Rights = call.Read | call.Write
-            Private = false
-        }) {
-            Ok(value): { discard value }
-            Err(error): {
-                discard error
-                discard call.Drop(memory)
-                return paths.Full
-            }
+        const token = markOf(memory, pages * page) else {
+            discard call.Drop(memory)
+            return paths.Full
         }
         self.kept[place] = Kept {
             Number = node.Number
             Pages = pages
             Memory = memory
+            Token = token
             Asked = self.now
         }
         self.keptPages += pages
@@ -480,6 +468,33 @@ methods Server {
     }
 }
 
+// A token for the mark behind a whole file. The number there is written once, because a token leaves a page alone that
+// nobody used yet.
+fn markOf(memory usize, at usize) Option<usize> {
+    var number usize = 0
+    var parts = [call.Part {
+        Offset = at
+        To = 0
+        Size = 8
+    }; 1]
+    // SAFETY: both live as long as the call.
+    unsafe {
+        parts[0].To = pointerAddress(addressOf(number))
+        const written = call.WriteMemory(memory, addressOf(parts[0]), 1, 0) else error {
+            discard error
+            return .None
+        }
+        discard written
+    }
+    match call.NewToken(memory, at, 1) {
+        Ok(token): .Some(token)
+        Err(error): {
+            discard error
+            .None
+        }
+    }
+}
+
 fn holds(client Client, at usize, size usize) bool {
     at <= client.Size && size <= client.Size - at
 }
@@ -597,7 +612,7 @@ fn start(given usize) void {
         clients = 0
         freeClient = 0
         lastMark = 0
-        kept = [Kept { Number = 0 Pages = 0 Memory = 0 Asked = 0 }; 64]
+        kept = [Kept { Number = 0 Pages = 0 Memory = 0 Token = 0 Asked = 0 }; 64]
         keptPages = 0
         mostPages = cache / 4 / page
         now = 0

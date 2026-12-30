@@ -87,8 +87,7 @@ own, which can change files only if the one who asked can. There can be 4096 cli
 
 `Whole` gives the memory of a file, which all programs share. The page behind the last one of the file says with its
 first four bytes whether the memory is still right: 0, or 1 from the moment before the file changes. `paths.MarkOf`
-gives its place. When `files` itself fails, nobody writes that 1, so whoever keeps such memory asks for it again after
-`Lost`.
+gives its place. It also becomes 1 when `files` fails, because the core writes it when a token of `files` is gone.
 
 When all jobs are done, `sinit` ends the services, the last one first. A service that has a door hears that a gate
 with the mark `house.End` is gone. It then finishes its work and leaves. After three seconds `sinit` stops it.

@@ -10,6 +10,8 @@ import six.paths
 
 const childAt usize = 3 << 40
 const wholeAt usize = 4 << 40
+const readersAt usize = 5 << 40
+const readerGate usize = 2
 const listAt usize = checkAt
 const listRoom usize = 65536
 const childSize usize = 65536
@@ -278,11 +280,121 @@ fn kept(index usize) usize {
 
 const shareCount usize = 300
 
+fn refusesAll(tree paths.Tree, number usize) bool {
+    const root = paths.Root
+    const nowhere = paths.NoPlace()
+    const about = plain(0x81a4)
+    const seen = pathOf(tree, 0, "/from")
+    const bytes = paths.Place {
+        At = page
+        Size = 100
+    }
+    const read = opened(tree.Open(root, seen, 0, about, bytes), "a file cannot be read")
+    if read.Number != number || read.Read != 100 return false
+    for how in [paths.Make | paths.Fresh, paths.Empty] {
+        const path = if how == paths.Empty { seen } else { pathOf(tree, page, "/not-there") }
+        match tree.Open(root, path, how, about, nowhere) {
+            Ok(value): {
+                discard value
+                return false
+            }
+            Err(answer): { if answer != paths.Fixed return false }
+        }
+    }
+    for outcome in [tree.Create(root, pathOf(tree, page, "/not-there"), about, nowhere, 0),
+        tree.CreateUnused(root, pathOf(tree, page, "/not"), about, 2 * page, 0),
+        tree.Write(number, 0, bytes), tree.Copy(number, 0, number + 1, 0, 100), tree.Remove(root, seen, 0),
+        tree.Rename(root, seen, root, pathOf(tree, page, "/not-there"), .Replace)] {
+        match outcome {
+            Ok(value): {
+                discard value
+                return false
+            }
+            Err(answer): { if answer != paths.Fixed return false }
+        }
+    }
+    for outcome in [tree.Cut(number, 0), tree.Link(number, root, pathOf(tree, page, "/not-there")),
+        tree.Change(number, 1, about, 0, 0)] {
+        match outcome {
+            Ok: { return false }
+            Err(answer): { if answer != paths.Fixed return false }
+        }
+    }
+    true
+}
+
+fn showNew(at usize) usize {
+    const memory = must(call.NewMemory(childSize / page), "memory")
+    discard must(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = at End = at + childSize Rights = call.Read | call.Write Private = false
+    }), "to show memory")
+    memory
+}
+
+// Whoever may only read gives children no more than that, and they do not either.
+fn testRights(all paths.Tree) void {
+    const about = opened(all.Open(paths.Root, pathOf(all, pathAt, "/from"), 0, plain(0x81a4), paths.NoPlace()), "a file")
+    const reader = paths.Begin(readerGate, showNew(readersAt), childSize, readersAt) else { panic("no reader") }
+    expect(refusesAll(reader, about.Number), "a program that only reads changed something")
+    var above = reader
+    for step in gateRing..4 {
+        const at = readersAt + step * childSize
+        const memory = showNew(at)
+        const gate = need(above.Share(memory, childSize), "a gate for a child")
+        above = paths.Joined(gate, memory, childSize, at)
+        expect(refusesAll(above, about.Number), "a child may do more than its parent")
+    }
+    const same = opened(all.Open(paths.Root, pathOf(all, pathAt, "/from"), 0, plain(0x81a4), paths.NoPlace()), "a file")
+    expect(same.Size == about.Size && same.Size != 0, "a file changed")
+}
+
 fn testMore(all paths.Tree) void {
     const folder = testOpening(all)
     testNames(all, folder)
     testCopies(all)
     testNotes(all, folder)
+    testRights(all)
     testShares(all, shareCount)
     call.Say("change: all requests are right\n")
+}
+
+// Where the time of one small write goes: each line does a little more than the one before it.
+fn measureParts(all paths.Tree, count usize) void {
+    const path = pathOf(all, pathAt, "/parts")
+    const about = opened(all.Open(paths.Root, path, paths.Make, plain(0x81a4), paths.NoPlace()), "a file")
+    const number = about.Number
+    discard need(all.Write(number, 0, pool(0, 65536)), "writing")
+    for round in none..3 {
+        discard round
+        var start = call.Ticks()
+        for index in none..count {
+            discard index
+            call.Nothing()
+        }
+        finish("time: an empty request to the core ", start, count)
+        start = call.Ticks()
+        for index in none..count {
+            discard index
+            discard all.Unwatch(1000)
+        }
+        finish("time: a message that asks for nothing ", start, count)
+        start = call.Ticks()
+        for index in none..count { discard need(all.Read(number, index % 16 * 4096, checkAt, 1), "reading") }
+        finish("time: read 1 byte ", start, count)
+        start = call.Ticks()
+        for index in none..count { discard need(all.Read(number, index % 16 * 4096, checkAt, 4096), "reading") }
+        finish("time: read 4096 bytes ", start, count)
+        start = call.Ticks()
+        for index in none..count { discard need(all.Write(number, index % 16 * 4096, pool(0, 0)), "writing") }
+        finish("time: write nothing ", start, count)
+        start = call.Ticks()
+        for index in none..count { discard need(all.Write(number, 0, pool(0, 1)), "writing") }
+        finish("time: write 1 byte at one place ", start, count)
+        start = call.Ticks()
+        for index in none..count { discard need(all.Write(number, 0, pool(0, 4096)), "writing") }
+        finish("time: write 4096 bytes at one place ", start, count)
+        start = call.Ticks()
+        for index in none..count { discard need(all.Write(number, index % 16 * 4096, pool(0, 4096)), "writing") }
+        finish("time: write 4096 bytes at 16 places ", start, count)
+    }
 }
