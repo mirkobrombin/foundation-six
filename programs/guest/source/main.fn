@@ -224,17 +224,56 @@ fn next(&seed usize) usize {
 
 const words usize = 84
 
+fn putWord(at usize, value usize) void {
+    // SAFETY: bounds: the callers stay in the memory of the guest.
+    unsafe { *pointerFromAddress<*usize>(shownAt + at) = value }
+}
+
+// Lets the guest begin with pages that show its memory at the same addresses, and segments without an end.
+fn usePages(isWide bool) void {
+    for at in none..512 {
+        // Pages of 4 megabytes in 32 bits, two entries in each word, or tables of three levels.
+        putWord(0x4000 + at * 8, if isWide { at << 21 | 0x87 } else { ((at * 2 + 1) << 22 | 0x87) << 32 | at << 23 | 0x87 })
+    }
+    putWord(0x2000, 0x3007)
+    putWord(0x3000, 0x4007)
+    // SAFETY: bounds: there are eight segments. The guest does not run.
+    unsafe {
+        const now = state()
+        (*now).Cr0 = 0x80000031
+        (*now).Cr3 = if isWide { 0x2000 } else { 0x4000 }
+        (*now).Cr4 = if isWide { 0x620 } else { 0x610 }
+        (*now).Efer = if isWide { 0x501 } else { 0 }
+        for at in none..6 {
+            (*now).Segments[at] = virtual.Segment {
+                Base = 0 Limit = 0xffffffff Word = if at == 1 { (if isWide { 0xa09b } else { 0xc09b }) << 16 | 8 } else { 0xc0930010 }
+            }
+        }
+        (*now).Wants = virtual.Changed
+    }
+}
+
 // States and code that nobody thought about. The guest may do what it wants with itself.
 fn checkRandom(machine Machine) void {
     var seed usize = 0x1234567
     var asked usize = 0
     var late usize = 0
+    var stopped usize = 0
+    for kind in none..2 {
+        // out %al, $0x10
+        putCode(0x1000, "e610")
+        start(0x1000)
+        usePages(kind == 1)
+        expect(runOn(machine) == virtual.Port, "a guest with pages did not begin")
+    }
     for round in none..rounds {
         for at in none..512 {
             // SAFETY: bounds: the words lie in the memory of the guest.
             unsafe { *pointerFromAddress<*usize>(shownAt + page + at * 8) = next(&seed) }
         }
         start(0x1000)
+        // Two of three begin with pages, in 32 or in 64 bits.
+        if round % 3 != 0 { usePages(round % 3 == 2) }
         // A few numbers of the state change, or all of them.
         const changes usize = if round % 16 == 0 { words * 4 } else { next(&seed) % 6 }
         for change in none..changes {
@@ -266,6 +305,16 @@ fn checkRandom(machine Machine) void {
                 Err(error): {
                     match error {
                         Late: { late += 1 }
+                        // One of the numbers asks the core to come back.
+                        Alerted: {
+                            // SAFETY: the guest does not run.
+                            unsafe {
+                                const stop = addressOf((*state()).Stop)
+                                expect((*stop).Load(.Relaxed) != 0, "a guest came back for nothing")
+                                (*stop).Store(0, .Relaxed)
+                            }
+                            stopped += 1
+                        }
                         _: panic("a guest was refused")
                     }
                     break
@@ -273,7 +322,7 @@ fn checkRandom(machine Machine) void {
             }
         }
     }
-    expect(asked != 0 && late != 0, "the states had no effect")
+    expect(asked != 0 && late != 0 && stopped != 0, "the states had no effect")
     call.Say("guest: ran 4000 machines without sense\n")
 }
 
