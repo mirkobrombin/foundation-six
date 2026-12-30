@@ -11,7 +11,9 @@ const counters usize = 4
 const hearing usize = 1
 const sleeping usize = 2
 const heardAt usize = 2048
-const goneAt usize = 2052
+const goneAt usize = 2056
+const leftAt usize = 2064
+const awaited usize = 0x80000000
 const heardBits usize = 2 | 16
 
 extern c fn counting(number usize) never as six_rules_counting {
@@ -19,6 +21,11 @@ extern c fn counting(number usize) never as six_rules_counting {
     if number == hearing { discard must(call.Hear(0, heardAt, heardBits), "to hear orders") }
     while true {
         write(place + number * 64, read(place + number * 64) + 1)
+        if number == hearing && busyWord() > awaited {
+            write(place + heardAt, 0)
+            call.Sleep(0)
+            write(place + leftAt, read(place + leftAt) + 1)
+        }
         if number == sleeping { call.Sleep(call.Ticks() + call.TicksPerMillisecond() / 10) }
     }
     call.Leave()
@@ -48,6 +55,8 @@ fn standsStill(number usize) bool {
 }
 
 fn heardWord() usize { read(place + heardAt) & 0xffffffff }
+// How many things a program has that others wait for. The number lies behind the bits that it hears.
+fn busyWord() usize { read(place + heardAt) >> 32 }
 fn goneWord() usize { read(place + goneAt) & 0xffffffff }
 
 fn order(job usize, bits usize, others call.Others) usize { must(call.Order(job, bits, others), "to give an order") }
@@ -73,6 +82,8 @@ fn checkOrders() void {
         expect(countsOn(number), "a copy does not count")
     }
     checkHalts(job)
+    checkBusy(job)
+    checkHearsBefore(memory)
     checkOrderedEnds(job)
     const weak = must(call.Copy(job, call.Give), "a weak copy")
     expect(why(call.Order(weak, 1, .End)) == 2, "somebody gave an order without the right")
@@ -108,6 +119,37 @@ fn checkHalts(job usize) void {
         discard order(job, 1, if round % 2 == 0 { call.Others.Halt } else { call.Others.GoOn })
     }
     for number in none..counters { expect(countsOn(number), "a program was lost between halts") }
+}
+
+// A program that has something others wait for halts when it lets go.
+fn checkBusy(job usize) void {
+    var left usize = 0
+    for round in none..40 {
+        discard round
+        write(place + heardAt, 1 << 32)
+        discard order(job, 1, .Halt)
+        while busyWord() != 0 { pauseFor(1) }
+        expect(standsStill(hearing), "a program that let go does not halt")
+        const before = read(place + leftAt)
+        discard order(job, 1, .GoOn)
+        expect(countsOn(hearing), "a program that let go does not go on")
+        // It halted within its call, so it counts that only now.
+        if read(place + leftAt) == before + 1 { left += 1 }
+    }
+    expect(left == 40, "a program does not hear that it has to let go")
+    write(place + heardAt, 0)
+}
+
+// A program hears an order that comes before its first thread runs.
+fn checkHearsBefore(memory usize) void {
+    const job = must(call.NewPurse(purse, 8 << 20, 0), "a purse")
+    const program = must(call.NewProgram(job, "waiting"), "a program")
+    discard must(call.HearFor(program, memory, heardAt, 4), "to let a program hear an order")
+    expect(order(job, 4, .End) == 1 && heardWord() == 4, "a program did not hear an order before it began")
+    expect(why(call.HearFor(memory, memory, heardAt, 4)) == 2, "memory heard an order")
+    discard must(call.Drop(program), "to forget a program")
+    discard must(call.Drop(job), "to forget a purse")
+    write(place + heardAt, 0)
 }
 
 fn checkOrderedEnds(job usize) void {

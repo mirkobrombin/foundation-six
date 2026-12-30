@@ -2,25 +2,40 @@
 package six.process
 
 import std.atomic
+import six.machine
 import six.memory
 
 // Orders to all programs that a purse pays for, also through the purses in it: to end, to halt, and to go on. An
 // order comes with bits, such as one for the key that interrupts. A program that said it hears one of them finds
 // it in its memory and decides by itself. All others do as they are told.
+//
+// The number behind those bits is the program's own: how many things it has that others wait for, such as a lock in
+// shared memory. As long as that is not 0 the program is not halted. One that never lets go can still be ended.
 
 const doNothing usize = 0
 const doEnd usize = 1
 const doHalt usize = 2
 const doGoOn usize = 3
 
-// Lets a program hear bits in a number of a memory, or nothing any more when there are none.
-fn hear(program *Program, at usize, offset usize, bits usize) usize {
-    // SAFETY: the epoch keeps the memory, and the lock guards what the program hears.
+const noHandle usize = 0xffffffff
+/// This bit tells a program that has such a thing that it is to halt when it lets go.
+const isAwaited u32 = 0x80000000
+
+// Lets a program hear bits in a number of a memory, or nothing any more without a memory.
+// The caller does so for itself, or with `whose` for a program that it may control, before that one begins.
+fn hear(caller *Program, whose usize, at usize, offset usize, bits usize) usize {
+    // SAFETY: the epoch keeps the program and the memory, and the lock guards what the program hears.
     unsafe {
+        var program = caller
+        if whose != noHandle {
+            const named = entryFor(caller, whose, kindProgram, RightControl)
+            if named == 0 return refused(Wrong)
+            program = pointerCast<*Program>(pointerCast<*void>(objectOf(named)))
+        }
         var shown = null<*Memory>()
-        if bits != 0 {
-            const word = entryFor(program, at, kindMemory, RightWrite)
-            if word == 0 || offset % 4 != 0 || bits > 0xffffffff return refused(Wrong)
+        if at != noHandle || bits != 0 {
+            const word = entryFor(caller, at, kindMemory, RightWrite)
+            if word == 0 || offset % 8 != 0 || bits > 0xffffffff return refused(Wrong)
             shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
             if (*shown).Fixed != 0 || offset / memory.FrameSize >= (*shown).Size || !tryKeep(objectOf(word)) {
                 return refused(Wrong)
@@ -53,6 +68,7 @@ fn order(thread *Thread, asked usize) *Thread {
         if word == 0 || others > doGoOn return result(thread, refused(Wrong))
         const purse = pointerCast<*Purse>(pointerCast<*void>(objectOf(word)))
         discard result(thread, orderAll(purse, small, others))
+        if others == doHalt { awaitHalts() }
         // The order can be for the caller as well.
         if (*program).Ending.Load(.Acquire) != 0 return End(thread)
         (*work()).Again = 1
@@ -119,7 +135,58 @@ fn halt(program *Program) void {
     // SAFETY: the caller keeps the program.
     unsafe {
         // Whoever puts one of its threads on a processor sees this, or gets the interrupt.
-        if (*program).Halted.Swap(1, .SequentiallyConsistent) == 0 { interruptAll(program) }
+        if (*program).Halted.Swap(1, .SequentiallyConsistent) != 0 return
+        const here = work()
+        for word in none..4 {
+            (*here).Halting[word] = (*here).Halting[word] | (*program).Active[word].Load(.SequentiallyConsistent)
+        }
+    }
+}
+
+// Interrupts the processors that may run halted programs, and waits until each of them was in the core. Then no
+// thread of those programs runs any more, unless it has something that others wait for.
+fn awaitHalts() void {
+    // SAFETY: bounds: an index is below 256. The caller holds no lock.
+    unsafe {
+        const here = work()
+        for isLast in none..2 {
+            for word in none..4 {
+                var bits = (*here).Halting[word]
+                while bits != 0 {
+                    const index = word * 64 + machine.LowestBit(bits)
+                    bits = bits & bits - 1
+                    if index == (*here).Index continue
+                    const other = addressOf(works.All[index])
+                    if isLast == 1 { awaitForget(other) } else {
+                        discard (*other).Wanted.Add(1, .SequentiallyConsistent)
+                        machine.Send((*other).Name, machine.WakeVector)
+                    }
+                }
+                if isLast == 1 { (*here).Halting[word] = 0 }
+            }
+        }
+    }
+}
+
+// Whether a program that is to halt can do so now. If it has something that others wait for, it learns that it has
+// to call the core when it lets go. This processor looks again soon in any case.
+fn canHalt(here *Work, program *Program) bool {
+    // SAFETY: the epoch keeps the memory, and the place in it was checked when it was named.
+    unsafe {
+        const shown = (*program).Ear
+        if isNull(shown) return true
+        memory.Take(addressOf((*shown).Lock))
+        const frame = frameIn(shown, (*program).EarAt / memory.FrameSize, true)
+        var isBusy = false
+        if frame != 0 {
+            const at = memory.Reach(frame + (*program).EarAt % memory.FrameSize + 4)
+            const number = pointerFromAddress<*atomic.Atomic<u32>>(at)
+            isBusy = usize.From((*number).Load(.Acquire)) % 0x80000000 != 0
+            if isBusy { discard (*number).Or(isAwaited, .AcquireRelease) }
+        }
+        memory.Drop(addressOf((*shown).Lock))
+        if isBusy { ringBy(here, machine.Ticks() + machine.TicksPerMillisecond()) }
+        return !isBusy
     }
 }
 

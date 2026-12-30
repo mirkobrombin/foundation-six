@@ -43,6 +43,8 @@ struct Work {
     // Requests of the others to forget pages, and how many this one has served.
     Wanted atomic.Atomic<usize>
     Served atomic.Atomic<usize>
+    // The processors that may run threads of programs which this one halts.
+    Halting [4]usize
     // This processor looks for work by itself, so nobody has to interrupt it.
     Looking atomic.Atomic<u32>
     // The epoch in which this processor entered the core, or 0 outside.
@@ -259,7 +261,8 @@ fn begin(thread *Thread) bool {
             retire(thread)
             return false
         }
-        if (*(*thread).Program).Halted.Load(.SequentiallyConsistent) != 0 {
+        const isHalted = (*(*thread).Program).Halted.Load(.SequentiallyConsistent) != 0
+        if isHalted && canHalt(here, (*thread).Program) {
             hold(thread)
             return false
         }
@@ -446,7 +449,7 @@ fn settle(thread *Thread) *Thread {
         const here = work()
         if (*here).Again == 0 return thread
         (*here).Again = 0
-        if (*(*thread).Program).Halted.Load(.Acquire) != 0 {
+        if (*(*thread).Program).Halted.Load(.Acquire) != 0 && canHalt(here, (*thread).Program) {
             park(thread)
             hold(thread)
             return Next()
@@ -492,10 +495,18 @@ fn setTimer(here *Work) void {
         const first = (*here).Sleepers
         if !isNull(first) && (date == 0 || (*first).Until < date) { date = (*first).Until }
         memory.Drop(addressOf((*here).SleepLock))
+        if date != 0 { ringBy(here, date) }
+    }
+}
+
+// Makes sure that the timer rings at a date or before it.
+fn ringBy(here *Work, date usize) void {
+    // SAFETY: the places belong to this processor.
+    unsafe {
         const set = (*here).TimerSet
         // A timer that rings too early asks again, which costs less than setting it each time.
         // One whose date is over has rung, perhaps while nobody was in the core.
-        if date != 0 && (set > date || set <= machine.Ticks()) {
+        if set > date || set <= machine.Ticks() {
             (*here).TimerSet = date
             machine.WakeAt(date)
         }

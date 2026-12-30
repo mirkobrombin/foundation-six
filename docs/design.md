@@ -54,6 +54,10 @@ them go on, and it carries some bits, for example one that stands for the key th
 hears one of the bits finds it in its memory and decides by itself. All others do as they are told, so a program that
 knows nothing about orders needs no code for them. Threads of a halted program wait in the core and cost no time.
 
+A program can have something that others wait for, such as a lock in shared memory. It counts such things in a number
+beside the bits that it hears, and the core halts it when it lets go of the last one. A program that never does can
+still be ended.
+
 ## Handles and rights
 
 A program names an object by a number in its own table. The entry is one word with the object, its
