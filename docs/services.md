@@ -63,11 +63,18 @@ One line for each service, in the order in which they start. A line that begins 
 | `disk` | a virtio disk, protocol in `blocks` | which disk, from 0 |
 | `files` | EROFS and F2FS on a disk, protocol in `paths`. Files can be packed with LZ4, LZMA, Deflate, Zstandard, and LZO | bit 0: check every page against an anchor. Bit 1: files on F2FS can change, needs `clock` and 8 megabytes of cache. From bit 8 on: megabytes of cache |
 | `net` | a virtio network card, protocol in `links` | which card, from 0 |
+| `inet` | TCP, UDP and ICMP over that card, protocol in `talks` | the address, or 0 to ask the network for one |
 
-`look`, `wire` and `frail` are tests: they read every file, send packets, and let another service die at work.
+The number of `inet` holds the address in its lowest 32 bits, with the first part of the address lowest. From bit 32 on
+it has the size of the network, such as 24, and from bit 40 on the last part of the address of the gateway, or 0
+without one.
+
+`look`, `wire`, `talk` and `frail` are tests: they read every file, send packets, talk over TCP and UDP, and let
+another service die at work.
 
 A disk, the files and a network card may fail at any time. Their clients ask again, share their memory again
-with the new one, and go on. Packets on the way get lost.
+with the new one, and go on. Packets on the way get lost, and `inet` sends them again, so that connections last when the
+card fails. When `inet` fails, its connections are gone, and its clients hear that they broke.
 
 When files can change, changes stay in memory until a program asks to keep them, or for at most five seconds. If
 `files` fails before that, they are gone, and every client hears `Lost` once. A file that was kept is never lost.
