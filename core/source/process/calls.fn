@@ -58,6 +58,8 @@ const askHandleAt usize = 47
 const askReadMemory usize = 48
 const askMove usize = 49
 const askLookStretch usize = 50
+const askForget usize = 51
+const askEmpty usize = 52
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -189,7 +191,7 @@ fn manage(thread *Thread, asked usize) usize {
             askDrop: dropNumber(program, at)
             askCopy: give(program, self, at, first)
             askMap: map(thread, at)
-            askTakeAway: takeStretch(thread, at, first, second)
+            askTakeAway: takeStretch(thread, at, first, second, false)
             askProtect: limit(program, at, first, second, third)
             askNewMemory: newMemory(program, first)
             askNewDoor: named(program, pointerCast<*void>(NewDoor((*program).Object.Purse)),
@@ -223,6 +225,8 @@ fn manage(thread *Thread, asked usize) usize {
             askReadMemory: readMemory(program, at, first, second)
             askMove: moveStretch(thread)
             askLookStretch: lookStretch(program, at, first, second)
+            askForget: takeStretch(thread, at, first, second, true)
+            askEmpty: emptyMemory(thread, at)
             _: refused(Wrong)
         }
     }
@@ -358,12 +362,30 @@ fn again(thread *Thread) void {
     }
 }
 
-fn takeStretch(thread *Thread, at usize, from usize, end usize) usize {
+fn takeStretch(thread *Thread, at usize, from usize, end usize, stays bool) usize {
     // SAFETY: the registers of the running thread are saved in it.
     unsafe {
         const program = programFor((*thread).Program, at)
         if isNull(program) || !isStretch(from, end) return refused(Wrong)
-        const next = takeAway(program, from, end) else { return refused(Full) }
+        const next = takeAway(program, from, end, stays) else { return refused(Full) }
+        if next >= end return 0
+        (*thread).Frame.Rdi = next
+        again(thread)
+        return (*thread).Frame.Rax
+    }
+}
+
+// Makes pages of memory zeros again and gives back what nobody shows.
+fn emptyMemory(thread *Thread, at usize) usize {
+    // SAFETY: the registers of the running thread are saved in it, and the epoch keeps the memory.
+    unsafe {
+        const word = entryFor((*thread).Program, at, kindMemory, RightWrite)
+        if word == 0 return refused(Wrong)
+        const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+        const from = (*thread).Frame.Rdi
+        const end = (*thread).Frame.Rsi
+        if (*shown).Fixed != 0 || from > end || end > (*shown).Size return refused(Wrong)
+        const next = emptyPages(shown, from, end)
         if next >= end return 0
         (*thread).Frame.Rdi = next
         again(thread)

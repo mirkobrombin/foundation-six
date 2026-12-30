@@ -2,6 +2,7 @@
 package six.process
 
 import std.atomic
+import six.bytes
 import six.machine
 import six.memory
 
@@ -121,6 +122,50 @@ fn endPart(object *Object, root *usize, levels usize) bool {
         if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
         return over
     }
+}
+
+// Makes a stretch of memory zeros again. A page that nobody shows goes back, and one that somebody shows
+// is cleared where it is, so everybody sees the same. Gives the page where it stopped, so that a long
+// stretch ends in several parts.
+fn emptyPages(shown *Memory, from usize, end usize) usize {
+    var at = from
+    var turns usize = 0
+    var count usize = 0
+    // SAFETY: bounds: each index stays within its table. The lock guards the tables, and the core reaches
+    // all frames.
+    unsafe {
+        memory.Take(addressOf((*shown).Lock))
+        const levels = (*shown).Levels
+        while at < end && turns < 64 {
+            if at >> levels * 9 != 0 || (*shown).Root == 0 {
+                at = end
+                break
+            }
+            var level = levels
+            var place = addressOf((*shown).Root)
+            while level != 0 && *place != 0 {
+                level -= 1
+                place = pointerFromAddress<*usize>(memory.Reach(*place) + (at >> level * 9 & 511) * 8)
+            }
+            const frame = *place
+            turns += 1
+            if frame == 0 {
+                // Nothing is there as far as this empty place reaches.
+                at = ((at >> level * 9) + 1) << level * 9
+                continue
+            }
+            if memory.IsAlone(frame) {
+                *place = 0
+                memory.DropFrame(frame)
+                count += 1
+            } else { bytes.Clear(memory.Reach(frame), memory.FrameSize) }
+            at += 1
+        }
+        memory.Drop(addressOf((*shown).Lock))
+        const purse = (*shown).Object.Purse
+        if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
+    }
+    if at < end { at } else { end }
 }
 
 // The bits of an entry for the rights of a region.
@@ -257,10 +302,12 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
         const marks usize = if (*shown).Fixed == 0 { 0 } else { memory.Uncounted | deviceBits(shown) }
         // A private page can only be read until it has its own copy.
         const rights = if private { (*region).Rights & ~RightWrite } else { (*region).Rights }
+        // Whoever writes through memory in order gets a few new pages at once, too.
+        const fresh = if writing && !private { count / 4 } else { 0 }
         memory.Take(addressOf((*shown).Lock))
         var used usize = 0
         while used < count && memory.EntryAt(place + used * 8) == 0 {
-            const frame = frameIn(shown, first + used, used == 0)
+            const frame = frameIn(shown, first + used, used == 0 || used < fresh)
             if frame == 0 break
             if (*shown).Fixed == 0 { memory.ShareFrame(frame) }
             discard memory.SetEntryAt(place + used * 8, entryFrom(frame, rights, marks))
@@ -308,10 +355,11 @@ fn changeEntry(program *Program, region *Region, place usize, entry usize, writi
 }
 
 // Takes a stretch of addresses away. Gives the address where it stopped, so that a long one ends
-// in several parts. The pages of a part and its regions go under one lock.
-fn takeAway(program *Program, from usize, end usize) Option<usize> {
+// in several parts. The pages of a part and its regions go under one lock. With `stays` the program keeps
+// the addresses, and finds there at the next use what it would have found at the first one.
+fn takeAway(program *Program, from usize, end usize, stays bool) Option<usize> {
     var spares = noSpares()
-    if !newSpares(program, &spares) return .None
+    if !stays && !newSpares(program, &spares) return .None
     var loose = memory.NoLoose()
     var at = from
     var paid usize = 0
@@ -330,7 +378,7 @@ fn takeAway(program *Program, from usize, end usize) Option<usize> {
             }
             parts += 1
         }
-        if parts != 0 { gone = carve(program, from, at, &spares) }
+        if parts != 0 && !stays { gone = carve(program, from, at, &spares) }
         memory.Drop(addressOf((*program).Lock))
     }
     freeSpares(program, &spares)

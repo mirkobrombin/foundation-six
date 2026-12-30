@@ -129,14 +129,24 @@ fn freeOpen() usize {
     }
 }
 
-// Gives an opening a number. The caller holds the lock.
-fn number(made Open, closes bool) usize {
+// Gives an opening a number, in the place of a kept file or in a free one. The caller holds the lock.
+fn number(place usize, made Open, closes bool) usize {
     const at = freeNumber(0)
-    const index = freeOpen()
-    if at == mostNumbers || index == mostOpen return fail(session.TooMany)
-    // SAFETY: bounds: both are below their most.
+    if at == mostNumbers return fail(session.TooMany)
+    var index = if place != 0 { place - 1 } else { freeOpen() }
+    if index == mostOpen {
+        dropKept(true)
+        index = freeOpen()
+    }
+    // SAFETY: bounds: each opening has a number or is kept, so one is free now. A kept file stays shown.
     unsafe {
+        const old = files.All[index]
         files.All[index] = made
+        if place != 0 {
+            files.All[index].At = old.At
+            files.All[index].End = old.End
+            files.All[index].Copies = old.Copies
+        }
         files.All[index].Users = 1
         files.Numbers[at] = index + 1 | if closes { closesAtExec } else { 0 }
     }
@@ -192,11 +202,14 @@ struct Found {
     Memory usize
     // One more than the open file of this process that a link in /proc leads to, or 0.
     Open usize
+    // One more than the place of a closed file that this process kept, or 0.
+    Kept usize
 }
 
 fn unknownFile(why usize) Found {
     Found {
         Why = why Size = 0 Mode = 0 Identity = 0 Links = 0 Changed = 0 Owners = 0 Altered = 0 Memory = call.None Open = 0
+        Kept = 0
     }
 }
 
@@ -207,16 +220,11 @@ fn look(folder usize, name usize, wishes usize, mode usize) Found {
         if seen.Good {
             if seen.Found.Why != 0 || (wishes & session.WishMemory) == 0 return seen.Found
             if (seen.Found.Mode & session.KindMask) != session.KindFile return seen.Found
-            if (wishes & session.WishWrite) == 0 {
-                take(filesLock())
-                const memory = takeKept(seen.Found.Identity)
-                drop(filesLock())
-                if memory != call.None {
-                    var found = seen.Found
-                    found.Memory = memory
-                    return found
-                }
-            }
+            var known = seen.Found
+            take(filesLock())
+            known.Kept = takeKept(seen.Found.Identity, (wishes & session.WishWrite) != 0)
+            drop(filesLock())
+            if known.Kept != 0 return known
         }
     }
     var found = askOpen(folder, name, wishes, mode)
@@ -258,11 +266,10 @@ fn askOpen(folder usize, name usize, wishes usize, mode usize) Found {
     Found {
         Why = 0 Size = message.Words[1] Mode = message.Words[2] Identity = message.Words[3]
         Links = message.Words[4] Changed = message.Words[5] Owners = message.Words[6]
-        Altered = message.Words[7] Memory = call.Attached(&message) Open = 0
+        Altered = message.Words[7] Memory = call.Attached(&message) Open = 0 Kept = 0
     }
 }
 
-// What a program may do with a file that it opened with some flags.
 fn canRead(open *Open) bool {
     // SAFETY: a number of the program names the opening.
     unsafe { return ((*open).Flags & (flagWrite | flagPath)) == 0 }
@@ -287,6 +294,17 @@ fn deviceKind(number usize) usize {
     }
 }
 
+// Gives back what came with a file that nobody opens after all.
+fn refuseFound(found Found) void {
+    if found.Memory != call.None { discard call.Drop(found.Memory) }
+    if found.Kept == 0 return
+    take(filesLock())
+    // SAFETY: bounds: the place is that of a kept file.
+    unsafe { keepFile(addressOf(files.All[found.Kept - 1])) }
+    drop(filesLock())
+}
+
+// Opens a file by its name. Gives its number.
 fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     const writes = (flags & 3) != 0 && (flags & flagPath) == 0
     if (flags & 3) == 3 || (flags & flagNoName) == flagNoName return fail(session.Invalid)
@@ -309,7 +327,7 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     if directory && (writes || makes != 0) { why = session.IsDirectory }
     if kind == session.KindLink && (flags & flagPath) == 0 { why = session.TooDeep }
     if why != 0 {
-        if found.Memory != call.None { discard call.Drop(found.Memory) }
+        refuseFound(found)
         return fail(why)
     }
     if opened == isFile && session.IsInProc(found.Identity) && (flags & flagPath) == 0 return openProc(found, flags)
@@ -323,14 +341,14 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
         return openTerminal(how, index, flags, found)
     }
     take(filesLock())
-    const at = number(Open {
+    const at = number(found.Kept, Open {
         Kind = opened Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
         Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose) Position = 0 Shared = 0 At = 0
         End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Copies = 0
     }, (flags & flagClose) != 0)
     drop(filesLock())
     if failed(at) {
-        if found.Memory != call.None { discard call.Drop(found.Memory) }
+        refuseFound(found)
         return at
     }
     if opened == isFile && writes && (flags & flagTruncate) != 0 && found.Size != 0 {
@@ -447,10 +465,7 @@ fn closeNumber(at usize) usize {
         }
         files.Numbers[at] = 0
         (*open).Users -= 1
-        if (*open).Users == 0 {
-            endOpen(open)
-            (*open).Kind = isNone
-        }
+        if (*open).Users == 0 { endOpen(open) }
     }
     drop(filesLock())
     0
@@ -460,15 +475,14 @@ fn endOpen(open *Open) void {
     // SAFETY: the caller holds the lock, and no number names the opening.
     unsafe {
         if (*open).Kind == isFile {
-            if (*open).At != 0 {
-                discard call.TakeAway(call.None, (*open).At, (*open).At + session.FilePages * page)
-            }
             keepFile(open)
+            return
         }
         if hasEnd(open) { leaveEnd(open) }
         if (*open).Kind == isCounter || (*open).Kind == isClock || (*open).Kind == isSet {
             discard call.TakeAway(call.None, (*open).At, (*open).At + sizeOfShared((*open).Kind))
         }
+        (*open).Kind = isNone
     }
 }
 
@@ -498,10 +512,7 @@ fn copyNumber(from usize, to usize, least usize, closes bool) usize {
         files.Numbers[at] = index | if closes { closesAtExec } else { 0 }
         if !isNull(before) {
             (*before).Users -= 1
-            if (*before).Users == 0 {
-                endOpen(before)
-                (*before).Kind = isNone
-            }
+            if (*before).Users == 0 { endOpen(before) }
         }
     }
     drop(filesLock())
@@ -630,11 +641,34 @@ fn setSize(open *Open, size usize) usize {
         takeShared(addressOf((*head).Lock))
         const before = sizeOfOpen(open)
         (*head).Size.Store(size, .Release)
-        if before > size { clear((*open).At + page + size, before - size) }
+        if before > size { clearFile(open, size, before) }
         (*head).Changed.Store(now(0), .Relaxed)
         dropShared(addressOf((*head).Lock))
     }
     0
+}
+
+// Makes a part of a file zeros. A long one gives its memory back.
+fn clearFile(open *Open, from usize, end usize) void {
+    // SAFETY: the file is shown, and the part lies within the largest one.
+    unsafe {
+        const first = pagesUp(from)
+        const last = end / page * page
+        const bytes = (*open).At + page
+        if last < first + page * 16 {
+            clear(bytes + from, end - from)
+            return
+        }
+        clear(bytes + from, first - from)
+        clear(bytes + last, end - last)
+        discard call.Forget(call.None, bytes + first, bytes + last)
+        const held = (*open).End != 0
+        const memory = if held { (*open).End - 1 } else {
+            valueOr(call.HandleAt((*open).At, call.Read | call.Write), call.None)
+        }
+        discard call.Erase(memory, first / page + 1, last / page + 1)
+        if !held { discard call.Drop(memory) }
+    }
 }
 
 fn setSizeOf(number usize, size usize) usize {

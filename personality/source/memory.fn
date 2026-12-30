@@ -300,6 +300,10 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
     // The bytes of a file begin after its first page.
     var first usize = 0
     if (flags & mapAnonymous) == 0 {
+        const open = openAt(number)
+        if (flags & mapShared) != 0 && (protection & 2) != 0 && !isNull(open) && !canWrite(open) {
+            return fail(session.Denied)
+        }
         const file = memoryOf(number)
         if failed(file.Memory) return file.Memory
         memory = file.Memory
@@ -368,6 +372,20 @@ fn unmap(at usize, length usize) usize {
     if good { unmark(at, end) }
     drop(spaceLock())
     if good { 0 } else { fail(session.NoMemory) }
+}
+
+// What a program says about how it will use memory. Two of these change what it finds there: memory that
+// it does not need any more begins again as it was at first.
+fn advise(at usize, length usize, what usize) usize {
+    if at % page != 0 || length > highest || at > highest - length return fail(session.Invalid)
+    const end = at + pagesUp(length)
+    if what > 25 && what != 100 && what != 101 || what > 4 && what < 8 return fail(session.Invalid)
+    if length == 0 return 0
+    if isOurs(at, end) return fail(session.NoMemory)
+    if what == 9 return fail(session.NotSupported)
+    if (what == 4 || what == 8) && !fine(call.Forget(call.None, at, end)) return fail(session.NoMemory)
+    // The core knows every stretch, also those of the heap and of the first stack.
+    if valueOr(call.LookStretch(call.None, at, call.StretchFrom), ~none) <= at { 0 } else { fail(session.NoMemory) }
 }
 
 fn protect(at usize, length usize, protection usize) usize {

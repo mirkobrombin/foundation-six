@@ -223,11 +223,42 @@ fn checkMemory() void {
     expect(read(other + 250 * page) == 0, "new memory is not empty")
     expect(read(other + 99 * page) == 7 && read(other + 500 * page) == 7, "a cut took too much")
     hide(other, 600)
+    checkEmptying(memory)
     hide(place, 600)
     discard must(call.Drop(memory), "to drop memory")
     checkLargeMemory()
     checkMoves()
     call.Say("rules: memory is shared, private, and cut\n")
+}
+
+// Memory that is made empty is zeros for everybody, and costs nothing once nobody shows it.
+fn checkEmptying(memory usize) void {
+    const both = call.Read | call.Write
+    // What this program showed of it is forgotten first, and comes back as it was.
+    const full = must(call.Look(purse), "to look at a purse")
+    discard must(call.Forget(call.None, place + 10 * page, place + 590 * page), "to forget")
+    expect(read(place + 20 * page) == 21, "forgetting changed shared memory")
+    discard must(call.Forget(call.None, place + 20 * page, place + 21 * page), "to forget one page")
+    discard must(call.Erase(memory, 0, 580), "to make memory empty")
+    expect(must(call.Look(purse), "to look at a purse") + page * 560 <= full, "empty memory still costs")
+    for at in none..580 { expect(read(place + at * page) == 0, "empty memory is not empty") }
+    for at in none..20 { expect(read(place + (580 + at) * page) == 581 + at, "too much was made empty") }
+    expect(why(call.Erase(memory, 0, 601)) == 2, "more was made empty than there is")
+    const readable = must(call.Copy(memory, call.Read), "a handle to read")
+    expect(why(call.Erase(readable, 0, 1)) == 2, "a reader made memory empty")
+    discard must(call.Drop(readable), "to drop a handle")
+    // Memory of its own begins again, and a private view shows the original again.
+    discard must(show(call.None, other, 600, both, false), "memory of its own")
+    for at in none..600 { write(other + at * page, 9) }
+    discard must(call.Forget(call.None, other + page, other + 599 * page), "to forget memory of its own")
+    expect(read(other) == 9 && read(other + 599 * page) == 9, "forgetting took too much")
+    for at in none..598 { expect(read(other + (at + 1) * page) == 0, "forgotten memory is not empty") }
+    hide(other, 600)
+    discard must(show(memory, other, 600, both, true), "a private view")
+    write(other + 590 * page, 5)
+    discard must(call.Forget(call.None, other, other + 600 * page), "to forget a private view")
+    expect(read(other + 590 * page) == 591, "a private view did not come back")
+    hide(other, 600)
 }
 
 fn newStack(number usize) usize {
