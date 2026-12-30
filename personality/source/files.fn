@@ -87,6 +87,7 @@ const flagOnlyNew usize = 0x80
 const flagTruncate usize = 0x200
 const flagAppend usize = 0x400
 const flagNoTerminal usize = 0x100
+const flagLarge usize = 0x8000
 const flagNoWait usize = 0x800
 const flagAsync usize = 0x2000
 const flagDirectory usize = 0x10000
@@ -94,6 +95,8 @@ const flagNoFollow usize = 0x20000
 const flagClose usize = 0x80000
 const flagPath usize = 0x200000
 const flagNoName usize = 0x400000
+// Only here: a file that can have seals.
+const flagSeals usize = 1 << 32
 
 fn filesLock() *const atomic.Atomic<u32> {
     // SAFETY: the data of this part stays.
@@ -428,14 +431,67 @@ fn openUnnamed(folder usize, name usize, flags usize, mode usize) usize {
     at
 }
 
-// memfd_create. Such a file cannot be locked against changes: a program that asks for that later hears no.
+// The seals of a file from memfd_create, in the numbers of Linux. The last one says that it can have some.
+const sealSeals usize = 1
+const sealShorter usize = 2
+const sealLonger usize = 4
+const sealWriting usize = 8
+const sealNewWriting usize = 16
+const sealRunning usize = 32
+const canSeal usize = 64
+
+fn sealsOf(open *Open) usize {
+    // SAFETY: a number of the program names the opening.
+    unsafe {
+        if ((*open).Flags & flagSeals) == 0 return 0
+        const head = headOf(open)
+        return if isNull(head) { ~none } else { usize.From((*head).Seals.Load(.Acquire)) }
+    }
+}
+
+// Adds seals to a file. Nobody knows whether another process shows it for writing, so that seal is refused as
+// if one did: the one against new writing works.
+fn addSeals(open *Open, seals usize) usize {
+    if seals > 63 || !canWrite(open) return fail(if seals > 63 { session.Invalid } else { session.NotAllowed })
+    const before = sealsOf(open)
+    if (before & canSeal) == 0 return fail(session.Invalid)
+    if (before & sealSeals) != 0 return fail(session.NotAllowed)
+    if (seals & ~before & sealWriting) != 0 return fail(session.Busy)
+    // SAFETY: a file with seals is shown.
+    unsafe { discard (*headOf(open)).Seals.Or(low(seals), .AcquireRelease) }
+    0
+}
+
+// Whether the seals let a file get this size.
+fn maySize(open *Open, size usize) bool {
+    const seals = sealsOf(open)
+    if (seals & (sealShorter | sealLonger)) == 0 return true
+    const before = sizeOfOpen(open)
+    size == before || (seals & if size < before { sealShorter } else { sealLonger }) == 0
+}
+
+// memfd_create.
 fn makeMemoryFile(name usize, flags usize) usize {
     if flags > 0x1b || (flags & 4) != 0 || (flags & 0x18) == 0x18 || textLength(name) > 249 {
         return fail(session.Invalid)
     }
-    const how = flagBoth | if (flags & 1) != 0 { flagClose } else { 0 }
-    // SAFETY: the text stays.
-    unsafe { return openUnnamed(here(), pointerAddress(cString("/")), how, 0x1ff) }
+    const how = flagBoth | flagLarge | if (flags & 1) != 0 { flagClose } else { 0 }
+    // SAFETY: the text stays, and nobody else has the new file.
+    unsafe {
+        const runs = (flags & 8) == 0
+        const at = openUnnamed(here(), pointerAddress(cString("/")), how, if runs { 0x1ff } else { 0x1b6 })
+        if failed(at) return at
+        const open = openAt(at)
+        const head = headOf(open)
+        if isNull(head) {
+            discard closeNumber(at)
+            return fail(session.NoMemory)
+        }
+        const seals = canSeal | if runs { 0 } else { sealRunning } | if (flags & 10) == 0 { sealSeals } else { 0 }
+        (*head).Seals.Store(low(seals), .Release)
+        (*open).Flags = (*open).Flags | flagSeals
+        return at
+    }
 }
 
 // The first page of an open file, which lies before its bytes. Null when there is no room for it.
@@ -721,7 +777,7 @@ fn copyDown(open *Open, at usize, size usize, from usize) bool {
     // SAFETY: bounds: the core checks the parts. Two threads may count at once, which does no harm.
     unsafe {
         if (*open).At != 0 || (*open).End == 0 || (*open).Copies >= mostCopies || size > mostCopied ||
-            from > session.MostFile - mostCopied return false
+            from > session.MostFile - mostCopied || ((*open).Flags & flagSeals) != 0 return false
         (*open).Copies += 1
         words[0] = now(0)
         words[1] = from + size
@@ -738,6 +794,7 @@ fn writeAt(open *Open, at usize, size usize, wanted usize, atEnd bool) usize {
     if !canWrite(open) return fail(session.BadNumber)
     if size == 0 return 0
     if !atEnd && copyDown(open, at, size, wanted) return size
+    if (sealsOf(open) & (sealWriting | sealNewWriting)) != 0 return fail(session.NotAllowed)
     const head = headOf(open)
     if isNull(head) return fail(session.NoMemory)
     // SAFETY: the file is shown as far as the largest one goes.
@@ -747,7 +804,13 @@ fn writeAt(open *Open, at usize, size usize, wanted usize, atEnd bool) usize {
             takeShared(addressOf((*head).Lock))
             from = sizeOfOpen(open)
         }
-        const room = if from < session.MostFile { session.MostFile - from } else { 0 }
+        var most = session.MostFile
+        if (sealsOf(open) & sealLonger) != 0 {
+            // Linux writes page by page, and none that would make the file longer.
+            const end = sizeOfOpen(open)
+            most = if from + size > end { end / page * page } else { end }
+        }
+        const room = if from < most { most - from } else { 0 }
         const part = if size < room { size } else { room }
         // The bytes come first, so nobody who reads as far as the end sees less.
         if part != 0 {
@@ -756,7 +819,8 @@ fn writeAt(open *Open, at usize, size usize, wanted usize, atEnd bool) usize {
             (*head).Changed.Store(now(0), .Relaxed)
         }
         if atEnd { dropShared(addressOf((*head).Lock)) }
-        return if part == 0 { fail(session.TooLarge) } else { part }
+        if part == 0 return fail(if most == session.MostFile { session.TooLarge } else { session.NotAllowed })
+        return part
     }
 }
 
@@ -783,6 +847,10 @@ fn setSize(open *Open, size usize) usize {
         if isNull(head) return fail(session.NoMemory)
         takeShared(addressOf((*head).Lock))
         const before = sizeOfOpen(open)
+        if !maySize(open, size) {
+            dropShared(addressOf((*head).Lock))
+            return fail(session.NotAllowed)
+        }
         (*head).Size.Store(size, .Release)
         if before > size {
             clearFile(open, size, before)
@@ -1147,7 +1215,7 @@ fn control(number usize, what usize, value usize) usize {
                 files.Numbers[number] = index | if (value & 1) != 0 { closesAtExec } else { 0 }
                 return 0
             }
-            3: { return flagsOf(open) & ~flagClose }
+            3: { return flagsOf(open) & ~(flagClose | flagSeals) }
             4: {
                 setFlags(open, value & (flagAppend | flagNoWait | flagAsync))
                 return 0
@@ -1172,6 +1240,11 @@ fn control(number usize, what usize, value usize) usize {
             36: { return lockBytes(open, 0, true, value) }
             37: { return lockBytes(open, 1, true, value) }
             38: { return lockBytes(open, 2, true, value) }
+            1033: { return addSeals(open, value) }
+            1034: {
+                const seals = sealsOf(open)
+                return if (seals & canSeal) != 0 { seals & 63 } else { fail(session.Invalid) }
+            }
             _: { return fail(session.Invalid) }
         }
     }

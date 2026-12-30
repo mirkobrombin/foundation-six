@@ -288,6 +288,11 @@ const mapFixed usize = 16
 const mapAnonymous usize = 32
 const mapFixedFree usize = 0x100000
 
+fn isSealedFile(open *Open) bool {
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe { return (*open).Kind == isFile && (sealsOf(open) & (sealWriting | sealNewWriting)) != 0 }
+}
+
 fn map(at usize, length usize, protection usize, flags usize, number usize, offset usize) usize {
     if length == 0 || length > highest || offset % page != 0 return fail(session.Invalid)
     const size = pagesUp(length)
@@ -305,9 +310,18 @@ fn map(at usize, length usize, protection usize, flags usize, number usize, offs
         if (flags & mapShared) != 0 && (protection & 2) != 0 && !isNull(open) && !canWrite(open) {
             return fail(session.Denied)
         }
+        const isSealed = (flags & mapShared) != 0 && !isNull(open) && isSealedFile(open)
+        if isSealed && (protection & 2) != 0 return fail(session.NotAllowed)
         const file = memoryOf(number)
         if failed(file.Memory) return file.Memory
         memory = file.Memory
+        // Nobody may ask for writing later either.
+        if isSealed && memory != call.None {
+            const less = valueOr(call.Copy(memory, call.Read | call.Run), call.None)
+            discard call.Drop(memory)
+            if less == call.None return fail(session.NoMemory)
+            memory = less
+        }
         source = file.Identity
         if offset > session.MostFile - size {
             if memory != call.None { discard call.Drop(memory) }
@@ -397,7 +411,10 @@ fn protect(at usize, length usize, protection usize) usize {
     if length == 0 return 0
     if isOurs(at, at + pagesUp(length)) return fail(session.NoMemory)
     if fine(call.Protect(call.None, at, at + pagesUp(length), rightsFrom(protection))) return 0
-    fail(session.NoMemory)
+    // Something is there, so it is the right that is missing.
+    if fine(call.LookStretch(call.None, at, call.StretchRights)) { fail(session.Denied) } else {
+        fail(session.NoMemory)
+    }
 }
 
 fn setBreak(at usize) usize {
