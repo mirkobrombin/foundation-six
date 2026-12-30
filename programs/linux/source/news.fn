@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import std.atomic
+import six.call
+import six.session
+import six.tty
+
+// News of files (inotify). A watch stands for a file or a folder, and a queue has many of them. This program changes all
+// names, so it knows of these changes. What processes do with the bytes of a file they tell, but only when its record
+// says that somebody wants to know.
+
+const mostWatches usize = session.MostWatches
+const watchChains usize = 4096
+const mostNameless usize = 256
+const wordsOfName usize = 32
+// What the watch of a folder hears of the files in it from those who use them.
+const newsOfUse usize = session.DidRead | session.DidWrite | session.DidChange | session.DidCloseWritten |
+    session.DidClose | session.DidOpen
+
+@layout(c)
+struct Watch {
+    // The number that the program knows, or 0 for a free place.
+    Number usize
+    Pipe usize
+    File usize
+    Mask usize
+    // One more than the place of the next one for files with the same place in the table, or of the next free one.
+    Next usize
+}
+
+// The queue in a pipe.
+@layout(c)
+struct Queue {
+    IsUsed usize
+    // The number of its last watch.
+    Last usize
+    // How many bytes were ever written, and where the last news begin. Only this program knows that for sure.
+    Written usize
+    From usize
+}
+
+// A file whose last name went while somebody has it open. The watches of the folder still hear of it.
+@layout(c)
+struct Nameless {
+    File usize
+    Folder usize
+    IsFolder usize
+    Length usize
+    Name [32]usize
+}
+
+@layout(c)
+struct News {
+    All [16384]Watch
+    Chains [4096]usize
+    Used usize
+    Free usize
+    Queues [4096]Queue
+    Gone [256]Nameless
+    // The last number that joins two news.
+    Joins usize
+}
+
+export c var news News as six_linux_news = News {}
+
+fn watchAt(at usize) *Watch {
+    // SAFETY: bounds: the callers name a place below the most.
+    unsafe { return addressOf(news.All[at]) }
+}
+
+fn watchesOf(file usize) *usize {
+    // SAFETY: bounds: the rest is below the count of chains.
+    unsafe { return addressOf(news.Chains[file % watchChains]) }
+}
+
+fn isWatched() bool {
+    // SAFETY: the number stays.
+    unsafe { return (*tree()).Watches != 0 }
+}
+
+fn newQueue(&message call.Message) usize {
+    const why = newPipe(&message)
+    if why != 0 return why
+    const index = message.Words[1]
+    // SAFETY: bounds: the pipe is a new one.
+    unsafe {
+        // Nobody else gets the end where one writes.
+        state.Pipes[index].Given = 2
+        state.Pipes[index].Gone = 2
+        news.Queues[index] = Queue { IsUsed = 1 Last = 0 Written = 0 From = ~none }
+    }
+    0
+}
+
+// The last reader of a pipe is gone, and with it all its watches.
+fn endQueue(index usize) void {
+    // SAFETY: bounds: a place is below the count.
+    unsafe {
+        if news.Queues[index].IsUsed == 0 return
+        for at in none..news.Used {
+            if news.All[at].Number != 0 && news.All[at].Pipe == index { endWatch(at) }
+        }
+        news.Queues[index].IsUsed = 0
+    }
+}
+
+fn endWatch(at usize) void {
+    // SAFETY: bounds: the watch lies in the chain of its file.
+    unsafe {
+        var place = watchesOf((*watchAt(at)).File)
+        while *place != at + 1 { place = addressOf((*watchAt(*place - 1)).Next) }
+        *place = (*watchAt(at)).Next
+        *watchAt(at) = Watch { Number = 0 Pipe = 0 File = 0 Mask = 0 Next = news.Free }
+        news.Free = at + 1
+        (*tree()).Watches -= 1
+    }
+}
+
+fn answerQueue(index usize, &message call.Message) usize {
+    // SAFETY: bounds: the index is that of a pipe in use.
+    unsafe {
+        if news.Queues[index].IsUsed == 0 return session.Invalid
+        if message.Words[0] == session.AskWatch return watch(index, message.Words[1], message.Words[2], &message)
+        for at in none..news.Used {
+            if news.All[at].Number != message.Words[1] || news.All[at].Number == 0 || news.All[at].Pipe != index continue
+            finish(at)
+            return 0
+        }
+    }
+    session.Invalid
+}
+
+fn watch(index usize, identity usize, mask usize, &message call.Message) usize {
+    const known = fileWith(identity)
+    if isNull(known) && !session.IsInProc(identity) return session.NoFile
+    // SAFETY: bounds: all places are below the most.
+    unsafe {
+        const kept = mask & (session.AllNews | session.WatchNamed | session.WatchOnce)
+        var next = *watchesOf(identity)
+        while next != 0 {
+            const one = watchAt(next - 1)
+            if (*one).File == identity && (*one).Pipe == index {
+                if (mask & session.WatchNew) != 0 return session.Exists
+                (*one).Mask = kept | if (mask & session.WatchMore) != 0 { (*one).Mask } else { 0 }
+                message.Words[1] = (*one).Number
+                if !isNull(known) { mark(known, kept) }
+                return 0
+            }
+            next = (*one).Next
+        }
+        var at = news.Free
+        if at != 0 { news.Free = (*watchAt(at - 1)).Next } else {
+            if news.Used == mostWatches return session.NoSpace
+            news.Used += 1
+            at = news.Used
+        }
+        news.Queues[index].Last += 1
+        const number = news.Queues[index].Last
+        *watchAt(at - 1) = Watch { Number = number Pipe = index File = identity Mask = kept Next = *watchesOf(identity) }
+        *watchesOf(identity) = at
+        (*tree()).Watches += 1
+        message.Words[1] = number
+        if !isNull(known) { mark(known, kept) }
+    }
+    0
+}
+
+// Says in the records of a file, and of all in a folder, what somebody wants to know.
+fn mark(file *session.Record, mask usize) void {
+    // SAFETY: bounds: the file is in use, and all numbers are those of nodes.
+    unsafe {
+        (*file).Watched = (*file).Watched | mask & session.AllNews
+        if ((*file).Mode & session.KindMask) != session.KindDirectory || (mask & newsOfUse) == 0 return
+        var node = (*tree()).Nodes[(*file).Node].First
+        while node != 0 {
+            (*fileAt(node)).Watched = (*fileAt(node)).Watched | mask & newsOfUse
+            node = (*tree()).Nodes[node].Next
+        }
+    }
+}
+
+// A name came into a folder.
+fn markNew(node usize, folder usize) void {
+    if !isWatched() return
+    // SAFETY: both nodes are in use.
+    unsafe { (*fileAt(node)).Watched = (*fileAt(node)).Watched | wantedOf(identityOf((*tree()).Nodes[folder].File)) & newsOfUse }
+}
+
+fn wantedOf(identity usize) usize {
+    var wanted usize = 0
+    // SAFETY: bounds: all places are below the most.
+    unsafe {
+        var next = *watchesOf(identity)
+        while next != 0 {
+            const one = watchAt(next - 1)
+            if (*one).File == identity { wanted = wanted | (*one).Mask }
+            next = (*one).Next
+        }
+    }
+    wanted
+}
+
+// Tells the watches of one file or folder.
+fn tellWatches(identity usize, what usize, isFolder bool, join usize, name usize, length usize) void {
+    // SAFETY: bounds: all places are below the most.
+    unsafe {
+        var next = *watchesOf(identity)
+        while next != 0 {
+            const at = next - 1
+            const one = watchAt(at)
+            next = (*one).Next
+            if (*one).File != identity || ((*one).Mask & what) == 0 continue
+            const kind usize = if isFolder && (what & (session.DidEnd | session.DidMove)) == 0 { session.NewsOfFolder } else { 0 }
+            put((*one).Pipe, (*one).Number, what | kind, join, name, length)
+            if ((*one).Mask & session.WatchOnce) != 0 { finish(at) }
+        }
+    }
+}
+
+// Ends a watch, and says so.
+fn finish(at usize) void {
+    // SAFETY: the watch is in use.
+    unsafe { put((*watchAt(at)).Pipe, (*watchAt(at)).Number, session.NewsOver, 0, 0, 0) }
+    endWatch(at)
+}
+
+// Something happened with a name in a folder.
+fn tellFolder(folder usize, what usize, isFolder bool, join usize, name usize, length usize) void {
+    if !isWatched() return
+    // SAFETY: the node is in use.
+    unsafe { tellWatches(identityOf((*tree()).Nodes[folder].File), what, isFolder, join, name, length) }
+}
+
+// Something happened with a name that is there.
+fn tellName(node usize, what usize, join usize) void {
+    // SAFETY: the node is in use.
+    unsafe { tellFolder((*tree()).Nodes[node].Parent, what, isFolder(node), join, (*tree()).Nodes[node].Name, (*tree()).Nodes[node].Length) }
+}
+
+// Something happened with a file itself.
+fn tellFile(node usize, what usize) void {
+    if !isWatched() return
+    // SAFETY: the node is in use.
+    unsafe { tellWatches(identityOf((*tree()).Nodes[node].File), what, isFolder(node), 0, 0, 0) }
+}
+
+// A process did something with a file, which the folder hears first. Without a node, or with one that is another file by
+// now, the last name of the file counts.
+fn touch(identity usize, wanted usize, given usize) void {
+    const what = wanted & newsOfUse
+    if !isWatched() || what == 0 return
+    const known = fileWith(identity)
+    // SAFETY: bounds: the node is held to the count, and what comes from a process only says which name it used.
+    unsafe {
+        if isNull(known) {
+            const gone = namelessWith(identity)
+            if isNull(gone) return
+            const folder = (*gone).Folder
+            var next = *watchesOf(folder)
+            while next != 0 {
+                const one = watchAt(next - 1)
+                const at = next - 1
+                next = (*one).Next
+                if (*one).File != folder || ((*one).Mask & what) == 0 || ((*one).Mask & session.WatchNamed) != 0 continue
+                const kind usize = if (*gone).IsFolder != 0 { session.NewsOfFolder } else { 0 }
+                put((*one).Pipe, (*one).Number, what | kind, 0, pointerAddress(addressOf((*gone).Name[0])), (*gone).Length)
+                if ((*one).Mask & session.WatchOnce) != 0 { finish(at) }
+            }
+            tellWatches(identity, what, (*gone).IsFolder != 0, 0, 0, 0)
+            return
+        }
+        const file = identity & 0xffffffff
+        const isGood = given > 1 && given < (*tree()).NodeCount && (*tree()).Nodes[given].File == file && (*tree()).Nodes[given].Age != 0
+        const node = if isGood { given } else { (*known).Node }
+        if node > 1 { tellName(node, what, 0) }
+        tellWatches(identity, what, ((*known).Mode & session.KindMask) == session.KindDirectory, 0, 0, 0)
+    }
+}
+
+fn namelessWith(identity usize) *Nameless {
+    // SAFETY: bounds: a place is below the most.
+    unsafe {
+        if (*tree()).Nameless != 0 {
+            for at in none..mostNameless { if news.Gone[at].File == identity return addressOf(news.Gone[at]) }
+        }
+        return null<*Nameless>()
+    }
+}
+
+// Before the last name of a file goes: keeps what its watches need as long as somebody has it open.
+fn keepNameless(node usize) void {
+    if !isWatched() return
+    // SAFETY: bounds: the node is in use, and a name has at most as many bytes as the words.
+    unsafe {
+        const identity = identityOf((*tree()).Nodes[node].File)
+        if !isFollowed(identity) return
+        var at usize = 0
+        while at < mostNameless && news.Gone[at].File != 0 { at += 1 }
+        if at == mostNameless return
+        const gone = addressOf(news.Gone[at])
+        (*gone).File = identity
+        (*gone).Folder = identityOf((*tree()).Nodes[(*tree()).Nodes[node].Parent].File)
+        (*gone).IsFolder = if isFolder(node) { 1 } else { 0 }
+        (*gone).Length = (*tree()).Nodes[node].Length
+        copy(pointerAddress(addressOf((*gone).Name[0])), (*tree()).Nodes[node].Name, (*gone).Length)
+        (*tree()).Nameless += 1
+    }
+}
+
+// After the last name of a file went, or the last opening of one without a name: when it is over, its watches are as well.
+fn settle(identity usize) void {
+    if !isWatched() || !isNull(fileWith(identity)) || isFollowed(identity) return
+    const gone = namelessWith(identity)
+    // SAFETY: bounds: all places are below the most.
+    unsafe {
+        if !isNull(gone) {
+            (*gone).File = 0
+            (*tree()).Nameless -= 1
+        }
+        tellWatches(identity, session.DidEnd, false, 0, 0, 0)
+        var next = *watchesOf(identity)
+        while next != 0 {
+            const at = next - 1
+            next = (*watchAt(at)).Next
+            if (*watchAt(at)).File == identity { finish(at) }
+        }
+    }
+}
+
+fn ringWord(index usize, position usize) usize { pipeOf(index) + page + position % tty.RingRoom }
+
+// Writes news into a queue, unless the last ones there say the same and nobody read them yet.
+fn put(index usize, number usize, what usize, join usize, name usize, length usize) void {
+    const room usize = if length == 0 { 0 } else { (length + 1 + session.NewsHead - 1) / session.NewsHead * session.NewsHead }
+    var words [36]usize = [0; 36]
+    words[0] = number | what << 32
+    words[1] = join | room << 32
+    // SAFETY: bounds: a name has at most 255 bytes, and the queue is that of a pipe in use. The end of the ring is a
+    // multiple of a word, and so is every place in it.
+    unsafe {
+        if length != 0 { copy(pointerAddress(addressOf(words[2])), name, length) }
+        const queue = addressOf(news.Queues[index])
+        const ring = pointerFromAddress<*tty.Ring>(pipeOf(index))
+        const read = (*ring).Read.Load(.SequentiallyConsistent)
+        const size = session.NewsHead + room
+        const held = if (*queue).Written >= read && (*queue).Written - read <= tty.RingRoom { (*queue).Written - read } else {
+            tty.RingRoom
+        }
+        const isUnread = (*queue).From != ~none && read <= (*queue).From
+        if isUnread && (*queue).Written - (*queue).From == size {
+            var isSame = true
+            for at in none..size / 8 {
+                // Two moves are never the same, but Linux only looks at the rest.
+                const mask usize = if at == 1 { 0xffffffff << 32 } else { ~none }
+                if ((word(ringWord(index, (*queue).From + at * 8)) ^ words[at]) & mask) != 0 { isSame = false }
+            }
+            if isSame return
+        }
+        // The last place is for the word that some are missing.
+        var count = size
+        if held + size + session.NewsHead > tty.RingRoom {
+            const lost usize = 0xffffffff | session.NewsLost << 32
+            if held + session.NewsHead > tty.RingRoom || isUnread && word(ringWord(index, (*queue).From)) == lost return
+            words[0] = lost
+            words[1] = 0
+            count = session.NewsHead
+        }
+        for at in none..count / 8 { setWord(ringWord(index, (*queue).Written + at * 8), words[at]) }
+        (*queue).From = (*queue).Written
+        (*queue).Written += count
+        (*ring).Written.Store((*queue).Written, .SequentiallyConsistent)
+        rouse(pipeOf(index) + tty.ForReadersAt)
+    }
+}
+
+// The numbers that join the two halves of a move.
+fn nextJoin() usize {
+    // SAFETY: the number stays.
+    unsafe {
+        news.Joins = news.Joins % 0xffffffff + 1
+        return news.Joins
+    }
+}

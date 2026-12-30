@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.personality
+
+import std.atomic
+import six.call
+import six.session
+import six.tty
+
+// News of files (inotify). The service writes them into a ring that this process shows, and hears here what a program does
+// with a file that somebody watches. The records say which those are, so all others cost one look.
+
+const everyWatch usize = session.AllNews | 0xe000 | session.WatchFolder | session.WatchLink | session.WatchNamed |
+    session.WatchNew | session.WatchMore | session.NewsOfFolder | session.WatchOnce
+
+fn makeNews(flags usize) usize {
+    if (flags & ~(flagClose | flagNoWait)) != 0 return fail(session.Invalid)
+    var message = call.Empty()
+    message.Words[0] = session.AskNews
+    const why = ask(&message)
+    if why != 0 return fail(why)
+    const memory = call.Attached(&message)
+    const gate = endOf(message.Words[1], 0)
+    take(filesLock())
+    const from = showShared(memory, pipeRoom + page)
+    discard call.Drop(memory)
+    var made = fail(session.NoMemory)
+    if from != 0 && gate != call.None {
+        made = number(0, Open {
+            Kind = isNews Users = 1 Size = 0 Mode = 0x180 Identity = from Flags = flags & flagNoWait
+            Position = 0 Shared = 0 At = from End = gate ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
+            Node = 0
+        }, (flags & flagClose) != 0)
+    }
+    drop(filesLock())
+    if failed(made) {
+        dropSome(gate)
+        if from != 0 { discard call.TakeAway(call.None, from, from + pipeRoom + page) }
+    }
+    made
+}
+
+fn addWatch(number usize, name usize, wanted usize) usize {
+    const mask = wanted & 0xffffffff
+    if (mask & everyWatch) == 0 return fail(session.Invalid)
+    const open = openAt(number)
+    if isNull(open) return fail(session.BadNumber)
+    if (mask & session.WatchMore) != 0 && (mask & session.WatchNew) != 0 return fail(session.Invalid)
+    if kindOf(open) != isNews return fail(session.Invalid)
+    const found = describe(here(), name, if (mask & session.WatchLink) != 0 { statNoFollow } else { 0 })
+    if found.Why != 0 return found.Why
+    if (mask & session.WatchFolder) != 0 && (found.Mode & session.KindMask) != session.KindDirectory {
+        return fail(session.NoDirectory)
+    }
+    askNews(open, session.AskWatch, found.Identity, mask)
+}
+
+fn endWatch(number usize, watch usize) usize {
+    const open = openAt(number)
+    if isNull(open) return fail(session.BadNumber)
+    if kindOf(open) != isNews return fail(session.Invalid)
+    const said = askNews(open, session.AskUnwatch, watch & 0xffffffff, 0)
+    if failed(said) { said } else { 0 }
+}
+
+fn askNews(open *Open, what usize, first usize, second usize) usize {
+    var message = call.Empty()
+    message.Words[0] = what
+    message.Words[1] = first
+    message.Words[2] = second
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        const why = askSocket((*open).End, &message)
+        return if why == 0 { message.Words[1] } else { fail(why) }
+    }
+}
+
+// Takes whole news out, as many as are there and fit. Gives ~none when not even the first one fits.
+fn takeNews(pipe *tty.Ring, at usize, size usize) usize {
+    // SAFETY: the ring stays while the program keeps its number open.
+    unsafe {
+        takeShared(addressOf((*pipe).ReadLock))
+        const held = heldIn(pipe)
+        const position = (*pipe).Read.Load(.Relaxed)
+        var part usize = 0
+        while part + session.NewsHead <= held {
+            // The length of the name lies in the upper half of the second word.
+            const length = word(pointerAddress(pipe) + page + (position + part + 8) % pipeRoom) >> 32
+            const next = part + session.NewsHead + length
+            if next > held || next > size break
+            part = next
+        }
+        if part != 0 {
+            ring(pointerAddress(pipe), position, at, part, false)
+            (*pipe).Read.Store(position + part, .SequentiallyConsistent)
+        }
+        dropShared(addressOf((*pipe).ReadLock))
+        return if part == 0 && held != 0 { ~none } else { part }
+    }
+}
+
+fn readNews(open *Open, at usize, size usize) usize {
+    const pipe = pipeAt(open)
+    var part = takeNews(pipe, at, size)
+    if part == 0 {
+        // The service hears of every opening that ended before it answers.
+        discard lives(pid())
+        // SAFETY: the ring stays while the program keeps its number open.
+        unsafe {
+            discard (*pipe).ReadersWait.Add(1, .SequentiallyConsistent)
+            while true {
+                const seen = (*pipe).ForReaders.Load(.SequentiallyConsistent)
+                part = takeNews(pipe, at, size)
+                if part != 0 break
+                if !mayWait(open) {
+                    part = fail(session.Again)
+                    break
+                }
+                if pauseOn(addressOf((*pipe).ForReaders), seen, 0) == session.Interrupted {
+                    part = fail(session.Interrupted)
+                    break
+                }
+            }
+            discard (*pipe).ReadersWait.Subtract(1, .Relaxed)
+        }
+    }
+    if part == ~none { fail(session.Invalid) } else { part }
+}
+
+fn isTold(open *Open) bool {
+    // SAFETY: the caller keeps the opening.
+    unsafe { return isNamed(open) && ((*open).Flags & (flagPath | flagQuiet)) == 0 }
+}
+
+// Tells what the program did with a file, if somebody wants to know that.
+fn tellUse(open *Open, what usize) void {
+    if !isTold(open) return
+    // SAFETY: the caller keeps the opening.
+    unsafe { tellOf((*open).Identity, what, (*open).Node) }
+}
+
+fn tellOf(identity usize, what usize, node usize) void {
+    if (session.WatchedIn(identity) & what) == 0 return
+    var message = call.Empty()
+    message.Words[0] = session.AskTouch
+    message.Words[1] = identity
+    message.Words[2] = what
+    message.Words[3] = node
+    discard ask(&message)
+}
+
+// The same after bytes went from or to a file: `said` is their count or an error.
+fn moved(open *Open, said usize, what usize) usize {
+    if said != 0 && !failed(said) { tellUse(open, what) }
+    said
+}
+
+// The program opened a file, and gets its number or an error.
+fn opened(number usize) usize {
+    if failed(number) return number
+    take(filesLock())
+    const open = openAt(number)
+    if !isNull(open) && isTold(open) {
+        tellUse(open, session.DidOpen)
+        discard followOpen(open)
+    }
+    drop(filesLock())
+    number
+}
+
+// Lets the service know which file an opening has, so that it hears of its end however that comes. The caller holds the lock
+// of the files.
+fn followOpen(open *Open) bool {
+    // SAFETY: the lock guards the opening.
+    unsafe {
+        if session.WatchedIn((*open).Identity) == 0 return false
+        const gate = ownerOf(open)
+        if gate == 0 return false
+        var message = call.Empty()
+        message.Words[0] = session.AskFollow
+        message.Words[1] = (*open).Identity
+        message.Words[2] = if canWrite(open) { 1 } else { 0 }
+        message.Words[3] = (*open).Node
+        return askSocket(gate - 1, &message) == 0
+    }
+}

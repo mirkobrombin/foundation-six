@@ -145,7 +145,7 @@ fn newFile(mode usize, data usize, size usize, time usize) usize {
         }
         (*tree()).Files[index] = session.Record {
             Mode = mode Size = size Owners = 0 Changed = time Altered = time Links = 0 Data = data Memory = 0
-            Node = 0 Age = (*tree()).Files[index].Age + 1
+            Node = 0 Age = (*tree()).Files[index].Age + 1 Watched = 0
         }
         return index
     }
@@ -192,6 +192,7 @@ fn join(index usize, parent usize) void {
         const place = session.PlaceOf(parent, (*node).Name, (*node).Length)
         (*node).Same = usize.From((*tree()).Places[place])
         (*tree()).Places[place] = low(index)
+        markNew(index, parent)
     }
 }
 
@@ -219,9 +220,12 @@ fn part(index usize) void {
 
 // Ends a name. The last one of a file ends the file, whose memory stays as long as a process sees it.
 fn endName(index usize, time usize) void {
+    var ended usize = 0
     // SAFETY: bounds: the index is that of a node.
     unsafe {
         const file = (*tree()).Nodes[index].File
+        ended = identityOf(file)
+        if (*tree()).Files[file].Links == 1 { keepNameless(index) }
         changeFolder((*tree()).Nodes[index].Parent, time)
         part(index)
         dropText((*tree()).Nodes[index].Name, (*tree()).Nodes[index].Length)
@@ -239,6 +243,7 @@ fn endName(index usize, time usize) void {
         (*tree()).Files[file].Node = (*tree()).FreeFile
         (*tree()).FreeFile = file
     }
+    settle(ended)
 }
 
 // Processes that keep closed files look whether this was one of them. Those that rest look at once when much
@@ -505,8 +510,12 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
             if byte(found.Name + found.Length) == 47 return session.IsDirectory
             beginChange()
             file = newFile(session.KindFile | mode & 0xfff, 0, 0, time)
-            const named = file != 0 && addName(found.Folder, found.Name, found.Length, file) != 0
-            if named { changeFolder(found.Folder, time) } else { if file != 0 { endFile(file) } }
+            const node usize = if file == 0 { 0 } else { addName(found.Folder, found.Name, found.Length, file) }
+            const named = node != 0
+            if named {
+                changeFolder(found.Folder, time)
+                tellName(node, session.DidMake, 0)
+            } else { if file != 0 { endFile(file) } }
             endChange()
             if !named return session.NoSpace
         } else {
@@ -514,6 +523,8 @@ fn open(data usize, length usize, wishes usize, &message call.Message) usize {
             file = (*tree()).Nodes[found.Node].File
         }
         tell(file, &message)
+        if found.Why != 0 { message.Words[2] = message.Words[2] | session.WasMade }
+        message.Words[2] = message.Words[2] | (*tree()).Files[file].Node << session.NodeShift
         if (wishes & session.WishMemory) == 0 ||
             ((*tree()).Files[file].Mode & session.KindMask) != session.KindFile return 0
         const memory = memoryOf(file)
@@ -565,12 +576,14 @@ fn make(folder usize, data usize, length usize, mode usize, more usize, time usi
         dropText(text, more)
         return session.NoSpace
     }
-    if addName(found.Folder, found.Name, found.Length, file) == 0 {
+    const node = addName(found.Folder, found.Name, found.Length, file)
+    if node == 0 {
         dropText(text, more)
         endFile(file)
         return session.NoSpace
     }
     changeFolder(found.Folder, time)
+    tellName(node, session.DidMake, 0)
     0
 }
 
@@ -594,6 +607,8 @@ fn remove(folder usize, data usize, length usize, isDirectory bool, time usize) 
     if isDirectory && endsInPoint(data, length) return session.Invalid
     // SAFETY: bounds: the node is in use.
     unsafe { if isDirectory && (*tree()).Nodes[found.Node].First != 0 return session.NotEmpty }
+    if !isDirectory { tellFile(found.Node, session.DidChange) }
+    tellName(found.Node, session.DidRemove, 0)
     endName(found.Node, time)
     0
 }
@@ -627,14 +642,19 @@ fn giveName(folder usize, next usize, data usize, first usize, second usize, kin
             1: {
                 if to.Why == 0 return session.Exists
                 if isFolder(from.Node) return session.NotAllowed
-                if addName(to.Folder, to.Name, to.Length, file) == 0 return session.NoSpace
+                const node = addName(to.Folder, to.Name, to.Length, file)
+                if node == 0 return session.NoSpace
                 tellHead(file, time)
                 changeFolder(to.Folder, time)
+                tellFile(node, session.DidChange)
+                tellName(node, session.DidMake, 0)
                 return 0
             }
             2: {
                 if to.Why != 0 return to.Why
                 if liesIn(to.Node, from.Node) || liesIn(from.Node, to.Node) return session.Invalid
+                tellMove(from.Node, (*tree()).Nodes[to.Node].Parent, (*tree()).Nodes[to.Node].Name, (*tree()).Nodes[to.Node].Length, 0)
+                tellMove(to.Node, (*tree()).Nodes[from.Node].Parent, (*tree()).Nodes[from.Node].Name, (*tree()).Nodes[from.Node].Length, 0)
                 swap(from.Node, to.Node, time)
                 return 0
             }
@@ -654,6 +674,7 @@ fn giveName(folder usize, next usize, data usize, first usize, second usize, kin
         const length = if to.Why == 0 { (*tree()).Nodes[to.Node].Length } else { to.Length }
         const kept = keepText(name, length)
         if kept == 0 return session.NoSpace
+        tellMove(from.Node, target, kept, length, to.Node)
         if to.Why == 0 { endName(to.Node, time) }
         changeFolder((*tree()).Nodes[from.Node].Parent, time)
         part(from.Node)
@@ -665,6 +686,16 @@ fn giveName(folder usize, next usize, data usize, first usize, second usize, kin
         tellHead(file, time)
     }
     0
+}
+
+// A name moves into a folder, and maybe takes the place of another one, or of none (0).
+fn tellMove(node usize, folder usize, name usize, length usize, over usize) void {
+    if !isWatched() return
+    const joins = nextJoin()
+    tellName(node, session.DidMoveFrom, joins)
+    tellFolder(folder, session.DidMoveTo, isFolder(node), joins, name, length)
+    if over != 0 { tellFile(over, session.DidChange) }
+    tellFile(node, session.DidMove)
 }
 
 // Two names change what they name.
@@ -701,6 +732,7 @@ fn change(identity usize, what usize, mode usize, owners usize, time usize) usiz
             (*known).Mode = (*known).Mode & session.KindMask | mode & 0xfff
         } else { (*known).Mode = modeOf(known) }
         if (what & session.ChangeTime) != 0 { (*known).Changed = time }
+        touch(identity, if (what & session.ChangeOnly) != 0 { session.DidWrite } else { session.DidChange }, 0)
         if (*known).Memory == 0 return 0
         var head = Head { Words = [0; 7] }
         head.Words[headChanged] = time

@@ -153,9 +153,13 @@ fn changeTime(folder usize, name usize, times usize, flags usize) usize {
     if found.Why != 0 return found.Why
     if times == 0 return change(found, session.ChangeTime, 0, 0, now(0))
     const part = word(times + 24)
-    if part == 0x3ffffffe return found.Why
+    const isKept = word(times + 8) == 0x3ffffffe
+    if part == 0x3ffffffe {
+        if !isKept { tellOf(found.Identity, session.DidRead, found.Node) }
+        return found.Why
+    }
     if part != 0x3fffffff && part >= second return fail(session.Invalid)
-    change(found, session.ChangeTime, 0, 0, if part == 0x3fffffff { now(0) } else { lengthAt(times + 16) })
+    change(found, session.ChangeTime | if isKept { session.ChangeOnly } else { 0 }, 0, 0, if part == 0x3fffffff { now(0) } else { lengthAt(times + 16) })
 }
 
 // The older forms of the same, with two times in seconds and millionths (or whole seconds) instead.
@@ -189,6 +193,6 @@ fn sendFile(to usize, from usize, offset usize, size usize) usize {
         const said = write(to, (*open).At + page + start, part)
         if failed(said) return said
         if offset != 0 { setWord(offset, start + said) } else { (*position).Store(start + said, .Relaxed) }
-        return said
+        return moved(open, said, session.DidRead)
     }
 }

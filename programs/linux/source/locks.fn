@@ -19,6 +19,7 @@ const ticketMark usize = 1 << 56
 
 // How many openings have a gate at the same time.
 const mostOwners usize = 65536
+const followChains usize = 1024
 // A place in a chain that says which process sees to the locks of a file.
 const isLoan usize = 1 << 32
 
@@ -37,6 +38,12 @@ struct Lock {
 struct Owner {
     Mark usize
     Number usize
+    // The file, its node, and whether somebody may write there, once a process told that because somebody watches it.
+    // Then one more than the place of the next opening for files with the same place in the table.
+    File usize
+    Node usize
+    Writes usize
+    Next usize
 }
 
 // A thread that waits for others to let something of a file go.
@@ -62,6 +69,7 @@ struct Locks {
     WaitersEnd usize
     Owners [65536]Owner
     LastOwner usize
+    Followed [1024]usize
     // What a desk says at the moment.
     List session.List
 }
@@ -463,7 +471,9 @@ fn newOwner(slot usize, &message call.Message) usize {
         const mark = ownerMark + locks.LastOwner
         const gate = valueOr(call.NewGate(state.Door, mark), call.None)
         if gate == call.None return session.NoMemory
-        *ownerAt(mark) = Owner { Mark = mark Number = state.Processes[slot].Number }
+        *ownerAt(mark) = Owner {
+            Mark = mark Number = state.Processes[slot].Number File = 0 Node = 0 Writes = 0 Next = 0
+        }
         message.Words[1] = mark
         call.Hand(&message, gate, call.All)
     }
@@ -472,13 +482,53 @@ fn newOwner(slot usize, &message call.Message) usize {
 
 // The last user of an opening closed it.
 fn lostOwner(mark usize) void {
-    // SAFETY: the place lies in the table.
-    unsafe { (*ownerAt(mark)).Mark = 0 }
-    endOwner(mark)
+    // SAFETY: bounds: the place lies in the table, and its opening in the chain of its file.
+    unsafe {
+        const owner = ownerAt(mark)
+        (*owner).Mark = 0
+        endOwner(mark)
+        const file = (*owner).File
+        if file == 0 return
+        var place = addressOf(locks.Followed[file % followChains])
+        while *place != mark % mostOwners + 1 { place = addressOf(locks.Owners[*place - 1].Next) }
+        *place = (*owner).Next
+        (*owner).File = 0
+        touch(file, if (*owner).Writes != 0 { session.DidCloseWritten } else { session.DidClose }, (*owner).Node)
+        settle(file)
+    }
+}
+
+// Remembers which file an opening has, so that its end is known however it comes.
+fn follow(mark usize, file usize, writes usize, node usize) usize {
+    // SAFETY: bounds: the place lies in the table.
+    unsafe {
+        const owner = ownerAt(mark)
+        if (*owner).File != 0 return 0
+        if isNull(fileWith(file)) && isNull(namelessWith(file)) return session.NoFile
+        (*owner).File = file
+        (*owner).Node = node
+        (*owner).Writes = writes
+        (*owner).Next = locks.Followed[file % followChains]
+        locks.Followed[file % followChains] = mark % mostOwners + 1
+    }
+    0
+}
+
+fn isFollowed(file usize) bool {
+    // SAFETY: bounds: a chain leads to places in the table.
+    unsafe {
+        var next = locks.Followed[file % followChains]
+        while next != 0 {
+            if locks.Owners[next - 1].File == file return true
+            next = locks.Owners[next - 1].Next
+        }
+    }
+    false
 }
 
 // A wish that comes through the gate of an opening. It names its process, which only learns when to look again.
 fn answerOwner(mark usize, &message call.Message) usize {
+    if message.Words[0] == session.AskFollow return follow(mark, message.Words[1], message.Words[2], message.Words[3])
     if message.Words[0] != session.AskLock return session.NoRequest
     const slot = slotOf(message.Words[6])
     if slot == mostProcesses return session.NoProcess

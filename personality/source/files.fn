@@ -36,6 +36,8 @@ const isMachine usize = 21
 const isProcessor usize = 22
 // A process, by a number that nobody else gets later.
 const isPerson usize = 23
+// News of files.
+const isNews usize = 24
 
 // Whether an opening is a page that all processes with it share.
 fn isPage(kind usize) bool { kind == isCounter || kind == isClock || kind == isPerson }
@@ -67,6 +69,8 @@ struct Open {
     // kept as Linux keeps them, also for files that never tell anybody, such as counters. Pipes, terminals and sockets
     // do not send such signals yet.
     Teller usize
+    // The name that the program opened.
+    Node usize
 }
 
 @layout(c)
@@ -105,6 +109,8 @@ const flagPath usize = 0x200000
 const flagNoName usize = 0x400000
 // Only here: a file that can have seals.
 const flagSeals usize = 1 << 32
+// Nobody hears of an opening that no program sees.
+const flagQuiet usize = 1 << 33
 
 fn filesLock() *const atomic.Atomic<u32> {
     // SAFETY: the data of this part stays.
@@ -253,6 +259,9 @@ struct Found {
     Owners usize
     Altered usize
     Memory usize
+    // The name that led there, and whether the file is new.
+    Node usize
+    Made bool
     // One more than the open file of this process that a link in /proc leads to, or 0.
     Open usize
     // One more than the place of a closed file that this process kept, or 0.
@@ -262,7 +271,7 @@ struct Found {
 fn unknownFile(why usize) Found {
     Found {
         Why = why Size = 0 Mode = 0 Identity = 0 Links = 0 Changed = 0 Owners = 0 Altered = 0 Memory = call.None Open = 0
-        Kept = 0
+        Kept = 0 Node = 0 Made = false
     }
 }
 
@@ -317,9 +326,10 @@ fn askOpen(folder usize, name usize, wishes usize, mode usize) Found {
     drop(deskLock())
     if why != 0 return unknownFile(fail(why))
     Found {
-        Why = 0 Size = message.Words[1] Mode = message.Words[2] Identity = message.Words[3]
+        Why = 0 Size = message.Words[1] Mode = message.Words[2] & 0xffffffff Identity = message.Words[3]
         Links = message.Words[4] Changed = message.Words[5] Owners = message.Words[6]
         Altered = message.Words[7] Memory = call.Attached(&message) Open = 0 Kept = 0
+        Node = message.Words[2] >> session.NodeShift Made = (message.Words[2] & session.WasMade) != 0
     }
 }
 
@@ -363,6 +373,10 @@ fn refuseFound(found Found) void {
 
 // Opens a file by its name. Gives its number.
 fn openFile(folder usize, name usize, flags usize, mode usize) usize {
+    openAs(folder, name, flags & 0xffffffff, mode)
+}
+
+fn openAs(folder usize, name usize, flags usize, mode usize) usize {
     const writes = (flags & 3) != 0 && (flags & flagPath) == 0
     if (flags & 3) == 3 return fail(session.Invalid)
     if (flags & flagNoName) != 0 && (flags & flagPath) == 0 {
@@ -379,10 +393,10 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
     const kind = found.Mode & session.KindMask
     const directory = kind == session.KindDirectory
     var why usize = 0
-    var opened = if directory { isDirectory } else { isFile }
+    var kindHere = if directory { isDirectory } else { isFile }
     if kind == session.KindDevice {
-        opened = deviceKind(found.Size)
-        if opened == isNone || (opened == isMaker && !canHost()) { why = session.NoDevice }
+        kindHere = deviceKind(found.Size)
+        if kindHere == isNone || (kindHere == isMaker && !canHost()) { why = session.NoDevice }
     }
     if (flags & flagDirectory) != 0 && !directory { why = session.NoDirectory }
     if directory && (writes || makes != 0) { why = session.IsDirectory }
@@ -392,35 +406,37 @@ fn openFile(folder usize, name usize, flags usize, mode usize) usize {
         refuseFound(found)
         return fail(why)
     }
-    if opened == isFile && session.IsInProc(found.Identity) && (flags & flagPath) == 0 return openProc(found, flags)
-    if (opened == isTerminal || opened == isMaster) && (flags & flagPath) == 0 {
+    if kindHere == isFile && session.IsInProc(found.Identity) && (flags & flagPath) == 0 return opened(openProc(found, flags))
+    if (kindHere == isTerminal || kindHere == isMaster) && (flags & flagPath) == 0 {
         const how usize = match found.Size {
             0x500: 2
             0x502: 0
             _: 1
         }
         const index usize = if found.Size == 0x501 { 0 } else { found.Size & 255 }
-        return openTerminal(how, index, flags, found)
+        return opened(openTerminal(how, index, flags, found))
     }
-    if isOfContainer(opened) && (flags & flagPath) == 0 return openContainer(opened, flags, found)
-    if kind == session.KindPipe && (flags & flagPath) == 0 return openChannel(found, flags)
+    if isOfContainer(kindHere) && (flags & flagPath) == 0 return openContainer(kindHere, flags, found)
+    if kind == session.KindPipe && (flags & flagPath) == 0 return opened(openChannel(found, flags))
     take(filesLock())
     const at = number(found.Kept, Open {
-        Kind = opened Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
+        Kind = kindHere Users = 1 Size = found.Size Mode = found.Mode Identity = found.Identity
         Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose) Position = 0 Shared = 0 At = 0
-        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
+        End = if found.Memory == call.None { 0 } else { found.Memory + 1 } ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0 Node = found.Node
     }, (flags & flagClose) != 0)
     drop(filesLock())
     if failed(at) {
         refuseFound(found)
         return at
     }
-    if opened == isFile && writes && (flags & flagTruncate) != 0 && found.Size != 0 {
-        const cut = setSize(openAt(at), 0)
+    discard opened(at)
+    if kindHere == isFile && writes && (flags & flagTruncate) != 0 && !found.Made {
+        const cut usize = if found.Size == 0 { 0 } else { setSize(openAt(at), 0) }
         if cut != 0 {
             discard closeNumber(at)
             return cut
         }
+        tellUse(openAt(at), session.DidWrite)
     }
     at
 }
@@ -434,7 +450,7 @@ fn openUnnamed(folder usize, name usize, flags usize, mode usize) usize {
     const at = number(0, Open {
         Kind = isFile Users = 1 Size = 0 Mode = found.Mode Identity = found.Identity
         Flags = flags & ~(flagCreate | flagOnlyNew | flagTruncate | flagClose | flagNoName) Position = 0 Shared = 0
-        At = 0 End = found.Memory + 1 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0
+        At = 0 End = found.Memory + 1 ChildEnd = 0 Owner = 0 Mark = 0 ChildOwner = 0 Copies = 0 Teller = 0 Node = 0
     }, (flags & flagClose) != 0)
     drop(filesLock())
     if failed(at) { refuseFound(found) }
@@ -653,7 +669,9 @@ fn closeRange(from usize, to usize, how usize) usize {
 fn endOpen(open *Open) void {
     // SAFETY: the caller holds the lock, and no number names the opening.
     unsafe {
+        const isFollowed = isTold(open) && followOpen(open)
         if (*open).Owner != 0 { endOwner(open) }
+        if isFollowed { leftEnds.Store(1, .Release) }
         (*open).Owner = 0
         if (*open).Kind == isFile {
             keepFile(open)
@@ -718,7 +736,7 @@ fn read(number usize, at usize, size usize) usize {
                 const from = (*position).Load(.Relaxed)
                 const part = readAt(open, at, size, from)
                 if !failed(part) { (*position).Store(from + part, .Relaxed) }
-                return part
+                return moved(open, part, session.DidRead)
             }
             isDirectory: { return fail(session.IsDirectory) }
             isReader: { return readPipe(open, at, size) }
@@ -727,6 +745,7 @@ fn read(number usize, at usize, size usize) usize {
             isCounter: { return readCount(open, at, size) }
             isClock: { return readCount(open, at, size) }
             isPerson: { return fail(session.Invalid) }
+            isNews: { return readNews(open, at, size) }
             isSignals: { return readSignals(open, at, size) }
             isZeros: {
                 clear(at, size)
@@ -901,13 +920,20 @@ fn clearFile(open *Open, from usize, end usize) void {
 
 fn setSizeOf(number usize, size usize) usize {
     const open = openAt(number)
-    if isNull(open) { fail(session.BadNumber) } else { setSize(open, size) }
+    if isNull(open) return fail(session.BadNumber)
+    const said = setSize(open, size)
+    if said == 0 { tellUse(open, session.DidWrite) }
+    said
 }
 
 fn setSizeNamed(name usize, size usize) usize {
-    const at = openFile(here(), name, flagWrite, 0)
+    const at = openAs(here(), name, flagWrite | flagQuiet, 0)
     if failed(at) return at
     const said = setSizeOf(at, size)
+    if said == 0 {
+        // SAFETY: the number is still that of the file.
+        unsafe { tellOf((*openAt(at)).Identity, session.DidWrite, (*openAt(at)).Node) }
+    }
     discard closeNumber(at)
     said
 }
@@ -927,7 +953,7 @@ fn write(number usize, at usize, size usize) usize {
                 if !failed(part) {
                     (*position).Store(if atEnd { sizeOfOpen(open) } else { from + part }, .Relaxed)
                 }
-                return part
+                return moved(open, part, session.DidWrite)
             }
             isTerminal: { return writeTerminal(open, at, size) }
             isMaster: { return writeMaster(open, at, size) }
@@ -977,6 +1003,7 @@ fn seek(number usize, offset usize, from usize) usize {
     // SAFETY: the program keeps its number open meanwhile.
     unsafe {
         if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind == isNews return 0
         if (*open).Kind != isFile && (*open).Kind != isDirectory return fail(session.BadSeek)
         const position = positionOf(open)
         const base usize = match from {
@@ -1142,6 +1169,7 @@ fn list(number usize, at usize, size usize) usize {
             (*position).Store(message.Words[2], .Relaxed)
         }
         drop(deskLock())
+        if why == 0 { tellUse(open, session.DidRead) }
         return if why == 0 { message.Words[1] } else { fail(why) }
     }
 }

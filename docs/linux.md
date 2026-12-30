@@ -43,13 +43,15 @@ What differs from Linux:
 - What a program says of its importance is kept and told, and changes nothing: all threads get the same turns. Nobody gets a
   way of sharing processors with a priority.
 - `clone3` does what `clone` does. For a group with limits, and for handlers that go back to the usual, it answers as a
-  Linux without it, and libraries then use `clone`. There is no `rseq` either, and nobody hears of changes to files
-  (`inotify`).
+  Linux without it, and libraries then use `clone`. There is no `rseq` either.
+- `inotify` tells the same news in the same order as Linux. A queue holds 64 KiB of them, after which one says that some
+  are missing. Nobody hears of what happens in `/proc`, nor, as on Linux, of changes through `mmap`. A file that was already open when
+  somebody began to watch it tells of its end only if the program closes it, not if that program is killed.
 - Numbers that stand for processes work with `pidfd_open`, `clone`, `clone3`, `pidfd_send_signal`, `waitid`, `poll`, and
   sets, and can be sent. They stand for whole processes, never for one thread, and `pidfd_getfd` is missing.
 - What lies in a pipe with a name is lost when nobody has it open any more, as on Linux.
 
-`same.sh calls`, `same.sh given`, and `same.sh ends` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
+`same.sh calls`, `same.sh given`, `same.sh ends`, and `same.sh watch` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
 make and tar, with the same words on Linux and on SIX.
 
 ## Windows
@@ -60,9 +62,11 @@ A line of `outside` has a path for the programs here, a space, and the path of a
 
 Whoever connects to the first one talks to the program that listens at the second one, without anybody in between. Files
 made by `memfd_create` and others in memory go along both ways. Of anything else, such as the end of a pipe, the program
-outside gets a gate. It can only hand that on, and when it comes back to a program here, that one has the same file. So
-the clipboard works between two programs for Linux, but not yet between one of them and a program written for SIX. When
-nobody listens there, a caller waits for up to five seconds, because a service that failed begins anew.
+outside gets a gate. It can only hand that on, and when it comes back to a program here, that one has the same file. With
+the end for writing of a pipe goes its memory too, so a program written for SIX can write into it, and this service still
+says when the last writer is gone. The other way, what a program for SIX reads from is a socket for a program here. So the
+clipboard works between all of them. When nobody listens there, a caller waits for up to five seconds, because a service
+that failed begins anew.
 
 `tests/compositor/circles.py` looks at the window of `weston-simple-shm` from Weston 14 as Debian builds it, with the libraries of a
 system for Linux in the folder ROOT. The picture moves with the time, so one pixel tells the time and all others of the
