@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.pci
+
+import six.call
+import six.store
+
+// What a driver needs from every device on the bus: its windows, the memory that it sees, and its interrupts. The device
+// sees only what this program shows it.
+
+// Where this program sees a device, one window after the other.
+const windows usize = 1 << 40
+const windowStep usize = 1 << 28
+const mostAtOnce usize = 512
+/// Below this address `Show` decides where a device sees memory.
+const OwnPlaces usize = 1 << 34
+
+const partMessages usize = 17
+
+/// A device that a driver works with.
+@layout(c)
+struct Card {
+    /// How many interrupts it can tell apart.
+    Vectors usize
+    /// Whether it sees memory in rows, wherever the pages lie.
+    IsFenced bool
+    /// Its place on the bus.
+    Number usize
+    Bus Bus
+    board usize
+    sight usize
+    vectors usize
+    // Where the next window and the next shown memory go.
+    free usize
+    shown usize
+}
+
+fn must(outcome Result<usize, call.Refusal>, what String) usize {
+    match outcome {
+        Ok(value): value
+        Err(error): {
+            discard error
+            call.Say("device: refused, ")
+            panic(what)
+        }
+    }
+}
+
+/// Four bytes of a register of a device.
+fn Read32(at usize) usize {
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u32>(at))) }
+}
+
+/// Two bytes of one.
+fn Read16(at usize) usize {
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u16>(at))) }
+}
+
+/// One byte of one.
+fn Read8(at usize) usize {
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { return usize.From(volatileRead(pointerFromAddress<*const u8>(at))) }
+}
+
+/// Changes four bytes of a register of a device.
+fn Write32(at usize, value usize) void {
+    const number = u32.From(value & 0xffffffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u32>(at), number) }
+}
+
+/// Changes two bytes of one.
+fn Write16(at usize, value usize) void {
+    const number = u16.From(value & 0xffff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u16>(at), number) }
+}
+
+/// Changes one byte of one.
+fn Write8(at usize, value usize) void {
+    const number = u8.From(value & 0xff) else error {
+        discard error
+        return
+    }
+    // SAFETY: the callers name a place in a window of the device.
+    unsafe { volatileWrite(pointerFromAddress<*u8>(at), number) }
+}
+
+/// Eight bytes of a register of a device, the lower half first.
+fn Read64(at usize) usize {
+    const low = Read32(at)
+    Read32(at + 4) << 32 | low
+}
+
+/// Changes eight bytes of a register of a device, the lower half first.
+fn Write64(at usize, value usize) void {
+    Write32(at, value & 0xffffffff)
+    Write32(at + 4, value >> 32)
+}
+
+/// Takes a device, which answers at its windows but reaches no memory before `Attach`. A driver that failed left it
+/// running, and it has to be stopped first, or what it still wants would look like the fault of this program. A program
+/// with several devices gives each one another place, from 0 to 255. When the device reaches for memory that it was not
+/// shown, the gate gets the bits.
+fn OpenCard(place usize, board usize, bus Bus, number usize, gate usize, bits usize) Card {
+    var card = Card {
+        Vectors = 0
+        IsFenced = (must(call.LookFences(board), "to look at the board") & 1) != 0
+        Number = number
+        Bus = bus
+        board = board
+        sight = must(call.NewSight(board, gate, bits), "a sight")
+        vectors = 0
+        free = windows + place * windowStep
+        shown = page
+    }
+    bus.TurnOnDeaf(number)
+    card.findVectors()
+    card
+}
+
+methods Card {
+    /// Lets the device reach the memory that it is shown. It is stopped now.
+    fn Attach(self) void {
+        discard must(call.PutBehind(self.board, self.sight, self.Number), "to attach the device")
+        discard self.HasStrayed()
+        self.Bus.TurnOn(self.Number)
+    }
+
+    /// Gives everything back. The device is stopped or gone.
+    fn Close(self) void {
+        discard call.Drop(self.sight)
+        const first = self.free - (self.free & windowStep - 1)
+        if self.free != first { discard call.TakeAway(call.None, first, self.free) }
+    }
+
+    /// Whether the device reached for memory that it was not shown, since the last look.
+    fn HasStrayed(self) bool {
+        const why = call.LookRefused(self.sight, true) else error {
+            discard error
+            return false
+        }
+        if why == 0 return false
+        discard call.Arm(self.sight)
+        true
+    }
+
+    /// Shows a part of a window of the device to this program, and gives where it lies, or 0.
+    fn Window(&self, index usize, offset usize, size usize) usize {
+        const base = self.Bus.Window(self.Number, index)
+        if base == 0 || size == 0 || offset > 1 << 32 || size > 1 << 24 return 0
+        const first = (base + offset) / page * page
+        const end = (base + offset + size + page - 1) / page * page
+        const memory = must(call.NewDeviceMemory(self.board, first, (end - first) / page, false),
+            "a window of the device")
+        const place = self.free
+        discard must(call.Map(call.None, call.Stretch {
+            Memory = memory Offset = 0 From = place End = place + (end - first)
+            Rights = call.Read | call.Write Private = false
+        }), "to show a window of the device")
+        discard must(call.Drop(memory), "to forget a window")
+        self.free += end - first + page
+        place + (base + offset - first)
+    }
+
+    fn findVectors(&self) void {
+        const messages = self.Bus.NextPart(self.Number, partMessages, NoPlace)
+        if messages == NoPlace return
+        const control = self.Bus.Read(self.Number, messages)
+        const table = self.Bus.Read(self.Number, messages + 4)
+        const count = (control >> 16 & 0x7ff) + 1
+        self.vectors = self.Window(table & 7, table & 0xfffffff8, count * 16)
+        if self.vectors == 0 return
+        self.Vectors = count
+        // Messages are on, and none of them is held back for all.
+        self.Bus.Write(self.Number, messages, control & 0x3fffffff | 0x80000000)
+    }
+
+    /// Shows a stretch of memory to the device, and writes for each page where it sees it into a list of
+    /// numbers of 8 bytes.
+    fn Show(&self, memory usize, first usize, pages usize, rights usize, list usize) bool {
+        if !self.ShowAt(self.shown, memory, first, pages, rights, list) return false
+        self.shown += pages * page
+        true
+    }
+
+    /// The same at a place where the device sees nothing yet. The driver decides about the places from `OwnPlaces` on.
+    /// Without a fence the memory lies elsewhere, so only the list counts.
+    fn ShowAt(self, from usize, memory usize, first usize, pages usize, rights usize, list usize) bool {
+        var done usize = 0
+        while done < pages {
+            const step = self.stepFor(pages - done)
+            const place = from + done * page
+            const shown = call.ShowDevices(self.sight, call.Stretch {
+                Memory = memory Offset = first + done From = place End = place + step * page
+                Rights = rights Private = false
+            }) else error {
+                discard error
+                self.Hide(done, list)
+                return false
+            }
+            for at in none..step {
+                // SAFETY: the caller owns the list.
+                unsafe { *pointerFromAddress<*usize>(list + (done + at) * 8) = shown + at * page }
+            }
+            done += step
+        }
+        true
+    }
+
+    /// Hides everything again that was shown with a list.
+    fn Hide(self, pages usize, list usize) void {
+        const shown = store.Piece {
+            From = list
+            Size = pages * 8
+        }
+        var at usize = 0
+        while at < pages {
+            const step = self.stepFor(pages - at)
+            const from = shown.Long(at * 8)
+            discard must(call.HideDevices(self.sight, from, from + step * page), "to hide memory")
+            at += step
+        }
+    }
+
+    // How many of so many pages the core shows or hides at once. Behind a fence they are in a row, and without one only
+    // each page is.
+    fn stepFor(self, left usize) usize {
+        if !self.IsFenced { 1 } else if left < mostAtOnce { left } else { mostAtOnce }
+    }
+
+    /// Lets an interrupt of the device come through a line.
+    fn SetVector(self, vector usize, line usize) void {
+        if vector >= self.Vectors { panic("a device has too few interrupts") }
+        const place = self.vectors + vector * 16
+        Write32(place + 12, 1)
+        const address = must(call.LookLine(line, false), "to look at a line")
+        Write32(place, address & 0xffffffff)
+        Write32(place + 4, address >> 32)
+        Write32(place + 8, must(call.LookLine(line, true), "to look at a line"))
+        Write32(place + 12, 0)
+    }
+}
