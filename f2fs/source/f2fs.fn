@@ -50,9 +50,6 @@ struct Volume {
     Blocks usize
     Used usize
     Files usize
-    /// The name of the disk in letters of two bytes, and its number.
-    Name [128]u8
-    Mark [16]u8
     /// Somebody still had the disk open when the machine stopped. Of what was written after the last
     /// checkpoint, only files that a program made safe with `fsync` are seen.
     WasOpen bool
@@ -60,10 +57,9 @@ struct Volume {
     tableAt usize
     tableBlocks usize
     mainAt usize
-    // The newest changes of the table: the number of a node and its block, in turn.
-    changed [76]usize
     changedCount usize
-    // Memory for the map of the copies that count, and to unpack a file.
+    // Memory for the map of the copies that count, to unpack a file, for what was recovered, and for the newest
+    // changes of the table: the number of a node and its block, in turn.
     work usize
     mapSize usize
     hasRecovered bool
@@ -80,14 +76,11 @@ fn NoVolume() Volume {
         Blocks = 0
         Used = 0
         Files = 0
-        Name = [0; 128]
-        Mark = [0; 16]
         WasOpen = false
         features = 0
         tableAt = 0
         tableBlocks = 0
         mainAt = 0
-        changed = [0; 76]
         changedCount = 0
         work = 0
         mapSize = 0
@@ -99,7 +92,8 @@ fn NoVolume() Volume {
 }
 
 /// How much memory a volume needs.
-const WorkSize usize = recoveredAt + recoveredRoom
+const WorkSize usize = changedAt + mostChanged * 16
+const changedAt usize = recoveredAt + recoveredRoom
 // Behind the room to unpack, at a place that eight divides.
 const recoveredAt usize = (mapRoom + 2 * mostCluster + blockSize + unpack.WorkSize + 7) / 8 * 8
 
@@ -166,14 +160,11 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
         Blocks = blocks
         Used = 0
         Files = 0
-        Name = [0; 128]
-        Mark = [0; 16]
         WasOpen = false
         features = features
         tableAt = tableAt
         tableBlocks = tableBlocks
         mainAt = mainAt
-        changed = [0; 76]
         changedCount = 0
         work = work
         mapSize = 0
@@ -181,11 +172,6 @@ fn Open(&disk store.Store, work usize) Result<Volume, files.Problem> {
         newNames = 0
         pairCount = 0
         cuts = 0
-    }
-    // SAFETY: both places have as many bytes.
-    unsafe {
-        page.Part(124, 128).CopyTo(pointerAddress(addressOf(volume.Name[0])))
-        page.Part(108, 16).CopyTo(pointerAddress(addressOf(volume.Mark[0])))
     }
     const payload = page.Word(1664)
     const one = versionOf(&disk, checkpointAt)
@@ -247,8 +233,8 @@ fn openCheckpoint(&disk store.Store, &volume Volume, at usize, payload usize) Re
     var index usize = 0
     while index < changes {
         const record = from + 2 + index * 13
-        volume.changed[index * 2] = sums.Word(record)
-        volume.changed[index * 2 + 1] = sums.Word(record + 9)
+        putLong(volume.work + changedAt + index * 16, sums.Word(record))
+        putLong(volume.work + changedAt + index * 16 + 8, sums.Word(record + 9))
         index += 1
     }
     if volume.WasOpen return recover(&disk, &volume, nodesAt, version)
@@ -267,8 +253,9 @@ fn placeOf(&disk store.Store, &volume Volume, number usize) Result<usize, files.
     var isChanged = false
     var at usize = 0
     while at < volume.changedCount {
-        if volume.changed[at * 2] == number {
-            place = volume.changed[at * 2 + 1]
+        const change = volume.work + changedAt + at * 16
+        if longAt(change) == number {
+            place = longAt(change + 8)
             isChanged = true
         }
         at += 1

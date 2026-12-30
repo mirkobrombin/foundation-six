@@ -44,7 +44,8 @@ One line for each service, in the order in which they start. A line that begins 
 - `NUMBER` is the first number that the program gets. Each program says what it means.
 - `PATIENCE` is how often the service may fail in a row. It starts again at once after the first time, and
   later and later after each further one, at most 5 seconds. A service that ran for 10 seconds counts as well
-  again. 0 marks a job that ends by itself. `sinit` ends when all jobs did.
+  again. After one failure more than that the service stays away, and whoever calls it hears at once that nobody
+  is there. 0 marks a job that ends by itself. `sinit` ends when all jobs did.
 - `THINGS` are the handles that the program begins with, after its purse, in this order:
   - `board`: the right to use devices.
   - `door`: the door where the service listens. It stays when the service fails, so callers wait.

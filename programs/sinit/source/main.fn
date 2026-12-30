@@ -44,6 +44,8 @@ struct Service {
     ThingCount usize
     // A door that stays when the service starts again, or `call.None`.
     Door usize
+    // It failed too often and does not start again. Whoever calls it hears that nobody is there.
+    IsAway bool
     Purse usize
     Handle usize
     IsRunning bool
@@ -137,6 +139,7 @@ fn noService() Service {
         Things = [store.NoPiece(); 8]
         ThingCount = 0
         Door = call.None
+        IsAway = false
         Purse = 0
         Handle = 0
         IsRunning = false
@@ -195,12 +198,15 @@ methods System {
             const wanted = thing.Part(5, thing.Size - 5)
             for at in none..self.Count {
                 const other = self.Services[at]
-                if !other.Name.Same(wanted) || other.Door == call.None { continue }
+                if !other.Name.Same(wanted) || other.Door == call.None && !other.IsAway { continue }
                 self.Marks += 1
-                const gate = call.NewGate(other.Door, self.Marks) else error {
+                // A door that is gone again at once tells the program that nobody is there.
+                const listened = if other.IsAway { must(call.NewDoor(), "a door") } else { other.Door }
+                const gate = call.NewGate(listened, self.Marks) else error {
                     discard error
                     return false
                 }
+                if other.IsAway { discard call.Drop(listened) }
                 const good = isDone(call.GiveTo(program, gate, more))
                 discard call.Drop(gate)
                 return good
@@ -279,6 +285,9 @@ methods System {
         sayPiece(one.Name)
         if failures > one.Patience {
             call.Say(" failed too often and stays away\n")
+            self.Services[index].IsAway = true
+            self.Services[index].Door = call.None
+            if one.Door != call.None { discard call.Drop(one.Door) }
             return
         }
         call.Say(" ended and starts again\n")
