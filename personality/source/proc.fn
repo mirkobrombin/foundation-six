@@ -70,6 +70,9 @@ struct Known {
     ChildrenRan usize
     // The bytes that it has for itself.
     Held usize
+    // The identity of the file that it runs, and of its folder.
+    Program usize
+    Folder usize
 }
 
 // The texts go to an address, or nowhere for 0. There must be room for the longest.
@@ -85,13 +88,15 @@ fn askProcess(number usize, after bool, to usize) Known {
     const ran = word(use)
     const below = word(use + 8)
     const held = word(use + 16)
+    const program = word(use + 24)
+    const folder = word(use + 32)
     drop(deskLock())
     const small usize = 0xffffffff
     Known {
         Why = why Number = message.Words[1] Parent = message.Words[2] Group = message.Words[3] & small
         Session = message.Words[3] >> 32 State = message.Words[4] Began = message.Words[5]
         Front = message.Words[6] & small Terminal = message.Words[6] >> 32 Length = message.Words[7]
-        Ran = ran ChildrenRan = below Held = held
+        Ran = ran ChildrenRan = below Held = held Program = program Folder = folder
     }
 }
 
@@ -129,6 +134,9 @@ fn exists(node usize) usize {
             session.ProcLogin: 0
             session.ProcGroups: 0
             session.ProcLimits: 0
+            session.ProcProgram: 0
+            session.ProcFolder: 0
+            session.ProcOwnRoot: 0
             _: session.Denied
         }
     }
@@ -239,6 +247,7 @@ fn procLink(node usize, at usize) usize {
     const why = exists(node)
     if why != 0 return fail(why)
     var text = Text { At = at }
+    const isOther = session.ProcOwner(node) != 0 && session.ProcOwner(node) != pid()
     match session.ProcItem(node) {
         session.ProcSelf: { putNumber(&text, pid()) }
         session.ProcThread: {
@@ -251,11 +260,11 @@ fn procLink(node usize, at usize) usize {
         session.ProcOwnRoot: { put(&text, "/") }
         session.ProcProgram: {
             // SAFETY: a number is read at once.
-            unsafe { text.At += anyName(space.Program, at) }
+            unsafe { text.At += anyName(if isOther { askProcess(session.ProcOwner(node), false, 0).Program } else { space.Program }, at) }
         }
         session.ProcFolder: {
             // SAFETY: a number is read at once.
-            unsafe { text.At += anyName(files.Folder, at) }
+            unsafe { text.At += anyName(if isOther { askProcess(session.ProcOwner(node), false, 0).Folder } else { files.Folder }, at) }
         }
         session.ProcOpenNumber: { putOpen(&text, openAt(session.ProcNumber(node))) }
         _: { return fail(session.Invalid) }

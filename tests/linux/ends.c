@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -52,7 +53,41 @@ static void waited(const char *what, int number, int options) {
 static volatile int heard, value;
 static void hear(int number, siginfo_t *info, void *more) { (void)more; heard = number; value = info->si_value.sival_int; }
 
+/* What a process sees of another one: its file, its folder, and its root, and that it can open them. */
+static void others(void) {
+    int go[2], back[2];
+    char name[64], text[256], own[256], b;
+    if (pipe(go) || pipe(back)) return;
+    mkdir("/tmp/elsewhere", 0755);
+    int process = fork();
+    if (!process) {
+        say("child goes elsewhere", chdir("/tmp/elsewhere"));
+        if (write(back[1], "x", 1) != 1 || read(go[0], &b, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    if (read(back[0], &b, 1) != 1) return;
+    ssize_t size = readlink("/proc/self/exe", own, sizeof own - 1);
+    own[size < 0 ? 0 : size] = 0;
+    const char *all[] = {"exe", "cwd", "root", "nothing"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(name, sizeof name, "/proc/%d/%s", process, all[i]);
+        size = readlink(name, text, sizeof text - 1);
+        text[size < 0 ? 0 : size] = 0;
+        printf("%s of another one: %s\n", all[i], i ? text : strcmp(text, own) ? "WRONG" : "the same as here");
+        int f = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (i == 1 || i == 2 ? O_DIRECTORY : 0));
+        say("  opened", f < 0 ? -1 : 0);
+        if (i == 2) say("  tmp below it", faccessat(f, "tmp", F_OK, 0));
+        if (f >= 0) close(f);
+    }
+    if (write(go[1], "x", 1) != 1) return;
+    say("child ended", waitpid(process, 0, 0) == process);
+    snprintf(name, sizeof name, "/proc/%d/root", process);
+    say("root of one that is gone", open(name, O_RDONLY));
+    rmdir("/tmp/elsewhere");
+}
+
 int main(void) {
+    others();
     char name[64], target[64] = "";
     say("no process", opened(0, 0));
     say("below zero", opened(-4, 0));
