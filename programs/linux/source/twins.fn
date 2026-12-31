@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import six.call
+import six.session
+
+// Files with several names, while the names of the archive and of the disk are read. Both say for each name which file it
+// belongs to, with a number of their own. The table is gone once this is over.
+
+const twinsAt usize = 12 << 40
+const twinChains usize = 16384
+const twinSize usize = 24
+const twinPages usize = (twinChains * 8 + session.MostFiles * twinSize + page - 1) / page
+// Numbers from the archive have this bit.
+const inArchive usize = 1 << 63
+
+@layout(c)
+struct Twins {
+    Count usize
+}
+
+export c var twins Twins as six_linux_twins = Twins {}
+
+fn beginTwins() void {
+    const memory = valueOr(call.NewMemory(twinPages), call.None)
+    const isThere = memory != call.None && fine(call.Map(call.None, call.Stretch {
+        Memory = memory Offset = 0 From = twinsAt End = twinsAt + twinPages * page Rights = call.Read | call.Write
+        Private = false
+    }))
+    if !isThere { panic("no memory for files with several names") }
+    discard call.Drop(memory)
+}
+
+fn endTwins() void { discard call.TakeAway(call.None, twinsAt, twinsAt + twinPages * page) }
+
+fn twinChain(number usize) usize { twinsAt + (number ^ number >> 32) % twinChains * 8 }
+
+fn twinPlace(index usize) usize { twinsAt + twinChains * 8 + index * twinSize }
+
+// The file that has a number already, under another name, or 0.
+fn twinOf(number usize) usize {
+    var next = word(twinChain(number))
+    while next != 0 {
+        const place = twinPlace(next - 1)
+        if word(place) == number return word(place + 8)
+        next = word(place + 16)
+    }
+    0
+}
+
+fn addTwin(number usize, file usize) void {
+    const chain = twinChain(number)
+    // SAFETY: only one thread exists, and there are at most as many files.
+    unsafe {
+        const index usize = twins.Count
+        if index == session.MostFiles { panic("too many files have several names") }
+        const place = twinPlace(index)
+        setWord(place, number)
+        setWord(place + 8, file)
+        setWord(place + 16, word(chain))
+        setWord(chain, index + 1)
+        twins.Count = index + 1
+    }
+}

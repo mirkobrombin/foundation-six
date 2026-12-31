@@ -41,7 +41,13 @@ chmod 600 "$data/other"
 find "$data" -exec touch -h -d '2020-02-03 04:05:06 UTC' {} +
 # What is in the archive wins, and a folder there gets what the disk has in it.
 echo "in the archive" > "$work/over/data/both"
-touch -d '2021-02-03 04:05:06 UTC' "$work/over/data/both" "$work/over/data"
+# Files with several names, whose bytes come with only one of them in an archive of GNU cpio.
+seq 5000 > "$work/over/data/three"
+ln "$work/over/data/three" "$work/over/data/one of three"
+ln "$work/over/data/three" "$work/over/data/two of three"
+: > "$work/over/data/nothing"
+ln "$work/over/data/nothing" "$work/over/data/nothing again"
+find "$work/over/data" -exec touch -d '2021-02-03 04:05:06 UTC' {} +
 cage() { bwrap --unshare-user --uid 0 --gid 0 --dev-bind / / "$@"; }
 truncate -s 1200M "$work/image"
 mkfs.f2fs -q -O extra_attr,inode_checksum,sb_checksum "$work/image" > /dev/null
@@ -80,7 +86,7 @@ six 2 >> "$work/six"
 # More than there is memory for.
 echo /bin/room > "$work/box/start"
 six 3 >> "$work/six"
-cp -a "$work/over/data/both" "$data/both"
+cp -a "$work/over/data/." "$data/"
 touch -r "$work/over/data" "$data"
 linux /bin/disk > "$work/linux"
 linux /bin/disk again >> "$work/linux"

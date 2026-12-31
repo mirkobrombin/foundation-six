@@ -306,6 +306,18 @@ fn folderIn(parent usize, name usize, length usize) usize {
     made
 }
 
+// Lets a new name stand for a file that is there, instead of the one that came with it.
+fn nameAgain(node usize, file usize) void {
+    // SAFETY: bounds: the node and both files are in use, and only this thread exists.
+    unsafe {
+        const first = (*tree()).Nodes[node].File
+        (*tree()).Files[first].Links -= 1
+        if (*tree()).Files[first].Links == 0 { endFile(first) }
+        (*tree()).Nodes[node].File = file
+        (*tree()).Files[file].Links += 1
+    }
+}
+
 // Reads the archive. Number 1 is the root, and 0 is no file.
 fn beginTree(all archive.Bytes) void {
     beginNames()
@@ -335,11 +347,16 @@ fn beginTree(all archive.Bytes) void {
                 }
                 from = end + 1
             }
+            // Any of several names can come with the bytes, and mostly the last one does. The others have none.
+            const isTwin = entry.Links > 1 && (entry.Mode & session.KindMask) == session.KindFile && node != 1
+            const twin = if isTwin { twinOf(entry.Number | inArchive) } else { 0 }
+            if isTwin && twin == 0 { addTwin(entry.Number | inArchive, (*tree()).Nodes[node].File) }
+            if twin != 0 && twin != (*tree()).Nodes[node].File { nameAgain(node, twin) }
             const file = fileAt(node)
             (*file).Mode = entry.Mode
             (*file).Changed = entry.Changed * inSecond
             (*file).Altered = (*file).Changed
-            if (entry.Mode & session.KindMask) != session.KindDirectory {
+            if (entry.Mode & session.KindMask) != session.KindDirectory && (twin == 0 || entry.Size != 0) {
                 (*file).Size = entry.Size
                 (*file).Data = entry.Data
                 // Everybody reads the texts of links.
