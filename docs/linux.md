@@ -22,10 +22,24 @@ It is either what the core starts with, and then `linux` is in it as `first`, or
     # NAME  PROGRAM  MEGABYTES  NUMBER  PATIENCE  THINGS
     linux   linux    512        0       0         file:box clock change:files
 
-The names of the folder on the disk are read at the beginning, and the bytes of a file when somebody opens it first. They
-then stay in memory, as does everything that programs change: nothing is written to the disk. A file that is in the
-archive as well is the one from there. `tests/linux/disk.sh SHELL KEYS` compares a folder with 3000 files on a disk with
-the same folder on Linux, before and after changes.
+## Files on the disk
+
+The names of the folder on the disk are read at the beginning. The bytes of a file are memory that `files` keeps for all
+processes: a page is read when somebody uses it, and goes when `files` needs the room.
+
+- Names, modes, owners, times and links change on the disk first, and then in the service.
+- Bytes go to the disk within five seconds. `fsync`, `fdatasync`, `sync`, `syncfs`, `msync` with `MS_SYNC`, `O_SYNC` and
+  `O_DSYNC` wait until they are there. `fsync` of a folder writes everything.
+- A file that is in the archive as well is the one from there, also after changes. Folders that only the archive has, and
+  files made in them, stay in memory. `rename` and `link` between them and the disk answer `EXDEV`.
+- `O_TMPFILE` and `memfd_create` make files in memory.
+- A disk that is full is told by `fsync` or `msync`, not by `write`.
+- When `files` fails, a program that needs a page of a file gets `SIGBUS`, and the service ends with the next change.
+
+| Test | What it does |
+| --- | --- |
+| `tests/linux/disk.sh SHELL KEYS` | compares 3000 files and changes of every kind with Linux, before and after a new start, and then 420 MB of files with 220 MB for them; `fsck.f2fs` checks the disk each time |
+| `tests/linux/power.sh KEYS SEED MOMENTS STEPS` | writes down every write to the disk, takes the power away at random moments, loses writes without a flush at random, and checks that everything that a program waited for is there |
 
 ## Sockets
 

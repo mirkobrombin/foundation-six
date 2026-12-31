@@ -110,6 +110,8 @@ struct Server {
     paged usize
     freePlaced usize
     shedAt usize
+    // Pays for the pages of files.
+    pagePurse usize
 }
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
@@ -123,9 +125,14 @@ fn must(outcome Result<usize, call.Refusal>, what String) usize {
     }
 }
 
+// How many pages this program shows for itself. They come at their first use, so the purse has to keep room for them.
+export c var ownPages usize as six_files_own_pages = 0
+
 fn give(from usize, size usize) usize {
     const pages = (size + page - 1) / page
     const memory = must(call.NewMemory(pages), "memory")
+    // SAFETY: only the first thread gives memory.
+    unsafe { ownPages += pages }
     discard must(call.Map(call.None, call.Stretch {
         Memory = memory Offset = 0 From = from End = from + pages * page
         Rights = call.Read | call.Write Private = false
@@ -753,12 +760,14 @@ fn start(given usize) void {
         paged = 0
         freePlaced = 0
         shedAt = 0
+        pagePurse = purse
     }
     discard give(tableAt, tableSize)
     discard give(holdsAt, holdsSize)
     beginParcels()
     beginMeets()
     beginPages()
+    server.beginPagePurse(cache / 4)
     server.transit = server.enter(transitMark)
     var message = call.Empty()
     var isAnswer = false

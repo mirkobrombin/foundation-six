@@ -362,13 +362,15 @@ fn ownKept(program *Program, at usize) *Memory {
 
 // Makes memory whose pages are asked for at a gate, up to a number of them. The bits are left there when something
 // changes for the first time since the keeper heard of all changes, and when nobody else uses the memory any more.
-fn newKept(program *Program, at usize, pages usize, bits usize, backed usize) usize {
+fn newKept(program *Program, at usize, wanted usize, bits usize, backed usize) usize {
+    const pages = wanted & 0xffffffff
     if pages == 0 || pages > memory.UserEnd / memory.FrameSize || backed > pages return refused(Wrong)
+    const payer = entryFor(program, wanted >> 32, kindPurse, RightControl)
     const word = entryFor(program, at, kindGate, 0)
-    if word == 0 || !tryKeep(objectOf(word)) return refused(Wrong)
-    // SAFETY: the program keeps its purse. The memory is new, and a user of the gate from now on.
+    if payer == 0 || word == 0 || !tryKeep(objectOf(word)) return refused(Wrong)
+    // SAFETY: the epoch keeps the purse until the memory does. The memory is new, and a user of the gate from now on.
     unsafe {
-        const made = NewMemory((*program).Object.Purse, pages)
+        const made = NewMemory(pointerCast<*Purse>(pointerCast<*void>(objectOf(payer))), pages)
         if isNull(made) {
             letGoLater(objectOf(word))
             return refused(Full)

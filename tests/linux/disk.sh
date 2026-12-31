@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# Runs disk.c on this Linux and on SIX, where the files come from a disk with F2FS, after build.sh. Both have to say the
+# Runs disk.c and room.c on this Linux and on SIX, where the files come from a disk with F2FS, after build.sh. Both have to say the
 # same, also after SIX began anew with that disk. It needs f2fs-tools and bwrap, and a static shell.
 #   tests/linux/disk.sh SHELL KEYS
 set -eu
@@ -12,6 +12,7 @@ rm -rf "$work"
 mkdir -p "$work/disk/root/data/many" "$work/disk/root/data/folder/deep/er" "$work/disk/root/bin" "$work/disk/root/tmp" \
     "$work/over/data" "$work/box"
 cc -O1 -static -o "$work/disk/root/bin/disk" tests/linux/disk.c
+cc -O1 -static -o "$work/disk/root/bin/room" tests/linux/room.c
 cp "$shell" "$work/disk/root/bin/sh"
 data=$work/disk/root/data
 echo "a few words" > "$data/small"
@@ -42,7 +43,7 @@ find "$data" -exec touch -h -d '2020-02-03 04:05:06 UTC' {} +
 echo "in the archive" > "$work/over/data/both"
 touch -d '2021-02-03 04:05:06 UTC' "$work/over/data/both" "$work/over/data"
 cage() { bwrap --unshare-user --uid 0 --gid 0 --dev-bind / / "$@"; }
-truncate -s 300M "$work/image"
+truncate -s 1200M "$work/image"
 mkfs.f2fs -q -O extra_attr,inode_checksum,sb_checksum "$work/image" > /dev/null
 cage sload.f2fs -P -f "$work/disk" -t / "$work/image" > "$work/sload"
 cp build/bundle/personality "$work/box/"
@@ -50,7 +51,7 @@ echo /bin/disk > "$work/box/start"
 echo /root > "$work/box/disk"
 (cd "$work/over" && find . | cage cpio -o -H newc --quiet) > "$work/box/root.cpio"
 mkdir "$work/pack"
-# Runs the program on SIX, the second time with an argument.
+# Runs what the archive names on SIX. The files stay for the next time.
 six() {
     (cd "$work/box" && printf 'disk\npersonality\nroot.cpio\nstart\n' | cpio -o -H newc --quiet) > "$work/pack/box"
     system/make.sh "$work/bundle.cpio" "$keys" system/disk.services "$work/pack/box"
@@ -65,21 +66,25 @@ six() {
         echo "disk: WRONG, the disk is damaged"
         exit 1
     fi
-    sed -n '/^\/data /,/^linux: the first process/p' "$work/said$1"
+    sed -n '/^\/data \|^room: /,/^linux: the first process/p' "$work/said$1"
 }
 linux() {
     code=0
     bwrap --unshare-all --die-with-parent --uid 0 --gid 0 --cap-add ALL --bind "$work/disk/root" / --dev /dev \
-        --proc /proc /bin/disk "$@" || code=$?
+        --proc /proc "$@" || code=$?
     echo "linux: the first process ended with $code"
 }
 six 1 > "$work/six"
 printf '/bin/disk\nagain\n' > "$work/box/start"
 six 2 >> "$work/six"
+# More than there is memory for.
+echo /bin/room > "$work/box/start"
+six 3 >> "$work/six"
 cp -a "$work/over/data/both" "$data/both"
 touch -r "$work/over/data" "$data"
-linux > "$work/linux"
-linux again >> "$work/linux"
+linux /bin/disk > "$work/linux"
+linux /bin/disk again >> "$work/linux"
+linux /bin/room >> "$work/linux"
 if diff "$work/linux" "$work/six" > "$work/diff"; then
     echo "disk: the same on both, $(wc -l < "$work/linux") lines"
     chmod -R u+rwX "$work"

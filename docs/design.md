@@ -82,6 +82,10 @@ nothing. Ordinary handles have nothing in between, so they pay nothing for it. L
 - A processor remembers the tables of the last 8 programs. Each change that takes a page away raises
   the generation of the program, and a processor with an older one forgets what it knew.
 
+- A program can keep memory for others, such as the bytes of a file. The core asks it for a page at a gate when
+  somebody needs one that is not there, notes which pages change, and takes back those that did not change and that
+  nobody used for a while. Its pages are paid from a purse that the keeper names.
+
 ## Limits
 
 A purse counts frames, threads, objects, and time, and has a parent. A program pays from its purse, in

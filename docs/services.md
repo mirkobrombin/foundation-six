@@ -105,6 +105,10 @@ network. There is no IPv6 over the card yet.
 When files can change, changes stay in memory until a program asks to keep them, or for at most five seconds. If
 `files` fails before that, they are gone, and every client hears `Lost` once. A file that was kept is never lost.
 
+`Pages` gives the memory of a file with only the pages that somebody uses, up to 32 GB. Its first page has the size and the
+times, and what a program writes there or in the pages behind it goes to the disk like any other change. These pages have
+a purse of their own: what is left of the megabytes of `files` after its cache and its tables.
+
 Changed pages go to the disk early: from an eighth of the cache on, `files` writes while it goes on answering, and only
 at half of the cache does it wait. Four threads write for it.
 

@@ -17,7 +17,7 @@ import six.tree
 
 const pagedAt usize = 21 << 40
 const pageRoomAt usize = 22 << 40
-const mostPaged usize = 4096
+const mostPaged usize = 16384
 const pagedSize usize = 64
 // Of each of these chains the first word names the first file, one more than its index.
 const pagedChains usize = 4096
@@ -160,7 +160,7 @@ methods Server {
         const gate = numberOr(call.NewGate(door, pagedMark | index))
         if gate == call.None return mostPaged
         const backed = (node.Size + page - 1) / page + 1
-        const memory = numberOr(call.NewKept(gate, paths.PagedPages, bitOf(index), backed))
+        const memory = numberOr(call.NewKept(self.pagePurse, gate, paths.PagedPages, bitOf(index), backed))
         var words = [node.Size, timeOf(node), 0]
         words[2] = words[1]
         var isTold = false
@@ -513,41 +513,61 @@ methods Server {
 
     // Something is new with a file that has one of the bits: it changed, or nobody uses it any more.
     fn hearPaged(&self, &disk store.Store, bits usize) void {
-        for index in none..self.paged {
-            if (bits & bitOf(index)) == 0 { continue }
-            const one = pagedPlace(index)
-            // SAFETY: bounds: the count says which places were used.
-            unsafe {
-                if (*one).Number == 0 { continue }
-                if numberOr(call.LookChanged((*one).Memory)) == 1 { self.waitToSave() }
-                if numberOr(call.LookUsers((*one).Memory)) != 1 { continue }
-                // Nobody can ask again for a file without a name.
-                const node = tree.Look(&disk, &self.volume, (*one).Number) else error {
-                    if error == .Missing { self.dropPaged(&disk, index) }
-                    continue
-                }
-                if node.Links == 0 { self.dropPaged(&disk, index) }
+        for bit in none..pagedBits {
+            if (bits >> (firstPagedBit + bit) & 1) == 0 { continue }
+            var index = bit
+            while index < self.paged {
+                if isPlaceUsed(index) { self.hearOne(&disk, index) }
+                index += pagedBits
             }
+        }
+    }
+
+    fn hearOne(&self, &disk store.Store, index usize) void {
+        const one = pagedPlace(index)
+        // SAFETY: bounds: the place is in use.
+        unsafe {
+            if numberOr(call.LookChanged((*one).Memory)) == 1 { self.waitToSave() }
+            if numberOr(call.LookUsers((*one).Memory)) != 1 return
+            // Nobody can ask again for a file without a name.
+            const node = tree.Look(&disk, &self.volume, (*one).Number) else error {
+                if error == .Missing { self.dropPaged(&disk, index) }
+                return
+            }
+            if node.Links == 0 { self.dropPaged(&disk, index) }
+        }
+    }
+
+    // The pages of files get a purse of their own, with what this program does not need itself. Whoever makes a file
+    // longer gets the pages without asking, and must not take the last ones from here.
+    fn beginPagePurse(&self, others usize) void {
+        const used = must(call.Look(purse), "to look at a purse")
+        const limit = must(call.LookLimit(purse), "to look at a purse")
+        // SAFETY: only the first thread gives memory.
+        unsafe {
+            // Some for the tables that lead to the pages, and for small things such as gates.
+            const needed = used + ownPages * page + ownPages / 128 * page + others + 2 * reserve
+            const rest = if needed + 2 * reserve < limit { limit - needed } else { 2 * reserve }
+            self.pagePurse = must(call.NewPurse(purse, rest, 0), "a purse")
         }
     }
 
     // Keeps some of the purse free.
     fn makeRoom(&self, &disk store.Store) void {
-        const used = numberOr(call.Look(purse))
-        const limit = numberOr(call.LookLimit(purse))
-        if used == call.None || used + reserve < limit return
+        const used = numberOr(call.Look(self.pagePurse))
+        if used == call.None || used + reserve < numberOr(call.LookLimit(self.pagePurse)) return
         discard self.shedSome(&disk)
     }
 
     // Gives pages back that nobody used for a while, and then others. Says whether there were any.
     fn shedSome(&self, &disk store.Store) bool {
-        const before = numberOr(call.Look(purse))
+        const before = numberOr(call.Look(self.pagePurse))
         const wanted = reserve / 2
         for round in none..4 {
             // The first rounds take what nobody used since the round before. The third one writes changes first.
             if round == 2 && self.flushAll(&disk) != paths.Done { continue }
             for step in none..self.paged {
-                const now = numberOr(call.Look(purse))
+                const now = numberOr(call.Look(self.pagePurse))
                 if now + wanted <= before return true
                 self.shedAt = (self.shedAt + 1) % self.paged
                 // SAFETY: bounds: the count says which places were used.
@@ -560,7 +580,7 @@ methods Server {
                 discard step
             }
         }
-        const now = numberOr(call.Look(purse))
+        const now = numberOr(call.Look(self.pagePurse))
         now < before || self.dropUnused(&disk, mostPaged / 16)
     }
 }
