@@ -18,7 +18,8 @@ files = ["wayland", "xdg-shell", "viewporter", "fractional-scale-v1", "cursor-sh
          "xdg-activation-v1", "single-pixel-buffer-v1", "presentation-time", "primary-selection-unstable-v1",
          "idle-inhibit-unstable-v1", "ext-idle-notify-v1", "keyboard-shortcuts-inhibit-unstable-v1",
          "xdg-foreign-unstable-v2", "wlr-screencopy-unstable-v1", "ext-session-lock-v1", "text-input-unstable-v3",
-         "input-method-unstable-v2", "virtual-keyboard-unstable-v1"]
+         "input-method-unstable-v2", "virtual-keyboard-unstable-v1", "ext-foreign-toplevel-list-v1",
+         "ext-image-capture-source-v1", "ext-image-copy-capture-v1"]
 kinds = {"uint": 1, "int": 2, "fixed": 3, "string": 4, "object": 5, "new_id": 6, "array": 7, "fd": 8}
 maybe = {"string": 9, "object": 10}
 # Without a named interface a new object comes with its interface and its version.

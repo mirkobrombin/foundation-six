@@ -2,6 +2,7 @@
 package six.desktop
 
 import std.array
+import std.format
 import six.wayland
 
 // What the desktop tells about the screen and about the windows of all programs, after xdg-output and
@@ -83,11 +84,12 @@ methods Desktop {
     fn tellTexts(&self, client usize, id usize, window usize) void {
         const title = copyOf(self.windows[window].Title)
         const app = copyOf(self.windows[window].App)
-        self.begin(client, id, wayland.OnWlrForeignToplevelHandleTitle)
-        self.clients[client].Out.Letters(title)
-        self.end(client)
+        // The Shell of Sinty shows whichever comes last, so the title does.
         self.begin(client, id, wayland.OnWlrForeignToplevelHandleAppId)
         self.clients[client].Out.Letters(app)
+        self.end(client)
+        self.begin(client, id, wayland.OnWlrForeignToplevelHandleTitle)
+        self.clients[client].Out.Letters(title)
         self.end(client)
     }
 
@@ -122,12 +124,16 @@ methods Desktop {
     // A window came to the screen.
     fn enlistWindow(&self, window usize) void {
         if self.windows[window].IsMenu return
+        self.listed += 1
+        self.windows[window].Mark = self.listed
         for client in none..len(self.clients) {
             const lists = self.all(client, wayland.WlrForeignToplevelManager)
             for at in none..len(lists) {
                 const list = self.find(client, lists[at])
                 if list.At == 0 { self.enlist(client, lists[at], list.Version, window) }
             }
+            const names = self.all(client, wayland.ExtForeignToplevelList)
+            for at in none..len(names) { if self.find(client, names[at]).At == 0 { self.enlistName(client, names[at], window) } }
         }
     }
 
@@ -136,6 +142,7 @@ methods Desktop {
         for client in none..len(self.clients) {
             for at in none..len(self.clients[client].Own) {
                 const entry = self.clients[client].Own[at]
+                if isText && entry.Kind == wayland.ExtForeignToplevelHandle && entry.At == window { self.tellName(client, firstOwn + at, window) }
                 if entry.Kind != wayland.WlrForeignToplevelHandle || entry.At != window continue
                 if isText {
                     self.tellTexts(client, firstOwn + at, window)
@@ -148,15 +155,60 @@ methods Desktop {
     // A window is gone, and its entries stay without one until the program drops them.
     fn unlist(&self, window usize) void {
         self.forgetPreviews(window)
+        self.stopFilms(window)
         for client in none..len(self.clients) {
             for at in none..len(self.clients[client].Own) {
                 const entry = self.clients[client].Own[at]
-                if entry.Kind != wayland.WlrForeignToplevelHandle || entry.At != window continue
+                const isName = entry.Kind == wayland.ExtForeignToplevelHandle
+                if !isName && entry.Kind != wayland.WlrForeignToplevelHandle || entry.At != window continue
                 self.clients[client].Own[at].At = noWindow
-                self.begin(client, firstOwn + at, wayland.OnWlrForeignToplevelHandleClosed)
+                self.begin(client, firstOwn + at, if isName { wayland.OnExtForeignToplevelHandleClosed } else { wayland.OnWlrForeignToplevelHandleClosed })
                 self.end(client)
             }
         }
+    }
+
+    // The same windows for programs that only want their names, after ext-foreign-toplevel-list.
+    fn beginNames(&self, client usize, id usize) void {
+        for window in none..len(self.windows) {
+            if self.windows[window].IsUsed && self.windows[window].IsShown && !self.windows[window].IsMenu { self.enlistName(client, id, window) }
+        }
+    }
+
+    fn enlistName(&self, client usize, id usize, window usize) void {
+        const made = self.addOwn(client, wayland.ExtForeignToplevelHandle, 1, window)
+        self.begin(client, id, wayland.OnExtForeignToplevelListToplevel)
+        self.word(client, made)
+        self.end(client)
+        self.begin(client, made, wayland.OnExtForeignToplevelHandleIdentifier)
+        self.clients[client].Out.Text("window-" + format.U64(u64.From(self.windows[window].Mark)))
+        self.end(client)
+        self.tellName(client, made, window)
+    }
+
+    fn tellName(&self, client usize, id usize, window usize) void {
+        const title = copyOf(self.windows[window].Title)
+        const app = copyOf(self.windows[window].App)
+        self.begin(client, id, wayland.OnExtForeignToplevelHandleAppId)
+        self.clients[client].Out.Letters(app)
+        self.end(client)
+        self.begin(client, id, wayland.OnExtForeignToplevelHandleTitle)
+        self.clients[client].Out.Letters(title)
+        self.end(client)
+        self.begin(client, id, wayland.OnExtForeignToplevelHandleDone)
+        self.end(client)
+    }
+
+    fn askNames(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.ExtForeignToplevelList && request.Code == wayland.ExtForeignToplevelListStop {
+            if object.At != 0 return
+            // The program hears of no more windows, and keeps those that it has.
+            self.clients[client].Objects[id - 1].At = 1
+            self.begin(client, id, wayland.OnExtForeignToplevelListFinished)
+            self.end(client)
+            return
+        }
+        self.remove(client, id)
     }
 
     fn askList(&self, client usize, id usize, object Object, request wayland.Request) void {

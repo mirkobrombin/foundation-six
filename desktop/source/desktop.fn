@@ -114,6 +114,9 @@ struct Desktop {
     // The surfaces of the method.
     hints array.Array<usize> = array.New<usize>()
     boards array.Array<Board> = array.New<Board>()
+    scenes array.Array<Scene> = array.New<Scene>()
+    // How many windows ever came to the screen.
+    listed usize = 0
 }
 
 const mostObjects usize = 1 << 16
@@ -131,9 +134,9 @@ const noMemory usize = 2
 const screenName String = "SIX-1"
 const screenText String = "The screen of SIX"
 
-const globalCount usize = 29
+const globalCount usize = 33
 
-fn globals() [29]Global {
+fn globals() [33]Global {
     [
         Global { Kind = wayland.Compositor Version = 5 },
         Global { Kind = wayland.Subcompositor Version = 1 },
@@ -163,7 +166,11 @@ fn globals() [29]Global {
         Global { Kind = wayland.ExtSessionLockManager Version = 1 },
         Global { Kind = wayland.WpTextInputManager Version = 1 },
         Global { Kind = wayland.WpInputMethodManager Version = 1 },
-        Global { Kind = wayland.WpVirtualKeyboardManager Version = 1 }
+        Global { Kind = wayland.WpVirtualKeyboardManager Version = 1 },
+        Global { Kind = wayland.ExtForeignToplevelList Version = 1 },
+        Global { Kind = wayland.ExtOutputImageCaptureSourceManager Version = 1 },
+        Global { Kind = wayland.ExtForeignToplevelImageCaptureSourceManager Version = 1 },
+        Global { Kind = wayland.ExtImageCopyCaptureManager Version = 1 }
     ]
 }
 
@@ -231,6 +238,7 @@ methods Desktop {
             from += head.Size
         }
         if from == 0 return
+        self.settleFilms()
         var rest = array.New<u8>()
         for at in from..len(self.clients[client].Bytes) { rest.Push(self.clients[client].Bytes[at]) }
         self.clients[client].Bytes = rest
@@ -412,6 +420,12 @@ methods Desktop {
             self.askMethod(client, id, object, request)
         } else if kind == wayland.WpVirtualKeyboardManager || kind == wayland.WpVirtualKeyboard {
             self.askBoard(client, id, object, request)
+        } else if kind == wayland.ExtForeignToplevelList || kind == wayland.ExtForeignToplevelHandle {
+            self.askNames(client, id, object, request)
+        } else if kind >= wayland.ExtImageCaptureSource && kind <= wayland.ExtForeignToplevelImageCaptureSourceManager {
+            self.askStage(client, id, object, request)
+        } else if kind >= wayland.ExtImageCopyCaptureManager && kind <= wayland.ExtImageCopyCaptureCursorSession {
+            self.askFilm(client, id, object, request)
         } else { self.askWindow(client, id, object, request) }
     }
 
@@ -472,6 +486,7 @@ methods Desktop {
         }
         if global.Kind == wayland.Output { self.tellOutput(client, made, version) }
         if global.Kind == wayland.WlrForeignToplevelManager { self.beginList(client, made, version) }
+        if global.Kind == wayland.ExtForeignToplevelList { self.beginNames(client, made) }
         if global.Kind == wayland.Seat {
             self.begin(client, made, wayland.OnSeatCapabilities)
             self.word(client, 3)
@@ -563,7 +578,11 @@ methods Desktop {
         const area = self.changed.Within(self.screen())
         self.changed = Area {}
         for at in none..len(self.asked) { if self.asked[at].IsCommitted { self.asked[at].IsDrawn = true } }
-        if !area.IsEmpty() { self.giveChanged(area) }
+        if !area.IsEmpty() {
+            self.giveChanged(area)
+            self.changeFilms(area)
+        }
+        self.settleFilms()
         if self.lock.IsOn { self.lock.IsBlank = true }
         area
     }

@@ -215,6 +215,23 @@ windows leave free what these keep. `zwlr_foreign_toplevel_manager_v1` 3 lists t
 and with `zsingularity_preview_manager_v1` 1 a program gets the picture of one of them, also when it was put away.
 `xdg_output` tells the size of the screen. There is one screen, and no touch, and no picture from a graphics card.
 
+Around windows it knows `xdg_activation` to bring a window to the front for another program, `zxdg_exporter_v2` and
+`zxdg_importer_v2` for dialogs that belong to the window of another program, `wp_fractional_scale` which always says 1,
+`wp_single_pixel_buffer`, and `wp_presentation` with the time at which a picture was seen. `zwp_primary_selection`
+pastes with the middle button what was marked last. `ext_idle_notifier_v1` 2 tells when nobody has touched the keys or
+the pointer for some time, and `zwp_idle_inhibit` lets a film prevent that.
+
+For letters that no key has there are `zwp_text_input_v3`, `zwp_input_method_v2`, and `zwp_virtual_keyboard_v1`: one
+program can write into the field of another, show its proposals beside the cursor, and take the keys meanwhile.
+
+Programs get pictures of the screen with `zwlr_screencopy_manager_v1` 3, and films of the screen, of one window, or of the
+pointer with `ext_image_copy_capture_manager_v1`. `ext_foreign_toplevel_list_v1` names the windows for that.
+`ext_session_lock_v1` locks the screen: from then on it shows only what the lock draws, and only the lock gets keys. When
+the lock fails the screen stays black until another program takes the lock over.
+
+Every program that reaches the socket of the compositor can take pictures of the screen, lock it, and write into the
+fields of others.
+
 The second word of the compositor names the keymap, a file in the text format of XKB. Programs get it as memory that they
 can only read. `desktop/keys/us.xkb` is a US keyboard. Without a keymap programs get only the numbers of the keys.
 

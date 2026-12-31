@@ -18,7 +18,7 @@ struct Offered {
     Version usize
 }
 
-fn offered() [15]Offered {
+fn offered() [19]Offered {
     [
         Offered { Kind = wayland.XdgActivation Name = 15 Version = 1 },
         Offered { Kind = wayland.WpFractionalScaleManager Name = 16 Version = 1 },
@@ -34,7 +34,11 @@ fn offered() [15]Offered {
         Offered { Kind = wayland.ExtSessionLockManager Name = 26 Version = 1 },
         Offered { Kind = wayland.WpTextInputManager Name = 27 Version = 1 },
         Offered { Kind = wayland.WpInputMethodManager Name = 28 Version = 1 },
-        Offered { Kind = wayland.WpVirtualKeyboardManager Name = 29 Version = 1 }
+        Offered { Kind = wayland.WpVirtualKeyboardManager Name = 29 Version = 1 },
+        Offered { Kind = wayland.ExtForeignToplevelList Name = 30 Version = 1 },
+        Offered { Kind = wayland.ExtOutputImageCaptureSourceManager Name = 31 Version = 1 },
+        Offered { Kind = wayland.ExtForeignToplevelImageCaptureSourceManager Name = 32 Version = 1 },
+        Offered { Kind = wayland.ExtImageCopyCaptureManager Name = 33 Version = 1 }
     ]
 }
 
@@ -58,16 +62,27 @@ fn bornOf(kind usize, code usize) usize {
     if kind == wayland.WpInputMethodManager && code == 0 return wayland.WpInputMethod
     if kind == wayland.WpInputMethod && code == 4 return wayland.WpInputPopupSurface
     if kind == wayland.WpInputMethod && code == 5 return wayland.WpInputMethodKeyboardGrab
+    if kind == wayland.ExtOutputImageCaptureSourceManager || kind == wayland.ExtForeignToplevelImageCaptureSourceManager return wayland.ExtImageCaptureSource
+    if kind == wayland.ExtImageCopyCaptureManager return if code == 0 { wayland.ExtImageCopyCaptureSession } else { wayland.ExtImageCopyCaptureCursorSession }
+    if kind == wayland.ExtImageCopyCaptureCursorSession return wayland.ExtImageCopyCaptureSession
+    if kind == wayland.ExtImageCopyCaptureSession return wayland.ExtImageCopyCaptureFrame
     if kind == wayland.WpVirtualKeyboardManager return wayland.WpVirtualKeyboard
     0
 }
 
 methods Test {
     fn bindTo(&self, index usize, kind usize) usize {
+        const made = self.tryBind(index, kind)
+        expect(!self.desk.IsOver(self.programs[index].Place), "the desktop does not offer something")
+        made
+    }
+
+    // The same after requests by chance, which can leave wrong numbers.
+    fn tryBind(&self, index usize, kind usize) usize {
         const all = offered()
         var events = wayland.Events {}
         const made = self.made(index, kind)
-        for at in none..15 {
+        for at in none..19 {
             if all[at].Kind != kind continue
             events.Begin(2, wayland.RegistryBind)
             events.Word(all[at].Name)
@@ -77,7 +92,6 @@ methods Test {
             events.End()
         }
         self.send(index, &events)
-        expect(!self.desk.IsOver(self.programs[index].Place), "the desktop does not offer something")
         made
     }
 
@@ -150,6 +164,8 @@ methods Test {
         self.rests()
         self.owners()
         self.captures()
+        self.films()
+        self.hands()
         self.locks()
         self.typing()
     }
@@ -302,10 +318,9 @@ methods Test {
         self.give(index)
         const pool = self.made(index, wayland.ShmPool)
         const buffer = self.made(index, wayland.Buffer)
-        self.request(index, 5, wayland.ShmCreatePool, listOf([pool, poolSize]))
-        self.request(index, pool, wayland.ShmPoolCreateBuffer, listOf([buffer, none, wide, tall, wide * 4, 1]))
-        self.request(index, pool, wayland.ShmPoolDestroy, array.New<usize>())
-        self.programs[index].Kinds[pool - 1] = 0
+        self.tell(index, 5, wayland.ShmCreatePool, listOf([pool, poolSize]))
+        self.tell(index, pool, wayland.ShmPoolCreateBuffer, listOf([buffer, none, wide, tall, wide * 4, 1]))
+        self.tell(index, pool, wayland.ShmPoolDestroy, array.New<usize>())
         buffer
     }
 
@@ -337,6 +352,114 @@ methods Test {
             self.request(0, frame, wayland.WlrScreencopyFrameDestroy, array.New<usize>())
         }
         self.ended("a program gets pictures of the screen")
+    }
+
+    // Asks for the next picture of a film.
+    fn film(&self, index usize, session usize, buffer usize) usize {
+        const frame = self.made(index, wayland.ExtImageCopyCaptureFrame)
+        self.request(index, session, wayland.ExtImageCopyCaptureSessionCreateFrame, listOf([frame]))
+        self.request(index, frame, wayland.ExtImageCopyCaptureFrameAttachBuffer, listOf([buffer]))
+        self.request(index, frame, wayland.ExtImageCopyCaptureFrameCapture, array.New<usize>())
+        frame
+    }
+
+    // The first picture comes at once, and the next one with the next change.
+    fn films(&self) void {
+        self.begun()
+        const list = self.bindTo(0, wayland.ExtForeignToplevelList)
+        const names = self.desk.TakeEvents(self.programs[0].Place)
+        const window = numberIn(names, list, wayland.OnExtForeignToplevelListToplevel, 0)
+        expect(hasEvent(names, window, wayland.OnExtForeignToplevelHandleIdentifier) && hasEvent(names, window, wayland.OnExtForeignToplevelHandleDone),
+            "a window of the list has no name")
+        expect(orderIn(names, window, wayland.OnExtForeignToplevelHandleAppId, wayland.OnExtForeignToplevelHandleTitle), "a list of names has a title too early")
+        discard self.heard(1, [none, none])
+        self.write(0, self.find(0, wayland.XdgToplevel), wayland.XdgToplevelSetTitle, array.New<usize>(), wordOf("other"), array.New<usize>())
+        const news = self.desk.TakeEvents(self.programs[1].Place)
+        const entry = firstWith(news, wayland.OnWlrForeignToplevelHandleTitle)
+        expect(entry != 0 && orderIn(news, entry, wayland.OnWlrForeignToplevelHandleAppId, wayland.OnWlrForeignToplevelHandleTitle),
+            "a list has a title too early")
+        const manager = self.bindTo(0, wayland.ExtImageCopyCaptureManager)
+        for isWindow in [false, true] {
+            const maker = self.bindTo(0, if isWindow { wayland.ExtForeignToplevelImageCaptureSourceManager } else { wayland.ExtOutputImageCaptureSourceManager })
+            const source = self.made(0, wayland.ExtImageCaptureSource)
+            const session = self.made(0, wayland.ExtImageCopyCaptureSession)
+            discard self.heard(0, [none, none])
+            self.request(0, maker, 0, listOf([source, if isWindow { window } else { 7 }]))
+            self.request(0, manager, wayland.ExtImageCopyCaptureManagerCreateSession, listOf([session, source, 0]))
+            self.request(0, source, wayland.ExtImageCaptureSourceDestroy, array.New<usize>())
+            const told = self.desk.TakeEvents(self.programs[0].Place)
+            const wide = numberIn(told, session, wayland.OnExtImageCopyCaptureSessionBufferSize, 0)
+            const tall = numberIn(told, session, wayland.OnExtImageCopyCaptureSessionBufferSize, 1)
+            expect(wide == if isWindow { 40 } else { width } && tall == if isWindow { 40 } else { height }, "a film has a wrong size")
+            expect(hasEvent(told, session, wayland.OnExtImageCopyCaptureSessionDone), "nobody hears that this was all about a film")
+            const buffer = self.canvas(0, wide, tall)
+            self.pictures = 0
+            const first = self.film(0, session, buffer)
+            expect(self.pictures == 1, "the first picture of a film does not come at once")
+            const got = self.desk.TakeEvents(self.programs[0].Place)
+            expect(hasEvent(got, first, wayland.OnExtImageCopyCaptureFrameReady), "the first picture of a film is never ready")
+            expect(numberIn(got, first, wayland.OnExtImageCopyCaptureFrameDamage, 2) == wide, "the first picture of a film is not all new")
+            self.request(0, first, wayland.ExtImageCopyCaptureFrameDestroy, array.New<usize>())
+            const second = self.film(0, session, buffer)
+            self.compare(0)
+            self.copied()
+            expect(self.pictures == 1, "a film goes on while nothing changes")
+            const surface = self.find(0, wayland.Surface)
+            const color = self.canvas(0, 40, 40)
+            // A window that is put away changes too, and only its own film shows that.
+            self.request(0, surface, wayland.SurfaceAttach, listOf([color, 0, 0]))
+            self.request(0, surface, wayland.SurfaceDamage, listOf([none, 0, 40, 40]))
+            self.request(0, surface, wayland.SurfaceCommit, array.New<usize>())
+            if !isWindow {
+                self.compare(0)
+                self.copied()
+            }
+            expect(self.pictures == 2, "a film does not go on after a change")
+            expect(self.heard(0, [second, wayland.OnExtImageCopyCaptureFrameReady]) != 0, "the second picture of a film is never ready")
+            self.request(0, second, wayland.ExtImageCopyCaptureFrameDestroy, array.New<usize>())
+            if !isWindow {
+                self.request(0, session, wayland.ExtImageCopyCaptureSessionDestroy, array.New<usize>())
+                continue
+            }
+            // The window goes while the program waits.
+            const third = self.film(0, session, buffer)
+            self.request(0, surface, wayland.SurfaceAttach, listOf([none, 0, 0]))
+            self.request(0, surface, wayland.SurfaceCommit, array.New<usize>())
+            const over = self.desk.TakeEvents(self.programs[0].Place)
+            expect(hasEvent(over, session, wayland.OnExtImageCopyCaptureSessionStopped), "a film does not end with its window")
+            expect(numberIn(over, third, wayland.OnExtImageCopyCaptureFrameFailed, 0) == 2, "a picture of a window that is gone does not fail")
+            expect(hasEvent(over, window, wayland.OnExtForeignToplevelHandleClosed), "the list keeps a window that is gone")
+        }
+        self.ended("a program films the screen and a window")
+    }
+
+    fn hands(&self) void {
+        self.begun()
+        const manager = self.bindTo(0, wayland.ExtImageCopyCaptureManager)
+        const maker = self.bindTo(0, wayland.ExtOutputImageCaptureSourceManager)
+        const pointer = self.made(0, wayland.Pointer)
+        self.request(0, 6, wayland.SeatGetPointer, listOf([pointer]))
+        const source = self.made(0, wayland.ExtImageCaptureSource)
+        self.request(0, maker, 0, listOf([source, 7]))
+        const follower = self.made(0, wayland.ExtImageCopyCaptureCursorSession)
+        discard self.heard(0, [none, none])
+        self.request(0, manager, wayland.ExtImageCopyCaptureManagerCreatePointerCursorSession, listOf([follower, source, pointer]))
+        const session = self.made(0, wayland.ExtImageCopyCaptureSession)
+        self.request(0, follower, wayland.ExtImageCopyCaptureCursorSessionGetCaptureSession, listOf([session]))
+        const told = self.desk.TakeEvents(self.programs[0].Place)
+        expect(hasEvent(told, follower, wayland.OnExtImageCopyCaptureCursorSessionEnter), "nobody hears of the pointer")
+        expect(numberIn(told, session, wayland.OnExtImageCopyCaptureSessionBufferSize, 0) == 12, "the picture of the pointer has a wrong size")
+        self.pictures = 0
+        const frame = self.film(0, session, self.canvas(0, 12, 19))
+        expect(self.pictures == 1 && self.pictureColor >> 24 == 255, "the pointer has no picture")
+        discard self.heard(0, [none, none])
+        self.desk.Point(33, 44, 1)
+        self.compare(0)
+        const moved = self.desk.TakeEvents(self.programs[0].Place)
+        const code = wayland.OnExtImageCopyCaptureCursorSessionPosition
+        expect(numberIn(moved, follower, code, 0) == 33 && numberIn(moved, follower, code, 1) == 44, "the pointer is somewhere else")
+        self.request(0, frame, wayland.ExtImageCopyCaptureFrameDestroy, array.New<usize>())
+        self.ended("a program follows the pointer")
     }
 
     fn locks(&self) void {
@@ -456,6 +579,10 @@ methods Test {
 
     // One request to one of these objects, whose parts have the right kinds and any values.
     fn wish(&self, index usize) void {
+        if self.chance(3) == 0 {
+            self.filming(index)
+            return
+        }
         const all = offered()
         const count = len(self.programs[index].Kinds)
         var id usize = 0
@@ -469,15 +596,15 @@ methods Test {
             }
         }
         if id == 0 || self.chance(9) == 0 {
-            const which = self.chance(15)
-            if self.find(index, all[which].Kind) == 0 { discard self.bindTo(index, all[which].Kind) }
+            const which = self.chance(19)
+            if self.find(index, all[which].Kind) == 0 { discard self.tryBind(index, all[which].Kind) }
             return
         }
         const kind = self.programs[index].Kinds[id - 1]
         const code = self.chance(10)
         const shape = wayland.ShapeOf(kind, code)
         if shape == 0 return
-        const isEnd = (shape & 0xffffffffffff) == 0
+        const isEnd = (shape & 0xffffffffffff) == 0 && !(kind == wayland.ExtImageCopyCaptureFrame && code == wayland.ExtImageCopyCaptureFrameCapture)
         // Ends would come too often, and a lock for all steps.
         if (isEnd && kind != wayland.ExtSessionLock || kind == wayland.ExtSessionLockManager) && self.chance(4) != 0 return
         self.last = "wish " + wayland.NameOf(kind) + " " + shown(code)
@@ -496,15 +623,83 @@ methods Test {
                 if self.chance(3) == 0 { events.Text("text/plain") } else { events.Letters(self.secret) }
             } else if part == 5 || part == 10 {
                 events.Word(self.partFor(index, kind, number))
-            } else { events.Word(if kind == wayland.WpVirtualKeyboard && number == 0 { 1 } else { self.chance(60) }) }
+            } else { events.Word(if kind == wayland.WpVirtualKeyboard && number == 0 { 1 } else if kind == wayland.ExtImageCopyCaptureManager { self.chance(2) } else { self.chance(60) }) }
             number += 1
         }
         events.End()
         self.send(index, &events)
     }
 
+    // An object that surely has this kind, or 0.
+    fn exact(&self, index usize, kind usize) usize {
+        const id = self.some(index, kind)
+        if id == 0 || id > len(self.programs[index].Kinds) || self.programs[index].Kinds[id - 1] != kind { 0 } else { id }
+    }
+
+    // The next step on the way to a film, or to the next picture of one.
+    fn filming(&self, index usize) void {
+        self.last = "filming"
+        const manager = self.find(index, wayland.ExtImageCopyCaptureManager)
+        if manager == 0 {
+            discard self.tryBind(index, wayland.ExtImageCopyCaptureManager)
+            return
+        }
+        const session = self.exact(index, wayland.ExtImageCopyCaptureSession)
+        const follower = self.exact(index, wayland.ExtImageCopyCaptureCursorSession)
+        const frame = self.exact(index, wayland.ExtImageCopyCaptureFrame)
+        const source = self.exact(index, wayland.ExtImageCaptureSource)
+        const pointer = self.exact(index, wayland.Pointer)
+        var events = wayland.Events {}
+        if frame != 0 && self.chance(2) == 0 {
+            events.Begin(frame, wayland.ExtImageCopyCaptureFrameDestroy)
+        } else if session != 0 && self.chance(6) != 0 {
+            const buffer = self.partFor(index, wayland.ExtImageCopyCaptureFrame, 0)
+            const made = self.made(index, wayland.ExtImageCopyCaptureFrame)
+            events.Begin(session, wayland.ExtImageCopyCaptureSessionCreateFrame)
+            events.Word(made)
+            events.End()
+            events.Begin(made, wayland.ExtImageCopyCaptureFrameAttachBuffer)
+            events.Word(buffer)
+            events.End()
+            events.Begin(made, wayland.ExtImageCopyCaptureFrameCapture)
+        } else if follower != 0 && self.chance(3) != 0 {
+            events.Begin(follower, wayland.ExtImageCopyCaptureCursorSessionGetCaptureSession)
+            events.Word(self.made(index, wayland.ExtImageCopyCaptureSession))
+        } else if source != 0 {
+            const isPointer = pointer != 0 && self.chance(3) == 0
+            events.Begin(manager, if isPointer { 1 } else { 0 })
+            events.Word(self.made(index, if isPointer { wayland.ExtImageCopyCaptureCursorSession } else { wayland.ExtImageCopyCaptureSession }))
+            events.Word(source)
+            events.Word(if isPointer { pointer } else { self.chance(2) })
+        } else {
+            const kind = if self.chance(3) == 0 { wayland.ExtOutputImageCaptureSourceManager } else { wayland.ExtForeignToplevelImageCaptureSourceManager }
+            if self.find(index, wayland.ExtForeignToplevelList) == 0 { discard self.tryBind(index, wayland.ExtForeignToplevelList) }
+            if self.find(index, kind) == 0 { discard self.tryBind(index, kind) }
+            if kind == wayland.ExtForeignToplevelImageCaptureSourceManager && len(self.programs[index].Names) == 0 return
+            const shown = self.partFor(index, kind, 1)
+            events.Begin(self.find(index, kind), 0)
+            events.Word(self.made(index, wayland.ExtImageCaptureSource))
+            events.Word(shown)
+        }
+        events.End()
+        self.send(index, &events)
+    }
+
     fn partFor(&self, index usize, kind usize, number usize) usize {
-        if kind == wayland.WlrScreencopyManager return 7
+        if kind == wayland.WlrScreencopyManager || kind == wayland.ExtOutputImageCaptureSourceManager return 7
+        if kind == wayland.ExtForeignToplevelImageCaptureSourceManager {
+            const count = len(self.programs[index].Names)
+            if count == 0 return 0
+            const which = self.chance(count)
+            return self.programs[index].Names[which]
+        }
+        if kind == wayland.ExtImageCopyCaptureManager return self.some(index, if number == 1 { wayland.ExtImageCaptureSource } else { wayland.Pointer })
+        if kind == wayland.ExtImageCopyCaptureFrame {
+            const wide = self.programs[index].FilmWide
+            const tall = self.programs[index].FilmTall
+            if self.chance(5) != 0 && wide != 0 && wide * tall * 4 <= poolSize return self.canvas(index, wide, tall)
+            return self.some(index, wayland.Buffer)
+        }
         if kind == wayland.ExtSessionLock && number == 2 return 7
         if kind == wayland.WlrScreencopyFrame return self.some(index, wayland.Buffer)
         if kind == wayland.WpPrimarySelectionDevice return if self.chance(4) == 0 { 0 } else { self.some(index, wayland.WpPrimarySelectionSource) }
@@ -532,6 +727,30 @@ fn hasEvent(bytes array.Array<u8>, id usize, code usize) bool {
         at += head.Size
     }
     false
+}
+
+// Whether an object says one thing before another.
+fn orderIn(bytes array.Array<u8>, id usize, first usize, second usize) bool {
+    var at usize = 0
+    var isOver = false
+    while true {
+        const head = wayland.Peek(bytes, at) else { return false }
+        if head.Object == id && head.Code == first { isOver = true }
+        if head.Object == id && head.Code == second return isOver
+        at += head.Size
+    }
+    false
+}
+
+// The first object of the desktop's own that says something, or 0.
+fn firstWith(bytes array.Array<u8>, code usize) usize {
+    var at usize = 0
+    while true {
+        const head = wayland.Peek(bytes, at) else { return 0 }
+        if head.Object >= 0xff000000 && head.Code == code return head.Object
+        at += head.Size
+    }
+    0
 }
 
 // A number from the last event of a kind, by its place there.

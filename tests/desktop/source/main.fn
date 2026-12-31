@@ -17,7 +17,7 @@ const none usize = 0
 const width usize = 320
 const height usize = 200
 const programs usize = 5
-const poolSize usize = 65536
+const poolSize usize = 262144
 const red u32 = 0xffcc2010
 
 // What one program believes to have.
@@ -34,6 +34,10 @@ struct Program {
     Frame usize = 0
     Wide usize = 0
     Tall usize = 0
+    // The size of the last film, and the windows of a list of names.
+    FilmWide usize = 0
+    FilmTall usize = 0
+    Names array.Array<usize> = array.New<usize>()
 }
 
 struct Test {
@@ -49,6 +53,7 @@ struct Test {
     // How many pictures of windows programs got, and the first point of the last one.
     pictures usize = 0
     pictureColor usize = 0
+    films usize = 0
     // The last text that nobody can guess, a token or the name of a window.
     secret array.Array<u8> = array.New<u8>()
     wished usize = 0
@@ -237,6 +242,15 @@ methods Test {
                 if len(self.programs[index].Offers) > 8 { discard self.programs[index].Offers.Remove(0) }
             }
             const kind = if head.Object <= len(self.programs[index].Kinds) { self.programs[index].Kinds[head.Object - 1] } else { none }
+            if kind == wayland.ExtImageCopyCaptureSession && head.Code == wayland.OnExtImageCopyCaptureSessionBufferSize {
+                self.programs[index].FilmWide = usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8)
+                self.programs[index].FilmTall = usize.From(bytes[at + 12]) + (usize.From(bytes[at + 13]) << 8)
+            }
+            if kind == wayland.ExtImageCopyCaptureFrame && head.Code == wayland.OnExtImageCopyCaptureFrameReady { self.films += 1 }
+            if kind == wayland.ExtForeignToplevelList && head.Code == wayland.OnExtForeignToplevelListToplevel {
+                self.programs[index].Names.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
+                if len(self.programs[index].Names) > 8 { discard self.programs[index].Names.Remove(0) }
+            }
             if kind == wayland.XdgActivationToken || kind == wayland.XdgExported {
                 self.secret.Clear()
                 for letter in none..usize.From(bytes[at + 8]) - 1 { self.secret.Push(bytes[at + 12 + letter]) }
@@ -873,7 +887,7 @@ methods Test {
         for index in none..programs { self.leave(index) }
         self.compare(steps)
         expect(self.given == self.returned, "memory stays with the desktop: " + shown(self.given) + " given, " + shown(self.returned) + " back")
-        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels) + ", pictures " + shown(self.pictures) + ", wishes " + shown(self.wished))
+        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels) + ", pictures " + shown(self.pictures) + ", films " + shown(self.films) + ", wishes " + shown(self.wished))
     }
 
     // One window from its beginning to its end.
@@ -1023,12 +1037,17 @@ methods Test {
     }
 
     fn request(&self, index usize, id usize, code usize, words array.Array<usize>) void {
+        self.tell(index, id, code, words)
+        expect(!self.desk.IsOver(self.programs[index].Place), "a right request is refused")
+    }
+
+    // The same after requests by chance, whose program may be over already.
+    fn tell(&self, index usize, id usize, code usize, words array.Array<usize>) void {
         var events = wayland.Events {}
         events.Begin(id, code)
         for at in none..len(words) { events.Word(words[at]) }
         events.End()
         self.send(index, &events)
-        expect(!self.desk.IsOver(self.programs[index].Place), "a right request is refused")
     }
 
     fn read(&self, index usize, offer usize) void {

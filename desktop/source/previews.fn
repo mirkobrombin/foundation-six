@@ -5,8 +5,9 @@ import std.array
 import six.wayland
 
 // Pictures of windows for docks and overviews, after zsingularity_preview_manager_v1, and of the screen, after
-// wlr-screencopy. The program names a window from its list, or a part of the screen, hears how large the picture is, and gives memory for it. It gets a window as it is at that moment, with
-// all its parts and without shadows, also when it was put away or something covers it.
+// wlr-screencopy. The program names a window from its list, or a part of the screen, hears how large the picture is, and
+// gives memory for it. It gets a window as it is at that moment, with all its parts and without shadows, also when it was
+// put away or something covers it.
 
 // What a program was told about a picture that it can ask for.
 struct Preview {
@@ -44,6 +45,15 @@ fn newPreview(client usize, id usize) Preview {
     }
 }
 
+fn blank(width isize, height isize) array.Array<u32> {
+    var points = array.New<u32>()
+    for at in none..toPlain(width) * toPlain(height) {
+        discard at
+        points.Push(0)
+    }
+    points
+}
+
 methods Desktop {
     /// The pictures that programs asked for since the last time.
     fn TakeCopies(&self) array.Array<Copy> {
@@ -55,6 +65,10 @@ methods Desktop {
     /// Tells a program whether its picture is there.
     fn Copied(&self, client usize, id usize, isGood bool) void {
         const isScreen = self.find(client, id).Kind == wayland.WlrScreencopyFrame
+        if self.find(client, id).Kind == wayland.ExtImageCopyCaptureFrame {
+            self.filmed(self.find(client, id).At, isGood)
+            return
+        }
         if !isScreen && self.find(client, id).Kind != wayland.SingularityPreviewFrame return
         if !isGood {
             self.failPreview(client, id)
@@ -227,45 +241,50 @@ methods Desktop {
             return
         }
         const memory = self.pools[picture.Pool].Memory
-        var points = array.New<u32>()
-        for at in none..width * height {
-            discard at
-            points.Push(0)
+        if preview.IsScreen && !changed.IsEmpty() {
+            self.begin(client, id, wayland.OnWlrScreencopyFrameDamage)
+            const seen = changed.Moved(-preview.Area.Left, -preview.Area.Top)
+            for value in [seen.Left, seen.Top, seen.Width(), seen.Height()] { self.signed(client, value) }
+            self.end(client)
         }
-        if preview.IsScreen {
-            // SAFETY: bounds: the points are as many as the target has.
-            unsafe {
-                const target = Target { From = pointerAddress(addressOf(points[0])) Line = width * 4 }
-                const whole = areaAt(0, 0, preview.Width, preview.Height)
-                self.drawBelow(target, whole, preview.Area.Left, preview.Area.Top)
-                if preview.HasPointer { self.drawPointer(target, whole, preview.Area.Left, preview.Area.Top) }
-            }
-            for at in none..len(points) { points[at] = points[at] | 0xff000000 }
-            if !changed.IsEmpty() {
-                self.begin(client, id, wayland.OnWlrScreencopyFrameDamage)
-                const seen = changed.Moved(-preview.Area.Left, -preview.Area.Top)
-                for value in [seen.Left, seen.Top, seen.Width(), seen.Height()] { self.signed(client, value) }
-                self.end(client)
-            }
-            self.copies.Push(Copy {
-                Client = client Id = id Memory = memory.Name Offset = picture.Offset Line = picture.Line Width = width
-                Height = height Points = points
-            })
-            return
-        }
-        // The window can have another size by now, and then a part of the picture stays empty.
-        const inner = self.innerOf(preview.Window)
-        const surface = self.windows[preview.Window].Surface
-        const room = areaAt(0, 0, least(preview.Width, inner.Width()), least(preview.Height, inner.Height()))
-        // SAFETY: bounds: the points are as many as the target has.
-        unsafe {
-            const target = Target { From = pointerAddress(addressOf(points[0])) Line = width * 4 }
-            self.drawSurface(target, room, surface, -inner.Left, -inner.Top)
+        const points = if preview.IsScreen { self.screenPoints(preview.Area, preview.HasPointer) } else {
+            self.windowPoints(preview.Window, preview.Width, preview.Height, false)
         }
         self.copies.Push(Copy {
             Client = client Id = id Memory = memory.Name Offset = picture.Offset Line = picture.Line Width = width
             Height = height Points = points
         })
+    }
+
+    // A part of the screen as it is now.
+    fn screenPoints(self, area Area, hasPointer bool) array.Array<u32> {
+        var points = blank(area.Width(), area.Height())
+        // SAFETY: bounds: the points are as many as the target has.
+        unsafe {
+            const target = Target { From = pointerAddress(addressOf(points[0])) Line = toPlain(area.Width()) * 4 }
+            const whole = areaAt(0, 0, area.Width(), area.Height())
+            self.drawBelow(target, whole, area.Left, area.Top)
+            if hasPointer { self.drawPointer(target, whole, area.Left, area.Top) }
+        }
+        for at in none..len(points) { points[at] = points[at] | 0xff000000 }
+        points
+    }
+
+    // A window with all its parts. It can have another size by now, and then a part of the picture stays empty.
+    fn windowPoints(self, window usize, width isize, height isize, hasPointer bool) array.Array<u32> {
+        var points = blank(width, height)
+        const inner = self.innerOf(window)
+        const surface = self.windows[window].Surface
+        const room = areaAt(0, 0, least(width, inner.Width()), least(height, inner.Height()))
+        // SAFETY: bounds: the points are as many as the target has.
+        unsafe {
+            const target = Target { From = pointerAddress(addressOf(points[0])) Line = toPlain(width) * 4 }
+            self.drawSurface(target, room, surface, -inner.Left, -inner.Top)
+            if hasPointer && !self.windows[window].IsAway {
+                self.drawPointer(target, room, self.surfaces[surface].X + inner.Left, self.surfaces[surface].Y + inner.Top)
+            }
+        }
+        points
     }
 
     // A window is gone, or the picture of it that somebody could still ask for.

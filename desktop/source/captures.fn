@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Films of the screen, of a window, and of the pointer alone, after ext-image-copy-capture. A program names a source,
+// hears how large the pictures of it are, and gives memory for one picture after the other. The first one comes at once,
+// and each other one when something has changed.
+
+// A source that a program made, or a session with it.
+struct Scene {
+    IsUsed bool = false
+    Client usize = 0
+    // The window that it shows, or noWindow once that is gone.
+    IsWindow bool = false
+    Window usize = noWindow
+    // Whether it shows the pointer alone, or the pointer too.
+    IsPointer bool = false
+    HasPointer bool = false
+    // The numbers of the objects, 0 for those that are gone: the source, or the session, its frame, and what tells where
+    // the pointer is.
+    Source usize = 0
+    Session usize = 0
+    Frame usize = 0
+    Follower usize = 0
+    // A follower gives its session once.
+    HadSession bool = false
+    // The size that the program was told.
+    Width isize = 0
+    Height isize = 0
+    // What changed since the last picture, and what the program hears of that with the next one.
+    Changed Area = Area {}
+    Given Area = Area {}
+    HasGiven bool = false
+    // The memory for the next picture, whether the program asked for that, and whether it waits for a change.
+    Buffer usize = 0
+    IsAsked bool = false
+    IsWaiting bool = false
+    // What the program heard of the pointer, and which picture that had.
+    IsInside bool = false
+    X isize = 0
+    Y isize = 0
+    HotX isize = 0
+    HotY isize = 0
+    Shape usize = 0
+}
+
+const failUnknown usize = 0
+const failBuffer usize = 1
+const failStopped usize = 2
+
+methods Desktop {
+    fn addScene(&self, scene Scene) usize {
+        for at in none..len(self.scenes) {
+            if !self.scenes[at].IsUsed {
+                self.scenes[at] = scene
+                return at
+            }
+        }
+        self.scenes.Push(scene)
+        len(self.scenes) - 1
+    }
+
+    // A scene lives as long as one of its objects.
+    fn dropScene(&self, at usize) void {
+        if self.scenes[at].Session == 0 && self.scenes[at].Frame == 0 && self.scenes[at].Follower == 0 { self.scenes[at] = Scene {} }
+    }
+
+    fn askStage(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const isScreen = object.Kind == wayland.ExtOutputImageCaptureSourceManager
+        if object.Kind == wayland.ExtImageCaptureSource {
+            self.scenes[object.At] = Scene {}
+            self.remove(client, id)
+            return
+        }
+        if request.Code != 0 {
+            self.remove(client, id)
+            return
+        }
+        const shown = self.find(client, request.Number(1))
+        if shown.Kind != if isScreen { wayland.Output } else { wayland.ExtForeignToplevelHandle } {
+            self.fail(client, 1, wrongObject, "this is nothing to show")
+            return
+        }
+        const made = request.Number(0)
+        const at = self.addScene(Scene {
+            IsUsed = true Client = client IsWindow = !isScreen Window = if isScreen { noWindow } else { shown.At } Source = made
+        })
+        if !self.add(client, made, wayland.ExtImageCaptureSource, 1, at) { self.scenes[at] = Scene {} }
+    }
+
+    fn askFilm(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        const at = object.At
+        if object.Kind == wayland.ExtImageCopyCaptureManager {
+            if code == wayland.ExtImageCopyCaptureManagerDestroy { self.remove(client, id) } else { self.beginFilm(client, id, request) }
+            return
+        }
+        if object.Kind == wayland.ExtImageCopyCaptureFrame {
+            self.askShot(client, id, at, request)
+            return
+        }
+        if object.Kind == wayland.ExtImageCopyCaptureSession {
+            if code == wayland.ExtImageCopyCaptureSessionDestroy {
+                self.scenes[at].Session = 0
+                self.remove(client, id)
+                self.dropScene(at)
+                return
+            }
+            if self.scenes[at].Frame != 0 {
+                self.fail(client, id, 1, "a session has one frame at a time")
+                return
+            }
+            if !self.add(client, request.Number(0), wayland.ExtImageCopyCaptureFrame, 1, at) return
+            self.scenes[at].Frame = request.Number(0)
+            self.scenes[at].Buffer = 0
+            self.scenes[at].IsAsked = false
+            return
+        }
+        if code == wayland.ExtImageCopyCaptureCursorSessionDestroy {
+            self.scenes[at].Follower = 0
+            self.remove(client, id)
+            self.dropScene(at)
+            return
+        }
+        if self.scenes[at].HadSession {
+            self.fail(client, id, 1, "the pointer has one session")
+            return
+        }
+        if !self.add(client, request.Number(0), wayland.ExtImageCopyCaptureSession, 1, at) return
+        self.scenes[at].HadSession = true
+        self.scenes[at].Session = request.Number(0)
+        self.tellFilm(at)
+    }
+
+    fn beginFilm(&self, client usize, id usize, request wayland.Request) void {
+        const isPointer = request.Code == wayland.ExtImageCopyCaptureManagerCreatePointerCursorSession
+        const source = self.find(client, request.Number(1))
+        if source.Kind != wayland.ExtImageCaptureSource || isPointer && self.find(client, request.Number(2)).Kind != wayland.Pointer {
+            self.fail(client, 1, wrongObject, "this is no source of pictures")
+            return
+        }
+        if !isPointer && request.Number(2) > 1 {
+            self.fail(client, id, 1, "nobody knows this option")
+            return
+        }
+        const made = request.Number(0)
+        const at = self.addScene(Scene {
+            IsUsed = true Client = client IsWindow = self.scenes[source.At].IsWindow Window = self.scenes[source.At].Window
+            IsPointer = isPointer HasPointer = !isPointer && request.Number(2) == 1
+            Session = if isPointer { 0 } else { made } Follower = if isPointer { made } else { 0 }
+        })
+        const kind = if isPointer { wayland.ExtImageCopyCaptureCursorSession } else { wayland.ExtImageCopyCaptureSession }
+        if !self.add(client, made, kind, 1, at) {
+            self.scenes[at] = Scene {}
+            return
+        }
+        if !isPointer { self.tellFilm(at) }
+    }
+
+    fn askShot(&self, client usize, id usize, at usize, request wayland.Request) void {
+        const code = request.Code
+        if code == wayland.ExtImageCopyCaptureFrameDestroy {
+            self.scenes[at].Frame = 0
+            self.scenes[at].IsWaiting = false
+            self.remove(client, id)
+            self.dropScene(at)
+            return
+        }
+        if self.scenes[at].IsAsked {
+            self.fail(client, id, 3, "a frame is one picture")
+            return
+        }
+        if code == wayland.ExtImageCopyCaptureFrameAttachBuffer {
+            self.scenes[at].Buffer = request.Number(0)
+            return
+        }
+        if code == wayland.ExtImageCopyCaptureFrameDamageBuffer {
+            // The program always gets the whole picture.
+            if request.Signed(0) < 0 || request.Signed(1) < 0 || request.Signed(2) <= 0 || request.Signed(3) <= 0 {
+                self.fail(client, id, 2, "this is no part of a picture")
+            }
+            return
+        }
+        if self.scenes[at].Buffer == 0 {
+            self.fail(client, id, 1, "a frame has no memory")
+            return
+        }
+        self.scenes[at].IsAsked = true
+        // `settleFilms` gives the picture.
+        self.scenes[at].IsWaiting = true
+    }
+
+    fn isStopped(self, at usize) bool { self.scenes[at].IsWindow && self.scenes[at].Window == noWindow }
+
+    // The part of the screen that a scene shows, empty for a window that is not there.
+    fn stageOf(self, at usize) Area {
+        if !self.scenes[at].IsWindow return self.screen()
+        const window = self.scenes[at].Window
+        if window == noWindow || self.lock.IsOn || self.windows[window].IsAway return Area {}
+        const surface = self.windows[window].Surface
+        self.innerOf(window).Moved(self.surfaces[surface].X, self.surfaces[surface].Y)
+    }
+
+    // The picture of the pointer without what it drags. One without points counts as the arrow.
+    fn handSize(self) Area {
+        if self.seat.Pointer != 0 && self.surfaces[self.seat.Pointer - 1].Width > 0 {
+            return areaAt(0, 0, self.surfaces[self.seat.Pointer - 1].Width, self.surfaces[self.seat.Pointer - 1].Height)
+        }
+        areaAt(0, 0, arrowWidth, arrowHeight)
+    }
+
+    fn filmSize(self, at usize) Area {
+        if self.scenes[at].IsPointer return self.handSize()
+        if !self.scenes[at].IsWindow return self.screen()
+        const inner = self.innerOf(self.scenes[at].Window)
+        areaAt(0, 0, most(inner.Width(), 1), most(inner.Height(), 1))
+    }
+
+    // Says how large the memory for a picture has to be, and of which kind.
+    fn tellFilm(&self, at usize) void {
+        const client = self.scenes[at].Client
+        const id = self.scenes[at].Session
+        if self.isStopped(at) {
+            self.begin(client, id, wayland.OnExtImageCopyCaptureSessionStopped)
+            self.end(client)
+            return
+        }
+        const size = self.filmSize(at)
+        self.scenes[at].Width = size.Width()
+        self.scenes[at].Height = size.Height()
+        self.scenes[at].Changed = size
+        self.begin(client, id, wayland.OnExtImageCopyCaptureSessionBufferSize)
+        self.word(client, toPlain(size.Width()))
+        self.word(client, toPlain(size.Height()))
+        self.end(client)
+        // The better kind comes first. The screen covers all, and the others do not.
+        const isWhole = !self.scenes[at].IsPointer && !self.scenes[at].IsWindow
+        for format in if isWhole { [none + 1, 0] } else { [none, 1] } {
+            self.begin(client, id, wayland.OnExtImageCopyCaptureSessionShmFormat)
+            self.word(client, format)
+            self.end(client)
+        }
+        self.begin(client, id, wayland.OnExtImageCopyCaptureSessionDone)
+        self.end(client)
+    }
+
+    // Something about a surface changed, whether somebody sees it or not.
+    fn touchFilms(&self, at usize) void {
+        if len(self.scenes) == 0 return
+        var highest = at
+        while self.surfaces[highest].Role == rolePart && self.surfaces[highest].Parent != 0 { highest = self.surfaces[highest].Parent - 1 }
+        for place in none..len(self.scenes) {
+            const scene = self.scenes[place]
+            const isShown = if scene.IsPointer { self.seat.Pointer == highest + 1 } else {
+                scene.IsWindow && scene.Window != noWindow && self.windows[scene.Window].Surface == highest
+            }
+            if scene.IsUsed && isShown { self.scenes[place].Changed = areaAt(0, 0, scene.Width, scene.Height) }
+        }
+    }
+
+    // A part of the screen will be drawn again.
+    fn changeFilms(&self, area Area) void {
+        for at in none..len(self.scenes) {
+            const scene = self.scenes[at]
+            if !scene.IsUsed || scene.IsPointer continue
+            if !scene.IsWindow { self.scenes[at].Changed = scene.Changed.Joined(area) } else if scene.HasPointer &&
+                !area.Within(self.stageOf(at)).IsEmpty() { self.scenes[at].Changed = areaAt(0, 0, scene.Width, scene.Height) }
+        }
+    }
+
+    // Tells what became different, and gives the pictures that programs wait for.
+    fn settleFilms(&self) void {
+        for at in none..len(self.scenes) {
+            if !self.scenes[at].IsUsed || self.scenes[at].Source != 0 continue
+            if self.scenes[at].Session != 0 && !self.isStopped(at) {
+                const size = self.filmSize(at)
+                if size.Width() != self.scenes[at].Width || size.Height() != self.scenes[at].Height { self.tellFilm(at) }
+            }
+            if self.scenes[at].IsPointer { self.followPointer(at) }
+            if self.scenes[at].IsWaiting { self.giveFilm(at) }
+        }
+    }
+
+    fn followPointer(&self, at usize) void {
+        const stage = self.stageOf(at)
+        const isInside = !self.pointerArea().Within(stage).IsEmpty()
+        const isNew = isInside && !self.scenes[at].IsInside
+        const isGone = !isInside && self.scenes[at].IsInside
+        const client = self.scenes[at].Client
+        const id = self.scenes[at].Follower
+        self.scenes[at].IsInside = isInside
+        if self.scenes[at].Shape != self.seat.Pointer {
+            self.scenes[at].Shape = self.seat.Pointer
+            self.scenes[at].Changed = areaAt(0, 0, self.scenes[at].Width, self.scenes[at].Height)
+        }
+        if id == 0 return
+        if isNew || isGone {
+            self.begin(client, id, if isNew { wayland.OnExtImageCopyCaptureCursorSessionEnter } else { wayland.OnExtImageCopyCaptureCursorSessionLeave })
+            self.end(client)
+        }
+        if !isInside return
+        const x = self.seat.X - stage.Left
+        const y = self.seat.Y - stage.Top
+        const hotX = if self.seat.Pointer == 0 { zero } else { self.seat.HotX }
+        const hotY = if self.seat.Pointer == 0 { zero } else { self.seat.HotY }
+        if isNew || x != self.scenes[at].X || y != self.scenes[at].Y {
+            self.begin(client, id, wayland.OnExtImageCopyCaptureCursorSessionPosition)
+            self.signed(client, x)
+            self.signed(client, y)
+            self.end(client)
+        }
+        if isNew || hotX != self.scenes[at].HotX || hotY != self.scenes[at].HotY {
+            self.begin(client, id, wayland.OnExtImageCopyCaptureCursorSessionHotspot)
+            self.signed(client, hotX)
+            self.signed(client, hotY)
+            self.end(client)
+        }
+        self.scenes[at].X = x
+        self.scenes[at].Y = y
+        self.scenes[at].HotX = hotX
+        self.scenes[at].HotY = hotY
+    }
+
+    fn failFilm(&self, at usize, why usize) void {
+        const client = self.scenes[at].Client
+        self.scenes[at].IsWaiting = false
+        self.begin(client, self.scenes[at].Frame, wayland.OnExtImageCopyCaptureFrameFailed)
+        self.word(client, why)
+        self.end(client)
+    }
+
+    // Gives a picture when there is something new to see.
+    fn giveFilm(&self, at usize) void {
+        const scene = self.scenes[at]
+        const object = self.find(scene.Client, scene.Buffer)
+        if self.isStopped(at) {
+            self.failFilm(at, failStopped)
+            return
+        }
+        var isFitting = object.Kind == wayland.Buffer
+        if isFitting {
+            const buffer = self.buffers[object.At]
+            isFitting = buffer.Pool != noPool && buffer.Width == toPlain(scene.Width) && buffer.Height == toPlain(scene.Height)
+        }
+        if !isFitting {
+            self.failFilm(at, failBuffer)
+            return
+        }
+        // Nobody sees the windows of a locked screen, and a pointer elsewhere has nothing to show.
+        if scene.IsPointer && !scene.IsInside return
+        if scene.IsWindow && !scene.IsPointer && self.lock.IsOn {
+            if !scene.HasGiven { self.failFilm(at, failUnknown) }
+            return
+        }
+        if scene.Changed.IsEmpty() return
+        const buffer = self.buffers[object.At]
+        const memory = self.pools[buffer.Pool].Memory
+        self.scenes[at].IsWaiting = false
+        self.scenes[at].Given = scene.Changed.Within(areaAt(0, 0, scene.Width, scene.Height))
+        self.scenes[at].Changed = Area {}
+        const points = if scene.IsPointer { self.handPoints(scene.Width, scene.Height) } else if scene.IsWindow {
+            self.windowPoints(scene.Window, scene.Width, scene.Height, scene.HasPointer)
+        } else { self.screenPoints(self.screen(), scene.HasPointer) }
+        self.copies.Push(Copy {
+            Client = scene.Client Id = scene.Frame Memory = memory.Name Offset = buffer.Offset Line = buffer.Line
+            Width = buffer.Width Height = buffer.Height Points = points
+        })
+    }
+
+    fn handPoints(self, width isize, height isize) array.Array<u32> {
+        var points = blank(width, height)
+        // SAFETY: bounds: the points are as many as the target has.
+        unsafe {
+            const target = Target { From = pointerAddress(addressOf(points[0])) Line = toPlain(width) * 4 }
+            const isArrow = self.seat.Pointer == 0
+            const left = self.seat.X - if isArrow { zero } else { self.seat.HotX }
+            const top = self.seat.Y - if isArrow { zero } else { self.seat.HotY }
+            self.drawHand(target, areaAt(0, 0, width, height), left, top)
+        }
+        points
+    }
+
+    fn filmed(&self, at usize, isGood bool) void {
+        const client = self.scenes[at].Client
+        const id = self.scenes[at].Frame
+        if !isGood {
+            self.scenes[at].Changed = areaAt(0, 0, self.scenes[at].Width, self.scenes[at].Height)
+            self.failFilm(at, failUnknown)
+            return
+        }
+        self.scenes[at].HasGiven = true
+        self.begin(client, id, wayland.OnExtImageCopyCaptureFrameTransform)
+        self.word(client, 0)
+        self.end(client)
+        const given = self.scenes[at].Given
+        self.begin(client, id, wayland.OnExtImageCopyCaptureFrameDamage)
+        for value in [given.Left, given.Top, given.Width(), given.Height()] { self.signed(client, value) }
+        self.end(client)
+        self.begin(client, id, wayland.OnExtImageCopyCaptureFramePresentationTime)
+        const seconds = self.Moment / nanosecond
+        for value in [seconds >> 32, seconds, self.Moment % nanosecond] { self.word(client, value) }
+        self.end(client)
+        self.begin(client, id, wayland.OnExtImageCopyCaptureFrameReady)
+        self.end(client)
+    }
+
+    // A window is gone, and so is every film of it.
+    fn stopFilms(&self, window usize) void {
+        for at in none..len(self.scenes) {
+            if !self.scenes[at].IsUsed || self.scenes[at].Window != window continue
+            self.scenes[at].Window = noWindow
+            if self.scenes[at].IsWaiting { self.failFilm(at, failStopped) }
+            if self.scenes[at].Session != 0 { self.tellFilm(at) }
+        }
+    }
+
+    fn forgetFilms(&self, client usize) void {
+        for at in none..len(self.scenes) { if self.scenes[at].IsUsed && self.scenes[at].Client == client { self.scenes[at] = Scene {} } }
+    }
+}
