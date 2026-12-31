@@ -71,7 +71,7 @@ What differs from Linux:
   sets, and can be sent. They stand for whole processes, never for one thread, and `pidfd_getfd` is missing.
 - What lies in a pipe with a name is lost when nobody has it open any more, as on Linux.
 
-`same.sh calls`, `same.sh given`, `same.sh ends`, `same.sh scripts`, and `same.sh watch` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
+`same.sh calls`, `same.sh given`, `same.sh ends`, `same.sh scripts`, `same.sh arrive`, and `same.sh watch` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
 make and tar, with the same words on Linux and on SIX.
 
 ## Windows
