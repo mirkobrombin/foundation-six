@@ -216,7 +216,8 @@ class Pane:
         self.across, self.down = wide + 2 * margin, high + 2 * margin
         # The desktop puts the first window a little above the middle.
         self.corner = max(0, (screen.width - wide) // 2 - 64), max(0, (screen.height - high) // 2 - 64)
-        self.pointer = 0, 0
+        # Where the desktop puts the pointer when it begins.
+        self.pointer = screen.width // 2, screen.height // 2
 
     def move(self, x, y):
         """Puts the pointer on a point of the screen."""

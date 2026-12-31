@@ -139,7 +139,8 @@ total = 0
 for byte in keymap:
     total = (total * 31 + byte) & 0xFFFFFFFF
 width, height = map(int, until("compositor: begins").split()[3:])
-pointer, order = (0, 0), [0, 1, 2]
+# The pointer begins in the middle.
+pointer, order = (width // 2, height // 2), [0, 1, 2]
 places = {}
 for pane in order:
     # In the middle, each a little lower than the one before.

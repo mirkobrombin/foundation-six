@@ -90,7 +90,8 @@ def compare(pixels):
             good[left * 3:(left + own) * 3] = rows[y - top]
         line = pixels[y * width * 3:(y + 1) * width * 3]
         if line != good:
-            bad += sum(line[x * 3:x * 3 + 3] != good[x * 3:x * 3 + 3] and not (x < arrow[0] and y < arrow[1])
+            bad += sum(line[x * 3:x * 3 + 3] != good[x * 3:x * 3 + 3] and not (
+                           0 <= x - width // 2 < arrow[0] and 0 <= y - height // 2 < arrow[1])
                        for x in range(width))
     return bad, begun
 

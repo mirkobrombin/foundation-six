@@ -264,6 +264,8 @@ def main():
         side = Six(sys.argv[2], sys.argv[3], folder, sys.argv[5:])
     side.isLarge = False
     find(side)
+    # Each desktop begins with the pointer somewhere else.
+    side.move(0, 0)
     wrong = 0
     for name, what in steps:
         for one in what:
