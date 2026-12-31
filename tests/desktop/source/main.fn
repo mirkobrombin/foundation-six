@@ -576,6 +576,7 @@ methods Test {
         self.request(1, 0xff000000, wayland.WlrForeignToplevelHandleClose, array.New<usize>())
         expect(self.heard(0, [window, wayland.OnXdgToplevelClose]) != 0, "a window does not hear that a list wants to close it")
         discard self.heard(1, [none, none])
+        self.askKeys(1, panel)
         self.menuOf(1, panel)
         self.close(0)
         expect(self.heard(1, [none + 0xff000000, wayland.OnWlrForeignToplevelHandleClosed]) != 0, "a list keeps a window that is gone")
@@ -591,6 +592,30 @@ methods Test {
         var found usize = 0
         for at in none..width * height { if usize.From(self.whole[at]) == color { found += 1 } }
         found
+    }
+
+    // A panel gets the keys when it wants them like a window, and when it wants them always nobody else does.
+    fn askKeys(&self, index usize, panel usize) void {
+        const other usize = 1 - index
+        const mine = self.made(index, wayland.Keyboard)
+        const theirs = self.made(other, wayland.Keyboard)
+        self.request(index, 6, wayland.SeatGetKeyboard, listOf([mine]))
+        self.request(other, 6, wayland.SeatGetKeyboard, listOf([theirs]))
+        const surface = self.find(index, wayland.Surface)
+        for how in [none + 2, 1] {
+            discard self.heard(other, [none, none])
+            self.request(index, panel, wayland.WlrLayerSurfaceSetKeyboardInteractivity, listOf([how]))
+            self.request(index, surface, wayland.SurfaceCommit, array.New<usize>())
+            expect(self.heard(other, [theirs, wayland.OnKeyboardLeave]) != 0, "a window keeps the keys that a panel wants")
+            expect(self.heard(index, [mine, wayland.OnKeyboardEnter]) != 0, "a panel does not get the keys")
+            self.request(index, 0xff000000, wayland.WlrForeignToplevelHandleActivate, listOf([none + 7]))
+            const got = self.heard(other, [theirs, wayland.OnKeyboardEnter]) != 0
+            expect(got == (how == 2), "a panel does not keep the keys as it wanted")
+            self.request(index, panel, wayland.WlrLayerSurfaceSetKeyboardInteractivity, listOf([none]))
+            self.request(index, surface, wayland.SurfaceCommit, array.New<usize>())
+            expect(got || self.heard(other, [theirs, wayland.OnKeyboardEnter]) != 0, "a window does not get the keys back")
+            discard self.heard(index, [none, none])
+        }
     }
 
     // A menu that opens below a panel.
