@@ -13,7 +13,9 @@ const stackRoom usize = 0x800000
 const interpreterFrom usize = 0x7f << 40
 // Behind the files that the process has open.
 const programFrom usize = 0x6555 << 32
-const mostScripts usize = 4
+const mostScripts usize = 5
+// How much of the first line of a script counts.
+const lineRoom usize = 256
 
 /// A program file that is open and shown.
 struct Image {
@@ -195,23 +197,51 @@ fn addList(&texts Texts, list usize) usize {
     count
 }
 
-// The first line of a script names the program that reads it, and one word for it.
+// The first line of a script names the program that reads it, and the rest of the line is one word for it. As on Linux
+// only 256 bytes count, a line without an end has to end the name before the last of them, and zeros end both. Gives
+// how many words there are, or an error.
 fn scriptWords(image Image, &texts Texts) usize {
-    var at usize = 2
-    var count usize = 0
-    while count < 2 {
-        while at < image.Size && byte(image.At + at) == 32 { at += 1 }
-        const from = at
-        while at < image.Size && at < 256 && byte(image.At + at) != 10 &&
-            (count == 1 || byte(image.At + at) != 32) { at += 1 }
-        if at == from break
-        if texts.At + at - from + 1 > argumentsFrom + mostArguments return 0
-        copy(texts.At, image.At + from, at - from)
-        setByte(texts.At + at - from, 0)
-        texts.At += at - from + 1
-        count += 1
+    var end usize = 2
+    while end < lineRoom && end < image.Size && byte(image.At + end) != 10 { end += 1 }
+    const isShort = end == image.Size
+    const isCut = !isShort && end == lineRoom
+    if isCut { end -= 1 }
+    while end > 2 && isGap(byte(image.At + end - 1)) { end -= 1 }
+    const from = afterGaps(image, 2, end)
+    if from == end {
+        // Behind the last byte of a short file is a zero, and nobody can run what has no name.
+        return fail(if isShort { session.Denied } else { session.NotProgram })
     }
-    count
+    const until = endOfWord(image, from, end, true)
+    if isCut && until == end return fail(session.NotProgram)
+    if until == from return fail(session.Denied)
+    addWord(image, from, until, &texts)
+    const second = afterGaps(image, until, end)
+    const last = endOfWord(image, second, end, false)
+    if last == second return 1
+    addWord(image, second, last, &texts)
+    2
+}
+
+fn isGap(letter usize) bool { letter == 32 || letter == 9 }
+
+fn afterGaps(image Image, from usize, end usize) usize {
+    var at = from
+    while at < end && isGap(byte(image.At + at)) { at += 1 }
+    at
+}
+
+fn endOfWord(image Image, from usize, end usize, isName bool) usize {
+    var at = from
+    while at < end && byte(image.At + at) != 0 && !(isName && isGap(byte(image.At + at))) { at += 1 }
+    at
+}
+
+// The words of a script have a page, which is more than they can fill.
+fn addWord(image Image, from usize, end usize, &texts Texts) void {
+    copy(texts.At, image.At + from, end - from)
+    setByte(texts.At + end - from, 0)
+    texts.At += end - from + 1
 }
 
 fn freeArguments() void {
@@ -238,15 +268,15 @@ fn run(name usize, given usize, variables usize) usize {
     // The name of a script takes the place of the first text of the list.
     var scripts usize = 0
     var script = name
-    while why == 0 && image.Size > 2 && (half(image.At) & 0xffff) == 0x2123 {
+    while why == 0 && image.Size > 1 && (half(image.At) & 0xffff) == 0x2123 {
         const next = argumentsFrom + mostArguments + scripts * page
         var words = Texts { At = next Arguments = 0 Variables = 0 Name = next }
         const count = scriptWords(image, &words)
         discard closeNumber(image.Number)
         image.Number = fail(session.NotProgram)
         scripts += 1
-        if count == 0 || scripts > mostScripts {
-            why = session.TooDeep
+        if failed(count) || scripts > mostScripts {
+            why = if failed(count) { ~count + 1 } else { session.TooDeep }
             break
         }
         setWord(argumentsFrom + mostArguments + scripts * page - 8, count)
