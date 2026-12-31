@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.rules
+
+import std.atomic
+import six.alone
+import six.call
+
+// Memory that this program keeps for copies of itself. Page N of what lies beneath holds the number 1000 + N.
+
+const changed usize = 64
+const over usize = 128
+const backed usize = 600
+const list usize = 4 << 40
+const sheet usize = list + page
+
+@layout(c)
+struct Kept {
+    Memory usize
+    Door usize
+    Gate usize
+}
+
+export c var kept Kept as six_rules_kept = Kept {}
+
+fn part(offset usize, to usize, size usize) call.Part {
+    call.Part { Offset = offset To = to Size = size }
+}
+
+// What the copies do, by the number of their start.
+extern c fn using(number usize) never as six_rules_using {
+    const at = place + 5 * page
+    var bytes = [none, none]
+    // SAFETY: the parent wrote the numbers before this copy began, and the parts lie within the list.
+    unsafe {
+        // It has no handles of its parent, but sees the memory.
+        const memory = must(call.HandleAt(place, call.Read | call.Write), "a handle for kept memory")
+        const parts = [part(9 * page + 8, pointerAddress(addressOf(bytes[0])), 16)]
+        if number == 1 {
+            expect(read(at) == 1005 && read(at + page) == 1006, "the wrong page came")
+            expect(read(place + 700 * page) == 0, "a page behind the end is not zeros")
+            write(at, 7)
+            write(place + 701 * page, 8)
+        }
+        if number == 2 {
+            // The request itself waits for the page, in both directions.
+            discard must(call.ReadMemory(memory, addressOf(parts[0]), 1), "to read a page that is not there")
+            expect(bytes[0] == 1009, "the wrong bytes came")
+            bytes[0] = 99
+            discard must(call.WriteMemory(memory, addressOf(parts[0]), 1, 0), "to write")
+            const refusedPart = [part(513 * page, pointerAddress(addressOf(bytes[0])), 8)]
+            expect(why(call.ReadMemory(memory, addressOf(refusedPart[0]), 1)) == 2, "a page came that nobody gave")
+            // Requests that take their numbers from such memory wait for it as well.
+            expect(why(call.Wait(*pointerFromAddress<*atomic.Atomic<u32>>(place + 20 * page), 5, 0)) == 4, "a number was not looked at")
+        }
+        if number == 3 {
+            write(place + 3 * page, 33)
+            discard must(call.Erase(memory, 3, 1000), "to cut memory")
+            expect(read(place + 3 * page) == 0 && read(at) == 0, "what was cut came back")
+            write(at, 55)
+            discard must(call.Erase(memory, 1, 2), "to clear a page")
+            expect(read(place + page) == 0, "a cleared page has something")
+        }
+        if number == 4 {
+            for each in none..499 { expect(read(place + (each + 1) * page) == 1001 + each, "a page is wrong") }
+        }
+    }
+    call.LeaveThread()
+}
+
+// Answers a copy until it ended, and gives how often it asked for a page. It gets all but one page.
+fn serveKept(number usize, stack usize) usize {
+    var asked usize = 0
+    // SAFETY: this thread alone uses the numbers and the sheet.
+    unsafe {
+        const program = newCopy(purse)
+        discard must(call.Watch(program, kept.Gate, over), "to watch a program")
+        discard must(call.StartIn(program, address(using), stack, number), "to start a copy")
+        var message = call.Empty()
+        var told = why(call.Listen(kept.Door, &message))
+        while true {
+            if told == 6 {
+                if (message.Words[0] & over) != 0 break
+                told = why(call.Listen(kept.Door, &message))
+                continue
+            }
+            const at = message.Words[1]
+            expect(told == 0 && message.Words[0] == call.Lacks, "nobody asked for a page")
+            asked += 1
+            if message.Words[2] == 0 && at != 513 {
+                write(sheet, 1000 + at)
+                write(sheet + 8, 1000 + at)
+                discard must(call.Supply(kept.Memory, at, 1, sheet), "to supply a page")
+                message.Words[0] = 0
+            } else { message.Words[0] = 1 }
+            told = why(call.Answer(kept.Door, &message))
+        }
+        discard must(call.Drop(program), "to forget a program")
+        return asked
+    }
+}
+
+fn collect(wanted [4]usize, count usize) void {
+    // SAFETY: this thread alone uses the numbers.
+    unsafe {
+        expect(must(call.Collect(kept.Memory, 0, list, 64), "to collect") == count, "the wrong pages changed")
+        for index in none..count { expect(read(list + index * 8) == wanted[index], "another page changed") }
+        expect(must(call.Collect(kept.Memory, 0, list, 64), "to collect") == 0, "a page changed twice")
+        expect(must(call.LookChanged(kept.Memory), "to look") == 0, "something still changed")
+    }
+}
+
+fn shedAll() void {
+    // SAFETY: this thread alone uses the numbers.
+    unsafe {
+        var next usize = 1
+        while next != 0 { next = must(call.Shed(kept.Memory, next, true), "to shed") }
+    }
+}
+
+fn checkKept() void {
+    const before = must(call.Look(purse), "to look at a purse")
+    // SAFETY: the copies begin after these numbers were written.
+    unsafe {
+        kept.Door = must(call.NewDoor(), "a door")
+        kept.Gate = must(call.NewGate(kept.Door, 0), "a gate")
+        kept.Memory = must(call.NewKept(kept.Gate, 1000, changed, backed), "kept memory")
+        const weak = must(call.Copy(kept.Memory, call.Read | call.Write), "a copy")
+        expect(why(call.Shed(weak, 1, true)) == 2, "somebody else shed pages")
+        discard must(show(call.None, list, 2, call.Read | call.Write, false), "memory of its own")
+        discard must(show(kept.Memory, place, 1000, call.Read | call.Write, false), "to show memory")
+        const stack = newStack(0)
+        expect(serveKept(1, stack) == 2, "a page was asked for twice")
+        expect(read(place + 5 * page) == 7, "a change is not seen")
+        collect([5, 701, none, none], 2)
+        expect(serveKept(2, stack) == 3, "a request did not ask")
+        collect([9, none, none, none], 1)
+        shedAll()
+        expect(must(call.LookPresent(kept.Memory), "to look") == 1, "a page stayed that nobody needs")
+        expect(serveKept(3, stack) == 1, "a cut page was asked for")
+        expect(why(call.Collect(kept.Memory, 0, list, 64)) == 4, "a cut was not told")
+        expect(must(call.TakeZeros(kept.Memory), "to ask for zeros") == 3, "the cut is wrong")
+        collect([1, 3, 5, none], 3)
+        discard must(call.Drop(kept.Memory), "to drop memory")
+        hide(place, 1000)
+        kept.Memory = must(call.NewKept(kept.Gate, 1000, changed, backed), "kept memory")
+        discard must(show(kept.Memory, place, 1000, call.Read, false), "to show memory")
+        expect(serveKept(4, stack) == 499, "a page was not asked for once")
+        shedAll()
+        expect(serveKept(4, stack) == 499, "a page did not go")
+        hide(place, 1000)
+        waitForNote(kept.Door, changed)
+        expect(must(call.LookUsers(kept.Memory), "to look") == 1, "somebody still has the memory")
+        hide(stack - 0x8000, 8)
+        hide(list, 2)
+        discard must(call.Drop(weak), "to drop a copy")
+        discard must(call.Drop(kept.Memory), "to drop memory")
+        discard must(call.Drop(kept.Gate), "to drop a gate")
+        discard must(call.Drop(kept.Door), "to drop a door")
+    }
+    expect(must(call.Look(purse), "to look at a purse") < before + 0x80000, "memory got lost")
+    call.Say("rules: pages came when they were needed, and went back\n")
+}

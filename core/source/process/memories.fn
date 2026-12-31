@@ -37,39 +37,20 @@ fn NewFixed(purse *Purse, from usize, size usize, rights usize) *Memory {
     }
 }
 
-// The frame of a page, or 0. With `make` a missing one is added. The caller holds the lock. The tables
-// get one more level when a page needs it, so large memory with little in it costs little.
+// The frame of a page, or 0. With `make` a missing one is added. The caller holds the lock.
 fn frameIn(shown *Memory, index usize, make bool) usize {
-    // SAFETY: bounds: each index stays within its table. The core reaches all frames.
+    // SAFETY: the core reaches all frames, and the lock guards the tables.
     unsafe {
         if index >= (*shown).Size return 0
         if (*shown).Fixed != 0 return (*shown).Root + index * memory.FrameSize
-        while index >> (*shown).Levels * 9 != 0 {
-            if !make return 0
-            if (*shown).Root != 0 {
-                const above = paidFrame((*shown).Object.Purse)
-                if above == 0 return 0
-                *pointerFromAddress<*usize>(memory.Reach(above)) = (*shown).Root
-                (*shown).Root = above
-            }
-            (*shown).Levels += 1
+        const place = slotFor(shown, index, make)
+        if isNull(place) return 0
+        if *place == 0 && make {
+            *place = paidFrame((*shown).Object.Purse)
+            if *place != 0 { (*shown).Pages += 1 }
         }
-        var level = (*shown).Levels
-        var place = addressOf((*shown).Root)
-        while true {
-            if *place == 0 {
-                if !make return 0
-                const added = paidFrame((*shown).Object.Purse)
-                if added == 0 return 0
-                *place = added
-            }
-            if level == 0 return *place
-            level -= 1
-            place = pointerFromAddress<*usize>(
-                memory.Reach(*place) + (index >> level * 9 & 511) * 8)
-        }
+        return wholeFrame(*place)
     }
-    0
 }
 
 fn paidFrame(purse *Purse) usize {
@@ -92,6 +73,9 @@ fn endMemory(shown *Memory) void {
     // SAFETY: nobody uses the memory any more.
     unsafe {
         const object = addressOf((*shown).Object)
+        const keeper = (*shown).Keeper
+        (*shown).Keeper = null<*Gate>()
+        if !isNull(keeper) { letGo(addressOf((*keeper).Object)) }
         if (*shown).Fixed != 0 || (*shown).Root == 0 {
             bury(object)
             return
@@ -114,9 +98,9 @@ fn endPart(object *Object, root *usize, levels usize) bool {
         var over = true
         // Without tables there is a single page, which programs may still show.
         if levels == 0 {
-            memory.DropFrame(*root)
+            memory.DropFrame(wholeFrame(*root))
             count = 1
-        } else { over = memory.EndTree(*root, levels, &count) }
+        } else { over = memory.EndTree(wholeFrame(*root), levels, &count) }
         if over { *root = 0 }
         const purse = (*object).Purse
         if !isNull(purse) { refundPurse(purse, count * memory.FrameSize) }
@@ -128,13 +112,19 @@ fn endPart(object *Object, root *usize, levels usize) bool {
 // is cleared where it is, so everybody sees the same. Gives the page where it stopped, so that a long
 // stretch ends in several parts.
 fn emptyPages(shown *Memory, from usize, end usize) usize {
+    // SAFETY: the epoch keeps the memory.
+    unsafe { memory.Take(addressOf((*shown).Lock)) }
+    emptyLocked(shown, from, end)
+}
+
+// The same with the lock of the memory, which it gives back.
+fn emptyLocked(shown *Memory, from usize, end usize) usize {
     var at = from
     var turns usize = 0
     var count usize = 0
     // SAFETY: bounds: each index stays within its table. The lock guards the tables, and the core reaches
     // all frames.
     unsafe {
-        memory.Take(addressOf((*shown).Lock))
         const levels = (*shown).Levels
         while at < end && turns < 64 {
             if at >> levels * 9 != 0 || (*shown).Root == 0 {
@@ -145,9 +135,9 @@ fn emptyPages(shown *Memory, from usize, end usize) usize {
             var place = addressOf((*shown).Root)
             while level != 0 && *place != 0 {
                 level -= 1
-                place = pointerFromAddress<*usize>(memory.Reach(*place) + (at >> level * 9 & 511) * 8)
+                place = pointerFromAddress<*usize>(memory.Reach(wholeFrame(*place)) + (at >> level * 9 & 511) * 8)
             }
-            const frame = *place
+            const frame = wholeFrame(*place)
             turns += 1
             if frame == 0 {
                 // Nothing is there as far as this empty place reaches.
@@ -158,7 +148,11 @@ fn emptyPages(shown *Memory, from usize, end usize) usize {
                 *place = 0
                 memory.DropFrame(frame)
                 count += 1
-            } else { bytes.Clear(memory.Reach(frame), memory.FrameSize) }
+                (*shown).Pages -= 1
+            } else {
+                bytes.Clear(memory.Reach(frame), memory.FrameSize)
+                if isKept(shown) { markChanged(shown, at) }
+            }
             at += 1
         }
         memory.Drop(addressOf((*shown).Lock))
@@ -243,7 +237,7 @@ fn fill(program *Program, address usize, code usize) bool {
             return fillOwn(program, page, count)
         }
         const good = if entry == 0 { fillShown(program, region, page, writing) } else {
-            changeEntry(program, region, place, entry, writing)
+            changeEntry(program, region, page, place, entry, writing)
         }
         memory.Drop(addressOf((*program).Lock))
         return good
@@ -315,7 +309,9 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
         const first = offsetAt(region, page)
         var count = aheadFor(region, page)
         const private = (*region).Private != 0
-        const kind usize = if (*shown).Fixed == 0 { 0 } else { memory.Uncounted | deviceBits(shown) }
+        const kept = isKept(shown)
+        const other usize = if kept { memory.Kept } else { 0 }
+        const kind usize = if (*shown).Fixed == 0 { other } else { memory.Uncounted | deviceBits(shown) }
         const marks = kind | if private { memory.Borrowed } else { 0 }
         // A private page can only be read until it has its own copy.
         const rights = if private { (*region).Rights & ~RightWrite } else { (*region).Rights }
@@ -326,10 +322,15 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
         if first >= last { count = 0 } else { if count > last - first { count = last - first } }
         var used usize = 0
         while used < count && memory.EntryAt(place + used * 8) == 0 {
-            const frame = frameIn(shown, first + used, used == 0 || used < fresh)
+            const isNew = used < fresh && (!kept || isZeros(shown, first + used))
+            const frame = if used == 0 { frameFor(shown, first, writing && !private) } else {
+                frameIn(shown, first + used, isNew)
+            }
             if frame == 0 break
+            if kept && isNew { markChanged(shown, first + used) }
             if (*shown).Fixed == 0 { memory.ShareFrame(frame) }
-            discard memory.SetEntryAt(place + used * 8, entryFrom(frame, rights, marks))
+            const now = quietRights(shown, first + used, rights)
+            discard memory.SetEntryAt(place + used * 8, entryFrom(frame, now, marks))
             used += 1
         }
         // A program that uses one page mostly uses its neighbours soon, and one entry costs far less than one
@@ -346,7 +347,8 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
                 }
                 if frame != 0 {
                     if (*shown).Fixed == 0 { memory.ShareFrame(frame) }
-                    discard memory.SetEntryAt(entry, entryFrom(frame, rights, marks))
+                    const now = quietRights(shown, offsetAt(region, at), rights)
+                    discard memory.SetEntryAt(entry, entryFrom(frame, now, marks))
                 }
                 at += memory.FrameSize
             }
@@ -355,7 +357,7 @@ fn fillShown(program *Program, region *Region, page usize, writing bool) bool {
         memory.Drop(addressOf((*shown).Lock))
         if used == 0 return false
         if !private || !writing return true
-        return changeEntry(program, region, place, memory.EntryAt(place), true)
+        return changeEntry(program, region, page, place, memory.EntryAt(place), true)
     }
 }
 
@@ -366,17 +368,27 @@ fn deviceBits(shown *Memory) usize {
 
 // Brings the entry of a present page up to the rights of its region. Writing to a page with other
 // users makes a copy.
-fn changeEntry(program *Program, region *Region, place usize, entry usize, writing bool) bool {
+fn changeEntry(
+    program *Program, region *Region, page usize, place usize, entry usize, writing bool
+) bool {
     // SAFETY: the caller holds the lock of the program.
     unsafe {
         const frame = memory.FrameOf(entry)
-        const marks = entry & (memory.Paid | memory.Uncounted | memory.Borrowed | memory.Device)
+        const marks = entry & (memory.Paid | memory.Uncounted | memory.Borrowed | memory.Device | memory.Kept)
         const rights = (*region).Rights
         const shared = !isNull((*region).Memory) && (*region).Private == 0
         const paid = (entry & memory.Paid) != 0
         const alone = shared || (paid && memory.IsAlone(frame))
         if !writing || alone {
-            const now = if alone { rights } else { rights & ~RightWrite }
+            var now = if alone { rights } else { rights & ~RightWrite }
+            if shared && isKept((*region).Memory) {
+                const shown = (*region).Memory
+                const index = offsetAt(region, page)
+                memory.Take(addressOf((*shown).Lock))
+                if writing { markChanged(shown, index) }
+                now = quietRights(shown, index, now)
+                memory.Drop(addressOf((*shown).Lock))
+            }
             discard memory.SetEntryAt(place, entryFrom(frame, now, marks))
             return true
         }
@@ -473,7 +485,7 @@ fn limitEntries(root usize, from usize, end usize, rights usize) bool {
             at += empty * memory.FrameSize
             if at < last {
                 const entry = memory.EntryAt(place)
-                const marks = entry & (memory.Paid | memory.Uncounted | memory.Borrowed | memory.Device)
+                const marks = entry & (memory.Paid | memory.Uncounted | memory.Borrowed | memory.Device | memory.Kept)
                 const now = entryFrom(memory.FrameOf(entry), rights & ~RightWrite, marks)
                 discard memory.SetEntryAt(place, now)
                 changed = true

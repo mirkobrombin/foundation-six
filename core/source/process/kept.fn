@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.process
+
+import six.bytes
+import six.machine
+import six.memory
+
+// Memory that a program keeps for others, such as the bytes of a file on a disk. A page that is not there is asked for
+// through a gate, and the thread that needs it waits for the answer. The keeper hears which pages changed, and can take
+// back those that did not. Its first page is always there: it says how many bytes follow, as for all memory whose end
+// can move (endOf).
+//
+// Pages from `Backed` on are zeros that nobody has to ask for. That number goes down when somebody makes the end of the
+// memory zeros, and up when the keeper hears of a page behind it.
+
+// What the tables of such memory say besides the frame: the page changed since the keeper heard of it last, or
+// something below did, and a thread waited for a number in it, whose place is its name.
+const slotChanged usize = 1
+const slotWaited usize = 2
+
+const mostTogether usize = 64
+const nowhere usize = 0xffffffff << 32 | 0xffffffff
+
+fn isKept(shown *Memory) bool {
+    // SAFETY: the caller keeps the memory.
+    unsafe { return !isNull((*shown).Keeper) }
+}
+
+fn wholeFrame(slot usize) usize { slot / memory.FrameSize * memory.FrameSize }
+
+// The place of a page in the tables, or null. With `make` the tables above it are added, one level more when the page
+// needs it, so large memory with little in it costs little. The caller holds the lock.
+fn slotFor(shown *Memory, index usize, make bool) *usize {
+    // SAFETY: bounds: each index stays within its table. The core reaches all frames.
+    unsafe {
+        while index >> (*shown).Levels * 9 != 0 {
+            if !make return null<*usize>()
+            if (*shown).Root != 0 {
+                const above = paidFrame((*shown).Object.Purse)
+                if above == 0 return null<*usize>()
+                *pointerFromAddress<*usize>(memory.Reach(above)) = (*shown).Root
+                (*shown).Root = above | (*shown).Root & slotChanged
+            }
+            (*shown).Levels += 1
+        }
+        var level = (*shown).Levels
+        var place = addressOf((*shown).Root)
+        while level != 0 {
+            if *place == 0 {
+                if !make return null<*usize>()
+                const added = paidFrame((*shown).Object.Purse)
+                if added == 0 return null<*usize>()
+                *place = added
+            }
+            level -= 1
+            place = below(*place, index >> level * 9 & 511)
+        }
+        return place
+    }
+}
+
+fn below(slot usize, index usize) *usize {
+    // SAFETY: bounds: the index is below the 512 of a table, which the core reaches.
+    unsafe { return pointerFromAddress<*usize>(memory.Reach(wholeFrame(slot)) + index * 8) }
+}
+
+fn slotSays(shown *Memory, index usize, what usize) bool {
+    const place = slotFor(shown, index, false)
+    // SAFETY: the caller holds the lock.
+    unsafe { return !isNull(place) && (*place & what) != 0 }
+}
+
+// Notes that a page has other bytes than the keeper knows, who hears of the first one before this processor leaves
+// the core. The caller holds the lock.
+fn markChanged(shown *Memory, index usize) void {
+    // SAFETY: the caller holds the lock, and made sure that the page is there.
+    unsafe {
+        var level = (*shown).Levels
+        var place = addressOf((*shown).Root)
+        while true {
+            *place = *place | slotChanged
+            if level == 0 break
+            level -= 1
+            place = below(*place, index >> level * 9 & 511)
+        }
+        if (*shown).Changed != 0 return
+        (*shown).Changed = 1
+        if (*shown).IsNews return
+        const here = work()
+        (*shown).IsNews = true
+        (*shown).NextNews = (*here).News
+        (*here).News = shown
+    }
+}
+
+// The frame of a page that a program uses, or 0. Then the keeper is asked before the program goes on. The caller holds
+// the lock.
+fn frameFor(shown *Memory, index usize, changes bool) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        if !isKept(shown) return frameIn(shown, index, true)
+        const frame = frameIn(shown, index, isZeros(shown, index))
+        if frame == 0 {
+            const here = work()
+            (*here).Missing = shown
+            (*here).MissingAt = index
+            return 0
+        }
+        if changes { markChanged(shown, index) }
+        return frame
+    }
+}
+
+// Whether this request found a page missing.
+fn isMissing() bool {
+    // SAFETY: the place belongs to this processor.
+    unsafe { return !isNull((*work()).Missing) }
+}
+
+fn isZeros(shown *Memory, index usize) bool {
+    // SAFETY: the caller holds the lock.
+    unsafe { return index == 0 || index >= (*shown).Backed }
+}
+
+// What a program may do at once with a page that it can write to: the first change is a fault, so that the core hears
+// of it. The caller holds the lock.
+fn quietRights(shown *Memory, index usize, rights usize) usize {
+    if (rights & RightWrite) == 0 || !isKept(shown) || slotSays(shown, index, slotChanged) { rights } else {
+        rights & ~RightWrite
+    }
+}
+
+// Lets a thread ask the keeper for the page that it misses. Afterwards it tries again what it did. A keeper that
+// misses one of its own pages would wait for itself.
+fn askKeeper(here *Work, thread *Thread) *Thread {
+    // SAFETY: the epoch keeps the memory, which keeps its gate.
+    unsafe {
+        const shown = (*here).Missing
+        const keeper = (*shown).Keeper
+        (*here).Missing = noMemory()
+        const at = (*here).MissingAt
+        (*thread).Lacks = shown
+        (*thread).LacksAt = at
+        (*thread).LacksRoom = isZeros(shown, at)
+        (*thread).IsHasty = false
+        const door = (*keeper).Door
+        if (*door).Host != (*(*thread).Program).Name {
+            const next = callThrough(thread, door, (*keeper).Mark)
+            if !isNull(next) return next
+        }
+        denyPage(thread)
+    }
+    thread
+}
+
+// Whether the keeper just said that a thread cannot have the page that it misses again.
+fn wasDenied(here *Work, thread *Thread) bool {
+    // SAFETY: this processor runs the thread.
+    unsafe {
+        const same = (*thread).Denied == (*here).Missing && (*thread).DeniedAt == (*here).MissingAt
+        (*thread).Denied = noMemory()
+        if same { (*here).Missing = noMemory() }
+        return same
+    }
+}
+
+// The memory is only compared later, never used.
+fn denyPage(thread *Thread) void {
+    // SAFETY: this processor alone reaches the thread.
+    unsafe {
+        (*thread).Denied = (*thread).Lacks
+        (*thread).DeniedAt = (*thread).LacksAt
+        (*thread).Lacks = noMemory()
+    }
+}
+
+// What a keeper learns: which page, and whether it only lacks room (1).
+fn passLack(from *Thread, to *Thread) void {
+    // SAFETY: both threads stand still.
+    unsafe {
+        (*to).Frame.Rdi = lackTrouble
+        (*to).Frame.Rsi = (*from).LacksAt
+        (*to).Frame.Rdx = if (*from).LacksRoom { 1 } else { 0 }
+        (*to).Frame.R8 = 0
+        (*to).Frame.R9 = 0
+        (*to).Frame.R10 = 0
+        (*to).Frame.R12 = 0
+        (*to).Frame.R13 = 0
+        (*to).Frame.R15 = 0
+    }
+}
+
+// No program can send such a number by a fault of its own.
+const lackTrouble usize = 1 << 62
+
+// Tells the keepers of memory that changed on this processor. No lock is held.
+fn spreadNews(here *Work) void {
+    // SAFETY: the epoch keeps the memory, and its lock guards the mark.
+    unsafe {
+        while !isNull((*here).News) {
+            const shown = (*here).News
+            (*here).News = (*shown).NextNews
+            memory.Take(addressOf((*shown).Lock))
+            (*shown).IsNews = false
+            memory.Drop(addressOf((*shown).Lock))
+            tellKeeper(shown)
+        }
+    }
+}
+
+// Leaves the bits of memory at its gate. No lock is held.
+fn tellKeeper(shown *Memory) void {
+    // SAFETY: the epoch keeps the memory and its gate.
+    unsafe {
+        const keeper = (*shown).Keeper
+        if !isNull(keeper) { discard leaveNote((*keeper).Door, (*shown).KeeperBits) }
+    }
+}
+
+fn linkRegion(region *Region) void {
+    // SAFETY: the caller holds the lock of the program, and the region is a user of the memory.
+    unsafe {
+        const shown = (*region).Memory
+        if isNull(shown) || !isKept(shown) return
+        memory.Take(addressOf((*shown).Lock))
+        (*region).Before = noRegion()
+        (*region).After = (*shown).Regions
+        if !isNull((*shown).Regions) { (*(*shown).Regions).Before = region }
+        (*shown).Regions = region
+        memory.Drop(addressOf((*shown).Lock))
+    }
+}
+
+fn unlinkRegion(region *Region) void {
+    // SAFETY: the region is a user of the memory, and in its list.
+    unsafe {
+        const shown = (*region).Memory
+        if !isKept(shown) return
+        memory.Take(addressOf((*shown).Lock))
+        const before = (*region).Before
+        const after = (*region).After
+        if isNull(before) { (*shown).Regions = after } else { (*before).After = after }
+        if !isNull(after) { (*after).Before = before }
+        memory.Drop(addressOf((*shown).Lock))
+    }
+}
+
+// The program of a region that shows memory, with its lock, or null when another processor has it. Locks usually go
+// the other way around, so nobody may wait here. The caller holds the lock of the memory, which keeps the region.
+fn tryRegion(region *Region) *Program {
+    // SAFETY: the region is in the list of the memory, so its program is still there.
+    unsafe { return if memory.TryTake(addressOf((*(*region).Program).Lock)) { (*region).Program } else { noProgram() } }
+}
+
+// Whether the addresses of a region are still those of the program, which nobody takes apart now.
+fn isInUse(program *Program, region *Region) bool {
+    // SAFETY: the caller holds the lock of the program.
+    unsafe { return (*program).Ending.Load(.Acquire) == 0 && regionAt(program, (*region).From) == region }
+}
+
+// The entry for a page of the memory in a region, or 0.
+fn entryPlaceIn(program *Program, region *Region, index usize) usize {
+    var nothing usize = 0
+    // SAFETY: the caller holds the lock of the program.
+    unsafe {
+        const offset = (*region).Offset
+        if index < offset || index - offset >= ((*region).End - (*region).From) / memory.FrameSize return 0
+        return memory.Leaf((*program).Root, (*region).From + (index - offset) * memory.FrameSize, false, &nothing)
+    }
+}
+
+// Lets everybody read some pages only, so that the next change is heard of. Gives false when a program is busy.
+fn holdBack(shown *Memory, pages *const usize, count usize) bool {
+    // SAFETY: bounds: the caller holds the lock of the memory, and the pages are as many as it says.
+    unsafe {
+        var region = (*shown).Regions
+        while !isNull(region) {
+            if (*region).Private == 0 && ((*region).Most & RightWrite) != 0 {
+                const program = tryRegion(region)
+                if isNull(program) return false
+                var changed = false
+                if isInUse(program, region) {
+                    for at in none..count {
+                        const place = entryPlaceIn(program, region, *(pages + at))
+                        if place == 0 continue
+                        const entry = memory.EntryAt(place)
+                        if (entry & memory.Write) == 0 continue
+                        discard memory.SetEntryAt(place, entry & ~memory.Write)
+                        changed = true
+                    }
+                }
+                if changed { forgetEverywhere(program) }
+                memory.Drop(addressOf((*program).Lock))
+            }
+            region = (*region).After
+        }
+    }
+    true
+}
+
+// The first changed page from one on, counted from the first that a place in the tables reaches. When there is none
+// at all below it, the place does not say so any more.
+fn changedBelow(place *usize, level usize, from usize) usize {
+    // SAFETY: bounds: an index is below the 512 of a table. The caller holds the lock.
+    unsafe {
+        if (*place & slotChanged) == 0 return nowhere
+        if level == 0 return 0
+        const step = (level - 1) * 9
+        var at = from >> step
+        var inside = from % (1 << step)
+        while at < 512 {
+            const found = changedBelow(below(*place, at), level - 1, inside)
+            if found != nowhere return (at << step) + found
+            at += 1
+            inside = 0
+        }
+        if from == 0 { *place = *place & ~slotChanged }
+    }
+    nowhere
+}
+
+// The first page from one on that is there.
+fn thereBelow(place *usize, level usize, from usize) usize {
+    // SAFETY: bounds: an index is below the 512 of a table. The caller holds the lock.
+    unsafe {
+        if *place == 0 return nowhere
+        if level == 0 return 0
+        const step = (level - 1) * 9
+        var at = from >> step
+        var inside = from % (1 << step)
+        while at < 512 {
+            const found = thereBelow(below(*place, at), level - 1, inside)
+            if found != nowhere return (at << step) + found
+            at += 1
+            inside = 0
+        }
+    }
+    nowhere
+}
+
+// The next changed page, or the next that is there.
+fn seekPage(shown *Memory, from usize, changed bool) usize {
+    // SAFETY: the caller holds the lock.
+    unsafe {
+        const levels = (*shown).Levels
+        if from >> levels * 9 != 0 return nowhere
+        const root = addressOf((*shown).Root)
+        return if changed { changedBelow(root, levels, from) } else { thereBelow(root, levels, from) }
+    }
+}
+
+// The memory that a program keeps for others, by the handle that only it has, or null.
+fn ownKept(program *Program, at usize) *Memory {
+    const word = entryFor(program, at, kindMemory, RightControl)
+    if word == 0 return noMemory()
+    // SAFETY: the epoch keeps the object.
+    unsafe {
+        const shown = pointerCast<*Memory>(pointerCast<*void>(objectOf(word)))
+        return if isKept(shown) { shown } else { noMemory() }
+    }
+}
+
+// Makes memory whose pages are asked for at a gate, up to a number of them. The bits are left there when something
+// changes for the first time since the keeper heard of all changes, and when nobody else uses the memory any more.
+fn newKept(program *Program, at usize, pages usize, bits usize, backed usize) usize {
+    if pages == 0 || pages > memory.UserEnd / memory.FrameSize || backed > pages return refused(Wrong)
+    const word = entryFor(program, at, kindGate, 0)
+    if word == 0 || !tryKeep(objectOf(word)) return refused(Wrong)
+    // SAFETY: the program keeps its purse. The memory is new, and a user of the gate from now on.
+    unsafe {
+        const made = NewMemory((*program).Object.Purse, pages)
+        if isNull(made) {
+            letGoLater(objectOf(word))
+            return refused(Full)
+        }
+        (*made).Keeper = pointerCast<*Gate>(pointerCast<*void>(objectOf(word)))
+        (*made).KeeperBits = bits
+        (*made).Backed = backed
+        return named(program, pointerCast<*void>(made), RightRead | RightWrite | RightRun | RightGive | RightControl)
+    }
+}
+
+// Puts pages of the running program into memory that it keeps. One that is there already stays as it is, and so does
+// one that became zeros meanwhile.
+fn supply(program *Program, at usize, first usize, count usize, address usize) usize {
+    const shown = ownKept(program, at)
+    // SAFETY: a null pointer names no memory.
+    unsafe {
+        if isNull(shown) || count > 64 || address % memory.FrameSize != 0 || first == 0 || first >= (*shown).Size ||
+            count > (*shown).Size - first return refused(Wrong)
+    }
+    for each in none..count {
+        const from = reachFor(program, address + each * memory.FrameSize, 0) else { return refused(Wrong) }
+        // SAFETY: the epoch keeps the memory, and its lock guards the tables. The frame is new.
+        unsafe {
+            const purse = (*shown).Object.Purse
+            if !payPurse(purse, memory.FrameSize) return refused(Full)
+            const frame = memory.CopyFrame(from) else error {
+                discard error
+                refundPurse(purse, memory.FrameSize)
+                return refused(Full)
+            }
+            memory.Take(addressOf((*shown).Lock))
+            const wanted = !isZeros(shown, first + each)
+            const place = if wanted { slotFor(shown, first + each, true) } else { null<*usize>() }
+            const used = !isNull(place) && *place == 0
+            if used {
+                *place = frame
+                (*shown).Pages += 1
+            }
+            memory.Drop(addressOf((*shown).Lock))
+            if !used {
+                memory.FreeFrame(frame)
+                refundPurse(purse, memory.FrameSize)
+                if wanted && isNull(place) return refused(Full)
+            }
+        }
+    }
+    0
+}
+
+// Writes the numbers of up to 64 pages that changed to a place of the running program, from one page on. From now on
+// they count as unchanged, and as known to the keeper. Gives how many there are. As long as the keeper has not heard
+// from where on the memory became zeros, this is refused, because it has to cut what it has before.
+fn collect(program *Program, at usize, from usize, list usize, count usize) usize {
+    const shown = ownKept(program, at)
+    var pages [64]usize = [0; 64]
+    // SAFETY: bounds: the list lies within one page, and no more than the count is written.
+    unsafe {
+        if isNull(shown) || count == 0 || count > mostTogether || list % 512 != 0 return refused(Wrong)
+        const listed = reachFor(program, list, 2) else { return refused(Wrong) }
+        discard listed
+        var found usize = 0
+        while true {
+            memory.Take(addressOf((*shown).Lock))
+            if (*shown).ZerosFrom != 0 {
+                memory.Drop(addressOf((*shown).Lock))
+                return refused(Changed)
+            }
+            found = 0
+            var next = from
+            while found < count {
+                next = seekPage(shown, next, true)
+                if next == nowhere break
+                pages[found] = next
+                found += 1
+                next += 1
+            }
+            if found == 0 && from == 0 { (*shown).Changed = 0 }
+            if holdBack(shown, addressOf(pages[0]), found) break
+            memory.Drop(addressOf((*shown).Lock))
+            machine.Pause()
+            serveOthers()
+        }
+        for each in none..found {
+            const place = slotFor(shown, pages[each], false)
+            *place = *place & ~slotChanged
+            if pages[each] >= (*shown).Backed { (*shown).Backed = pages[each] + 1 }
+        }
+        memory.Drop(addressOf((*shown).Lock))
+        // The page of the list may have moved while others were waited for.
+        const to = reachFor(program, list, 2) else { return refused(Wrong) }
+        for each in none..found { *pointerFromAddress<*usize>(memory.Reach(to) + each * 8) = pages[each] }
+        return found
+    }
+}
+
+// Takes pages back that did not change, from one on. Those that somebody used since the last time stay, unless
+// `every` says otherwise. Gives the page to go on with, or 0 at the end.
+fn shed(program *Program, at usize, from usize, every bool) usize {
+    const shown = ownKept(program, at)
+    // SAFETY: a null pointer names no memory.
+    unsafe { if isNull(shown) || from == 0 return refused(Wrong) }
+    var pages [64]usize = [0; 64]
+    var stays [64]bool = [false; 64]
+    // SAFETY: bounds: the count stays below 64. The lock guards the tables.
+    unsafe {
+        var count usize = 0
+        var next = from
+        while true {
+            memory.Take(addressOf((*shown).Lock))
+            count = 0
+            next = from
+            stays = [false; 64]
+            var looked usize = 0
+            while count < mostTogether && looked < 512 {
+                next = seekPage(shown, next, false)
+                if next == nowhere break
+                if (*slotFor(shown, next, false) & (slotChanged | slotWaited)) == 0 {
+                    pages[count] = next
+                    count += 1
+                }
+                next += 1
+                looked += 1
+            }
+            if count == 0 || takeOut(shown, addressOf(pages[0]), addressOf(stays[0]), count, every) break
+            memory.Drop(addressOf((*shown).Lock))
+            machine.Pause()
+            serveOthers()
+        }
+        var freed usize = 0
+        for each in none..count {
+            const place = slotFor(shown, pages[each], false)
+            const frame = *place
+            if stays[each] || !memory.IsAlone(frame) continue
+            *place = 0
+            memory.DropFrame(frame)
+            freed += 1
+        }
+        (*shown).Pages -= freed
+        memory.Drop(addressOf((*shown).Lock))
+        const purse = (*shown).Object.Purse
+        if !isNull(purse) { refundPurse(purse, freed * memory.FrameSize) }
+        return if next == nowhere { 0 } else { next }
+    }
+}
+
+// Takes the entries for some pages out of every program. Gives false when one is busy, and can then be asked again.
+fn takeOut(shown *Memory, pages *const usize, stays *bool, count usize, every bool) bool {
+    // SAFETY: bounds: the caller holds the lock of the memory, and both lists are as long as it says.
+    unsafe {
+        var region = (*shown).Regions
+        while !isNull(region) {
+            const program = tryRegion(region)
+            if isNull(program) return false
+            var gone [64]usize = [0; 64]
+            var taken usize = 0
+            if isInUse(program, region) {
+                for at in none..count {
+                    const place = entryPlaceIn(program, region, *(pages + at))
+                    if place == 0 continue
+                    const entry = memory.EntryAt(place)
+                    const frame = wholeFrame(*slotFor(shown, *(pages + at), false))
+                    if (entry & memory.Present) == 0 || memory.FrameOf(entry) != frame continue
+                    if !every && (entry & memory.Used) != 0 {
+                        discard memory.SetEntryAt(place, entry & ~memory.Used)
+                        *(stays + at) = true
+                        continue
+                    }
+                    discard memory.SetEntryAt(place, 0)
+                    gone[taken] = frame
+                    taken += 1
+                }
+            }
+            if taken != 0 { forgetEverywhere(program) }
+            memory.Drop(addressOf((*program).Lock))
+            for at in none..taken { memory.DropFrame(gone[at]) }
+            region = (*region).After
+        }
+    }
+    true
+}
+
+// Makes a stretch of the memory zeros. Behind it nobody has to be asked for anything any more when it reaches the end
+// of what the keeper has. Otherwise each page of it is there from now on. Gives the page where it stopped, as
+// emptyPages does, or a refusal without room.
+fn eraseKept(shown *Memory, from usize, end usize) usize {
+    // SAFETY: the lock guards the tables, and the core reaches all frames.
+    unsafe {
+        memory.Take(addressOf((*shown).Lock))
+        if end >= (*shown).Backed {
+            const first usize = if from == 0 { 1 } else { from }
+            if first < (*shown).Backed { (*shown).Backed = first }
+            if (*shown).ZerosFrom == 0 || first < (*shown).ZerosFrom { (*shown).ZerosFrom = first }
+            // Pages that are there and go now have nothing to tell any more, but the new end has.
+            return emptyLocked(shown, from, end)
+        }
+        var at = from
+        while at < end && at < from + mostTogether {
+            const frame = frameIn(shown, at, true)
+            if frame == 0 break
+            bytes.Clear(memory.Reach(frame), memory.FrameSize)
+            markChanged(shown, at)
+            at += 1
+        }
+        const full = at == from && from < end
+        memory.Drop(addressOf((*shown).Lock))
+        return if full { refused(Full) } else { at }
+    }
+}
+
+// From which page on the memory became zeros since the keeper asked last, or 0.
+fn takeZeros(program *Program, at usize) usize {
+    const shown = ownKept(program, at)
+    // SAFETY: a null pointer names no memory, and the lock guards the number.
+    unsafe {
+        if isNull(shown) return refused(Wrong)
+        memory.Take(addressOf((*shown).Lock))
+        const from = (*shown).ZerosFrom
+        (*shown).ZerosFrom = 0
+        memory.Drop(addressOf((*shown).Lock))
+        return from
+    }
+}
+
+// Keeps the page of a number that a thread waits for, because its place in memory is the name of that number. Gives
+// false when the page went away meanwhile.
+fn keepWaited(program *Program, address usize, frame usize) bool {
+    var good = false
+    // SAFETY: the lock of the program keeps the region, and that of the memory guards its tables.
+    unsafe {
+        memory.Take(addressOf((*program).Lock))
+        const page = address / memory.FrameSize * memory.FrameSize
+        const region = regionAt(program, page)
+        if !isNull(region) && !isNull((*region).Memory) {
+            const shown = (*region).Memory
+            memory.Take(addressOf((*shown).Lock))
+            const place = slotFor(shown, offsetAt(region, page), false)
+            good = !isNull(place) && wholeFrame(*place) == frame
+            if good { *place = *place | slotWaited }
+            memory.Drop(addressOf((*shown).Lock))
+        }
+        memory.Drop(addressOf((*program).Lock))
+    }
+    good
+}
+
+// One number about memory: its pages (0), its users (1), whether something changed (2), and how many pages are
+// there (3).
+fn lookMemory(shown *Memory, what usize) usize {
+    // SAFETY: the epoch keeps the memory.
+    unsafe {
+        return match what {
+            0: (*shown).Size
+            1: (*shown).Object.Users.Load(.Acquire)
+            2: volatileRead(addressOf((*shown).Changed))
+            3: volatileRead(addressOf((*shown).Pages))
+            _: refused(Wrong)
+        }
+    }
+}

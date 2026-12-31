@@ -175,12 +175,18 @@ struct Number {
 }
 
 fn numberFor(program *Program, address usize) Option<Number> {
-    const at = reachFor(program, address, 0) else { return .None }
     // SAFETY: the program of a running thread is alive.
     unsafe {
-        const entry = memory.FindEntry((*program).Root, address, 0) else { return .None }
-        if (entry & (memory.Paid | memory.Borrowed)) != 0 return .Some(Number { Key = address Owner = program })
-        return .Some(Number { Key = at Owner = null<*Program>() })
+        while true {
+            const there = reachFor(program, address, 0) else { return .None }
+            discard there
+            const entry = memory.FindEntry((*program).Root, address, 0) else { continue }
+            if (entry & (memory.Paid | memory.Borrowed)) != 0 return .Some(Number { Key = address Owner = program })
+            const frame = memory.FrameOf(entry)
+            // One that a keeper takes back at this moment is asked for again.
+            if (entry & memory.Kept) != 0 && !keepWaited(program, address, frame) continue
+            return .Some(Number { Key = frame + address % memory.FrameSize Owner = null<*Program>() })
+        }
     }
     .None
 }

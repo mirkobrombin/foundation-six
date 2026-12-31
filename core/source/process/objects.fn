@@ -76,6 +76,20 @@ struct Memory {
     Levels usize
     Fixed usize
     Rights usize
+    // Who gives the pages that are missing, or null, and the bits that it hears (kept.fn).
+    Keeper *Gate
+    KeeperBits usize
+    // Pages from here on are zeros, nobody has to be asked for them.
+    Backed usize
+    // The first page that became zeros since the keeper asked for that, or 0.
+    ZerosFrom usize
+    // Whether something changed, and the next memory whose keeper hears of that from the same processor.
+    Changed usize
+    IsNews bool
+    NextNews *Memory
+    // How many pages are there, and the regions that show such memory.
+    Pages usize
+    Regions *Region
 }
 
 /// A stretch of addresses of a program, in a tree that is ordered by address and heaped by a
@@ -101,6 +115,10 @@ struct Region {
     // that use fills.
     Expected usize
     Ahead usize
+    // The program, and the neighbours among those that show the same memory, if somebody keeps that (kept.fn).
+    Program *Program
+    Before *Region
+    After *Region
 }
 
 /// What a program can name with a number. An entry holds an object and rights, or the next free
@@ -194,6 +212,12 @@ struct Thread {
     Trouble usize
     TroubleAt usize
     TroubleCode usize
+    // The page that it asks a keeper for, or null, and the last one that it was refused (kept.fn).
+    Lacks *Memory
+    LacksAt usize
+    LacksRoom bool
+    Denied *Memory
+    DeniedAt usize
     // The priority of its own, and the one that it has while it serves another.
     Base usize
     Priority usize
@@ -379,8 +403,10 @@ fn tryKeep(object *Object) bool {
 fn letGo(object *Object) void {
     // SAFETY: the caller was a user, and the last one alone goes on.
     unsafe {
-        if (*object).Users.Subtract(1, .AcquireRelease) != 1 return
+        const users = (*object).Users.Subtract(1, .AcquireRelease)
         const block = pointerCast<*void>(object)
+        if users == 2 && (*object).Kind == kindMemory { tellKeeper(pointerCast<*Memory>(block)) }
+        if users != 1 return
         match (*object).Kind {
             kindGate: endGate(pointerCast<*Gate>(block))
             kindMemory: endMemory(pointerCast<*Memory>(block))

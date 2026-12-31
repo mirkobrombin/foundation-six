@@ -75,8 +75,13 @@ const askHideGuest usize = 64
 const askNewVirtual usize = 65
 const askRunVirtual usize = 66
 const askCallNow usize = 67
+const askNewKept usize = 68
+const askSupply usize = 69
+const askCollect usize = 70
+const askShed usize = 71
+const askTakeZeros usize = 72
 // How many numbers there are.
-const askCount usize = 68
+const askCount usize = 73
 
 // The number that names the program itself wherever a request takes a program.
 const self usize = 0xffffffff
@@ -159,6 +164,7 @@ extern c fn enter(thread *Thread) *Thread as six_enter {
         if vector >= 32 && vector != request { interrupted(vector) }
         const ending = (*(*thread).Program).Ending.Load(.Acquire) != 0
         var next = if ending { End(thread) } else { serve(thread) }
+        spreadNews(here)
         // The end of an object can wake a thread, so this comes before the choice who runs.
         tidy(here)
         next = settle(next)
@@ -184,7 +190,7 @@ fn serve(thread *Thread) *Thread {
         }
         const asked = (*thread).Frame.Rax
         if (asked & 0xffffffff) >= askCount return result(thread, refused(Wrong))
-        return match machine.Clamp(asked & 0xffffffff, askCount) {
+        const next = match machine.Clamp(asked & 0xffffffff, askCount) {
             askAnswer: answer(thread, asked)
             askCall: call(thread, asked, false)
             askCallNow: call(thread, asked, true)
@@ -206,6 +212,17 @@ fn serve(thread *Thread) *Thread {
             askRunVirtual: runVirtual(thread, asked)
             _: result(thread, manage(thread, asked))
         }
+        // A request that found a page missing did nothing yet, and begins again when the page is there.
+        const here = work()
+        if isNull((*here).Missing) || wasDenied(here, thread) return next
+        // This holds for whatever ends with a refusal. A thread that waits by now needed no page.
+        if next != thread {
+            (*here).Missing = noMemory()
+            return next
+        }
+        (*thread).Frame.Rax = asked
+        (*thread).Frame.Rip -= 2
+        return askKeeper(here, thread)
     }
 }
 
@@ -269,6 +286,11 @@ fn manage(thread *Thread, asked usize) usize {
             askShowGuest: showGuest(thread, at)
             askHideGuest: hideGuest(program, at, first, second)
             askNewVirtual: newVirtual(program, at, first)
+            askNewKept: newKept(program, at, first, second, third)
+            askSupply: supply(program, at, first, second, third)
+            askCollect: collect(program, at, first, second, third)
+            askShed: shed(program, at, first, second != 0)
+            askTakeZeros: takeZeros(program, at)
             _: refused(Wrong)
         }
     }
@@ -349,7 +371,7 @@ fn map(thread *Thread, at usize) usize {
         const wanted = Region {
             Left = noRegion() Right = noRegion() Weight = 0 From = from End = end Rights = rights
             Most = most Memory = shown Offset = offset Private = private Counted = if isNull(shown) { 0 } else { counted }
-            Expected = 0 Ahead = 0
+            Expected = 0 Ahead = 0 Program = program Before = noRegion() After = noRegion()
         }
         const said = if (rights & ~most) != 0 { refused(Wrong) } else { addRegion(program, wanted) }
         if said != 0 && !isNull(shown) { letGoLater(addressOf((*shown).Object)) }
@@ -495,7 +517,8 @@ fn emptyMemory(thread *Thread, at usize) usize {
         const from = (*thread).Frame.Rdi
         const end = (*thread).Frame.Rsi
         if (*shown).Fixed != 0 || from > end || end > (*shown).Size return refused(Wrong)
-        const next = emptyPages(shown, from, end)
+        const next = if isKept(shown) { eraseKept(shown, from, end) } else { emptyPages(shown, from, end) }
+        if next == refused(Full) return next
         if next >= end return 0
         (*thread).Frame.Rdi = next
         again(thread)
@@ -694,7 +717,7 @@ fn setNote(thread *Thread, address usize, entry usize) usize {
             return refused(Wrong)
         }
         var note usize = 0
-        const never = memory.Paid | memory.Borrowed | memory.Uncounted
+        const never = memory.Paid | memory.Borrowed | memory.Uncounted | memory.Kept
         memory.Take(addressOf((*program).Lock))
         match memory.FindEntry((*program).Root, address, memory.Write) {
             Some(shown): {
@@ -783,7 +806,7 @@ fn look(program *Program, at usize, what usize) usize {
         const block = pointerCast<*void>(objectOf(word))
         return match (*objectOf(word)).Kind {
             kindPurse: lookPurse(pointerCast<*Purse>(block), what)
-            kindMemory: (*pointerCast<*Memory>(block)).Size
+            kindMemory: lookMemory(pointerCast<*Memory>(block), what)
             kindBoard: lookBoard(what)
             kindSight: lookSight(pointerCast<*Sight>(block), what)
             kindLine: lookLine(pointerCast<*Line>(block), what)
@@ -841,7 +864,12 @@ fn fault(thread *Thread, vector usize) *Thread {
     // SAFETY: the registers of the running thread are saved in it.
     unsafe {
         const code = (*thread).Frame.Error
-        if vector == 14 && fill((*thread).Program, address, code) return thread
+        if vector == 14 && fill((*thread).Program, address, code) {
+            (*thread).Denied = noMemory()
+            return thread
+        }
+        const here = work()
+        if !isNull((*here).Missing) && !wasDenied(here, thread) return askKeeper(here, thread)
         const program = (*thread).Program
         // A part that answers for another system looks after the faults of the code around it as well,
         // unless it has not even looked at the last one.

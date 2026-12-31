@@ -62,16 +62,31 @@ fn copyParts(program *Program, word usize, list usize, count usize, growing usiz
     0
 }
 
-// The frame of a page, which the caller gives back. 0 when there is none, or no memory to make it.
+// The frame of a page, which the caller gives back. 0 when there is none, or no memory to make it. One that its keeper
+// has to give first is noted as missing.
 fn heldFrame(shown *Memory, index usize, make bool) usize {
     // SAFETY: the lock guards the frames.
     unsafe {
         memory.Take(addressOf((*shown).Lock))
-        const frame = frameIn(shown, index, make)
+        const asks = isKept(shown) && (make || !isZeros(shown, index))
+        const frame = if asks { frameFor(shown, index, false) } else { frameIn(shown, index, make) }
         if frame != 0 { memory.ShareFrame(frame) }
         memory.Drop(addressOf((*shown).Lock))
         return frame
     }
+}
+
+// Gives a frame back that got other bytes. Its keeper hears of them only now, so that it reads all of them.
+fn dropChanged(shown *Memory, index usize, frame usize) void {
+    // SAFETY: the lock guards the frames.
+    unsafe {
+        if isKept(shown) {
+            memory.Take(addressOf((*shown).Lock))
+            if frameIn(shown, index, false) != 0 { markChanged(shown, index) }
+            memory.Drop(addressOf((*shown).Lock))
+        }
+    }
+    memory.DropFrame(frame)
 }
 
 fn copyPart(program *Program, shown *Memory, part Part, writes bool) bool {
@@ -84,7 +99,7 @@ fn copyPart(program *Program, shown *Memory, part Part, writes bool) bool {
         // A user of the frame keeps it. A frame of the program stays until this processor forgets it, which
         // it does not between finding it and the end of the copy, since it waits for nothing.
         const frame = heldFrame(shown, from / memory.FrameSize, writes)
-        var good = frame != 0 || !writes
+        var good = frame != 0 || (!writes && !isMissing())
         var moved usize = 0
         while good && moved < length {
             match reachFor(program, part.To + done + moved, if writes { 0 } else { 2 }) {
@@ -102,7 +117,9 @@ fn copyPart(program *Program, shown *Memory, part Part, writes bool) bool {
                 None: { good = false }
             }
         }
-        if frame != 0 { memory.DropFrame(frame) }
+        if frame != 0 {
+            if writes { dropChanged(shown, from / memory.FrameSize, frame) } else { memory.DropFrame(frame) }
+        }
         if !good return false
         done += length
     }
@@ -137,7 +154,7 @@ fn grow(program *Program, shown *Memory, part Part) bool {
             if seen == before break
             before = seen
         }
-        memory.DropFrame(frame)
+        dropChanged(shown, part.Offset / memory.FrameSize, frame)
     }
     true
 }
