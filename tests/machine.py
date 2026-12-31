@@ -34,6 +34,15 @@ class Monitor:
                 return answer
 
 
+def stop(machine, monitor):
+    """Takes the power from a machine. The shell that began it would leave it running when only that is killed."""
+    try:
+        monitor.ask("quit")
+    except (OSError, ValueError):
+        pass
+    machine.wait()
+
+
 class Window:
     """A window that shows the first screen, over the protocol of remote screens (RFC 6143)."""
 
@@ -174,6 +183,9 @@ class Screen:
         for _ in range(steps):
             for down in True, False:
                 self.send({"type": "btn", "data": {"down": down, "button": "wheel-down"}})
+
+    def stop(self):
+        stop(self.machine, self.monitor)
 
     def shoot(self):
         """The points of the screen as red, green, and blue, or nothing while there is none."""

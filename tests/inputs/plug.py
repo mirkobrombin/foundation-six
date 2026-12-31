@@ -17,7 +17,7 @@ import time
 
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(root, "tests"))
-from machine import Monitor  # noqa: E402
+from machine import Monitor, stop  # noqa: E402
 
 bundle, disk = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 seed, count = int(sys.argv[3]), int(sys.argv[4])
@@ -59,7 +59,7 @@ def until(test, what, patience=20):
             line = None
         if line is None:
             print(f"plug: wrong, {what} never came", flush=True)
-            machine.kill()
+            stop(machine, monitor)
             sys.exit(1)
         print(line, flush=True)
         if test(line):
@@ -98,7 +98,7 @@ def plug(slot, kind):
         time.sleep(0.1)
     else:
         print("plug: wrong,", answer["error"]["desc"])
-        machine.kill()
+        stop(machine, monitor)
         sys.exit(1)
     line = until(lambda line: (254, 0, 0) in group(line)[1], f"a {kind} in slot {slot}")
     return group(line)[0]
@@ -129,7 +129,7 @@ for turn in range(count):
         found = held()
         if found:
             print("plug: wrong, still held", found)
-            machine.kill()
+            stop(machine, monitor)
             sys.exit(1)
     else:
         kind = chance.choice(["keyboard", "mouse"])
@@ -153,7 +153,7 @@ for turn in range(count):
             pull(slot, there.pop(slot)[1])
             if held():
                 print("plug: wrong, a button of a mouse that is gone is still held")
-                machine.kill()
+                stop(machine, monitor)
                 sys.exit(1)
     done += 1
 send(key("f10", True))

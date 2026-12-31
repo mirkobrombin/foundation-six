@@ -19,7 +19,7 @@ os.chdir(root)
 os.makedirs("build/compositor", exist_ok=True)
 screen = Screen(bundle, disk, "build/compositor", sys.argv[3:])
 said = [screen.until("clipboard:") for _ in range(5)]
-screen.machine.kill()
+screen.stop()
 if said[:2] != ["clipboard: the first words", "clipboard: other words"]:
     sys.exit("clipboard: the words are wrong")
 if not re.fullmatch(r"clipboard: \d+ \d{7,}", said[2]) or said[2] != said[3]:

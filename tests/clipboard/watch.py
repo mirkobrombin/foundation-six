@@ -32,8 +32,8 @@ for line in wanted:
     while said == "linux: ok":
         said = screen.until(line.split()[0])
     if said != line:
-        screen.machine.kill()
+        screen.stop()
         sys.exit(f"clipboard: {said!r} and not {line!r}")
     print(said, flush=True)
-screen.machine.kill()
+screen.stop()
 print("clipboard: ok")
