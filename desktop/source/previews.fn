@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Pictures of windows for docks and overviews, after zsingularity_preview_manager_v1. The program names a window from
+// its list, hears how large the picture is, and gives memory for it. It gets the window as it is at that moment, with
+// all its parts and without shadows, also when it was put away or something covers it.
+
+// What a program was told about a picture that it can ask for.
+struct Preview {
+    IsUsed bool
+    // The window, or noWindow once that is gone or the picture was given.
+    Window usize
+    Width isize
+    Height isize
+}
+
+/// A picture for a program. The program around the desktop writes it to the memory with this name.
+struct Copy {
+    Client usize
+    Id usize
+    Memory usize
+    Offset usize
+    Line usize
+    Width usize
+    Height usize
+    Points array.Array<u32>
+}
+
+methods Desktop {
+    /// The pictures that programs asked for since the last time.
+    fn TakeCopies(&self) array.Array<Copy> {
+        var taken = array.New<Copy>()
+        while len(self.copies) != 0 { taken.Push(self.copies.Remove(0)) }
+        taken
+    }
+
+    /// Tells a program whether its picture is there.
+    fn Copied(&self, client usize, id usize, isGood bool) void {
+        if self.find(client, id).Kind != wayland.SingularityPreviewFrame return
+        if !isGood {
+            self.failPreview(client, id)
+            return
+        }
+        self.begin(client, id, wayland.OnSingularityPreviewFrameFlags)
+        // The first line is the highest one.
+        self.word(client, 0)
+        self.end(client)
+        self.begin(client, id, wayland.OnSingularityPreviewFrameReady)
+        self.end(client)
+    }
+
+    fn askPreview(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.SingularityPreviewFrame {
+            if request.Code == wayland.SingularityPreviewFrameCopy { self.givePreview(client, id, object.At, request.Number(0)) } else {
+                self.previews[object.At].IsUsed = false
+                self.remove(client, id)
+            }
+            return
+        }
+        if request.Code != wayland.SingularityPreviewManagerCaptureToplevel {
+            self.remove(client, id)
+            return
+        }
+        const entry = self.find(client, request.Number(1))
+        if entry.Kind != wayland.WlrForeignToplevelHandle {
+            self.fail(client, id, wrongObject, "this is no window of a list")
+            return
+        }
+        var place = len(self.previews)
+        for at in none..len(self.previews) { if !self.previews[at].IsUsed { place = at } }
+        const made = request.Number(0)
+        if !self.add(client, made, wayland.SingularityPreviewFrame, object.Version, place) return
+        var preview = Preview { IsUsed = true Window = noWindow Width = 0 Height = 0 }
+        if entry.At != noWindow {
+            const inner = self.innerOf(entry.At)
+            preview = Preview { IsUsed = true Window = entry.At Width = inner.Width() Height = inner.Height() }
+        }
+        if preview.Width <= 0 || preview.Height <= 0 { preview.Window = noWindow }
+        if place == len(self.previews) { self.previews.Push(preview) } else { self.previews[place] = preview }
+        if preview.Window == noWindow {
+            self.failPreview(client, made)
+            return
+        }
+        self.begin(client, made, wayland.OnSingularityPreviewFrameBuffer)
+        // Points that say how much they cover.
+        self.word(client, 0)
+        self.word(client, toPlain(preview.Width))
+        self.word(client, toPlain(preview.Height))
+        self.word(client, toPlain(preview.Width) * 4)
+        self.end(client)
+    }
+
+    fn failPreview(&self, client usize, id usize) void {
+        self.begin(client, id, wayland.OnSingularityPreviewFrameFailed)
+        self.end(client)
+    }
+
+    fn givePreview(&self, client usize, id usize, at usize, buffer usize) void {
+        const preview = self.previews[at]
+        self.previews[at].Window = noWindow
+        const object = self.find(client, buffer)
+        if object.Kind != wayland.Buffer {
+            self.fail(client, id, wrongObject, "this is no picture")
+            return
+        }
+        const picture = self.buffers[object.At]
+        const memory = self.pools[picture.Pool].Memory
+        const width = toPlain(preview.Width)
+        const height = toPlain(preview.Height)
+        if preview.Window == noWindow || picture.Width != width || picture.Height != height {
+            self.failPreview(client, id)
+            return
+        }
+        var points = array.New<u32>()
+        for at in none..width * height {
+            discard at
+            points.Push(0)
+        }
+        // The window can have another size by now, and then a part of the picture stays empty.
+        const inner = self.innerOf(preview.Window)
+        const surface = self.windows[preview.Window].Surface
+        const room = areaAt(0, 0, least(preview.Width, inner.Width()), least(preview.Height, inner.Height()))
+        // SAFETY: bounds: the points are as many as the target has.
+        unsafe {
+            const target = Target { From = pointerAddress(addressOf(points[0])) Line = width * 4 }
+            self.drawSurface(target, room, surface, -inner.Left, -inner.Top)
+        }
+        self.copies.Push(Copy {
+            Client = client Id = id Memory = memory.Name Offset = picture.Offset Line = picture.Line Width = width
+            Height = height Points = points
+        })
+    }
+
+    // A window is gone, or the picture of it that somebody could still ask for.
+    fn forgetPreviews(&self, window usize) void {
+        for at in none..len(self.previews) { if self.previews[at].Window == window { self.previews[at].Window = noWindow } }
+    }
+}

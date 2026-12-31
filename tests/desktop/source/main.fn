@@ -30,6 +30,10 @@ struct Program {
     Offers array.Array<usize> = array.New<usize>()
     // The entries of its list of windows.
     Entries array.Array<usize> = array.New<usize>()
+    // A picture of a window that it can have, and the size of that.
+    Frame usize = 0
+    Wide usize = 0
+    Tall usize = 0
 }
 
 struct Test {
@@ -42,6 +46,9 @@ struct Test {
     state u64 = 1
     // How much memory went in and came back.
     given usize = 0
+    // How many pictures of windows programs got, and the first point of the last one.
+    pictures usize = 0
+    pictureColor usize = 0
     returned usize = 0
     // How many windows, errors, and steps with something on the screen there were.
     errors usize = 0
@@ -101,6 +108,72 @@ methods Test {
     fn send(&self, index usize, &events wayland.Events) void {
         const bytes = events.Take()
         self.desk.Hear(self.programs[index].Place, bytes)
+        // The pictures of windows that programs asked for.
+        const copies = self.desk.TakeCopies()
+        for at in none..len(copies) {
+            const isInside = copies[at].Line >= copies[at].Width * 4 &&
+                copies[at].Offset + copies[at].Line * copies[at].Height <= poolSize
+            expect(isInside && len(copies[at].Points) == copies[at].Width * copies[at].Height, "a picture does not fit its memory")
+            self.pictures += 1
+            self.pictureColor = usize.From(copies[at].Points[0])
+            self.desk.Copied(copies[at].Client, copies[at].Id, self.pictures % 7 != 0)
+        }
+    }
+
+    // Asks for the picture of a window from the list, and gives memory for it, which can have the wrong size.
+    fn picture(&self, index usize) void {
+        const entries = len(self.programs[index].Entries)
+        if entries == 0 return
+        const manager = self.some(index, wayland.SingularityPreviewManager)
+        if manager == 0 {
+            self.bindPictures(index)
+            return
+        }
+        const frame = self.some(index, wayland.SingularityPreviewFrame)
+        const buffer = self.some(index, wayland.Buffer)
+        var events = wayland.Events {}
+        if frame == 0 || self.chance(3) == 0 {
+            events.Begin(manager, wayland.SingularityPreviewManagerCaptureToplevel)
+            events.Word(self.made(index, wayland.SingularityPreviewFrame))
+            const which = self.chance(entries)
+            events.Word(self.programs[index].Entries[which])
+            events.Word(0)
+        } else if self.programs[index].Frame != 0 && self.programs[index].Wide * self.programs[index].Tall * 4 <= poolSize {
+            const wide = self.programs[index].Wide
+            const pool = self.made(index, wayland.ShmPool)
+            const fitting = self.made(index, wayland.Buffer)
+            self.give(index)
+            events.Begin(5, wayland.ShmCreatePool)
+            events.Word(pool)
+            events.Word(poolSize)
+            events.End()
+            events.Begin(pool, wayland.ShmPoolCreateBuffer)
+            for value in [fitting, none, wide, self.programs[index].Tall, wide * 4, none] { events.Word(value) }
+            events.End()
+            events.Begin(pool, wayland.ShmPoolDestroy)
+            events.End()
+            events.Begin(self.programs[index].Frame, wayland.SingularityPreviewFrameCopy)
+            events.Word(fitting)
+            events.End()
+            events.Begin(fitting, wayland.BufferDestroy)
+            self.programs[index].Frame = 0
+        } else if buffer != 0 && self.chance(4) != 0 {
+            events.Begin(frame, wayland.SingularityPreviewFrameCopy)
+            events.Word(buffer)
+        } else { events.Begin(frame, wayland.SingularityPreviewFrameDestroy) }
+        events.End()
+        self.send(index, &events)
+    }
+
+    fn bindPictures(&self, index usize) void {
+        var events = wayland.Events {}
+        events.Begin(2, wayland.RegistryBind)
+        events.Word(14)
+        events.Text(wayland.NameOf(wayland.SingularityPreviewManager))
+        events.Word(1)
+        events.Word(self.made(index, wayland.SingularityPreviewManager))
+        events.End()
+        self.send(index, &events)
     }
 
     // The next number for an object of a kind.
@@ -155,6 +228,12 @@ methods Test {
             if isKnown && head.Code == wayland.OnDataDeviceDataOffer {
                 self.programs[index].Offers.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
                 if len(self.programs[index].Offers) > 8 { discard self.programs[index].Offers.Remove(0) }
+            }
+            const isFrame = head.Object <= len(self.programs[index].Kinds) && self.programs[index].Kinds[head.Object - 1] == wayland.SingularityPreviewFrame
+            if isFrame && head.Code == wayland.OnSingularityPreviewFrameBuffer {
+                self.programs[index].Frame = head.Object
+                self.programs[index].Wide = usize.From(bytes[at + 12]) + (usize.From(bytes[at + 13]) << 8)
+                self.programs[index].Tall = usize.From(bytes[at + 16]) + (usize.From(bytes[at + 17]) << 8)
             }
             if head.Object == 15 && head.Code == wayland.OnWlrForeignToplevelManagerToplevel {
                 self.programs[index].Entries.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
@@ -272,8 +351,8 @@ methods Test {
     // What to ask for: something that hardly ever breaks a rule, or anything.
     fn choice(&self) usize {
         if self.chance(40) == 0 return self.chance(34)
-        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39, 40, 41, 41, 42]
-        good[self.chance(35)]
+        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39, 40, 41, 41, 42, 43, 43]
+        good[self.chance(37)]
     }
 
     // A request that is mostly right.
@@ -284,6 +363,10 @@ methods Test {
         self.last = "request " + shown(what)
         if what == 34 {
             self.open(index)
+            return
+        }
+        if what == 43 {
+            self.picture(index)
             return
         }
         if what > 39 {
@@ -570,6 +653,7 @@ methods Test {
         self.request(1, 0xff000000, wayland.WlrForeignToplevelHandleMinimize, array.New<usize>())
         self.compare(0)
         expect(self.count(usize.From(red)) == width * 20, "a list cannot put a window away")
+        self.lookAway(1)
         self.request(1, 0xff000000, wayland.WlrForeignToplevelHandleUnsetMinimize, array.New<usize>())
         self.compare(0)
         expect(self.count(usize.From(red)) == before, "a list cannot bring a window back")
@@ -586,6 +670,33 @@ methods Test {
         for at in none..width * height { expect(self.whole[at] != red, "a bar stays without its program") }
         expect(self.given == self.returned, "the memory of a bar stays")
         print("windows leave a bar free, and a list knows them")
+    }
+
+    // A program can have the picture of a window that was put away.
+    fn lookAway(&self, index usize) void {
+        self.bindPictures(index)
+        const manager = self.find(index, wayland.SingularityPreviewManager)
+        self.give(index)
+        const pool = self.made(index, wayland.ShmPool)
+        self.request(index, 5, wayland.ShmCreatePool, listOf([pool, poolSize]))
+        for wide in [none + 100, 99] {
+            const frame = self.made(index, wayland.SingularityPreviewFrame)
+            discard self.heard(index, [none, none])
+            self.request(index, manager, wayland.SingularityPreviewManagerCaptureToplevel, listOf([frame, 0xff000000, none]))
+            const bytes = self.desk.TakeEvents(self.programs[index].Place)
+            expect(sizeIn(bytes, frame, 4) == (none + 100 << 32 | 60), "a picture has the wrong size")
+            const buffer = self.made(index, wayland.Buffer)
+            self.request(index, pool, wayland.ShmPoolCreateBuffer, listOf([buffer, none, wide, 60, 400, none]))
+            self.pictureColor = 0
+            self.pictures = 0
+            self.request(index, frame, wayland.SingularityPreviewFrameCopy, listOf([buffer]))
+            const isReady = self.heard(index, [frame, wayland.OnSingularityPreviewFrameReady]) != 0
+            expect(isReady == (wide == 100), "a picture is given for the wrong memory, or not at all")
+            expect(!isReady || self.pictureColor == usize.From(red), "a picture shows something else")
+            self.request(index, frame, wayland.SingularityPreviewFrameDestroy, array.New<usize>())
+            self.request(index, buffer, wayland.BufferDestroy, array.New<usize>())
+        }
+        self.request(index, pool, wayland.ShmPoolDestroy, array.New<usize>())
     }
 
     fn count(self, color usize) usize {
@@ -743,7 +854,7 @@ methods Test {
         for index in none..programs { self.leave(index) }
         self.compare(steps)
         expect(self.given == self.returned, "memory stays with the desktop: " + shown(self.given) + " given, " + shown(self.returned) + " back")
-        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels))
+        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels) + ", pictures " + shown(self.pictures))
     }
 
     // One window from its beginning to its end.
