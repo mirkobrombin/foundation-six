@@ -15,11 +15,17 @@ The service gets an archive (cpio):
 | `start` | the first program and its words, one on each line |
 | `variables` | more variables for it, such as `LANG=C`, one on each line; may be missing |
 | `outside` | sockets of programs outside, see below; may be missing |
+| `disk` | the path of a folder among the files of the machine, whose files the programs find as well; may be missing, and so may `root.cpio` then |
 
 It is either what the core starts with, and then `linux` is in it as `first`, or a file for a service:
 
     # NAME  PROGRAM  MEGABYTES  NUMBER  PATIENCE  THINGS
     linux   linux    512        0       0         file:box clock change:files
+
+The names of the folder on the disk are read at the beginning, and the bytes of a file when somebody opens it first. They
+then stay in memory, as does everything that programs change: nothing is written to the disk. A file that is in the
+archive as well is the one from there. `tests/linux/disk.sh SHELL KEYS` compares a folder with 3000 files on a disk with
+the same folder on Linux, before and after changes.
 
 ## Sockets
 
@@ -51,7 +57,7 @@ What differs from Linux:
   sets, and can be sent. They stand for whole processes, never for one thread, and `pidfd_getfd` is missing.
 - What lies in a pipe with a name is lost when nobody has it open any more, as on Linux.
 
-`same.sh calls`, `same.sh given`, `same.sh ends`, and `same.sh watch` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
+`same.sh calls`, `same.sh given`, `same.sh ends`, `same.sh scripts`, and `same.sh watch` compare these, and `tests/linux/tools.sh` is a script for bash that uses Perl, Python, git, gcc,
 make and tar, with the same words on Linux and on SIX.
 
 ## Windows

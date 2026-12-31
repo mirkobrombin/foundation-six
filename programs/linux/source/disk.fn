@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.linux
+
+import six.archive
+import six.call
+import six.files
+import six.paths
+import six.session
+
+// Files from a folder among the files of the machine. The file `disk` in the archive names it. The names of all of them
+// are read at the beginning, and the bytes of one when somebody opens it first. What programs change stays in memory. A
+// file that is in the archive as well stays the one from there.
+
+// The first kilobytes of the shared memory hold paths, and the rest what is read.
+const readAt usize = 4096
+const readRoom usize = treeSize - readAt
+const inSecond usize = 1000000000
+
+fn beginDisk(name archive.Bytes) void {
+    var size = name.Size
+    while size != 0 && byte(name.From + size - 1) == 10 { size -= 1 }
+    if size == 0 || size > readAt { panic("the folder on the disk has a wrong name") }
+    copy(treeFrom, name.From, size)
+    const root = machineFiles().Get(paths.Root, 0, size, 0, 0, 0) else error {
+        discard error
+        panic("the folder on the disk is missing")
+    }
+    if (root.Mode & session.KindMask) != session.KindDirectory { panic("the folder on the disk is no folder") }
+    // The folders whose names are still to be read hang together by their data.
+    var next usize = 1
+    // SAFETY: bounds: all numbers are those of files, and only this thread exists.
+    unsafe {
+        (*tree()).Files[1].Below = root.Number + 1
+        while next != 0 {
+            const folder = addressOf((*tree()).Files[next])
+            const number = (*folder).Below - 1
+            const node = (*folder).Node
+            next = (*folder).Data
+            (*folder).Data = 0
+            (*folder).Below = 0
+            next = readFolder(node, number, next)
+        }
+    }
+}
+
+// Gives the first of the folders that are still to be read.
+fn readFolder(folder usize, number usize, first usize) usize {
+    const disk = machineFiles()
+    var next = first
+    var place usize = 0
+    while true {
+        const size = disk.ListAbout(number, &place, readAt, readRoom) else error {
+            discard error
+            panic("a folder on the disk cannot be read")
+        }
+        if size == 0 return next
+        var at = readAt
+        while at < readAt + size {
+            const entry = disk.NextEntry(&at)
+            const name = treeFrom + entry.Name.At
+            const length = entry.Name.Size
+            if entry.Name.At + length > treeSize { panic("the names of a folder on the disk are wrong") }
+            if length == 0 || length > session.MostPart || isPoint(name, length) continue
+            next = addFromDisk(folder, name, length, entry.About, next)
+        }
+    }
+    next
+}
+
+fn isPoint(name usize, length usize) bool {
+    byte(name) == 46 && (length == 1 || length == 2 && byte(name + 1) == 46)
+}
+
+fn addFromDisk(folder usize, name usize, length usize, about paths.About, first usize) usize {
+    const kind = about.Mode & session.KindMask
+    if kind != session.KindDirectory && kind != session.KindFile && kind != session.KindLink return first
+    const there = session.Child(folder, name, length)
+    // SAFETY: bounds: all numbers are those of nodes and files, and only this thread exists.
+    unsafe {
+        if there != 0 {
+            const known = (*tree()).Nodes[there].File
+            if kind != session.KindDirectory || !isFolder(there) return first
+            (*tree()).Files[known].Below = about.Number + 1
+            (*tree()).Files[known].Data = first
+            return known
+        }
+        const twin = if about.Links > 1 && kind != session.KindDirectory { twinOf(about.Number) } else { 0 }
+        const file = if twin != 0 { twin } else { newFile(about.Mode, 0, 0, about.Seconds * inSecond + about.Nanoseconds) }
+        if file == 0 || addName(folder, name, length, file) == 0 { panic("the disk has too many files") }
+        if twin != 0 return first
+        const record = addressOf((*tree()).Files[file])
+        (*record).Owners = about.Group << 32 | about.User
+        if kind == session.KindLink {
+            (*record).Size = about.Size
+            keepLink(record, about.Number, about.Size)
+            return first
+        }
+        (*record).Below = about.Number + 1
+        if kind == session.KindFile {
+            (*record).Size = about.Size
+            return first
+        }
+        (*record).Data = first
+        return file
+    }
+}
+
+// Reads where a link leads. The names of its folder stay in the shared memory behind the place for this.
+fn keepLink(record *session.Record, number usize, size usize) void {
+    if size == 0 || size > readAt { panic("a link on the disk has a wrong size") }
+    const about = machineFiles().Get(number, 0, 0, paths.Stay, 0, size) else error {
+        discard error
+        panic("a link on the disk cannot be read")
+    }
+    // SAFETY: the record is that of a new file.
+    unsafe {
+        (*record).Data = if about.Read == size { keepText(treeFrom, size) } else { 0 }
+        if (*record).Data == 0 { panic("a link on the disk has no text") }
+    }
+}
+
+// The file that has a number on the disk already, under another name, or 0.
+fn twinOf(number usize) usize {
+    // SAFETY: bounds: the count is at most the most.
+    unsafe {
+        for at in 1..(*tree()).FileCount {
+            if (*tree()).Files[at].Below == number + 1 && ((*tree()).Files[at].Mode & session.KindMask) != session.KindDirectory return at
+        }
+    }
+    0
+}
+
+// Fills the memory of a file with its bytes from the disk.
+fn copyBelow(memory usize, number usize, size usize) bool {
+    var done usize = 0
+    while done < size {
+        const room = if size - done < readRoom { size - done } else { readRoom }
+        const count = machineFiles().Read(number, done, readAt, room) else error {
+            discard error
+            return false
+        }
+        if count == 0 || count > room || !copyIn(memory, treeFrom + readAt, done, count) return false
+        done += count
+    }
+    true
+}
