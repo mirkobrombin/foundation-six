@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import six.wayland
+
+// A locked screen, after ext-session-lock. Only the surface of the program that locked it shows and gets the keys and the
+// pointer. The screen stays locked when that program fails, until another one takes the lock and gives it back.
+
+const lockErrorDestroy usize = 0
+const lockErrorUnlock usize = 1
+const lockErrorRole usize = 2
+const lockErrorOutput usize = 3
+const lockErrorPicture usize = 4
+
+const lockedErrorAck usize = 0
+const lockedErrorNone usize = 1
+const lockedErrorSize usize = 2
+const lockedErrorSerial usize = 3
+
+struct Lock {
+    IsOn bool = false
+    // Who has the lock, one more than its place, and by which number.
+    Client usize = 0
+    Id usize = 0
+    // The screen was drawn without the windows, and the program knows that nobody sees them.
+    IsBlank bool = false
+    IsTold bool = false
+    // The surface, one more than its place, and what the program was told about its size.
+    Surface usize = 0
+    Frame usize = 0
+    Serial usize = 0
+    IsAgreed bool = false
+    // The program agreed with the size that the screen has now.
+    IsRight bool = false
+}
+
+methods Desktop {
+    fn askLock(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        if object.Kind == wayland.ExtSessionLockManager {
+            if code == wayland.ExtSessionLockManagerDestroy { self.remove(client, id) } else { self.beginLock(client, request.Number(0)) }
+        } else if object.Kind == wayland.ExtSessionLockSurface {
+            const isIt = self.lock.Client == client + 1 && self.lock.Frame == id
+            if code == wayland.ExtSessionLockSurfaceDestroy {
+                if isIt { self.leaveLocked() }
+                self.remove(client, id)
+            } else if isIt {
+                if self.lock.Serial == 0 || request.Number(0) > self.lock.Serial {
+                    self.fail(client, id, lockedErrorSerial, "nobody told this number")
+                    return
+                }
+                self.lock.IsAgreed = true
+                self.lock.IsRight = request.Number(0) == self.lock.Serial
+            }
+        } else if code == wayland.ExtSessionLockGetLockSurface {
+            self.makeLocked(client, id, request)
+        } else {
+            const isIt = self.lock.Client == client + 1 && self.lock.Id == id
+            const isEnd = code == wayland.ExtSessionLockUnlockAndDestroy
+            if isEnd != (isIt && self.lock.IsTold) {
+                if isEnd { self.fail(client, id, lockErrorUnlock, "the screen is not locked by this") } else {
+                    self.fail(client, id, lockErrorDestroy, "a locked screen is unlocked first")
+                }
+                return
+            }
+            // A lock that goes before anybody heard that it holds leaves the screen as it was.
+            if isIt { self.unlock() }
+            self.remove(client, id)
+        }
+    }
+
+    fn beginLock(&self, client usize, id usize) void {
+        if !self.add(client, id, wayland.ExtSessionLock, 1, 0) return
+        if self.lock.Client != 0 {
+            self.begin(client, id, wayland.OnExtSessionLockFinished)
+            self.end(client)
+            return
+        }
+        const wasBlank = self.lock.IsBlank
+        if !self.lock.IsOn {
+            for at in none..len(self.windows) { if self.windows[at].IsUsed && self.windows[at].IsGrabbing { self.closeMenu(at) } }
+            if self.drag.IsOn { self.cancelDrag() }
+            self.seat.Moving = 0
+            self.seat.Buttons.Clear()
+            self.leaveSurface()
+            self.leaveKeys()
+        }
+        self.lock = Lock { IsOn = true Client = client + 1 Id = id IsBlank = wasBlank }
+        self.change(self.screen())
+    }
+
+    // The windows are on the screen no more.
+    fn tellLocked(&self) void {
+        if !self.lock.IsBlank || self.lock.IsTold || self.lock.Client == 0 return
+        self.lock.IsTold = true
+        self.begin(self.lock.Client - 1, self.lock.Id, wayland.OnExtSessionLockLocked)
+        self.end(self.lock.Client - 1)
+    }
+
+    fn unlock(&self) void {
+        self.leaveSurface()
+        self.leaveKeys()
+        self.lock = Lock {}
+        self.change(self.screen())
+        self.activateHighest()
+        self.point()
+    }
+
+    fn makeLocked(&self, client usize, id usize, request wayland.Request) void {
+        const surface = self.surfaceIn(client, request.Number(1))
+        if surface == noSurface return
+        if self.find(client, request.Number(2)).Kind != wayland.Output {
+            self.fail(client, 1, wrongObject, "this is no screen")
+            return
+        }
+        const isIt = self.lock.Client == client + 1 && self.lock.Id == id
+        if self.surfaces[surface].Role != roleNone && self.surfaces[surface].Role != roleLock {
+            self.fail(client, id, lockErrorRole, "the surface is there for something else")
+            return
+        }
+        if self.surfaces[surface].Width != 0 || self.surfaces[surface].Next.Buffer != 0 {
+            self.fail(client, id, lockErrorPicture, "the surface has a picture already")
+            return
+        }
+        if isIt && self.lock.Frame != 0 {
+            self.fail(client, id, lockErrorOutput, "the screen has a surface already")
+            return
+        }
+        if !self.add(client, request.Number(0), wayland.ExtSessionLockSurface, 1, surface) return
+        self.surfaces[surface].Role = roleLock
+        // Whoever was told that somebody else has the lock gets a surface that never shows.
+        if !isIt return
+        self.lock.Surface = surface + 1
+        self.lock.Frame = request.Number(0)
+        self.tellLockedSize()
+    }
+
+    fn tellLockedSize(&self) void {
+        if self.lock.Frame == 0 return
+        const client = self.lock.Client - 1
+        self.lock.Serial = self.nextSerial()
+        self.lock.IsRight = false
+        self.begin(client, self.lock.Frame, wayland.OnExtSessionLockSurfaceConfigure)
+        for value in [self.lock.Serial, self.Width, self.Height] { self.word(client, value) }
+        self.end(client)
+    }
+
+    fn mayShowLocked(&self, client usize, at usize) bool {
+        if self.lock.Surface != at + 1 return true
+        const isNone = self.surfaces[at].Next.Buffer == 0
+        if !isNone && self.lock.IsAgreed return true
+        self.fail(client, self.lock.Frame, if isNone { lockedErrorNone } else { lockedErrorAck }, "a locked screen shows a picture of the size that it was told")
+        false
+    }
+
+    fn committedLocked(&self, client usize, at usize) void {
+        if self.lock.Surface != at + 1 || self.surfaces[at].Width == 0 return
+        // The screen can have another size since the program heard of the last one.
+        const isRight = self.surfaces[at].Width == toSigned(self.Width) && self.surfaces[at].Height == toSigned(self.Height)
+        if !isRight && self.lock.IsRight {
+            self.fail(client, self.lock.Frame, lockedErrorSize, "a locked screen shows a picture of the size that it was told")
+            return
+        }
+        self.activate(at)
+        self.point()
+    }
+
+    // The surface goes, and the screen shows nothing.
+    fn leaveLocked(&self) void {
+        if self.lock.Surface != 0 {
+            self.forgetFocus(self.lock.Surface - 1)
+            self.change(self.screen())
+        }
+        self.lock.Surface = 0
+        self.lock.Frame = 0
+        self.lock.Serial = 0
+        self.lock.IsAgreed = false
+    }
+
+    // The program with the lock is gone, and the screen stays locked.
+    fn leaveLock(&self, client usize) void {
+        if self.lock.Client != client + 1 return
+        self.leaveLocked()
+        self.lock.Client = 0
+        self.lock.Id = 0
+        self.lock.IsTold = false
+    }
+}

@@ -14,7 +14,11 @@ import xml.etree.ElementTree as tree
 
 files = ["wayland", "xdg-shell", "viewporter", "fractional-scale-v1", "cursor-shape-v1",
          "xdg-decoration-unstable-v1", "wlr-layer-shell-unstable-v1", "xdg-output-unstable-v1",
-         "wlr-foreign-toplevel-management-unstable-v1", "singularity-preview-unstable-v1"]
+         "wlr-foreign-toplevel-management-unstable-v1", "singularity-preview-unstable-v1",
+         "xdg-activation-v1", "single-pixel-buffer-v1", "presentation-time", "primary-selection-unstable-v1",
+         "idle-inhibit-unstable-v1", "ext-idle-notify-v1", "keyboard-shortcuts-inhibit-unstable-v1",
+         "xdg-foreign-unstable-v2", "wlr-screencopy-unstable-v1", "ext-session-lock-v1", "text-input-unstable-v3",
+         "input-method-unstable-v2", "virtual-keyboard-unstable-v1"]
 kinds = {"uint": 1, "int": 2, "fixed": 3, "string": 4, "object": 5, "new_id": 6, "array": 7, "fd": 8}
 maybe = {"string": 9, "object": 10}
 # Without a named interface a new object comes with its interface and its version.
@@ -49,6 +53,8 @@ for file in files:
             found.append(one)
 lines = ["// SPDX-License-Identifier: MPL-2.0", "package six.wayland", "",
          "// Written by wayland/make.py from the files of the protocols.", ""]
+# A request can have the name of another interface.
+taken = {title(one.get("name")) for one in found}
 shapes = []
 names = []
 versions = []
@@ -58,7 +64,8 @@ for number, one in enumerate(found, 1):
     names.append(f'        {number}: "{one.get("name")}"')
     versions.append(f"        {number}: {one.get('version')}")
     for at, request in enumerate(one.findall("request")):
-        lines.append(f"const {name}{camel(request.get('name'))} usize = {at}")
+        called = name + camel(request.get("name"))
+        lines.append(f"const {called}{'Request' if called in taken else ''} usize = {at}")
         shapes.append(f"        {number * 64 + at}: {shape(request)}")
     for at, event in enumerate(one.findall("event")):
         lines.append(f"const On{name}{camel(event.get('name'))} usize = {at}")

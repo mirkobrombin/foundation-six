@@ -271,6 +271,7 @@ methods Desktop {
     // Before a picture shows, the program has to agree with a size.
     fn maySwitch(&self, client usize, at usize) bool {
         if self.surfaces[at].Layer != 0 return self.mayShowLayer(client, at)
+        if self.surfaces[at].Role == roleLock return self.mayShowLocked(client, at)
         const window = self.surfaces[at].Window
         if window == 0 || self.surfaces[at].Next.Buffer == 0 return true
         if self.windows[window - 1].Id != 0 && self.windows[window - 1].IsAgreed return true
@@ -285,6 +286,7 @@ methods Desktop {
             self.committedLayer(client, at)
             return
         }
+        if self.surfaces[at].Role == roleLock { self.committedLocked(client, at) }
         if self.surfaces[at].Window == 0 return
         const window = self.surfaces[at].Window - 1
         if self.windows[window].Id == 0 {
@@ -637,10 +639,13 @@ methods Desktop {
     }
 
     fn moveTo(&self, surface usize, x isize, y isize) void {
+        // What a method shows goes with the cursor.
+        self.change(self.hintsArea())
         self.change(self.coveredBy(surface))
         self.surfaces[surface].X = x
         self.surfaces[surface].Y = y
         self.change(self.coveredBy(surface))
+        self.change(self.hintsArea())
     }
 
     // Windows that fill the screen get its new size.
@@ -689,6 +694,9 @@ methods Desktop {
 
     // Everything that a program leaves behind.
     fn forgetClient(&self, client usize) void {
+        self.leaveLock(client)
+        self.forgetTyping(client)
+        self.forgetWishes(client)
         self.forgetExchange(client)
         for at in none..len(self.windows) {
             if self.windows[at].IsUsed && self.windows[at].Client == client {
@@ -711,7 +719,7 @@ methods Desktop {
             if object.Kind == wayland.Buffer { self.leaveBuffer(object.At) }
             if object.Kind == wayland.ShmPool { self.leavePool(object.At) }
             if object.Kind == wayland.Region { self.regions[object.At] = Region {} }
-            if object.Kind == wayland.SingularityPreviewFrame { self.previews[object.At].IsUsed = false }
+            if object.Kind == wayland.SingularityPreviewFrame || object.Kind == wayland.WlrScreencopyFrame { self.previews[object.At].IsUsed = false }
             if object.Kind == wayland.XdgPositioner { self.places[object.At] = Placing {} }
         }
     }

@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MPL-2.0
+package main
+
+import std.array
+import std.text
+import six.desktop
+import six.wayland
+
+// The smaller protocols: each one once as a program without mistakes uses it, and then all of them by chance.
+
+const millisecond usize = 1000000
+const green u32 = 0xff00ff00
+
+// The numbers of the objects of a kind, and which one of all globals makes it.
+struct Offered {
+    Kind usize
+    Name usize
+    Version usize
+}
+
+fn offered() [15]Offered {
+    [
+        Offered { Kind = wayland.XdgActivation Name = 15 Version = 1 },
+        Offered { Kind = wayland.WpFractionalScaleManager Name = 16 Version = 1 },
+        Offered { Kind = wayland.WpSinglePixelBufferManager Name = 17 Version = 1 },
+        Offered { Kind = wayland.WpPresentation Name = 18 Version = 1 },
+        Offered { Kind = wayland.WpPrimarySelectionDeviceManager Name = 19 Version = 1 },
+        Offered { Kind = wayland.WpIdleInhibitManager Name = 20 Version = 1 },
+        Offered { Kind = wayland.ExtIdleNotifier Name = 21 Version = 2 },
+        Offered { Kind = wayland.WpKeyboardShortcutsInhibitManager Name = 22 Version = 1 },
+        Offered { Kind = wayland.XdgExporter Name = 23 Version = 1 },
+        Offered { Kind = wayland.XdgImporter Name = 24 Version = 1 },
+        Offered { Kind = wayland.WlrScreencopyManager Name = 25 Version = 3 },
+        Offered { Kind = wayland.ExtSessionLockManager Name = 26 Version = 1 },
+        Offered { Kind = wayland.WpTextInputManager Name = 27 Version = 1 },
+        Offered { Kind = wayland.WpInputMethodManager Name = 28 Version = 1 },
+        Offered { Kind = wayland.WpVirtualKeyboardManager Name = 29 Version = 1 }
+    ]
+}
+
+// The kind of a new object that a request makes, or 0.
+fn bornOf(kind usize, code usize) usize {
+    if kind == wayland.XdgActivation && code == 1 return wayland.XdgActivationToken
+    if kind == wayland.WpFractionalScaleManager && code == 1 return wayland.WpFractionalScale
+    if kind == wayland.WpSinglePixelBufferManager && code == 1 return wayland.Buffer
+    if kind == wayland.WpPresentation && code == 1 return wayland.WpPresentationFeedback
+    if kind == wayland.WpPrimarySelectionDeviceManager && code == 0 return wayland.WpPrimarySelectionSource
+    if kind == wayland.WpPrimarySelectionDeviceManager && code == 1 return wayland.WpPrimarySelectionDevice
+    if kind == wayland.WpIdleInhibitManager && code == 1 return wayland.WpIdleInhibitor
+    if kind == wayland.ExtIdleNotifier && code != 0 return wayland.ExtIdleNotification
+    if kind == wayland.WpKeyboardShortcutsInhibitManager && code == 1 return wayland.WpKeyboardShortcutsInhibitor
+    if kind == wayland.XdgExporter && code == 1 return wayland.XdgExported
+    if kind == wayland.XdgImporter && code == 1 return wayland.XdgImported
+    if kind == wayland.WlrScreencopyManager && code < 2 return wayland.WlrScreencopyFrame
+    if kind == wayland.ExtSessionLockManager && code == 1 return wayland.ExtSessionLock
+    if kind == wayland.ExtSessionLock && code == 1 return wayland.ExtSessionLockSurface
+    if kind == wayland.WpTextInputManager && code == 1 return wayland.WpTextInput
+    if kind == wayland.WpInputMethodManager && code == 0 return wayland.WpInputMethod
+    if kind == wayland.WpInputMethod && code == 4 return wayland.WpInputPopupSurface
+    if kind == wayland.WpInputMethod && code == 5 return wayland.WpInputMethodKeyboardGrab
+    if kind == wayland.WpVirtualKeyboardManager return wayland.WpVirtualKeyboard
+    0
+}
+
+methods Test {
+    fn bindTo(&self, index usize, kind usize) usize {
+        const all = offered()
+        var events = wayland.Events {}
+        const made = self.made(index, kind)
+        for at in none..15 {
+            if all[at].Kind != kind continue
+            events.Begin(2, wayland.RegistryBind)
+            events.Word(all[at].Name)
+            events.Text(wayland.NameOf(kind))
+            events.Word(all[at].Version)
+            events.Word(made)
+            events.End()
+        }
+        self.send(index, &events)
+        expect(!self.desk.IsOver(self.programs[index].Place), "the desktop does not offer something")
+        made
+    }
+
+    // A request with a text at one place among numbers.
+    fn write(&self, index usize, id usize, code usize, before array.Array<usize>, value array.Array<u8>, after array.Array<usize>) void {
+        var events = wayland.Events {}
+        events.Begin(id, code)
+        for at in none..len(before) { events.Word(before[at]) }
+        events.Letters(value)
+        for at in none..len(after) { events.Word(after[at]) }
+        events.End()
+        self.send(index, &events)
+        expect(!self.desk.IsOver(self.programs[index].Place), "a right request with a text is refused")
+    }
+
+    // The letters of an event, without the others that came with it.
+    fn textFrom(&self, index usize, id usize, code usize) array.Array<u8> {
+        const bytes = self.desk.TakeEvents(self.programs[index].Place)
+        var letters = array.New<u8>()
+        var at usize = 0
+        while true {
+            const head = wayland.Peek(bytes, at) else { break }
+            if head.Object == id && head.Code == code {
+                for letter in none..usize.From(bytes[at + 8]) - 1 { letters.Push(bytes[at + 12 + letter]) }
+            }
+            at += head.Size
+        }
+        letters
+    }
+
+    fn quiet(&self) void { for index in none..2 { discard self.heard(index, [none, none]) } }
+
+    // A surface of one color and any size.
+    fn plain(&self, index usize, surface usize, size [2]usize) void {
+        var viewer = self.find(index, wayland.WpSinglePixelBufferManager)
+        if viewer == 0 { viewer = self.bindTo(index, wayland.WpSinglePixelBufferManager) }
+        const buffer = self.made(index, wayland.Buffer)
+        const all usize = 0xffffffff
+        self.request(index, viewer, wayland.WpSinglePixelBufferManagerCreateU32RgbaBuffer, listOf([buffer, none, all, none, all]))
+        const sight = self.made(index, wayland.WpViewport)
+        self.request(index, 9, wayland.WpViewporterGetViewport, listOf([sight, surface]))
+        self.request(index, sight, wayland.WpViewportSetDestination, listOf([size[0], size[1]]))
+        self.request(index, surface, wayland.SurfaceAttach, listOf([buffer, none, none]))
+        self.request(index, surface, wayland.SurfaceCommit, array.New<usize>())
+        self.request(index, buffer, wayland.BufferDestroy, array.New<usize>())
+        self.programs[index].Kinds[buffer - 1] = 0
+    }
+
+    fn begun(&self) void {
+        self.holder(0)
+        self.holder(1)
+        for index in none..2 { discard self.desk.TakeGifts(self.programs[index].Place) }
+        self.desk.Point(width - 1, height - 1, 1)
+        self.compare(0)
+        self.quiet()
+    }
+
+    fn ended(&self, what String) void {
+        self.close(0)
+        self.close(1)
+        self.compare(0)
+        expect(self.given == self.returned, "the memory of " + what + " stays")
+        print(what)
+    }
+
+    fn wishes(&self) void {
+        self.tokens()
+        self.marks()
+        self.moments()
+        self.rests()
+        self.owners()
+        self.captures()
+        self.locks()
+        self.typing()
+    }
+
+    fn token(&self, index usize, manager usize) array.Array<u8> {
+        const token = self.made(index, wayland.XdgActivationToken)
+        self.request(index, manager, wayland.XdgActivationGetActivationToken, listOf([token]))
+        self.request(index, token, wayland.XdgActivationTokenCommit, array.New<usize>())
+        const letters = self.textFrom(index, token, wayland.OnXdgActivationTokenDone)
+        expect(len(letters) == 32, "a token has no text")
+        letters
+    }
+
+    fn tokens(&self) void {
+        self.begun()
+        const first = self.bindTo(0, wayland.XdgActivation)
+        const second = self.bindTo(1, wayland.XdgActivation)
+        const keyboard = self.made(0, wayland.Keyboard)
+        self.request(0, 6, wayland.SeatGetKeyboard, listOf([keyboard]))
+        const surface = self.find(0, wayland.Surface)
+        // The second one has the keys, so the word of the first one counts for nothing.
+        self.desk.Point(width - 1, height - 1, 1)
+        const weak = self.token(0, first)
+        self.write(0, first, wayland.XdgActivationActivate, array.New<usize>(), weak, listOf([surface]))
+        expect(self.heard(0, [keyboard, wayland.OnKeyboardEnter]) == 0, "a program takes the keys without a right")
+        const good = self.token(1, second)
+        self.write(0, first, wayland.XdgActivationActivate, array.New<usize>(), good, listOf([surface]))
+        expect(self.heard(0, [keyboard, wayland.OnKeyboardEnter]) != 0, "a token of the program with the keys gives them to nobody")
+        self.compare(0)
+        const other = self.find(1, wayland.Surface)
+        self.write(1, second, wayland.XdgActivationActivate, array.New<usize>(), good, listOf([other]))
+        expect(self.heard(0, [keyboard, wayland.OnKeyboardLeave]) == 0, "a token counts twice")
+        self.ended("a program brings the window of another one to the front")
+    }
+
+    fn marks(&self) void {
+        self.begun()
+        for index in none..2 {
+            const manager = self.bindTo(index, wayland.WpPrimarySelectionDeviceManager)
+            const device = self.made(index, wayland.WpPrimarySelectionDevice)
+            self.request(index, manager, wayland.WpPrimarySelectionDeviceManagerGetDevice, listOf([device, 6]))
+            const source = self.made(index, wayland.WpPrimarySelectionSource)
+            self.request(index, manager, wayland.WpPrimarySelectionDeviceManagerCreateSource, listOf([source]))
+            self.write(index, source, wayland.WpPrimarySelectionSourceOffer, array.New<usize>(), wordOf("text/plain"), array.New<usize>())
+        }
+        self.quiet()
+        const device = self.find(1, wayland.WpPrimarySelectionDevice)
+        const source = self.find(1, wayland.WpPrimarySelectionSource)
+        self.request(1, device, wayland.WpPrimarySelectionDeviceSetSelection, listOf([source, 1]))
+        self.pointTo(0)
+        self.desk.Press(0x110, true, 1)
+        self.desk.Press(0x110, false, 1)
+        const offer = self.heard(0, [self.find(0, wayland.WpPrimarySelectionDevice), wayland.OnWpPrimarySelectionDeviceSelection])
+        expect(offer > 0xff000000, "a program does not hear what is marked")
+        discard self.desk.TakeGifts(self.programs[1].Place)
+        discard self.heard(1, [none, none])
+        // The selection of the clipboard is another one.
+        self.give(0)
+        self.write(0, offer - 1, wayland.WpPrimarySelectionOfferReceive, array.New<usize>(), wordOf("text/plain"), array.New<usize>())
+        const gifts = self.desk.TakeGifts(self.programs[1].Place)
+        expect(len(gifts) == 1 && gifts[0] == self.given, "the file of the reader does not arrive")
+        expect(self.heard(1, [source, wayland.OnWpPrimarySelectionSourceSend]) == 12, "nobody asks for what is marked")
+        self.request(0, offer - 1, wayland.WpPrimarySelectionOfferDestroy, array.New<usize>())
+        self.request(0, self.find(0, wayland.WpPrimarySelectionDevice), wayland.WpPrimarySelectionDeviceSetSelection,
+            listOf([self.find(0, wayland.WpPrimarySelectionSource), 1]))
+        expect(self.heard(1, [source, wayland.OnWpPrimarySelectionSourceCancelled]) != 0, "a source does not hear that something else is marked")
+        self.ended("what is marked goes from one program to another")
+    }
+
+    // The scale, one color, and when a picture was seen.
+    fn moments(&self) void {
+        self.begun()
+        const scales = self.bindTo(1, wayland.WpFractionalScaleManager)
+        const surface = self.find(1, wayland.Surface)
+        const scale = self.made(1, wayland.WpFractionalScale)
+        self.request(1, scales, wayland.WpFractionalScaleManagerGetFractionalScale, listOf([scale, surface]))
+        expect(self.heard(1, [scale, wayland.OnWpFractionalScalePreferredScale]) == 121, "a surface hears a wrong scale")
+        const clock = self.bindTo(1, wayland.WpPresentation)
+        expect(self.heard(1, [clock, wayland.OnWpPresentationClockId]) == 2, "nobody says which clock counts")
+        var asked = array.New<usize>()
+        for at in none..2 {
+            asked.Push(self.made(1, wayland.WpPresentationFeedback))
+            self.request(1, clock, 1, listOf([surface, asked[at]]))
+            self.request(1, surface, wayland.SurfaceCommit, array.New<usize>())
+        }
+        expect(self.heard(1, [asked[0], wayland.OnWpPresentationFeedbackDiscarded]) != 0, "a picture that nobody saw counts as seen")
+        expect(self.desk.IsAwaited(), "nobody waits for the screen")
+        self.compare(0)
+        self.desk.Shown(5 * millisecond * 1000 + 7)
+        const bytes = self.desk.TakeEvents(self.programs[1].Place)
+        expect(numberIn(bytes, asked[1], wayland.OnWpPresentationFeedbackPresented, 1) == 5 &&
+            numberIn(bytes, asked[1], wayland.OnWpPresentationFeedbackPresented, 2) == 7, "a picture has a wrong time")
+        self.plain(1, surface, [50, 30])
+        self.compare(0)
+        expect(self.count(usize.From(green)) == 50 * 30, "a picture of one color has the wrong size")
+        self.ended("a program hears when its picture was seen")
+    }
+
+    fn rests(&self) void {
+        self.begun()
+        const notifier = self.bindTo(0, wayland.ExtIdleNotifier)
+        // The numbers come one after the other.
+        const both = [self.made(0, wayland.ExtIdleNotification), self.made(0, wayland.ExtIdleNotification)]
+        self.request(0, notifier, wayland.ExtIdleNotifierGetIdleNotification, listOf([both[0], 100, 6]))
+        self.request(0, notifier, wayland.ExtIdleNotifierGetInputIdleNotification, listOf([both[1], 150, 6]))
+        const start = millisecond * 1000
+        expect(self.desk.Rested(start) == start + millisecond * 100, "the desktop asks too late or too early")
+        expect(self.desk.Rested(start + millisecond * 100) == start + millisecond * 150, "the second one is forgotten")
+        expect(self.heard(0, [both[0], wayland.OnExtIdleNotificationIdled]) != 0, "nobody hears that nobody is there")
+        self.desk.Type(30, true, 1)
+        self.desk.Type(30, false, 1)
+        const later = start + millisecond * 120
+        expect(self.desk.Rested(later) == later + millisecond * 100, "a key counts for nothing")
+        expect(self.heard(0, [both[0], wayland.OnExtIdleNotificationResumed]) != 0, "nobody hears that somebody is back")
+        // A film keeps the first one away, and not the second one.
+        const films = self.bindTo(1, wayland.WpIdleInhibitManager)
+        const film = self.made(1, wayland.WpIdleInhibitor)
+        self.request(1, films, wayland.WpIdleInhibitManagerCreateInhibitor, listOf([film, self.find(1, wayland.Surface)]))
+        expect(self.desk.Rested(later + 10) == later + millisecond * 150, "a film changes nothing")
+        const end = later + millisecond * 5000
+        expect(self.desk.Rested(end) == 0, "somebody asks again without a reason")
+        const bytes = self.desk.TakeEvents(self.programs[0].Place)
+        expect(hasEvent(bytes, both[1], wayland.OnExtIdleNotificationIdled) && !hasEvent(bytes, both[0], wayland.OnExtIdleNotificationIdled), "a film stops the wrong one")
+        self.request(1, film, wayland.WpIdleInhibitorDestroy, array.New<usize>())
+        expect(self.desk.Rested(end) == end + millisecond * 100, "the time of a film counts afterwards")
+        self.ended("programs hear when nobody is there")
+    }
+
+    fn owners(&self) void {
+        self.begun()
+        const exporter = self.bindTo(0, wayland.XdgExporter)
+        const exported = self.made(0, wayland.XdgExported)
+        self.request(0, exporter, wayland.XdgExporterExportToplevel, listOf([exported, self.find(0, wayland.Surface)]))
+        const handle = self.textFrom(0, exported, wayland.OnXdgExportedHandle)
+        const importer = self.bindTo(1, wayland.XdgImporter)
+        const imported = self.made(1, wayland.XdgImported)
+        self.write(1, importer, wayland.XdgImporterImportToplevel, listOf([imported]), handle, array.New<usize>())
+        self.request(1, imported, wayland.XdgImportedSetParentOf, listOf([self.find(1, wayland.Surface)]))
+        expect(self.heard(1, [imported, wayland.OnXdgImportedDestroyed]) == 0, "a window that is there cannot be named")
+        self.request(0, exported, wayland.XdgExportedDestroy, array.New<usize>())
+        expect(self.heard(1, [imported, wayland.OnXdgImportedDestroyed]) != 0, "a name counts after its end")
+        const wrong = self.made(1, wayland.XdgImported)
+        self.write(1, importer, wayland.XdgImporterImportToplevel, listOf([wrong]), handle, array.New<usize>())
+        expect(self.heard(1, [wrong, wayland.OnXdgImportedDestroyed]) != 0, "a wrong name counts")
+        self.ended("a dialog belongs to the window of another program")
+    }
+
+    // Memory for a picture of the screen.
+    fn canvas(&self, index usize, wide usize, tall usize) usize {
+        self.give(index)
+        const pool = self.made(index, wayland.ShmPool)
+        const buffer = self.made(index, wayland.Buffer)
+        self.request(index, 5, wayland.ShmCreatePool, listOf([pool, poolSize]))
+        self.request(index, pool, wayland.ShmPoolCreateBuffer, listOf([buffer, none, wide, tall, wide * 4, 1]))
+        self.request(index, pool, wayland.ShmPoolDestroy, array.New<usize>())
+        self.programs[index].Kinds[pool - 1] = 0
+        buffer
+    }
+
+    fn captures(&self) void {
+        self.begun()
+        const manager = self.bindTo(0, wayland.WlrScreencopyManager)
+        const buffer = self.canvas(0, 20, 10)
+        const at = self.firstPoint()
+        for isLate in [false, true] {
+            const frame = self.made(0, wayland.WlrScreencopyFrame)
+            self.pictures = 0
+            discard self.heard(0, [none, none])
+            self.request(0, manager, wayland.WlrScreencopyManagerCaptureOutputRegion,
+                listOf([frame, none, 7, at % width, at / width, 20, 10]))
+            const told = self.desk.TakeEvents(self.programs[0].Place)
+            expect(sizeIn(told, frame, 4) == (none + 20 << 32 | 10), "a part of the screen has a wrong size")
+            self.request(0, frame, if isLate { wayland.WlrScreencopyFrameCopyWithDamage } else { wayland.WlrScreencopyFrameCopy }, listOf([buffer]))
+            expect(self.pictures == if isLate { 0 } else { 1 }, "a picture of the screen comes too early or never")
+            if isLate {
+                self.desk.Point(at % width + 1, at / width + 1, 1)
+                self.compare(0)
+                self.copied()
+                expect(self.pictures == 1, "nobody gets the screen after it changed")
+            }
+            expect(self.pictureColor == usize.From(red), "a picture of the screen shows something else")
+            const bytes = self.desk.TakeEvents(self.programs[0].Place)
+            expect(hasEvent(bytes, frame, wayland.OnWlrScreencopyFrameReady), "a picture of the screen is never ready")
+            expect(hasEvent(bytes, frame, wayland.OnWlrScreencopyFrameDamage) == isLate, "nobody hears what changed")
+            self.request(0, frame, wayland.WlrScreencopyFrameDestroy, array.New<usize>())
+        }
+        self.ended("a program gets pictures of the screen")
+    }
+
+    fn locks(&self) void {
+        self.begun()
+        const manager = self.bindTo(1, wayland.ExtSessionLockManager)
+        const keyboard = self.made(1, wayland.Keyboard)
+        self.request(1, 6, wayland.SeatGetKeyboard, listOf([keyboard]))
+        const lock = self.made(1, wayland.ExtSessionLock)
+        discard self.heard(1, [none, none])
+        self.request(1, manager, wayland.ExtSessionLockManagerLock, listOf([lock]))
+        self.desk.Shown(1)
+        expect(self.heard(1, [lock, wayland.OnExtSessionLockLocked]) == 0, "the screen counts as locked while the windows show")
+        self.compare(0)
+        self.desk.Shown(2)
+        expect(self.heard(1, [lock, wayland.OnExtSessionLockLocked]) != 0, "nobody hears that the screen is locked")
+        expect(self.count(usize.From(red)) == 0, "a locked screen shows a window")
+        self.desk.Point(100, 100, 1)
+        self.desk.Press(0x110, true, 1)
+        self.desk.Press(0x110, false, 1)
+        self.desk.Type(30, true, 1)
+        self.desk.Type(30, false, 1)
+        const all = self.desk.TakeEvents(self.programs[1].Place)
+        expect(!hasEvent(all, keyboard, wayland.OnKeyboardKey) && !hasEvent(all, keyboard, wayland.OnKeyboardEnter), "a window gets keys behind the lock")
+        // A second lock is refused, and the first one shows its surface.
+        const other = self.bindTo(0, wayland.ExtSessionLockManager)
+        const late = self.made(0, wayland.ExtSessionLock)
+        self.request(0, other, wayland.ExtSessionLockManagerLock, listOf([late]))
+        expect(self.heard(0, [late, wayland.OnExtSessionLockFinished]) != 0, "two programs lock the screen")
+        self.request(0, late, wayland.ExtSessionLockDestroy, array.New<usize>())
+        const surface = self.made(1, wayland.Surface)
+        self.request(1, 3, wayland.CompositorCreateSurface, listOf([surface]))
+        const face = self.made(1, wayland.ExtSessionLockSurface)
+        self.request(1, lock, wayland.ExtSessionLockGetLockSurface, listOf([face, surface, 7]))
+        const told = self.desk.TakeEvents(self.programs[1].Place)
+        expect(sizeIn(told, face, 4) == (width << 32 | height), "the surface of a lock has a wrong size")
+        self.request(1, face, wayland.ExtSessionLockSurfaceAckConfigure, listOf([numberIn(told, face, 0, 0)]))
+        self.plain(1, surface, [width, height])
+        self.compare(0)
+        expect(self.count(usize.From(green)) > width * height - 230, "the surface of a lock does not fill the screen")
+        expect(self.heard(1, [keyboard, wayland.OnKeyboardEnter]) != 0, "the surface of a lock has no keys")
+        // The program fails, and the screen stays locked until another one unlocks it.
+        self.leave(1)
+        self.compare(0)
+        expect(self.count(usize.From(green)) == 0 && self.count(usize.From(red)) == 0, "a screen unlocks itself")
+        const next = self.made(0, wayland.ExtSessionLock)
+        self.request(0, other, wayland.ExtSessionLockManagerLock, listOf([next]))
+        self.compare(0)
+        self.desk.Shown(3)
+        expect(self.heard(0, [next, wayland.OnExtSessionLockLocked]) != 0, "nobody can take a lock whose program failed")
+        self.request(0, next, wayland.ExtSessionLockUnlockAndDestroy, array.New<usize>())
+        self.compare(0)
+        expect(self.count(usize.From(red)) != 0, "the windows do not come back")
+        self.ended("a locked screen shows nothing else")
+    }
+
+    fn typing(&self) void {
+        self.begun()
+        const keyboard = self.made(1, wayland.Keyboard)
+        self.request(1, 6, wayland.SeatGetKeyboard, listOf([keyboard]))
+        const inputs = self.bindTo(1, wayland.WpTextInputManager)
+        const field = self.made(1, wayland.WpTextInput)
+        discard self.heard(1, [none, none])
+        self.request(1, inputs, wayland.WpTextInputManagerGetTextInput, listOf([field, 6]))
+        expect(self.heard(1, [field, wayland.OnWpTextInputEnter]) == self.find(1, wayland.Surface) + 1, "a field does not hear that it has the keys")
+        const writers = self.bindTo(0, wayland.WpInputMethodManager)
+        const writer = self.made(0, wayland.WpInputMethod)
+        self.request(0, writers, wayland.WpInputMethodManagerGetInputMethod, listOf([none + 6, writer]))
+        expect(self.heard(0, [writer, wayland.OnWpInputMethodActivate]) == 0, "somebody writes without a field")
+        self.request(1, field, wayland.WpTextInputEnable, array.New<usize>())
+        self.write(1, field, wayland.WpTextInputSetSurroundingText, array.New<usize>(), wordOf("abc"), listOf([none + 3, 3]))
+        self.request(1, field, wayland.WpTextInputSetCursorRectangle, listOf([none + 5, 5, 2, 10]))
+        self.request(1, field, wayland.WpTextInputCommit, array.New<usize>())
+        const all = self.desk.TakeEvents(self.programs[0].Place)
+        expect(hasEvent(all, writer, wayland.OnWpInputMethodActivate) && hasEvent(all, writer, wayland.OnWpInputMethodSurroundingText) &&
+            hasEvent(all, writer, wayland.OnWpInputMethodDone), "nobody hears of the field")
+        self.write(0, writer, wayland.WpInputMethodCommitString, array.New<usize>(), wordOf("words"), array.New<usize>())
+        expect(self.heard(1, [field, wayland.OnWpTextInputCommitString]) == 0, "a text comes before its end")
+        self.request(0, writer, wayland.WpInputMethodCommit, listOf([none + 1]))
+        const bytes = self.desk.TakeEvents(self.programs[1].Place)
+        expect(numberIn(bytes, field, wayland.OnWpTextInputCommitString, 0) == 6 && numberIn(bytes, field, wayland.OnWpTextInputDone, 0) == 1, "a text does not arrive")
+        // What the method shows lies below the cursor.
+        const surface = self.made(0, wayland.Surface)
+        self.request(0, 3, wayland.CompositorCreateSurface, listOf([surface]))
+        self.request(0, writer, wayland.WpInputMethodGetInputPopupSurface, listOf([self.made(0, wayland.WpInputPopupSurface), surface]))
+        self.plain(0, surface, [30, 10])
+        self.compare(0)
+        expect(self.count(usize.From(green)) == 300, "the surface of a method does not show")
+        // The keys go to the method as long as it wants them, and those of a board to the window.
+        const grab = self.made(0, wayland.WpInputMethodKeyboardGrab)
+        self.request(0, writer, wayland.WpInputMethodGrabKeyboard, listOf([grab]))
+        self.quiet()
+        self.desk.Type(30, true, 1)
+        self.desk.Type(30, false, 1)
+        expect(self.heard(0, [grab, wayland.OnWpInputMethodKeyboardGrabKey]) != 0 && self.heard(1, [keyboard, wayland.OnKeyboardKey]) == 0, "a key goes to the wrong program")
+        const boards = self.bindTo(0, wayland.WpVirtualKeyboardManager)
+        const board = self.made(0, wayland.WpVirtualKeyboard)
+        self.request(0, boards, wayland.WpVirtualKeyboardManagerCreateVirtualKeyboard, listOf([none + 6, board]))
+        self.give(0)
+        const map = self.given
+        self.request(0, board, wayland.WpVirtualKeyboardKeymap, listOf([none + 1, 1000]))
+        for index in none..2 { discard self.desk.TakeGifts(self.programs[index].Place) }
+        self.request(0, board, wayland.WpVirtualKeyboardKey, listOf([none + 1, 30, 1]))
+        const gifts = self.desk.TakeGifts(self.programs[1].Place)
+        const keys = self.desk.TakeEvents(self.programs[1].Place)
+        expect(len(gifts) == 1 && gifts[0] == map && hasEvent(keys, keyboard, wayland.OnKeyboardKey), "the key of a board has a wrong map")
+        self.request(0, grab, wayland.WpInputMethodKeyboardGrabRelease, array.New<usize>())
+        self.request(0, board, wayland.WpVirtualKeyboardDestroy, array.New<usize>())
+        const back = self.desk.TakeEvents(self.programs[1].Place)
+        expect(hasEvent(back, keyboard, wayland.OnKeyboardKeymap) && hasEvent(back, keyboard, wayland.OnKeyboardKey), "a key of a board stays down")
+        self.request(1, field, wayland.WpTextInputDisable, array.New<usize>())
+        self.request(1, field, wayland.WpTextInputCommit, array.New<usize>())
+        expect(self.heard(0, [writer, wayland.OnWpInputMethodDeactivate]) != 0, "a method writes after the end")
+        self.compare(0)
+        expect(self.count(usize.From(green)) == 0, "the surface of a method stays")
+        self.ended("another program writes into a field")
+    }
+
+    // One request to one of these objects, whose parts have the right kinds and any values.
+    fn wish(&self, index usize) void {
+        const all = offered()
+        const count = len(self.programs[index].Kinds)
+        var id usize = 0
+        const from = self.chance(count)
+        for step in none..count {
+            const at = (from + step) % count
+            const kind = self.programs[index].Kinds[at]
+            if kind > wayland.SingularityPreviewFrame && kind != wayland.WpPresentationFeedback {
+                id = at + 1
+                break
+            }
+        }
+        if id == 0 || self.chance(9) == 0 {
+            const which = self.chance(15)
+            if self.find(index, all[which].Kind) == 0 { discard self.bindTo(index, all[which].Kind) }
+            return
+        }
+        const kind = self.programs[index].Kinds[id - 1]
+        const code = self.chance(10)
+        const shape = wayland.ShapeOf(kind, code)
+        if shape == 0 return
+        const isEnd = (shape & 0xffffffffffff) == 0
+        // Ends would come too often, and a lock for all steps.
+        if (isEnd && kind != wayland.ExtSessionLock || kind == wayland.ExtSessionLockManager) && self.chance(4) != 0 return
+        self.last = "wish " + wayland.NameOf(kind) + " " + shown(code)
+        var events = wayland.Events {}
+        events.Begin(id, code)
+        var left = usize.From(shape & 0xffffffffffff)
+        var number usize = 0
+        while left != 0 {
+            const part = left & 15
+            left = left >> 4
+            if part == 8 { self.give(index) } else if part == 6 {
+                const born = bornOf(kind, code)
+                expect(born != 0, "the test does not know what a request makes")
+                events.Word(self.made(index, born))
+            } else if part == 4 {
+                if self.chance(3) == 0 { events.Text("text/plain") } else { events.Letters(self.secret) }
+            } else if part == 5 || part == 10 {
+                events.Word(self.partFor(index, kind, number))
+            } else { events.Word(if kind == wayland.WpVirtualKeyboard && number == 0 { 1 } else { self.chance(60) }) }
+            number += 1
+        }
+        events.End()
+        self.send(index, &events)
+    }
+
+    fn partFor(&self, index usize, kind usize, number usize) usize {
+        if kind == wayland.WlrScreencopyManager return 7
+        if kind == wayland.ExtSessionLock && number == 2 return 7
+        if kind == wayland.WlrScreencopyFrame return self.some(index, wayland.Buffer)
+        if kind == wayland.WpPrimarySelectionDevice return if self.chance(4) == 0 { 0 } else { self.some(index, wayland.WpPrimarySelectionSource) }
+        const isSeat = kind == wayland.WpPrimarySelectionDeviceManager || kind == wayland.ExtIdleNotifier || kind == wayland.XdgActivationToken && number == 1 ||
+            kind == wayland.WpTextInputManager || kind == wayland.WpInputMethodManager || kind == wayland.WpVirtualKeyboardManager || number == 2
+        if isSeat { 6 } else { self.some(index, wayland.Surface) }
+    }
+}
+
+fn wordOf(value String) array.Array<u8> {
+    var letters = array.New<u8>()
+    for at in none..usize.From(text.ByteLen(value)) {
+        const letter = text.ByteAt(value, u64.From(at)) else { return letters }
+        const small = u8.From(letter) else { return letters }
+        letters.Push(small)
+    }
+    letters
+}
+
+fn hasEvent(bytes array.Array<u8>, id usize, code usize) bool {
+    var at usize = 0
+    while true {
+        const head = wayland.Peek(bytes, at) else { return false }
+        if head.Object == id && head.Code == code return true
+        at += head.Size
+    }
+    false
+}
+
+// A number from the last event of a kind, by its place there.
+fn numberIn(bytes array.Array<u8>, id usize, code usize, place usize) usize {
+    var at usize = 0
+    var found usize = 0
+    while true {
+        const head = wayland.Peek(bytes, at) else { break }
+        if head.Object == id && head.Code == code {
+            const from = at + 8 + place * 4
+            found = usize.From(bytes[from]) | usize.From(bytes[from + 1]) << 8 | usize.From(bytes[from + 2]) << 16 | usize.From(bytes[from + 3]) << 24
+        }
+        at += head.Size
+    }
+    found
+}

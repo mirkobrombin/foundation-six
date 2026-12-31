@@ -35,6 +35,8 @@ struct Client {
     Out wayland.Events = wayland.Events {}
     // The names of memory that go with the events.
     Gives array.Array<usize> = array.New<usize>()
+    // Which map of the keys it was told last: that of a board, one more than its place, or 0.
+    Map usize = 0
 }
 
 /// One kind of object that every program can ask for.
@@ -42,6 +44,9 @@ struct Global {
     Kind usize
     Version usize
 }
+
+// Pictures of one color have no pool.
+const noPool usize = 1 << 32
 
 struct Pool {
     IsUsed bool
@@ -89,9 +94,26 @@ struct Desktop {
     seat Seat = Seat {}
     sources array.Array<Source> = array.New<Source>()
     offers array.Array<Offer> = array.New<Offer>()
-    // The source of the selection, one more than its place, or 0.
+    // The sources of the selection and of what was marked last, one more than their places, or 0.
     selection usize = 0
+    marked usize = 0
     drag Drag = Drag {}
+    tokens array.Array<Token> = array.New<Token>()
+    rests array.Array<Rest> = array.New<Rest>()
+    // Somebody touched the keys or the pointer, and a program showed a film the last time.
+    isTouched bool = false
+    wasWatched bool = false
+    asked array.Array<Asked> = array.New<Asked>()
+    beats usize = 0
+    /// The time in nanoseconds, which the program around the desktop sets before it says that pictures were copied.
+    Moment usize = 0
+    exports array.Array<Export> = array.New<Export>()
+    lock Lock = Lock {}
+    entries array.Array<Entry> = array.New<Entry>()
+    method Method = Method {}
+    // The surfaces of the method.
+    hints array.Array<usize> = array.New<usize>()
+    boards array.Array<Board> = array.New<Board>()
 }
 
 const mostObjects usize = 1 << 16
@@ -109,9 +131,9 @@ const noMemory usize = 2
 const screenName String = "SIX-1"
 const screenText String = "The screen of SIX"
 
-const globalCount usize = 14
+const globalCount usize = 29
 
-fn globals() [14]Global {
+fn globals() [29]Global {
     [
         Global { Kind = wayland.Compositor Version = 5 },
         Global { Kind = wayland.Subcompositor Version = 1 },
@@ -126,7 +148,22 @@ fn globals() [14]Global {
         Global { Kind = wayland.WlrLayerShell Version = 4 },
         Global { Kind = wayland.XdgOutputManager Version = 3 },
         Global { Kind = wayland.WlrForeignToplevelManager Version = 3 },
-        Global { Kind = wayland.SingularityPreviewManager Version = 1 }
+        Global { Kind = wayland.SingularityPreviewManager Version = 1 },
+        Global { Kind = wayland.XdgActivation Version = 1 },
+        Global { Kind = wayland.WpFractionalScaleManager Version = 1 },
+        Global { Kind = wayland.WpSinglePixelBufferManager Version = 1 },
+        Global { Kind = wayland.WpPresentation Version = 1 },
+        Global { Kind = wayland.WpPrimarySelectionDeviceManager Version = 1 },
+        Global { Kind = wayland.WpIdleInhibitManager Version = 1 },
+        Global { Kind = wayland.ExtIdleNotifier Version = 2 },
+        Global { Kind = wayland.WpKeyboardShortcutsInhibitManager Version = 1 },
+        Global { Kind = wayland.XdgExporter Version = 1 },
+        Global { Kind = wayland.XdgImporter Version = 1 },
+        Global { Kind = wayland.WlrScreencopyManager Version = 3 },
+        Global { Kind = wayland.ExtSessionLockManager Version = 1 },
+        Global { Kind = wayland.WpTextInputManager Version = 1 },
+        Global { Kind = wayland.WpInputMethodManager Version = 1 },
+        Global { Kind = wayland.WpVirtualKeyboardManager Version = 1 }
     ]
 }
 
@@ -334,7 +371,7 @@ methods Desktop {
             kind == wayland.Touch || kind == wayland.WpCursorShapeManager || kind == wayland.WpCursorShapeDevice {
             self.askSeat(client, id, object, request)
         } else if kind == wayland.DataDeviceManager || kind == wayland.DataDevice || kind == wayland.DataSource ||
-            kind == wayland.DataOffer {
+            kind == wayland.DataOffer || kind >= wayland.WpPrimarySelectionDeviceManager && kind <= wayland.WpPrimarySelectionSource {
             self.askExchange(client, id, object, request)
         } else if kind == wayland.Output || kind == wayland.XdgToplevelDecoration ||
             kind == wayland.XdgDecorationManager {
@@ -349,6 +386,32 @@ methods Desktop {
             self.askList(client, id, object, request)
         } else if kind == wayland.SingularityPreviewManager || kind == wayland.SingularityPreviewFrame {
             self.askPreview(client, id, object, request)
+        } else if kind == wayland.WlrScreencopyManager || kind == wayland.WlrScreencopyFrame {
+            self.askCapture(client, id, object, request)
+        } else if kind == wayland.XdgActivation || kind == wayland.XdgActivationToken {
+            self.askActivation(client, id, object, request)
+        } else if kind == wayland.WpFractionalScaleManager || kind == wayland.WpFractionalScale {
+            self.askScale(client, id, object, request)
+        } else if kind == wayland.WpSinglePixelBufferManager {
+            self.makePlain(client, id, request)
+        } else if kind == wayland.WpPresentation {
+            self.askPresence(client, id, request)
+        } else if kind == wayland.WpIdleInhibitManager || kind == wayland.WpIdleInhibitor ||
+            kind == wayland.WpKeyboardShortcutsInhibitManager || kind == wayland.WpKeyboardShortcutsInhibitor {
+            self.askInhibit(client, id, object, request)
+        } else if kind == wayland.ExtIdleNotifier || kind == wayland.ExtIdleNotification {
+            self.askRest(client, id, object, request)
+        } else if kind == wayland.XdgExporter || kind == wayland.XdgImporter || kind == wayland.XdgExported ||
+            kind == wayland.XdgImported {
+            self.askForeign(client, id, object, request)
+        } else if kind == wayland.ExtSessionLockManager || kind == wayland.ExtSessionLock || kind == wayland.ExtSessionLockSurface {
+            self.askLock(client, id, object, request)
+        } else if kind == wayland.WpTextInputManager || kind == wayland.WpTextInput {
+            self.askEntry(client, id, object, request)
+        } else if kind >= wayland.WpInputMethod && kind <= wayland.WpInputMethodManager {
+            self.askMethod(client, id, object, request)
+        } else if kind == wayland.WpVirtualKeyboardManager || kind == wayland.WpVirtualKeyboard {
+            self.askBoard(client, id, object, request)
         } else { self.askWindow(client, id, object, request) }
     }
 
@@ -400,6 +463,12 @@ methods Desktop {
                 self.word(client, format)
                 self.end(client)
             }
+        }
+        if global.Kind == wayland.WpPresentation {
+            // The clock that counts from the start of the machine.
+            self.begin(client, made, wayland.OnWpPresentationClockId)
+            self.word(client, 1)
+            self.end(client)
         }
         if global.Kind == wayland.Output { self.tellOutput(client, made, version) }
         if global.Kind == wayland.WlrForeignToplevelManager { self.beginList(client, made, version) }
@@ -486,12 +555,16 @@ methods Desktop {
         self.room = Area {}
         self.arrange()
         self.fitWindows()
+        self.tellLockedSize()
     }
 
     /// What has to be drawn again since the last time.
     fn TakeChanged(&self) Area {
         const area = self.changed.Within(self.screen())
         self.changed = Area {}
+        for at in none..len(self.asked) { if self.asked[at].IsCommitted { self.asked[at].IsDrawn = true } }
+        if !area.IsEmpty() { self.giveChanged(area) }
+        if self.lock.IsOn { self.lock.IsBlank = true }
         area
     }
 

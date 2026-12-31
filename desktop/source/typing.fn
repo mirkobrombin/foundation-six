@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import six.wayland
+
+// Text that comes from another program than the keyboard: a method for a language with more letters than keys, or a
+// keyboard on the screen. The program with the keys tells about its field after text-input, the other one writes into it
+// after input-method, and a keyboard on the screen can press keys with a map of its own after virtual-keyboard.
+
+const boardErrorNoMap usize = 0
+const boardErrorFormat usize = 1
+
+// What a program says about the field that gets the text.
+struct Field {
+    IsOn bool = false
+    HasAround bool = false
+    Around array.Array<u8> = array.New<u8>()
+    Cursor usize = 0
+    Anchor usize = 0
+    Cause usize = 0
+    HasKind bool = false
+    Hint usize = 0
+    Purpose usize = 0
+    // Where the cursor is on the surface.
+    Place Area = Area {}
+}
+
+struct Entry {
+    IsUsed bool = false
+    Client usize = 0
+    Id usize = 0
+    // How often it committed, which the desktop says with every text.
+    Count usize = 0
+    // The program turned it on again since the last commit.
+    IsNew bool = false
+    Next Field = Field {}
+    Now Field = Field {}
+}
+
+// The one program that writes for others.
+struct Method {
+    IsThere bool = false
+    Client usize = 0
+    Id usize = 0
+    // The field that it writes into, one more than its place.
+    Entry usize = 0
+    Text array.Array<u8> = array.New<u8>()
+    HasText bool = false
+    Ahead array.Array<u8> = array.New<u8>()
+    HasAhead bool = false
+    Begin isize = 0
+    End isize = 0
+    Before usize = 0
+    After usize = 0
+    // The object that gets all keys of the real keyboard, or 0.
+    Grab usize = 0
+}
+
+/// A keyboard that a program shows on the screen.
+struct Board {
+    IsUsed bool = false
+    HasMap bool = false
+    Map Memory = Memory { Name = 0 From = 0 Size = 0 }
+    Keys array.Array<usize> = array.New<usize>()
+}
+
+methods Desktop {
+    fn askEntry(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        if object.Kind == wayland.WpTextInputManager {
+            if code == wayland.WpTextInputManagerDestroy {
+                self.remove(client, id)
+                return
+            }
+            var place = len(self.entries)
+            for at in none..len(self.entries) { if !self.entries[at].IsUsed { place = at } }
+            if !self.add(client, request.Number(0), wayland.WpTextInput, 1, place) return
+            const made = Entry { IsUsed = true Client = client Id = request.Number(0) }
+            if place == len(self.entries) { self.entries.Push($made) } else { self.entries[place] = made }
+            if self.hasKeys(client) { self.tellEntry(place, true) }
+            return
+        }
+        const at = object.At
+        if code == wayland.WpTextInputDestroy {
+            self.endEntryAt(at)
+            self.remove(client, id)
+        } else if code == wayland.WpTextInputEnable {
+            self.entries[at].Next = Field { IsOn = true }
+            self.entries[at].IsNew = true
+        } else if code == wayland.WpTextInputDisable {
+            self.entries[at].Next = Field {}
+        } else if code == wayland.WpTextInputSetSurroundingText {
+            const text = request.Text(self.clients[client].Bytes, 0)
+            self.entries[at].Next.HasAround = true
+            self.entries[at].Next.Around = text
+            self.entries[at].Next.Cursor = request.Number(1)
+            self.entries[at].Next.Anchor = request.Number(2)
+        } else if code == wayland.WpTextInputSetTextChangeCause {
+            self.entries[at].Next.Cause = request.Number(0)
+        } else if code == wayland.WpTextInputSetContentType {
+            self.entries[at].Next.HasKind = true
+            self.entries[at].Next.Hint = request.Number(0)
+            self.entries[at].Next.Purpose = request.Number(1)
+        } else if code == wayland.WpTextInputSetCursorRectangle {
+            self.entries[at].Next.Place = self.areaOf(request)
+        } else { self.commitEntry(client, at) }
+    }
+
+    fn commitEntry(&self, client usize, at usize) void {
+        self.entries[at].Count = self.entries[at].Count + 1 & 0xffffffff
+        self.change(self.hintsArea())
+        const around = copyOf(self.entries[at].Next.Around)
+        self.entries[at].Now = Field {
+            IsOn = self.entries[at].Next.IsOn HasAround = self.entries[at].Next.HasAround Around = around
+            Cursor = self.entries[at].Next.Cursor Anchor = self.entries[at].Next.Anchor Cause = self.entries[at].Next.Cause
+            HasKind = self.entries[at].Next.HasKind Hint = self.entries[at].Next.Hint Purpose = self.entries[at].Next.Purpose
+            Place = self.entries[at].Next.Place
+        }
+        // The cause belongs to one change.
+        self.entries[at].Next.Cause = 0
+        const isNew = self.entries[at].IsNew
+        self.entries[at].IsNew = false
+        if self.entries[at].Now.IsOn && self.hasKeys(client) {
+            if self.method.Entry != 0 && (isNew || self.method.Entry != at + 1) { self.leaveMethod() }
+            const isFirst = self.method.Entry == 0
+            self.method.Entry = at + 1
+            self.tellMethod(isFirst)
+        } else if self.method.Entry == at + 1 { self.leaveMethod() }
+        self.change(self.hintsArea())
+        self.tellHints()
+    }
+
+    // Tells the method that it writes, and into what.
+    fn tellMethod(&self, isFirst bool) void {
+        if !self.method.IsThere || self.method.Entry == 0 return
+        const client = self.method.Client
+        const id = self.method.Id
+        const at = self.method.Entry - 1
+        if isFirst {
+            self.begin(client, id, wayland.OnWpInputMethodActivate)
+            self.end(client)
+        }
+        if self.entries[at].Now.HasAround {
+            const around = copyOf(self.entries[at].Now.Around)
+            self.begin(client, id, wayland.OnWpInputMethodSurroundingText)
+            self.clients[client].Out.Letters(around)
+            self.word(client, self.entries[at].Now.Cursor)
+            self.word(client, self.entries[at].Now.Anchor)
+            self.end(client)
+            self.begin(client, id, wayland.OnWpInputMethodTextChangeCause)
+            self.word(client, self.entries[at].Now.Cause)
+            self.end(client)
+        }
+        if self.entries[at].Now.HasKind {
+            self.begin(client, id, wayland.OnWpInputMethodContentType)
+            self.word(client, self.entries[at].Now.Hint)
+            self.word(client, self.entries[at].Now.Purpose)
+            self.end(client)
+        }
+        self.endMethod()
+    }
+
+    fn endMethod(&self) void {
+        self.begin(self.method.Client, self.method.Id, wayland.OnWpInputMethodDone)
+        self.end(self.method.Client)
+    }
+
+    // The field is gone, or has the keys no more.
+    fn leaveMethod(&self) void {
+        if self.method.Entry == 0 return
+        self.change(self.hintsArea())
+        self.method.Entry = 0
+        self.dropText()
+        if !self.method.IsThere return
+        self.begin(self.method.Client, self.method.Id, wayland.OnWpInputMethodDeactivate)
+        self.end(self.method.Client)
+        self.endMethod()
+    }
+
+    fn dropText(&self) void {
+        self.method.HasText = false
+        self.method.HasAhead = false
+        self.method.Before = 0
+        self.method.After = 0
+    }
+
+    // A program got the keys or lost them, and with them its fields.
+    fn tellEntries(&self, client usize, isIn bool) void {
+        for at in none..len(self.entries) { if self.entries[at].IsUsed && self.entries[at].Client == client { self.tellEntry(at, isIn) } }
+    }
+
+    fn tellEntry(&self, at usize, isIn bool) void {
+        const client = self.entries[at].Client
+        self.begin(client, self.entries[at].Id, if isIn { wayland.OnWpTextInputEnter } else { wayland.OnWpTextInputLeave })
+        self.word(client, self.surfaces[self.seat.Active - 1].Id)
+        self.end(client)
+        if isIn return
+        if self.method.Entry == at + 1 { self.leaveMethod() }
+        self.entries[at].Now = Field {}
+        self.entries[at].Next = Field {}
+        self.entries[at].IsNew = false
+    }
+
+    fn endEntryAt(&self, at usize) void {
+        if self.method.Entry == at + 1 { self.leaveMethod() }
+        self.entries[at] = Entry {}
+    }
+
+    fn askMethod(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        const kind = object.Kind
+        const isIt = self.method.IsThere && self.method.Client == client
+        if kind == wayland.WpInputMethodManager {
+            if code == wayland.WpInputMethodManagerDestroy {
+                self.remove(client, id)
+                return
+            }
+            if !self.add(client, request.Number(1), wayland.WpInputMethod, 1, 0) return
+            if self.method.IsThere {
+                self.begin(client, request.Number(1), wayland.OnWpInputMethodUnavailable)
+                self.end(client)
+                return
+            }
+            const entry = self.method.Entry
+            self.method = Method { IsThere = true Client = client Id = request.Number(1) Entry = entry }
+            self.tellMethod(true)
+        } else if kind == wayland.WpInputMethodKeyboardGrab {
+            if isIt && self.method.Grab == id { self.method.Grab = 0 }
+            self.remove(client, id)
+        } else if kind == wayland.WpInputPopupSurface {
+            if object.At != noSurface {
+                self.change(self.coveredBy(object.At))
+                self.dropHint(object.At)
+            }
+            self.remove(client, id)
+        } else if code == wayland.WpInputMethodDestroy {
+            if isIt && self.method.Id == id { self.endWriter() }
+            self.remove(client, id)
+        } else if code == wayland.WpInputMethodGetInputPopupSurface {
+            const surface = self.surfaceIn(client, request.Number(1))
+            if surface == noSurface || !self.setRole(client, id, surface, roleHint) return
+            if self.add(client, request.Number(0), wayland.WpInputPopupSurface, 1, surface) {
+                if isIt && self.method.Id == id {
+                    self.hints.Push(surface)
+                    self.change(self.coveredBy(surface))
+                    self.tellHints()
+                }
+            }
+        } else if code == wayland.WpInputMethodGrabKeyboard {
+            if !self.add(client, request.Number(0), wayland.WpInputMethodKeyboardGrab, 1, 0) || !isIt || self.method.Id != id return
+            self.method.Grab = request.Number(0)
+            self.tellGrab()
+        } else if isIt && self.method.Id == id { self.write(client, code, request) }
+    }
+
+    fn write(&self, client usize, code usize, request wayland.Request) void {
+        if code == wayland.WpInputMethodCommitString {
+            const text = request.Text(self.clients[client].Bytes, 0)
+            self.method.Text = text
+            self.method.HasText = true
+        } else if code == wayland.WpInputMethodSetPreeditString {
+            const text = request.Text(self.clients[client].Bytes, 0)
+            self.method.Ahead = text
+            self.method.HasAhead = true
+            self.method.Begin = request.Signed(1)
+            self.method.End = request.Signed(2)
+        } else if code == wayland.WpInputMethodDeleteSurroundingText {
+            self.method.Before = request.Number(0)
+            self.method.After = request.Number(1)
+        } else {
+            if self.method.Entry != 0 { self.giveText(self.method.Entry - 1) }
+            self.dropText()
+        }
+    }
+
+    // Everything since the last time reaches the field at once.
+    fn giveText(&self, at usize) void {
+        const client = self.entries[at].Client
+        const id = self.entries[at].Id
+        if self.method.HasAhead && len(self.method.Ahead) != 0 {
+            const ahead = copyOf(self.method.Ahead)
+            self.begin(client, id, wayland.OnWpTextInputPreeditString)
+            self.clients[client].Out.Letters(ahead)
+            self.signed(client, self.method.Begin)
+            self.signed(client, self.method.End)
+            self.end(client)
+        }
+        if self.method.HasText {
+            const text = copyOf(self.method.Text)
+            self.begin(client, id, wayland.OnWpTextInputCommitString)
+            self.clients[client].Out.Letters(text)
+            self.end(client)
+        }
+        if (self.method.Before | self.method.After) != 0 {
+            self.begin(client, id, wayland.OnWpTextInputDeleteSurroundingText)
+            self.word(client, self.method.Before)
+            self.word(client, self.method.After)
+            self.end(client)
+        }
+        self.begin(client, id, wayland.OnWpTextInputDone)
+        self.word(client, self.entries[at].Count)
+        self.end(client)
+    }
+
+    fn endWriter(&self) void {
+        self.change(self.hintsArea())
+        self.hints.Clear()
+        const entry = self.method.Entry
+        self.method = Method { Entry = entry }
+    }
+
+    fn dropHint(&self, surface usize) void {
+        for at in none..len(self.hints) {
+            if self.hints[at] == surface {
+                discard self.hints.Remove(at)
+                return
+            }
+        }
+    }
+
+    // What the surfaces of the method cover.
+    fn hintsArea(self) Area {
+        var area = Area {}
+        for at in none..len(self.hints) { area = area.Joined(self.coveredBy(self.hints[at])) }
+        area
+    }
+
+    // Where the cursor of the field is on the screen, or nothing.
+    fn cursorArea(self) Area {
+        if self.method.Entry == 0 || self.seat.Active == 0 || !self.entries[self.method.Entry - 1].Now.IsOn return Area {}
+        const place = self.placeOf(self.seat.Active - 1)
+        if !place.IsShown return Area {}
+        const cursor = self.entries[self.method.Entry - 1].Now.Place
+        areaAt(cursor.Left + place.X, cursor.Top + place.Y, most(cursor.Width(), 1), most(cursor.Height(), 1))
+    }
+
+    // A surface of the method lies below the cursor, or above it when the screen ends there.
+    fn placeOfHint(self, at usize) Shown {
+        const cursor = self.cursorArea()
+        var isShown = false
+        for hint in none..len(self.hints) { if self.hints[hint] == at { isShown = !cursor.IsEmpty() } }
+        const width = self.surfaces[at].Width
+        const height = self.surfaces[at].Height
+        const isAbove = cursor.Bottom + height > toSigned(self.Height) && cursor.Top >= height
+        Shown {
+            IsShown = isShown
+            X = most(least(cursor.Left, toSigned(self.Width) - width), 0)
+            Y = if isAbove { cursor.Top - height } else { cursor.Bottom }
+        }
+    }
+
+    // Tells the surfaces of the method where the cursor is, seen from them.
+    fn tellHints(&self) void {
+        const cursor = self.cursorArea()
+        if cursor.IsEmpty() return
+        for at in none..len(self.hints) {
+            const client = self.method.Client
+            const id = self.idOf(client, wayland.WpInputPopupSurface, self.hints[at])
+            const place = self.placeOfHint(self.hints[at])
+            if id == 0 continue
+            self.begin(client, id, wayland.OnWpInputPopupSurfaceTextInputRectangle)
+            for value in [cursor.Left - place.X, cursor.Top - place.Y, cursor.Width(), cursor.Height()] { self.signed(client, value) }
+            self.end(client)
+        }
+    }
+
+    fn tellGrab(&self) void {
+        const client = self.method.Client
+        const id = self.method.Grab
+        self.begin(client, id, wayland.OnWpInputMethodKeyboardGrabKeymap)
+        self.word(client, if self.Keys.Size == 0 { 0 } else { 1 })
+        self.word(client, self.Keys.Size)
+        self.end(client)
+        self.clients[client].Gives.Push(self.Keys.Name)
+        self.begin(client, id, wayland.OnWpInputMethodKeyboardGrabRepeatInfo)
+        self.word(client, 25)
+        self.word(client, 400)
+        self.end(client)
+        self.tellGrabHeld()
+    }
+
+    fn tellGrabHeld(&self) void {
+        const serial = self.nextSerial()
+        self.begin(self.method.Client, self.method.Grab, wayland.OnWpInputMethodKeyboardGrabModifiers)
+        for value in [serial, self.seat.Held, none, self.seat.Locked, none] { self.word(self.method.Client, value) }
+        self.end(self.method.Client)
+    }
+
+    // The method gets the keys of the real keyboard. Gives false when it does not want them.
+    fn typeGrab(&self, key usize, isDown bool, time usize, hasTurned bool) bool {
+        if self.method.Grab == 0 return false
+        const serial = self.nextSerial()
+        self.begin(self.method.Client, self.method.Grab, wayland.OnWpInputMethodKeyboardGrabKey)
+        for value in [serial, time, key, if isDown { 1 } else { 0 }] { self.word(self.method.Client, value) }
+        self.end(self.method.Client)
+        if hasTurned { self.tellGrabHeld() }
+        true
+    }
+
+    fn askBoard(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        if object.Kind == wayland.WpVirtualKeyboardManager {
+            var place = len(self.boards)
+            for at in none..len(self.boards) { if !self.boards[at].IsUsed { place = at } }
+            if !self.add(client, request.Number(1), wayland.WpVirtualKeyboard, 1, place) return
+            const made = Board { IsUsed = true }
+            if place == len(self.boards) { self.boards.Push($made) } else { self.boards[place] = made }
+            return
+        }
+        const at = object.At
+        if code == wayland.WpVirtualKeyboardKeymap {
+            const memory = self.clients[client].Memories.Remove(0)
+            const size = request.Number(2)
+            if request.Number(0) != 1 || size == 0 || size > memory.Size {
+                self.Gone.Push(memory.Name)
+                self.fail(client, id, boardErrorFormat, "this is no map of the keys")
+                return
+            }
+            self.leaveMap(at)
+            self.boards[at].HasMap = true
+            self.boards[at].Map = Memory { Name = memory.Name From = memory.From Size = size }
+        } else if code == wayland.WpVirtualKeyboardDestroy {
+            self.endBoard(at)
+            self.remove(client, id)
+        } else if !self.boards[at].HasMap {
+            self.fail(client, id, boardErrorNoMap, "a key comes before the map of the keys")
+        } else if code == wayland.WpVirtualKeyboardKey {
+            self.typeBoard(at, request.Number(1), request.Number(2) != 0, request.Number(0))
+        } else {
+            if self.seat.Active == 0 return
+            const other = self.surfaces[self.seat.Active - 1].Client
+            self.showMap(other, at + 1)
+            const keyboards = self.all(other, wayland.Keyboard)
+            for each in none..len(keyboards) {
+                const serial = self.nextSerial()
+                self.begin(other, keyboards[each], wayland.OnKeyboardModifiers)
+                for value in [serial, request.Number(0), request.Number(1), request.Number(2), request.Number(3)] { self.word(other, value) }
+                self.end(other)
+            }
+        }
+    }
+
+    fn typeBoard(&self, at usize, key usize, isDown bool, time usize) void {
+        var place = len(self.boards[at].Keys)
+        for held in none..len(self.boards[at].Keys) { if self.boards[at].Keys[held] == key { place = held } }
+        if isDown == (place != len(self.boards[at].Keys)) return
+        if isDown { self.boards[at].Keys.Push(key) } else { discard self.boards[at].Keys.Remove(place) }
+        if self.seat.Active == 0 return
+        const client = self.surfaces[self.seat.Active - 1].Client
+        self.showMap(client, at + 1)
+        self.sendKey(client, key, isDown, time)
+    }
+
+    fn sendKey(&self, client usize, key usize, isDown bool, time usize) void {
+        const keyboards = self.all(client, wayland.Keyboard)
+        for at in none..len(keyboards) {
+            const serial = self.nextSerial()
+            self.begin(client, keyboards[at], wayland.OnKeyboardKey)
+            for value in [serial, time, key, if isDown { 1 } else { 0 }] { self.word(client, value) }
+            self.end(client)
+        }
+    }
+
+    // Tells a program which map the next keys have: that of a board, one more than its place, or 0 for the real one.
+    fn showMap(&self, client usize, map usize) void {
+        if self.clients[client].Map == map return
+        self.clients[client].Map = map
+        const keyboards = self.all(client, wayland.Keyboard)
+        for at in none..len(keyboards) {
+            self.tellMap(client, keyboards[at])
+            if map == 0 { self.tellModifiers(client, keyboards[at]) }
+        }
+    }
+
+    fn tellMap(&self, client usize, id usize) void {
+        const map = self.clients[client].Map
+        const memory = if map == 0 { self.Keys } else { self.boards[map - 1].Map }
+        self.begin(client, id, wayland.OnKeyboardKeymap)
+        self.word(client, if memory.Size == 0 { 0 } else { 1 })
+        self.word(client, memory.Size)
+        self.end(client)
+        self.clients[client].Gives.Push(memory.Name)
+    }
+
+    // Nobody uses the map of a board any more.
+    fn leaveMap(&self, at usize) void {
+        if !self.boards[at].HasMap return
+        for client in none..len(self.clients) { if self.clients[client].IsHere && self.clients[client].Map == at + 1 { self.showMap(client, 0) } }
+        self.Gone.Push(self.boards[at].Map.Name)
+        self.boards[at].HasMap = false
+    }
+
+    fn endBoard(&self, at usize) void {
+        while len(self.boards[at].Keys) != 0 {
+            const key = self.boards[at].Keys[0]
+            self.typeBoard(at, key, false, 0)
+        }
+        self.leaveMap(at)
+        self.boards[at] = Board {}
+    }
+
+    // What a program wrote with goes with it.
+    fn forgetTyping(&self, client usize) void {
+        if self.method.IsThere && self.method.Client == client { self.endWriter() }
+        for at in none..len(self.entries) { if self.entries[at].IsUsed && self.entries[at].Client == client { self.endEntryAt(at) } }
+        for at in none..len(self.clients[client].Objects) {
+            const object = self.clients[client].Objects[at]
+            if object.Kind == wayland.WpVirtualKeyboard { self.endBoard(object.At) }
+        }
+    }
+}

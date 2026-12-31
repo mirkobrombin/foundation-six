@@ -4,8 +4,8 @@ package six.desktop
 import std.array
 import six.wayland
 
-// Pictures of windows for docks and overviews, after zsingularity_preview_manager_v1. The program names a window from
-// its list, hears how large the picture is, and gives memory for it. It gets the window as it is at that moment, with
+// Pictures of windows for docks and overviews, after zsingularity_preview_manager_v1, and of the screen, after
+// wlr-screencopy. The program names a window from its list, or a part of the screen, hears how large the picture is, and gives memory for it. It gets a window as it is at that moment, with
 // all its parts and without shadows, also when it was put away or something covers it.
 
 // What a program was told about a picture that it can ask for.
@@ -15,6 +15,14 @@ struct Preview {
     Window usize
     Width isize
     Height isize
+    // The part of the screen, for a picture of that, and whether it shows the pointer.
+    Area Area
+    IsScreen bool
+    HasPointer bool
+    // Until something changes on the screen it waits with this memory, or 0.
+    Client usize
+    Id usize
+    Buffer usize
 }
 
 /// A picture for a program. The program around the desktop writes it to the memory with this name.
@@ -29,6 +37,13 @@ struct Copy {
     Points array.Array<u32>
 }
 
+fn newPreview(client usize, id usize) Preview {
+    Preview {
+        IsUsed = true Window = noWindow Width = 0 Height = 0 Area = Area {} IsScreen = false HasPointer = false
+        Client = client Id = id Buffer = 0
+    }
+}
+
 methods Desktop {
     /// The pictures that programs asked for since the last time.
     fn TakeCopies(&self) array.Array<Copy> {
@@ -39,9 +54,20 @@ methods Desktop {
 
     /// Tells a program whether its picture is there.
     fn Copied(&self, client usize, id usize, isGood bool) void {
-        if self.find(client, id).Kind != wayland.SingularityPreviewFrame return
+        const isScreen = self.find(client, id).Kind == wayland.WlrScreencopyFrame
+        if !isScreen && self.find(client, id).Kind != wayland.SingularityPreviewFrame return
         if !isGood {
             self.failPreview(client, id)
+            return
+        }
+        if isScreen {
+            self.begin(client, id, wayland.OnWlrScreencopyFrameFlags)
+            self.word(client, 0)
+            self.end(client)
+            self.begin(client, id, wayland.OnWlrScreencopyFrameReady)
+            const seconds = self.Moment / nanosecond
+            for value in [seconds >> 32, seconds, self.Moment % nanosecond] { self.word(client, value) }
+            self.end(client)
             return
         }
         self.begin(client, id, wayland.OnSingularityPreviewFrameFlags)
@@ -54,7 +80,7 @@ methods Desktop {
 
     fn askPreview(&self, client usize, id usize, object Object, request wayland.Request) void {
         if object.Kind == wayland.SingularityPreviewFrame {
-            if request.Code == wayland.SingularityPreviewFrameCopy { self.givePreview(client, id, object.At, request.Number(0)) } else {
+            if request.Code == wayland.SingularityPreviewFrameCopy { self.givePreview(client, id, object.At, request.Number(0), Area {}) } else {
                 self.previews[object.At].IsUsed = false
                 self.remove(client, id)
             }
@@ -69,17 +95,16 @@ methods Desktop {
             self.fail(client, id, wrongObject, "this is no window of a list")
             return
         }
-        var place = len(self.previews)
-        for at in none..len(self.previews) { if !self.previews[at].IsUsed { place = at } }
         const made = request.Number(0)
-        if !self.add(client, made, wayland.SingularityPreviewFrame, object.Version, place) return
-        var preview = Preview { IsUsed = true Window = noWindow Width = 0 Height = 0 }
+        var preview = newPreview(client, made)
         if entry.At != noWindow {
             const inner = self.innerOf(entry.At)
-            preview = Preview { IsUsed = true Window = entry.At Width = inner.Width() Height = inner.Height() }
+            preview.Window = entry.At
+            preview.Width = inner.Width()
+            preview.Height = inner.Height()
         }
         if preview.Width <= 0 || preview.Height <= 0 { preview.Window = noWindow }
-        if place == len(self.previews) { self.previews.Push(preview) } else { self.previews[place] = preview }
+        if !self.addPreview(client, made, wayland.SingularityPreviewFrame, object.Version, preview) return
         if preview.Window == noWindow {
             self.failPreview(client, made)
             return
@@ -93,31 +118,140 @@ methods Desktop {
         self.end(client)
     }
 
+    fn addPreview(&self, client usize, id usize, kind usize, version usize, preview Preview) bool {
+        var place = len(self.previews)
+        for at in none..len(self.previews) { if !self.previews[at].IsUsed { place = at } }
+        if !self.add(client, id, kind, version, place) return false
+        if place == len(self.previews) { self.previews.Push(preview) } else { self.previews[place] = preview }
+        true
+    }
+
+    fn askCapture(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        if object.Kind == wayland.WlrScreencopyFrame {
+            const at = object.At
+            if code == wayland.WlrScreencopyFrameDestroy {
+                self.previews[at].IsUsed = false
+                self.previews[at].Buffer = 0
+                self.remove(client, id)
+                return
+            }
+            if !self.previews[at].IsScreen || self.previews[at].Buffer != 0 {
+                self.fail(client, id, 0, "a picture is given once")
+                return
+            }
+            if !self.isFitting(client, at, request.Number(0)) {
+                self.fail(client, id, 1, "the memory does not fit the picture")
+                return
+            }
+            if code == wayland.WlrScreencopyFrameCopy { self.givePreview(client, id, at, request.Number(0), Area {}) } else {
+                self.previews[at].Buffer = request.Number(0)
+            }
+            return
+        }
+        if code == wayland.WlrScreencopyManagerDestroy {
+            self.remove(client, id)
+            return
+        }
+        if self.find(client, request.Number(2)).Kind != wayland.Output {
+            self.fail(client, 1, wrongObject, "this is no screen")
+            return
+        }
+        const made = request.Number(0)
+        var preview = newPreview(client, made)
+        preview.Area = self.screen()
+        if code == wayland.WlrScreencopyManagerCaptureOutputRegion {
+            const wanted = areaAt(request.Signed(3), request.Signed(4), request.Signed(5), request.Signed(6))
+            preview.Area = wanted.Within(self.screen())
+        }
+        preview.IsScreen = !preview.Area.IsEmpty()
+        preview.HasPointer = request.Number(1) != 0
+        preview.Width = preview.Area.Width()
+        preview.Height = preview.Area.Height()
+        const isEmpty = preview.Area.IsEmpty()
+        if !self.addPreview(client, made, wayland.WlrScreencopyFrame, object.Version, preview) return
+        if isEmpty {
+            self.failPreview(client, made)
+            return
+        }
+        self.begin(client, made, wayland.OnWlrScreencopyFrameBuffer)
+        for value in [none + 1, toPlain(preview.Width), toPlain(preview.Height), toPlain(preview.Width) * 4] { self.word(client, value) }
+        self.end(client)
+        if object.Version >= 3 {
+            self.begin(client, made, wayland.OnWlrScreencopyFrameBufferDone)
+            self.end(client)
+        }
+    }
+
+    // Whether memory has the size that a program was told for a picture.
+    fn isFitting(self, client usize, at usize, buffer usize) bool {
+        const object = self.find(client, buffer)
+        if object.Kind != wayland.Buffer return false
+        const picture = self.buffers[object.At]
+        picture.Pool != noPool && picture.Width == toPlain(self.previews[at].Width) && picture.Height == toPlain(self.previews[at].Height)
+    }
+
+    // Gives the pictures that waited until something changes.
+    fn giveChanged(&self, area Area) void {
+        for at in none..len(self.previews) {
+            const one = self.previews[at]
+            if !one.IsUsed || one.Buffer == 0 || !one.IsScreen continue
+            const changed = area.Within(one.Area)
+            if !changed.IsEmpty() { self.givePreview(one.Client, one.Id, at, one.Buffer, changed) }
+        }
+    }
+
     fn failPreview(&self, client usize, id usize) void {
-        self.begin(client, id, wayland.OnSingularityPreviewFrameFailed)
+        const isScreen = self.find(client, id).Kind == wayland.WlrScreencopyFrame
+        self.begin(client, id, if isScreen { wayland.OnWlrScreencopyFrameFailed } else { wayland.OnSingularityPreviewFrameFailed })
         self.end(client)
     }
 
-    fn givePreview(&self, client usize, id usize, at usize, buffer usize) void {
+    fn givePreview(&self, client usize, id usize, at usize, buffer usize, changed Area) void {
         const preview = self.previews[at]
         self.previews[at].Window = noWindow
+        self.previews[at].IsScreen = false
+        self.previews[at].Buffer = buffer
         const object = self.find(client, buffer)
         if object.Kind != wayland.Buffer {
-            self.fail(client, id, wrongObject, "this is no picture")
+            if preview.IsScreen { self.failPreview(client, id) } else { self.fail(client, id, wrongObject, "this is no picture") }
             return
         }
         const picture = self.buffers[object.At]
-        const memory = self.pools[picture.Pool].Memory
         const width = toPlain(preview.Width)
         const height = toPlain(preview.Height)
-        if preview.Window == noWindow || picture.Width != width || picture.Height != height {
+        // Nobody sees the windows of a locked screen.
+        const isThere = preview.IsScreen || preview.Window != noWindow && !self.lock.IsOn
+        if !isThere || !self.isFitting(client, at, buffer) {
             self.failPreview(client, id)
             return
         }
+        const memory = self.pools[picture.Pool].Memory
         var points = array.New<u32>()
         for at in none..width * height {
             discard at
             points.Push(0)
+        }
+        if preview.IsScreen {
+            // SAFETY: bounds: the points are as many as the target has.
+            unsafe {
+                const target = Target { From = pointerAddress(addressOf(points[0])) Line = width * 4 }
+                const whole = areaAt(0, 0, preview.Width, preview.Height)
+                self.drawBelow(target, whole, preview.Area.Left, preview.Area.Top)
+                if preview.HasPointer { self.drawPointer(target, whole, preview.Area.Left, preview.Area.Top) }
+            }
+            for at in none..len(points) { points[at] = points[at] | 0xff000000 }
+            if !changed.IsEmpty() {
+                self.begin(client, id, wayland.OnWlrScreencopyFrameDamage)
+                const seen = changed.Moved(-preview.Area.Left, -preview.Area.Top)
+                for value in [seen.Left, seen.Top, seen.Width(), seen.Height()] { self.signed(client, value) }
+                self.end(client)
+            }
+            self.copies.Push(Copy {
+                Client = client Id = id Memory = memory.Name Offset = picture.Offset Line = picture.Line Width = width
+                Height = height Points = points
+            })
+            return
         }
         // The window can have another size by now, and then a part of the picture stays empty.
         const inner = self.innerOf(preview.Window)

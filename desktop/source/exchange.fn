@@ -31,6 +31,8 @@ struct Source {
     HasActions bool = false
     // It is there for the selection or for one drag.
     IsGiven bool = false
+    // It is there for marked text.
+    IsMarked bool = false
 }
 
 // What another program was told about a source.
@@ -42,6 +44,7 @@ struct Offer {
     // The source, one more than its place, or 0 when that is gone.
     Source usize = 0
     IsDrag bool = false
+    IsMarked bool = false
     IsAccepted bool = false
     IsDropped bool = false
     IsFinished bool = false
@@ -66,23 +69,30 @@ struct Drag {
 
 methods Desktop {
     fn askExchange(&self, client usize, id usize, object Object, request wayland.Request) void {
-        if object.Kind == wayland.DataDeviceManager {
-            if request.Code == wayland.DataDeviceManagerCreateDataSource { self.makeSource(client, object, request) } else {
+        const isMarked = object.Kind >= wayland.WpPrimarySelectionDeviceManager
+        if object.Kind == wayland.DataDeviceManager || object.Kind == wayland.WpPrimarySelectionDeviceManager {
+            // Both managers have the same first requests.
+            if isMarked && request.Code == wayland.WpPrimarySelectionDeviceManagerDestroy {
+                self.remove(client, id)
+            } else if request.Code == wayland.DataDeviceManagerCreateDataSource { self.makeSource(client, object, request) } else {
                 if self.find(client, request.Number(1)).Kind != wayland.Seat {
                     self.fail(client, 1, wrongObject, "this is no seat")
                     return
                 }
-                if !self.add(client, request.Number(0), wayland.DataDevice, object.Version, 0) return
-                if self.hasKeys(client) { self.tellSelection(client, request.Number(0)) }
+                const made = if isMarked { wayland.WpPrimarySelectionDevice } else { wayland.DataDevice }
+                if !self.add(client, request.Number(0), made, object.Version, 0) return
+                if self.hasKeys(client) { self.tellSelection(client, request.Number(0), isMarked) }
             }
-        } else if object.Kind == wayland.DataSource {
+        } else if object.Kind == wayland.DataSource || object.Kind == wayland.WpPrimarySelectionSource {
             self.askSource(client, id, object, request)
-        } else if object.Kind == wayland.DataOffer {
+        } else if object.Kind == wayland.DataOffer || object.Kind == wayland.WpPrimarySelectionOffer {
             self.askOffer(client, id, object, request)
+        } else if isMarked {
+            if request.Code == wayland.WpPrimarySelectionDeviceDestroy { self.remove(client, id) } else { self.setSelection(client, id, request, true) }
         } else if request.Code == wayland.DataDeviceRelease {
             self.remove(client, id)
         } else if request.Code == wayland.DataDeviceSetSelection {
-            self.setSelection(client, id, request)
+            self.setSelection(client, id, request, false)
         } else { self.beginDrag(client, id, request) }
     }
 
@@ -93,13 +103,16 @@ methods Desktop {
     fn makeSource(&self, client usize, object Object, request wayland.Request) void {
         var place = len(self.sources)
         for at in none..len(self.sources) { if !self.sources[at].IsUsed { place = at } }
-        if !self.add(client, request.Number(0), wayland.DataSource, object.Version, place) return
-        const source = Source { IsUsed = true Client = client Id = request.Number(0) Version = object.Version }
+        const isMarked = object.Kind == wayland.WpPrimarySelectionDeviceManager
+        const kind = if isMarked { wayland.WpPrimarySelectionSource } else { wayland.DataSource }
+        if !self.add(client, request.Number(0), kind, object.Version, place) return
+        const source = Source { IsUsed = true IsMarked = isMarked Client = client Id = request.Number(0) Version = object.Version }
         if place == len(self.sources) { self.sources.Push($source) } else { self.sources[place] = source }
     }
 
     fn askSource(&self, client usize, id usize, object Object, request wayland.Request) void {
         const at = object.At
+        // Both kinds of sources have the same first two requests.
         if request.Code == wayland.DataSourceDestroy {
             self.endSource(at)
             self.remove(client, id)
@@ -124,20 +137,25 @@ methods Desktop {
         self.sources[at] = Source {}
         if self.selection == at + 1 {
             self.selection = 0
-            self.tellSelected()
+            self.tellSelected(false)
+        }
+        if self.marked == at + 1 {
+            self.marked = 0
+            self.tellSelected(true)
         }
     }
 
     fn cancelSource(&self, at usize) void {
-        self.begin(self.sources[at].Client, self.sources[at].Id, wayland.OnDataSourceCancelled)
+        const event = if self.sources[at].IsMarked { wayland.OnWpPrimarySelectionSourceCancelled } else { wayland.OnDataSourceCancelled }
+        self.begin(self.sources[at].Client, self.sources[at].Id, event)
         self.end(self.sources[at].Client)
     }
 
     // The source that a request names, one more than its place, or 0 for none. Nothing when that is wrong.
-    fn sourceOf(&self, client usize, id usize) Option<usize> {
+    fn sourceOf(&self, client usize, id usize, isMarked bool) Option<usize> {
         if id == 0 return .Some(0)
         const object = self.find(client, id)
-        if object.Kind != wayland.DataSource {
+        if object.Kind != if isMarked { wayland.WpPrimarySelectionSource } else { wayland.DataSource } {
             self.fail(client, 1, wrongObject, "this is no source")
             return .None
         }
@@ -149,8 +167,8 @@ methods Desktop {
         .Some(object.At + 1)
     }
 
-    fn setSelection(&self, client usize, id usize, request wayland.Request) void {
-        const source = self.sourceOf(client, request.Number(0)) else { return }
+    fn setSelection(&self, client usize, id usize, request wayland.Request, isMarked bool) void {
+        const source = self.sourceOf(client, request.Number(0), isMarked) else { return }
         if source != 0 && self.sources[source - 1].HasActions {
             self.fail(client, id, sourceErrorUse, "a source with actions is there for a drag")
             return
@@ -160,23 +178,24 @@ methods Desktop {
             if source != 0 { self.cancelSource(source - 1) }
             return
         }
-        const before = self.selection
-        self.selection = source
+        const before = if isMarked { self.marked } else { self.selection }
+        if isMarked { self.marked = source } else { self.selection = source }
         if before != 0 { self.cancelSource(before - 1) }
-        self.tellSelected()
+        self.tellSelected(isMarked)
     }
 
     // Tells the program with the keys what is selected.
-    fn tellSelected(&self) void {
+    fn tellSelected(&self, isMarked bool) void {
         if self.seat.Active == 0 return
         const client = self.surfaces[self.seat.Active - 1].Client
-        const devices = self.all(client, wayland.DataDevice)
-        for at in none..len(devices) { self.tellSelection(client, devices[at]) }
+        const devices = self.all(client, if isMarked { wayland.WpPrimarySelectionDevice } else { wayland.DataDevice })
+        for at in none..len(devices) { self.tellSelection(client, devices[at], isMarked) }
     }
 
-    fn tellSelection(&self, client usize, id usize) void {
-        const offer = if self.selection == 0 { none } else { self.makeOffer(client, id, self.selection - 1, false) }
-        self.begin(client, id, wayland.OnDataDeviceSelection)
+    fn tellSelection(&self, client usize, id usize, isMarked bool) void {
+        const source = if isMarked { self.marked } else { self.selection }
+        const offer = if source == 0 { none } else { self.makeOffer(client, id, source - 1, false) }
+        self.begin(client, id, if isMarked { wayland.OnWpPrimarySelectionDeviceSelection } else { wayland.OnDataDeviceSelection })
         self.word(client, offer)
         self.end(client)
     }
@@ -186,14 +205,15 @@ methods Desktop {
         var place = len(self.offers)
         for at in none..len(self.offers) { if !self.offers[at].IsUsed { place = at } }
         const version = self.versionOf(client, device)
-        const id = self.addOwn(client, wayland.DataOffer, version, place)
-        const offer = Offer { IsUsed = true Client = client Id = id Version = version Source = source + 1 IsDrag = isDrag }
+        const isMarked = self.sources[source].IsMarked
+        const id = self.addOwn(client, if isMarked { wayland.WpPrimarySelectionOffer } else { wayland.DataOffer }, version, place)
+        const offer = Offer { IsUsed = true Client = client Id = id Version = version Source = source + 1 IsDrag = isDrag IsMarked = isMarked }
         if place == len(self.offers) { self.offers.Push(offer) } else { self.offers[place] = offer }
-        self.begin(client, device, wayland.OnDataDeviceDataOffer)
+        self.begin(client, device, if isMarked { wayland.OnWpPrimarySelectionDeviceDataOffer } else { wayland.OnDataDeviceDataOffer })
         self.word(client, id)
         self.end(client)
         for kind in none..len(self.sources[source].Kinds) {
-            self.begin(client, id, wayland.OnDataOfferOffer)
+            self.begin(client, id, if isMarked { wayland.OnWpPrimarySelectionOfferOffer } else { wayland.OnDataOfferOffer })
             var name = array.New<u8>()
             for letter in none..len(self.sources[source].Kinds[kind]) { name.Push(self.sources[source].Kinds[kind][letter]) }
             self.clients[client].Out.Letters(name)
@@ -211,17 +231,21 @@ methods Desktop {
         const at = object.At
         const code = request.Code
         const source = self.offers[at].Source
-        if code == wayland.DataOfferReceive {
+        const isMarked = self.offers[at].IsMarked
+        if code == if isMarked { wayland.WpPrimarySelectionOfferReceive } else { wayland.DataOfferReceive } {
             const memory = self.clients[client].Memories.Remove(0)
             if source != 0 {
                 const other = self.sources[source - 1].Client
                 const kind = request.Text(self.clients[client].Bytes, 0)
-                self.begin(other, self.sources[source - 1].Id, wayland.OnDataSourceSend)
+                self.begin(other, self.sources[source - 1].Id, if isMarked { wayland.OnWpPrimarySelectionSourceSend } else { wayland.OnDataSourceSend })
                 self.clients[other].Out.Letters(kind)
                 self.end(other)
                 self.clients[other].Gives.Push(memory.Name)
             }
             self.Gone.Push(memory.Name)
+        } else if isMarked {
+            self.leaveOffer(at)
+            self.remove(client, id)
         } else if code == wayland.DataOfferAccept {
             if !self.offers[at].IsDrag return
             self.offers[at].IsAccepted = request.Sizes[1] != 0
@@ -300,7 +324,7 @@ methods Desktop {
             return
         }
         if request.Number(2) != 0 && !self.setRole(client, id, picture.At, rolePicture) return
-        const source = self.sourceOf(client, request.Number(0)) else { return }
+        const source = self.sourceOf(client, request.Number(0), false) else { return }
         // The button is up again, or it went down elsewhere.
         if self.drag.IsOn || len(self.seat.Buttons) == 0 || !self.hasPointer(client) {
             if source != 0 { self.cancelSource(source - 1) }

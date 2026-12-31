@@ -44,30 +44,49 @@ methods Desktop {
     fn Draw(self, target Target, area Area) void {
         const part = area.Within(self.screen())
         if part.IsEmpty() return
-        for y in part.Top..part.Bottom {
-            for x in part.Left..part.Right { put(target, x, y, background) }
-        }
-        for at in none..len(self.stack) {
-            const surface = self.stack[at]
-            self.drawSurface(target, part, surface, self.surfaces[surface].X, self.surfaces[surface].Y)
-        }
+        self.drawBelow(target, part, 0, 0)
+        self.drawPointer(target, part, 0, 0)
+    }
+
+    // Draws the pointer. The target begins at this place of the screen, and so does the part.
+    fn drawPointer(self, target Target, part Area, left isize, top isize) void {
         if self.drag.Picture != 0 {
             const place = self.placeOf(self.drag.Picture - 1)
-            self.drawSurface(target, part, self.drag.Picture - 1, place.X, place.Y)
+            self.drawSurface(target, part, self.drag.Picture - 1, place.X - left, place.Y - top)
         }
         if self.seat.IsHidden return
         if self.seat.Pointer != 0 {
-            self.drawSurface(target, part, self.seat.Pointer - 1, self.seat.X - self.seat.HotX, self.seat.Y - self.seat.HotY)
+            self.drawSurface(target, part, self.seat.Pointer - 1, self.seat.X - self.seat.HotX - left, self.seat.Y - self.seat.HotY - top)
             return
         }
-        const arrow = self.pointerArea().Within(part)
+        const arrow = self.pointerArea().Moved(-left, -top).Within(part)
         const rows = arrowRows()
         for y in arrow.Top..arrow.Bottom {
-            const row = rows[toPlain(y - self.seat.Y)]
+            const row = rows[toPlain(y + top - self.seat.Y)]
             for x in arrow.Left..arrow.Right {
-                const bit = toPlain(x - self.seat.X)
+                const bit = toPlain(x + left - self.seat.X)
                 if (row >> bit & 1) != 0 { put(target, x, y, if (row >> 16 + bit & 1) != 0 { 0xffffffff } else { 0xff000000 }) }
             }
+        }
+    }
+
+    // Draws everything but the pointer, in the same way.
+    fn drawBelow(self, target Target, part Area, left isize, top isize) void {
+        const below u32 = if self.lock.IsOn { 0xff000000 } else { background }
+        for y in part.Top..part.Bottom {
+            for x in part.Left..part.Right { put(target, x, y, below) }
+        }
+        if self.lock.IsOn {
+            if self.lock.Surface != 0 { self.drawSurface(target, part, self.lock.Surface - 1, -left, -top) }
+            return
+        }
+        for at in none..len(self.stack) {
+            const surface = self.stack[at]
+            self.drawSurface(target, part, surface, self.surfaces[surface].X - left, self.surfaces[surface].Y - top)
+        }
+        for at in none..len(self.hints) {
+            const place = self.placeOf(self.hints[at])
+            if place.IsShown { self.drawSurface(target, part, self.hints[at], place.X - left, place.Y - top) }
         }
     }
 
@@ -103,18 +122,22 @@ methods Desktop {
         }
     }
 
-    /// Says that what was drawn is on the screen, so that the programs draw their next pictures.
+    /// Says that what was drawn is on the screen, so that the programs draw their next pictures. The time counts the
+    /// nanoseconds of the clock that programs read.
     fn Shown(&self, time usize) void {
+        self.tellLocked()
+        self.tellPresence(time)
         for at in none..len(self.surfaces) {
             if !self.surfaces[at].IsUsed || len(self.surfaces[at].Frames) == 0 || !self.placeOf(at).IsShown continue
             const client = self.surfaces[at].Client
-            for frame in none..len(self.surfaces[at].Frames) { self.answer(client, self.surfaces[at].Frames[frame], time) }
+            for frame in none..len(self.surfaces[at].Frames) { self.answer(client, self.surfaces[at].Frames[frame], time / 1000000 & 0xffffffff) }
             self.surfaces[at].Frames.Clear()
         }
     }
 
     /// Whether a program waits for `Shown`.
     fn IsAwaited(self) bool {
+        for at in none..len(self.asked) { if self.asked[at].IsCommitted && self.placeOf(self.asked[at].Surface).IsShown return true }
         for at in none..len(self.surfaces) {
             if self.surfaces[at].IsUsed && len(self.surfaces[at].Frames) != 0 && self.placeOf(at).IsShown return true
         }

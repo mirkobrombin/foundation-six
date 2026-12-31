@@ -68,6 +68,10 @@ struct House {
     hasMoved bool = false
     // The screen wants the frame, also when nothing in it changed: it may have begun anew.
     isAsked bool = false
+    // When programs get their next frame without the screen, in ticks, and when somebody hears that nobody is there, in
+    // nanoseconds, or 0.
+    beat usize = 0
+    rest usize = 0
 }
 
 fn toNumber(value isize) usize {
@@ -127,7 +131,14 @@ fn bell() *atomic.Atomic<u32> {
 }
 
 // Milliseconds since some moment, in 32 bits as the programs get them.
-fn now() usize { call.Ticks() / call.TicksPerMillisecond() & 0xffffffff }
+fn now() usize { moment() / 1000000 & 0xffffffff }
+
+// Nanoseconds since the start of the machine, which programs for Linux read as their clock 1.
+fn moment() usize {
+    const each = call.TicksPerMillisecond()
+    const ticks = call.Ticks()
+    ticks / each * 1000000 + ticks % each * 1000000 / each
+}
 
 // A socket among the files, which this program listens at. One that an earlier desktop left goes first.
 fn listen(path String) usize {
@@ -192,9 +203,16 @@ methods House {
             if !self.arrive(client, gifts[index]) { self.callers[at].Line.Refuse() }
         }
         self.desk.Hear(client, data)
-        var copies = self.desk.TakeCopies()
-        for index in none..len(copies) { self.desk.Copied(copies[index].Client, copies[index].Id, self.copy(&copies[index])) }
+        discard self.giveCopies()
         self.answer(at)
+    }
+
+    // Gives programs the pictures that they asked for. Gives false when there are none.
+    fn giveCopies(&self) bool {
+        var copies = self.desk.TakeCopies()
+        self.desk.Moment = moment()
+        for index in none..len(copies) { self.desk.Copied(copies[index].Client, copies[index].Id, self.copy(&copies[index])) }
+        len(copies) != 0
     }
 
     // Writes a picture into the memory of a program, which can refuse that: it may have no room for the pages.
@@ -315,8 +333,16 @@ methods House {
             list.Push(call.Expected { Address = 0 Value = 0 })
         }
         // Programs that wait for the next frame get it with the beat of the screen, also when nothing changed.
-        var date usize = 0
-        if self.desk.IsAwaited() && !self.screen.IsShowing() { date = call.Ticks() + 16 * call.TicksPerMillisecond() }
+        self.beat = 0
+        if self.desk.IsAwaited() && !self.screen.IsShowing() { self.beat = call.Ticks() + 16 * call.TicksPerMillisecond() }
+        var date = self.beat
+        // Somebody may want to know that nobody is there.
+        if self.rest != 0 {
+            const since = moment()
+            const left = if self.rest > since { self.rest - since } else { none }
+            const later = call.Ticks() + (left / 1000000 + 1) * call.TicksPerMillisecond()
+            if date == 0 || later < date { date = later }
+        }
         // Whoever wrote before this thread said that it waits woke nobody.
         var isBusy = false
         for at in none..len(self.callers) { if self.callers[at].IsHere && self.callers[at].Line.IsBusy() { isBusy = true } }
@@ -402,8 +428,11 @@ methods House {
         var isFirst = true
         while true {
             while self.serve() { self.answerAll() }
+            self.rest = self.desk.Rested(moment())
             self.answerAll()
             self.draw()
+            // Programs can wait for a picture of the next change.
+            if self.giveCopies() { self.answerAll() }
             const news = self.next()
             match news {
                 Input(event): { self.take(event) }
@@ -411,10 +440,10 @@ methods House {
                     if isFirst { print(f"compositor: begins at ${self.screen.Width} ${self.screen.Height}") }
                     isFirst = false
                     self.isAsked = true
-                    self.desk.Shown(now())
+                    self.desk.Shown(moment())
                 }
                 Resized: { self.fit() }
-                Late: { self.desk.Shown(now()) }
+                Late: { if self.beat != 0 && call.Ticks() >= self.beat { self.desk.Shown(moment()) } }
                 Called: {}
             }
         }

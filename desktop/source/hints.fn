@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.desktop
+
+import std.array
+import std.bytes
+import six.wayland
+
+// Small things that programs and the desktop tell each other: who may bring a window to the front, how large a point is,
+// when a picture was on the screen, that nobody is there, whose dialog a window is, and pictures of one color.
+
+// What stands for the place of a surface that is gone.
+const noSurface usize = 1 << 32
+const nanosecond usize = 1000000000
+/// How long a picture stays on the screen, in nanoseconds.
+const beat usize = nanosecond / 60
+
+/// Allows one program to bring one window to the front.
+struct Token {
+    // Whether the program that asked had the keys or the pointer then.
+    IsGood bool
+    Text array.Array<u8>
+}
+
+// Tokens that nobody used go when there are so many of them.
+const mostTokens usize = 256
+
+/// Somebody who wants to know that nobody touches the keys or the pointer for a while.
+struct Rest {
+    IsUsed bool
+    Client usize
+    Id usize
+    // How long, in nanoseconds, and since when.
+    Time usize
+    Since usize
+    IsIdle bool
+    // It goes on also while a program shows a film.
+    IsPlain bool
+}
+
+/// Somebody who wants to know when a picture was on the screen.
+struct Asked {
+    Client usize
+    Id usize
+    Surface usize
+    // The picture was committed, and was not only announced.
+    IsCommitted bool
+    // The screen was drawn since then.
+    IsDrawn bool
+}
+
+/// A window that programs can name as the owner of their dialogs.
+struct Export {
+    IsUsed bool
+    Surface usize
+    Text array.Array<u8>
+}
+
+// A text that nobody can guess.
+fn newSecret() array.Array<u8> {
+    var text = array.New<u8>()
+    const found = bytes.Random(16) else error {
+        discard error
+        return text
+    }
+    const first u64 = 0
+    for at in first..16 {
+        const letter = found.At(at) else error {
+            discard error
+            return array.New<u8>()
+        }
+        const value = usize.From(letter)
+        for half in [value >> 4, value & 15] { text.Push(letterOf(half)) }
+    }
+    text
+}
+
+fn letterOf(half usize) u8 {
+    match u8.From(if half < 10 { half + 48 } else { half + 87 }) {
+        Ok(letter): letter
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
+
+fn isSameText(one array.Array<u8>, other array.Array<u8>) bool {
+    if len(one) != len(other) || len(one) == 0 return false
+    for at in none..len(one) { if one[at] != other[at] return false }
+    true
+}
+
+methods Desktop {
+    // The surface that a request names, or noSurface after the program broke a rule with it.
+    fn surfaceIn(&self, client usize, id usize) usize {
+        const surface = self.find(client, id)
+        if surface.Kind == wayland.Surface return surface.At
+        self.fail(client, 1, wrongObject, "this is no surface")
+        noSurface
+    }
+
+    fn askActivation(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const code = request.Code
+        if object.Kind == wayland.XdgActivationToken {
+            if code == wayland.XdgActivationTokenDestroy { self.remove(client, id) } else if object.At != 0 {
+                self.fail(client, id, 0, "a token is asked for once")
+            } else if code == wayland.XdgActivationTokenCommit {
+                self.clients[client].Objects[id - 1].At = 1
+                self.giveToken(client, id)
+            }
+            return
+        }
+        if code == wayland.XdgActivationDestroy { self.remove(client, id) } else if code == wayland.XdgActivationGetActivationToken {
+            discard self.add(client, request.Number(0), wayland.XdgActivationToken, object.Version, 0)
+        } else {
+            const surface = self.surfaceIn(client, request.Number(1))
+            if surface == noSurface return
+            const text = request.Text(self.clients[client].Bytes, 0)
+            for at in none..len(self.tokens) {
+                if !isSameText(self.tokens[at].Text, text) continue
+                const isGood = self.tokens[at].IsGood
+                discard self.tokens.Remove(at)
+                if isGood { self.bringForward(surface) }
+                return
+            }
+        }
+    }
+
+    fn giveToken(&self, client usize, id usize) void {
+        const text = newSecret()
+        if len(self.tokens) == mostTokens { discard self.tokens.Remove(0) }
+        self.begin(client, id, wayland.OnXdgActivationTokenDone)
+        self.clients[client].Out.Letters(text)
+        self.end(client)
+        self.tokens.Push(Token { IsGood = self.hasKeys(client) || self.hasPointer(client) Text = text })
+    }
+
+    fn bringForward(&self, surface usize) void {
+        const window = self.surfaces[surface].Window
+        if window == 0 || !self.windows[window - 1].IsShown || self.windows[window - 1].IsMenu return
+        self.bringBack(window - 1)
+        self.raise(surface)
+        self.offerKeys(surface)
+        self.point()
+    }
+
+    // The points of this screen are as large as those of the programs, 120 parts of 120.
+    fn askScale(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.WpFractionalScale || request.Code == wayland.WpFractionalScaleManagerDestroy {
+            self.remove(client, id)
+            return
+        }
+        const surface = self.surfaceIn(client, request.Number(1))
+        if surface == noSurface return
+        if self.idOf(client, wayland.WpFractionalScale, surface) != 0 {
+            self.fail(client, id, 0, "the surface asked for its scale already")
+            return
+        }
+        if !self.add(client, request.Number(0), wayland.WpFractionalScale, 1, surface) return
+        self.begin(client, request.Number(0), wayland.OnWpFractionalScalePreferredScale)
+        self.word(client, 120)
+        self.end(client)
+    }
+
+    fn makePlain(&self, client usize, id usize, request wayland.Request) void {
+        if request.Code == wayland.WpSinglePixelBufferManagerDestroy {
+            self.remove(client, id)
+            return
+        }
+        var color usize = 0
+        for part in [none + 4, 1, 2, 3] { color = color << 8 | request.Number(part) >> 24 }
+        var place = len(self.buffers)
+        for at in none..len(self.buffers) { if !self.buffers[at].IsUsed { place = at } }
+        if !self.add(client, request.Number(0), wayland.Buffer, 1, place) return
+        const buffer = Buffer {
+            IsUsed = true Pool = noPool Offset = color Width = 1 Height = 1 Line = 4 IsSolid = color >> 24 == 255
+        }
+        if place == len(self.buffers) { self.buffers.Push(buffer) } else { self.buffers[place] = buffer }
+    }
+
+    fn askPresence(&self, client usize, id usize, request wayland.Request) void {
+        if request.Code == wayland.WpPresentationDestroy {
+            self.remove(client, id)
+            return
+        }
+        const surface = self.surfaceIn(client, request.Number(0))
+        if surface == noSurface || !self.add(client, request.Number(1), wayland.WpPresentationFeedback, 1, 0) return
+        self.asked.Push(Asked { Client = client Id = request.Number(1) Surface = surface IsCommitted = false IsDrawn = false })
+    }
+
+    // A new picture of a surface: whoever asked about the one before, which nobody saw, hears that.
+    fn commitAsked(&self, surface usize) void {
+        var at usize = 0
+        while at < len(self.asked) {
+            if self.asked[at].Surface == surface && self.asked[at].IsCommitted {
+                self.dropAsked(at)
+                continue
+            }
+            if self.asked[at].Surface == surface { self.asked[at].IsCommitted = true }
+            at += 1
+        }
+    }
+
+    fn dropAsked(&self, at usize) void {
+        const one = self.asked.Remove(at)
+        self.begin(one.Client, one.Id, wayland.OnWpPresentationFeedbackDiscarded)
+        self.end(one.Client)
+        self.remove(one.Client, one.Id)
+    }
+
+    // Tells everybody who asked that their picture is on the screen since this moment.
+    fn tellPresence(&self, time usize) void {
+        self.beats += 1
+        var at usize = 0
+        while at < len(self.asked) {
+            if !self.asked[at].IsDrawn || !self.placeOf(self.asked[at].Surface).IsShown {
+                at += 1
+                continue
+            }
+            const one = self.asked.Remove(at)
+            const outputs = self.all(one.Client, wayland.Output)
+            for output in none..len(outputs) {
+                self.begin(one.Client, one.Id, wayland.OnWpPresentationFeedbackSyncOutput)
+                self.word(one.Client, outputs[output])
+                self.end(one.Client)
+            }
+            self.begin(one.Client, one.Id, wayland.OnWpPresentationFeedbackPresented)
+            const seconds = time / nanosecond
+            for value in [seconds >> 32, seconds, time % nanosecond, beat, self.beats >> 32, self.beats, none] { self.word(one.Client, value) }
+            self.end(one.Client)
+            self.remove(one.Client, one.Id)
+        }
+    }
+
+    fn askInhibit(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const isShortcuts = object.Kind == wayland.WpKeyboardShortcutsInhibitManager
+        const isMaking = isShortcuts && request.Code == wayland.WpKeyboardShortcutsInhibitManagerInhibitShortcuts ||
+            object.Kind == wayland.WpIdleInhibitManager && request.Code == wayland.WpIdleInhibitManagerCreateInhibitor
+        if !isMaking {
+            self.remove(client, id)
+            return
+        }
+        const surface = self.surfaceIn(client, request.Number(1))
+        if surface == noSurface return
+        const made = if isShortcuts { wayland.WpKeyboardShortcutsInhibitor } else { wayland.WpIdleInhibitor }
+        if isShortcuts && self.idOf(client, made, surface) != 0 {
+            self.fail(client, id, 0, "the surface has all keys already")
+            return
+        }
+        if !self.add(client, request.Number(0), made, 1, surface) || !isShortcuts return
+        // The desktop keeps no keys for itself.
+        self.begin(client, request.Number(0), wayland.OnWpKeyboardShortcutsInhibitorActive)
+        self.end(client)
+    }
+
+    fn askRest(&self, client usize, id usize, object Object, request wayland.Request) void {
+        if object.Kind == wayland.ExtIdleNotification || request.Code == wayland.ExtIdleNotifierDestroy {
+            if object.Kind == wayland.ExtIdleNotification { self.rests[object.At].IsUsed = false }
+            self.remove(client, id)
+            return
+        }
+        var place = len(self.rests)
+        for at in none..len(self.rests) { if !self.rests[at].IsUsed { place = at } }
+        if !self.add(client, request.Number(0), wayland.ExtIdleNotification, object.Version, place) return
+        const rest = Rest {
+            IsUsed = true Client = client Id = request.Number(0) Time = request.Number(1) * 1000000 Since = none IsIdle = false
+            IsPlain = request.Code == wayland.ExtIdleNotifierGetInputIdleNotification
+        }
+        if place == len(self.rests) { self.rests.Push(rest) } else { self.rests[place] = rest }
+    }
+
+    // Whether a program shows something that somebody may watch without touching anything.
+    fn isWatched(self) bool {
+        for client in none..len(self.clients) {
+            for at in none..len(self.clients[client].Objects) {
+                const object = self.clients[client].Objects[at]
+                if object.Kind == wayland.WpIdleInhibitor && object.At != noSurface && self.placeOf(object.At).IsShown return true
+            }
+        }
+        false
+    }
+
+    /// Tells who wants to know it that nobody is there, or is there again. The time counts nanoseconds. Gives when to ask
+    /// again, or 0 when only keys, the pointer, and programs can change something.
+    fn Rested(&self, time usize) usize {
+        if len(self.rests) == 0 return 0
+        const isWatched = self.isWatched()
+        var next usize = 0
+        for at in none..len(self.rests) {
+            const rest = self.rests[at]
+            if !rest.IsUsed continue
+            const isKept = !rest.IsPlain && (isWatched || self.wasWatched)
+            if rest.Since == 0 || self.isTouched || isKept {
+                self.rests[at].Since = time
+                if rest.IsIdle { self.tellRest(at, false) }
+            }
+            if !rest.IsPlain && isWatched || self.rests[at].IsIdle continue
+            const date = self.rests[at].Since + rest.Time
+            if time >= date { self.tellRest(at, true) } else if next == 0 || date < next { next = date }
+        }
+        self.wasWatched = isWatched
+        self.isTouched = false
+        next
+    }
+
+    fn tellRest(&self, at usize, isIdle bool) void {
+        self.rests[at].IsIdle = isIdle
+        const client = self.rests[at].Client
+        self.begin(client, self.rests[at].Id, if isIdle { wayland.OnExtIdleNotificationIdled } else { wayland.OnExtIdleNotificationResumed })
+        self.end(client)
+    }
+
+    fn askForeign(&self, client usize, id usize, object Object, request wayland.Request) void {
+        const kind = object.Kind
+        const code = request.Code
+        if kind == wayland.XdgExporter && code == wayland.XdgExporterExportToplevel {
+            const surface = self.surfaceIn(client, request.Number(1))
+            if surface == noSurface return
+            if !self.isWindow(surface) {
+                self.fail(client, id, 0, "the surface is no window")
+                return
+            }
+            var place = len(self.exports)
+            for at in none..len(self.exports) { if !self.exports[at].IsUsed { place = at } }
+            if !self.add(client, request.Number(0), wayland.XdgExported, 1, place) return
+            const text = newSecret()
+            self.begin(client, request.Number(0), wayland.OnXdgExportedHandle)
+            self.clients[client].Out.Letters(text)
+            self.end(client)
+            const made = Export { IsUsed = true Surface = surface Text = text }
+            if place == len(self.exports) { self.exports.Push($made) } else { self.exports[place] = made }
+        } else if kind == wayland.XdgImporter && code == wayland.XdgImporterImportToplevel {
+            const text = request.Text(self.clients[client].Bytes, 1)
+            var place = noSurface
+            for at in none..len(self.exports) { if self.exports[at].IsUsed && isSameText(self.exports[at].Text, text) { place = at } }
+            if self.add(client, request.Number(0), wayland.XdgImported, 1, place) && place == noSurface { self.tellUnowned(client, request.Number(0)) }
+        } else if kind == wayland.XdgImported && code == wayland.XdgImportedSetParentOf {
+            const surface = self.surfaceIn(client, request.Number(0))
+            if surface == noSurface return
+            if !self.isWindow(surface) {
+                self.fail(client, id, 0, "the surface is no window")
+                return
+            }
+            if object.At == noSurface return
+            const owner = self.surfaces[self.exports[object.At].Surface].Window
+            const window = self.surfaces[surface].Window - 1
+            // No window belongs to itself, whatever lies between.
+            var above = owner
+            while above != 0 && above != window + 1 { above = self.windows[above - 1].Parent }
+            if above == 0 { self.windows[window].Parent = owner }
+        } else {
+            if kind == wayland.XdgExported { self.endExport(object.At) }
+            self.remove(client, id)
+        }
+    }
+
+    fn isWindow(self, surface usize) bool {
+        const window = self.surfaces[surface].Window
+        window != 0 && self.windows[window - 1].Id != 0 && !self.windows[window - 1].IsMenu
+    }
+
+    fn tellUnowned(&self, client usize, id usize) void {
+        self.begin(client, id, wayland.OnXdgImportedDestroyed)
+        self.end(client)
+    }
+
+    fn endExport(&self, place usize) void {
+        if place == noSurface || !self.exports[place].IsUsed return
+        const owner = self.surfaces[self.exports[place].Surface].Window
+        self.exports[place] = Export { IsUsed = false Surface = noSurface Text = array.New<u8>() }
+        for client in none..len(self.clients) {
+            for at in none..len(self.clients[client].Objects) {
+                const object = self.clients[client].Objects[at]
+                if object.Kind != wayland.XdgImported || object.At != place continue
+                self.clients[client].Objects[at].At = noSurface
+                self.tellUnowned(client, at + 1)
+            }
+        }
+        // Windows of other programs do not stay above one that they cannot name any more.
+        if owner == 0 return
+        for at in none..len(self.windows) {
+            if self.windows[at].IsUsed && !self.windows[at].IsMenu && self.windows[at].Parent == owner &&
+                self.windows[at].Client != self.windows[owner - 1].Client { self.windows[at].Parent = 0 }
+        }
+    }
+
+    // A surface goes, and what was asked for it has none any more.
+    fn forgetHints(&self, surface usize) void {
+        const client = self.surfaces[surface].Client
+        var at usize = 0
+        while at < len(self.asked) { if self.asked[at].Surface == surface { self.dropAsked(at) } else { at += 1 } }
+        for place in none..len(self.exports) { if self.exports[place].Surface == surface { self.endExport(place) } }
+        for place in none..len(self.clients[client].Objects) {
+            const object = self.clients[client].Objects[place]
+            const isHint = object.Kind == wayland.WpFractionalScale || object.Kind == wayland.WpIdleInhibitor ||
+                object.Kind == wayland.WpKeyboardShortcutsInhibitor
+            if isHint && object.At == surface { self.clients[client].Objects[place].At = noSurface }
+        }
+    }
+
+    // A program goes, before its surfaces do.
+    fn forgetWishes(&self, client usize) void {
+        var at usize = 0
+        while at < len(self.asked) { if self.asked[at].Client == client { discard self.asked.Remove(at) } else { at += 1 } }
+        for place in none..len(self.rests) { if self.rests[place].Client == client { self.rests[place].IsUsed = false } }
+        for place in none..len(self.clients[client].Objects) {
+            if self.clients[client].Objects[place].Kind == wayland.XdgExported { self.endExport(self.clients[client].Objects[place].At) }
+        }
+    }
+}

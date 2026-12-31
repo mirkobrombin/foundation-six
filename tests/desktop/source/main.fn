@@ -49,6 +49,9 @@ struct Test {
     // How many pictures of windows programs got, and the first point of the last one.
     pictures usize = 0
     pictureColor usize = 0
+    // The last text that nobody can guess, a token or the name of a window.
+    secret array.Array<u8> = array.New<u8>()
+    wished usize = 0
     returned usize = 0
     // How many windows, errors, and steps with something on the screen there were.
     errors usize = 0
@@ -108,7 +111,11 @@ methods Test {
     fn send(&self, index usize, &events wayland.Events) void {
         const bytes = events.Take()
         self.desk.Hear(self.programs[index].Place, bytes)
-        // The pictures of windows that programs asked for.
+        self.copied()
+    }
+
+    // Takes the pictures that programs asked for.
+    fn copied(&self) void {
         const copies = self.desk.TakeCopies()
         for at in none..len(copies) {
             const isInside = copies[at].Line >= copies[at].Width * 4 &&
@@ -228,6 +235,11 @@ methods Test {
             if isKnown && head.Code == wayland.OnDataDeviceDataOffer {
                 self.programs[index].Offers.Push(0xff000000 + usize.From(bytes[at + 8]) + (usize.From(bytes[at + 9]) << 8))
                 if len(self.programs[index].Offers) > 8 { discard self.programs[index].Offers.Remove(0) }
+            }
+            const kind = if head.Object <= len(self.programs[index].Kinds) { self.programs[index].Kinds[head.Object - 1] } else { none }
+            if kind == wayland.XdgActivationToken || kind == wayland.XdgExported {
+                self.secret.Clear()
+                for letter in none..usize.From(bytes[at + 8]) - 1 { self.secret.Push(bytes[at + 12 + letter]) }
             }
             const isFrame = head.Object <= len(self.programs[index].Kinds) && self.programs[index].Kinds[head.Object - 1] == wayland.SingularityPreviewFrame
             if isFrame && head.Code == wayland.OnSingularityPreviewFrameBuffer {
@@ -351,8 +363,8 @@ methods Test {
     // What to ask for: something that hardly ever breaks a rule, or anything.
     fn choice(&self) usize {
         if self.chance(40) == 0 return self.chance(34)
-        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39, 40, 41, 41, 42, 43, 43]
-        good[self.chance(37)]
+        const good = [none, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 14, 15, 23, 24, 27, 28, 28, 29, 30, 31, 34, 34, 35, 36, 37, 38, 39, 40, 41, 41, 42, 43, 43, 44, 44, 44, 44, 44, 44, 44, 44]
+        good[self.chance(45)]
     }
 
     // A request that is mostly right.
@@ -363,6 +375,11 @@ methods Test {
         self.last = "request " + shown(what)
         if what == 34 {
             self.open(index)
+            return
+        }
+        if what == 44 {
+            self.wished += 1
+            self.wish(index)
             return
         }
         if what == 43 {
@@ -846,15 +863,17 @@ methods Test {
             if !self.programs[index].IsHere { self.join(index) }
             self.ask(index)
             if self.chance(4) == 0 { self.touch(step) }
-            if self.chance(9) == 0 { self.desk.Shown(step) }
+            if self.chance(9) == 0 { self.desk.Shown(step * 1000000) }
+            discard self.desk.Rested(step * 1000000)
             if self.chance(3000) == 0 { self.leave(index) }
             for at in none..programs { if self.programs[at].IsHere { self.hear(at) } }
             self.compare(step)
+            self.copied()
         }
         for index in none..programs { self.leave(index) }
         self.compare(steps)
         expect(self.given == self.returned, "memory stays with the desktop: " + shown(self.given) + " given, " + shown(self.returned) + " back")
-        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels) + ", pictures " + shown(self.pictures))
+        print("steps " + shown(steps) + ", drawn " + shown(self.drawn) + ", programs that broke a rule " + shown(self.errors) + ", memory " + shown(self.given) + ", windows " + shown(self.windows) + ", menus " + shown(self.menus) + ", panels " + shown(self.panels) + ", pictures " + shown(self.pictures) + ", wishes " + shown(self.wished))
     }
 
     // One window from its beginning to its end.
@@ -1164,6 +1183,7 @@ fn main(arguments [String]) i32 {
     test.shadow()
     test.exchange()
     test.bar()
+    test.wishes()
     // The pictures of the others have colors that show what is below.
     for at in none..poolSize / 4 {
         const covers = u32.From(at / 61 % 5 * 63) else { 0 }

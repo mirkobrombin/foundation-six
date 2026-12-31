@@ -119,11 +119,7 @@ methods Desktop {
     }
 
     fn tellKeyboard(&self, client usize, id usize, version usize) void {
-        self.begin(client, id, wayland.OnKeyboardKeymap)
-        self.word(client, if self.Keys.Size == 0 { 0 } else { 1 })
-        self.word(client, self.Keys.Size)
-        self.end(client)
-        self.clients[client].Gives.Push(self.Keys.Name)
+        self.tellMap(client, id)
         if version >= 4 {
             self.begin(client, id, wayland.OnKeyboardRepeatInfo)
             self.word(client, 25)
@@ -175,21 +171,25 @@ methods Desktop {
 
     // Gives the keys to a window.
     fn activate(&self, surface usize) void {
-        if self.seat.Active == surface + 1 return
+        if self.seat.Active == surface + 1 || self.lock.IsOn && self.lock.Surface != surface + 1 return
         self.leaveKeys()
         self.seat.Active = surface + 1
-        self.tellSelected()
+        self.tellSelected(false)
+        self.tellSelected(true)
         const client = self.surfaces[surface].Client
+        self.showMap(client, 0)
         const keyboards = self.all(client, wayland.Keyboard)
         for at in none..len(keyboards) { self.enterKeys(client, keyboards[at]) }
+        self.tellEntries(client, true)
         self.tellActive()
     }
 
     fn leaveKeys(&self) void {
         if self.seat.Active == 0 return
         const surface = self.seat.Active - 1
-        self.seat.Active = 0
         const client = self.surfaces[surface].Client
+        self.tellEntries(client, false)
+        self.seat.Active = 0
         const keyboards = self.all(client, wayland.Keyboard)
         for at in none..len(keyboards) {
             const serial = self.nextSerial()
@@ -235,6 +235,12 @@ methods Desktop {
 
     // The highest surface that takes input at a point of the screen, one more than its place, or 0.
     fn surfaceAt(self, x isize, y isize) usize {
+        if self.lock.IsOn return if self.lock.Surface == 0 { 0 } else { self.partAt(self.lock.Surface - 1, x, y) }
+        for hint in none..len(self.hints) {
+            const place = self.placeOf(self.hints[hint])
+            const found = if place.IsShown { self.partAt(self.hints[hint], x - place.X, y - place.Y) } else { none }
+            if found != 0 return found
+        }
         var at = len(self.stack)
         while at > 0 {
             at -= 1
@@ -358,6 +364,7 @@ methods Desktop {
 
     /// The pointer is at another place of the screen. The time counts milliseconds.
     fn Point(&self, x usize, y usize, time usize) void {
+        self.isTouched = true
         self.change(self.pointerArea())
         self.change(self.dragPictureArea())
         self.seat.X = least(toSigned(x), toSigned(self.Width) - 1)
@@ -391,6 +398,7 @@ methods Desktop {
 
     /// A button of the mouse went down or up, by its number on Linux.
     fn Press(&self, button usize, isDown bool, time usize) void {
+        self.isTouched = true
         var place = len(self.seat.Buttons)
         for at in none..len(self.seat.Buttons) { if self.seat.Buttons[at] == button { place = at } }
         if !isDown && self.seat.Moving != 0 {
@@ -424,6 +432,7 @@ methods Desktop {
 
     // A window comes to the front when somebody presses into it, and the menus of others go.
     fn choose(&self) void {
+        if self.lock.IsOn return
         var top usize = 0
         if self.seat.Under != 0 {
             top = self.seat.Under
@@ -456,6 +465,7 @@ methods Desktop {
 
     /// The wheel turned by so many steps of 120 parts, down when it is above zero.
     fn Turn(&self, steps isize, isAcross bool, time usize) void {
+        self.isTouched = true
         if self.seat.Under == 0 || steps == 0 return
         const client = self.surfaces[self.seat.Under - 1].Client
         const axis usize = if isAcross { 1 } else { 0 }
@@ -482,6 +492,7 @@ methods Desktop {
 
     /// A key went down or up, by its number on Linux.
     fn Type(&self, key usize, isDown bool, time usize) void {
+        self.isTouched = true
         var place = len(self.seat.Keys)
         for at in none..len(self.seat.Keys) { if self.seat.Keys[at] == key { place = at } }
         if isDown == (place != len(self.seat.Keys)) return
@@ -495,15 +506,13 @@ methods Desktop {
             self.cancelDrag()
             return
         }
-        if self.seat.Active == 0 return
+        const hasTurned = before != (self.seat.Held | self.seat.Locked << 16)
+        if self.typeGrab(key, isDown, time, hasTurned) || self.seat.Active == 0 return
         const client = self.surfaces[self.seat.Active - 1].Client
+        self.showMap(client, 0)
+        self.sendKey(client, key, isDown, time)
+        if !hasTurned return
         const keyboards = self.all(client, wayland.Keyboard)
-        for at in none..len(keyboards) {
-            const serial = self.nextSerial()
-            self.begin(client, keyboards[at], wayland.OnKeyboardKey)
-            for value in [serial, time, key, if isDown { 1 } else { 0 }] { self.word(client, value) }
-            self.end(client)
-            if before != (self.seat.Held | self.seat.Locked << 16) { self.tellModifiers(client, keyboards[at]) }
-        }
+        for at in none..len(keyboards) { self.tellModifiers(client, keyboards[at]) }
     }
 }

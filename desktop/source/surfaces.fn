@@ -15,6 +15,8 @@ const rolePointer usize = 3
 const rolePart usize = 4
 const rolePicture usize = 5
 const roleLayer usize = 6
+const roleLock usize = 7
+const roleHint usize = 8
 
 // What a program asked for since the last commit.
 struct Pending {
@@ -88,6 +90,16 @@ const surfaceErrorOffset usize = 3
 const shmErrorFormat usize = 0
 const shmErrorLine usize = 1
 const shmErrorMemory usize = 2
+
+fn colorOf(value usize) u32 {
+    match u32.From(value) {
+        Ok(color): color
+        Err(error): {
+            discard error
+            0
+        }
+    }
+}
 
 // Points of a program, which may change them at any time. The place was looked at before.
 fn pointAt(from usize) u32 {
@@ -166,7 +178,7 @@ methods Desktop {
 
     fn leaveBuffer(&self, place usize) void {
         self.buffers[place].IsUsed = false
-        self.leavePool(self.buffers[place].Pool)
+        if self.buffers[place].Pool != noPool { self.leavePool(self.buffers[place].Pool) }
         for at in none..len(self.surfaces) {
             if self.surfaces[at].IsUsed && self.surfaces[at].Next.Buffer == place + 1 { self.surfaces[at].Next.Buffer = 0 }
         }
@@ -280,6 +292,7 @@ methods Desktop {
 
     fn commit(&self, client usize, id usize, at usize) void {
         if self.surfaces[at].Next.HasBuffer && !self.maySwitch(client, at) return
+        self.commitAsked(at)
         if self.isHeld(at) {
             // The program gets its picture back when the parent commits.
             self.surfaces[at].Has = true
@@ -405,7 +418,8 @@ methods Desktop {
         const place = self.surfaces[at].Next.Buffer
         if place == 0 return
         const buffer = self.buffers[place - 1]
-        const from = self.pools[buffer.Pool].Memory.From + buffer.Offset
+        const isPlain = buffer.Pool == noPool
+        const from = if isPlain { none } else { self.pools[buffer.Pool].Memory.From + buffer.Offset }
         const whole = areaAt(0, 0, toSigned(buffer.Width), toSigned(buffer.Height))
         const step = self.stepOf(at)
         var part = whole
@@ -435,7 +449,8 @@ methods Desktop {
         if !part.IsEmpty() {
             for y in toPlain(part.Top)..toPlain(part.Bottom) {
                 for x in toPlain(part.Left)..toPlain(part.Right) {
-                    self.surfaces[at].Points[y * buffer.Width + x] = pointAt(from + y * buffer.Line + x * 4) | solid
+                    const color = if isPlain { colorOf(buffer.Offset) } else { pointAt(from + y * buffer.Line + x * 4) }
+                    self.surfaces[at].Points[y * buffer.Width + x] = color | solid
                 }
             }
         }
@@ -508,7 +523,12 @@ methods Desktop {
         if role == rolePicture {
             return Shown { IsShown = self.drag.Picture == place + 1 X = x + self.seat.X + self.drag.X Y = y + self.seat.Y + self.drag.Y }
         }
-        const isShown = role == rolePointer && self.seat.Pointer == place + 1 || (self.surfaces[place].Window |
+        if role == roleLock return Shown { IsShown = self.lock.IsOn && self.lock.Surface == place + 1 X = x Y = y }
+        if role == roleHint {
+            const hint = self.placeOfHint(place)
+            return Shown { IsShown = hint.IsShown X = x + hint.X Y = y + hint.Y }
+        }
+        const isShown = role == rolePointer && self.seat.Pointer == place + 1 || !self.lock.IsOn && (self.surfaces[place].Window |
             self.surfaces[place].Layer) != 0 && self.isInStack(place)
         if role == rolePointer {
             return Shown { IsShown = isShown X = x + self.seat.X - self.seat.HotX Y = y + self.seat.Y - self.seat.HotY }
@@ -542,7 +562,10 @@ methods Desktop {
     // Takes a surface away. Its parts stay without a place.
     fn endSurface(&self, at usize) void {
         self.change(self.coveredBy(at))
+        if self.lock.Surface == at + 1 { self.leaveLocked() }
+        self.dropHint(at)
         self.forgetFocus(at)
+        self.forgetHints(at)
         for part in none..len(self.surfaces[at].Parts) {
             const child = self.surfaces[at].Parts[part]
             if child != at { self.surfaces[child].Parent = 0 }
