@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # Runs disk.c on this Linux and on SIX, where the files come from a disk with F2FS, after build.sh. Both have to say the
-# same. It needs f2fs-tools and bwrap, and a static shell.
+# same, also after SIX began anew with that disk. It needs f2fs-tools and bwrap, and a static shell.
 #   tests/linux/disk.sh SHELL KEYS
 set -eu
 shell=$(realpath "$1") keys=$2
@@ -49,20 +49,39 @@ cp build/bundle/personality "$work/box/"
 echo /bin/disk > "$work/box/start"
 echo /root > "$work/box/disk"
 (cd "$work/over" && find . | cage cpio -o -H newc --quiet) > "$work/box/root.cpio"
-(cd "$work/box" && printf 'disk\npersonality\nroot.cpio\nstart\n' | cpio -o -H newc --quiet) > "$work/packed"
 mkdir "$work/pack"
-mv "$work/packed" "$work/pack/box"
-system/make.sh "$work/bundle.cpio" "$keys" system/disk.services "$work/pack/box"
-system/run.sh "$work/bundle.cpio" "$work/image" | tr -d '\r' > "$work/said" || true
+# Runs the program on SIX, the second time with an argument.
+six() {
+    (cd "$work/box" && printf 'disk\npersonality\nroot.cpio\nstart\n' | cpio -o -H newc --quiet) > "$work/pack/box"
+    system/make.sh "$work/bundle.cpio" "$keys" system/disk.services "$work/pack/box"
+    READONLY=off system/run.sh "$work/bundle.cpio" "$work/image" | tr -d '\r' > "$work/said$1" || true
+    # A service that ends leaves nothing, and no change fails.
+    if grep '^files:\|still has bytes' "$work/said$1"; then
+        echo "disk: WRONG, the files of the machine complain"
+        exit 1
+    fi
+    if ! fsck.f2fs --dry-run "$work/image" > "$work/check$1" 2>&1 || grep -qi '\[Fail\]' "$work/check$1"; then
+        tail -n 30 "$work/check$1"
+        echo "disk: WRONG, the disk is damaged"
+        exit 1
+    fi
+    sed -n '/^\/data /,/^linux: the first process/p' "$work/said$1"
+}
+linux() {
+    code=0
+    bwrap --unshare-all --die-with-parent --uid 0 --gid 0 --cap-add ALL --bind "$work/disk/root" / --dev /dev \
+        --proc /proc /bin/disk "$@" || code=$?
+    echo "linux: the first process ended with $code"
+}
+six 1 > "$work/six"
+printf '/bin/disk\nagain\n' > "$work/box/start"
+six 2 >> "$work/six"
 cp -a "$work/over/data/both" "$data/both"
 touch -r "$work/over/data" "$data"
-code=0
-bwrap --unshare-all --die-with-parent --uid 0 --gid 0 --cap-add ALL --bind "$work/disk/root" / --dev /dev --proc /proc /bin/disk \
-    > "$work/linux" || code=$?
-echo "linux: the first process ended with $code" >> "$work/linux"
-sed -n '/^\/data /,/^linux: the first process/p' "$work/said" > "$work/six"
+linux > "$work/linux"
+linux again >> "$work/linux"
 if diff "$work/linux" "$work/six" > "$work/diff"; then
-    echo "disk: the same on both, $(wc -l < "$work/linux") lines, code $code"
+    echo "disk: the same on both, $(wc -l < "$work/linux") lines"
     chmod -R u+rwX "$work"
     rm -r "$work"
 else

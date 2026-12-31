@@ -105,6 +105,11 @@ struct Server {
     unusedMeet usize
     callers usize
     freeCaller usize
+    // How many places for files in memory were ever used, the first of those that are free again, one more than its
+    // index, and where the search for pages to give back goes on.
+    paged usize
+    freePlaced usize
+    shedAt usize
 }
 
 fn must(outcome Result<usize, call.Refusal>, what String) usize {
@@ -150,8 +155,10 @@ fn why(problem files.Problem) usize {
 methods Server {
     fn look(&self, &disk store.Store, number usize) Result<files.Node, files.Problem> {
         if (number & isMeet) != 0 return .Err(.Wrong)
-        const root = self.volume.Root
-        tree.Look(&disk, &self.volume, if number == paths.Root { root } else { number })
+        const real = self.realNumber(number)
+        // What programs changed in its memory counts from here on. When that cannot be written, `Keep` tells it.
+        discard self.flushNumber(&disk, real)
+        tree.Look(&disk, &self.volume, real)
     }
 
     fn get(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
@@ -191,16 +198,23 @@ methods Server {
     }
 
     // The answer to who found a file: its first bytes if there is room for them, everything about it, and the hold.
-    fn finishGet(&self, &disk store.Store, client Client, from usize, node files.Node, how usize, bytes paths.Place,
+    fn finishGet(&self, &disk store.Store, client Client, from usize, found files.Node, how usize, bytes paths.Place,
         isNew bool, &message call.Message) usize {
+        var node = found
+        if self.pagedOf(found.Number) != mostPaged {
+            const now = self.look(&disk, found.Number) else error {
+                return why(error)
+            }
+            node = now
+        }
         const kind = files.KindOf(node.Mode)
         // Whoever makes a file may use it as wished this once, whatever its mode says.
         var rights usize = 7
         if !isNew && !self.isMaster() {
-            const found = tree.RightsOf(&disk, &self.volume, node) else error {
+            const allowed = tree.RightsOf(&disk, &self.volume, node) else error {
                 return why(error)
             }
-            rights = found
+            rights = allowed
         }
         // Nobody can run a file that is not for running.
         if kind == .File && (node.Mode & 73) == 0 { rights = rights & 6 }
@@ -432,7 +446,7 @@ methods Server {
             const number = entry.Number
             var node = files.NoNode()
             if isOpen {
-                match tree.Look(&disk, &self.volume, number) {
+                match self.look(&disk, number) {
                     Ok(found): { node = found }
                     Err(error): { if error == .Failed return why(error) }
                 }
@@ -557,6 +571,7 @@ methods Server {
             31: self.meet(&disk, client, from, attached, &message)
             32: self.reach(&disk, client, from, attached, &message)
             33: self.accept(client, from, &message)
+            34: self.pages(&disk, client, &message)
             26: self.open(&disk, client, from, &message)
             _: self.alter(&disk, client, from, what, &message)
         }
@@ -735,11 +750,15 @@ fn start(given usize) void {
         unusedMeet = 0
         callers = 0
         freeCaller = 0
+        paged = 0
+        freePlaced = 0
+        shedAt = 0
     }
     discard give(tableAt, tableSize)
     discard give(holdsAt, holdsSize)
     beginParcels()
     beginMeets()
+    beginPages()
     server.transit = server.enter(transitMark)
     var message = call.Empty()
     var isAnswer = false
@@ -748,13 +767,16 @@ fn start(given usize) void {
         isAnswer = false
         match heard {
             Ok(mark): {
-                server.serve(&disk, mark, &message)
+                if (mark & pagedMark) != 0 && mark < madeHere {
+                    server.supply(&disk, mark % pagedMark, &message)
+                } else { server.serve(&disk, mark, &message) }
                 isAnswer = true
             }
             Err(error): match error {
                 Lost: {
                     const mark = message.Words[0]
                     if mark == house.End {
+                        discard server.flushAll(&disk)
                         if server.volume.CanChange() { discard howWent(tree.Close(&disk, &server.volume)) }
                         call.Leave()
                     }
@@ -765,6 +787,7 @@ fn start(given usize) void {
                     // Every client can leave a note here. The worst is that changes are written early.
                     if (message.Words[0] & late) != 0 && server.isWaiting { discard server.save(&disk) }
                     if (message.Words[0] & sweep) != 0 { server.sweepParcels(&disk) }
+                    if message.Words[0] >> firstPagedBit != 0 { server.hearPaged(&disk, message.Words[0]) }
                 }
                 _: { call.Leave() }
             }

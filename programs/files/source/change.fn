@@ -54,7 +54,12 @@ methods Server {
             call.Say("files: a change failed, back to what the disk has\n")
             call.Leave()
         }
-        if self.isWaiting || !self.volume.HasChanges() return
+        if self.volume.HasChanges() { self.waitToSave() }
+    }
+
+    // Lets changes be written after a while.
+    fn waitToSave(&self) void {
+        if self.isWaiting return
         self.isWaiting = true
         const date = call.Ticks() + waitMilliseconds * house.Pace()
         discard must(call.SetTimer(self.timer, date, 0), "to set a timer")
@@ -64,9 +69,12 @@ methods Server {
     fn save(&self, &disk store.Store) usize {
         if !self.volume.CanChange() return paths.Done
         self.isWaiting = false
-        const answer = howWent(tree.Save(&disk, &self.volume))
+        const flushed = self.flushAll(&disk)
+        // What has no place on the disk now may have one later.
+        if flushed != paths.Done { self.waitToSave() }
+        const answer = wentWell(tree.Save(&disk, &self.volume), "changes did not get to the disk")
         self.after()
-        answer
+        if answer == paths.Done { flushed } else { answer }
     }
 
     // Copies a path of a client, so that it cannot change any more, to one of two places. Gives an empty one when it
@@ -174,6 +182,7 @@ methods Server {
         // Past the largest file there is no place, and the sum of both has to be a number.
         if at > 1 << 48 return paths.Wrong
         self.forgetKept(number)
+        discard self.flushNumber(&disk, number)
         self.begin()
         self.touch(number)
         self.dropRunsAs(&disk, number)
@@ -188,6 +197,7 @@ methods Server {
             if written == 0 { break }
             done += written
         }
+        self.mirror(&disk, number, at, done)
         message.Words[1] = done
         paths.Done
     }
@@ -197,10 +207,13 @@ methods Server {
         const checked = self.check(&disk, client, number, tree.ToWrite)
         if checked != paths.Done return checked
         self.forgetKept(number)
+        discard self.flushNumber(&disk, number)
         self.begin()
         self.touch(number)
         self.dropRunsAs(&disk, number)
-        howWent(tree.Cut(&disk, &self.volume, number, message.Words[2]))
+        const answer = howWent(tree.Cut(&disk, &self.volume, number, message.Words[2]))
+        if answer == paths.Done { self.mirrorCut(&disk, number, message.Words[2]) }
+        answer
     }
 
     fn link(&self, &disk store.Store, client Client, from usize, &message call.Message) usize {
@@ -378,7 +391,9 @@ methods Server {
         const checked = self.check(&disk, client, number, 0)
         if checked != paths.Done return checked
         const real = self.realNumber(number)
-        howWent(tree.SaveFile(&disk, &self.volume, real))
+        const flushed = self.flushNumber(&disk, real)
+        const answer = howWent(tree.SaveFile(&disk, &self.volume, real))
+        if flushed == paths.Done { answer } else { flushed }
     }
 
     // The memory with a whole file has old bytes from now on. Whoever shows it sees that by its mark.
@@ -396,7 +411,10 @@ methods Server {
             self.forgetKept(number)
             return
         }
-        if node.Links == 0 { self.forgetKept(number) }
+        if node.Links != 0 return
+        self.forgetKept(number)
+        const index = self.pagedOf(number)
+        if index != mostPaged && isUnused(index) { self.dropPaged(&disk, index) }
     }
 
     // What only those may ask for who may change things.

@@ -410,11 +410,41 @@ fn advise(at usize, length usize, what usize) usize {
     if valueOr(call.LookStretch(call.None, at, call.StretchFrom), ~none) <= at { 0 } else { fail(session.NoMemory) }
 }
 
-// msync. All bytes of a file are where everybody finds them.
+// msync. All bytes of a file are where everybody finds them, and with 4 the program waits until they are on the disk.
 fn syncMemory(at usize, length usize, how usize) usize {
     if at % page != 0 || how > 7 || (how & 5) == 5 || length > highest || at > highest - length return fail(session.Invalid)
     if length == 0 return 0
-    advise(at, length, 0)
+    const said = advise(at, length, 0)
+    if said != 0 || (how & 4) == 0 return said
+    const end = at + pagesUp(length)
+    var next = at
+    while next < end {
+        const kept = keepShown(next)
+        if kept != 0 return kept
+        next = valueOr(call.LookStretch(call.None, next, call.StretchEnd), end)
+    }
+    0
+}
+
+// The same for the file that lies at an address, if one does.
+fn keepShown(at usize) usize {
+    const from = valueOr(call.LookStretch(call.None, at, call.StretchFrom), ~none)
+    const rights = valueOr(call.LookStretch(call.None, at, call.StretchRights), 8)
+    // What only this process sees never gets to the disk.
+    if from > at || (rights & 8) != 0 return 0
+    const memory = valueOr(call.HandleAt(at, call.Read), call.None)
+    if memory == call.None || valueOr(call.Look(memory), 0) != session.FilePages {
+        if memory != call.None { discard call.Drop(memory) }
+        return 0
+    }
+    var identity usize = 0
+    // SAFETY: the number lives as long as the call. It is the seventh in the first page of a file.
+    unsafe {
+        const part = call.Part { Offset = 48 To = pointerAddress(addressOf(identity)) Size = 8 }
+        discard call.ReadMemory(memory, addressOf(part), 1)
+    }
+    discard call.Drop(memory)
+    if identity == 0 { 0 } else { keptOf(identity) }
 }
 
 fn protect(at usize, length usize, protection usize) usize {

@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: MPL-2.0
+package six.serve
+
+import six.call
+import six.files
+import six.house
+import six.paths
+import six.store
+import six.tree
+
+// Files whose bytes programs see as memory. Only pages that somebody uses are there, each once for all who show it,
+// and those that nobody used for a while go when the memory is needed. What programs change goes to the disk after a
+// few seconds, or when somebody asks for that. Everybody else finds in the file what is in its memory.
+//
+// The first page of the memory says how the file is, and all others are its bytes. A file is held as long as its
+// memory is here, also when nobody uses it any more, because it will be asked for again soon.
+
+const pagedAt usize = 21 << 40
+const pageRoomAt usize = 22 << 40
+const mostPaged usize = 4096
+const pagedSize usize = 64
+// Of each of these chains the first word names the first file, one more than its index.
+const pagedChains usize = 4096
+const pagedRoom usize = (pagedChains * 8 + mostPaged * pagedSize + page - 1) / page * page
+// The marks of the gates where pages are asked for, with the index of the file.
+const pagedMark usize = 1 << 61
+// The bits from here on say that something is new with one of the files that have them.
+const firstPagedBit usize = 8
+const pagedBits usize = 56
+// How many pages come at once: those around one that is used alone, and more for somebody who goes through a file.
+const roundPages usize = 16
+const mostTogether usize = 64
+// The list of changed pages lies behind the room for their bytes.
+const pageListAt usize = pageRoomAt + mostTogether * page
+const inSecond usize = 1000000000
+const purse usize = 0
+const unsaved String = "the memory of a file did not get to the disk"
+// What the purse keeps for everything else.
+const reserve usize = 4 << 20
+
+@layout(c)
+struct Paged {
+    // The file, or 0 when the place is free.
+    Number usize
+    Memory usize
+    Gate usize
+    // The next one of the same chain, one more than its index.
+    Next usize
+    Asked usize
+    // Where somebody who goes through the file will be, and how many pages came the last time.
+    Expected usize
+    Together usize
+    // Where Shed goes on.
+    Place usize
+}
+
+fn pagedPlace(index usize) *Paged {
+    // SAFETY: bounds: the callers name one of the places.
+    unsafe { return pointerFromAddress<*Paged>(pagedAt + pagedChains * 8 + index * pagedSize) }
+}
+
+fn isPlaceUsed(index usize) bool {
+    // SAFETY: bounds: the callers name one of the places.
+    unsafe { return (*pagedPlace(index)).Number != 0 }
+}
+
+// Whether only this program has the memory of a file.
+fn isUnused(index usize) bool {
+    // SAFETY: bounds: the callers name a place in use.
+    unsafe { return numberOr(call.LookUsers((*pagedPlace(index)).Memory)) == 1 }
+}
+
+fn pagedChain(number usize) usize { pagedAt + number % pagedChains * 8 }
+
+fn bitOf(index usize) usize {
+    const one usize = 1
+    one << (firstPagedBit + index % pagedBits)
+}
+
+// Writes or reads the numbers at the beginning of the first page. Gives whether that went well.
+fn copyHead(memory usize, words *usize, count usize, isWrite bool) bool {
+    // SAFETY: bounds: the caller has as many numbers.
+    unsafe {
+        var part = call.Part {
+            Offset = 0
+            To = pointerAddress(words)
+            Size = count * 8
+        }
+        if isWrite return isGood(call.WriteMemory(memory, addressOf(part), 1, 0))
+        return isGood(call.ReadMemory(memory, addressOf(part), 1))
+    }
+}
+
+fn isGood(outcome Result<usize, call.Refusal>) bool {
+    match outcome {
+        Ok(value): {
+            discard value
+            true
+        }
+        Err(error): {
+            discard error
+            false
+        }
+    }
+}
+
+fn timeOf(node files.Node) usize { node.Seconds * inSecond + node.Nanoseconds }
+
+fn beginPages() void {
+    discard give(pagedAt, pagedRoom)
+    discard give(pageRoomAt, (mostTogether + 1) * page)
+}
+
+methods Server {
+    // The index of a file whose memory is here, or mostPaged.
+    fn pagedOf(self, number usize) usize {
+        var at = wordAt(pagedChain(number))
+        while at != 0 {
+            const one = pagedPlace(at - 1)
+            // SAFETY: the chains name places in use.
+            unsafe {
+                if (*one).Number == number return at - 1
+                at = (*one).Next
+            }
+        }
+        mostPaged
+    }
+
+    // Gives a client the memory of a file. The rights are those that it has with the file.
+    fn pages(&self, &disk store.Store, client Client, &message call.Message) usize {
+        const number = self.realNumber(message.Words[1])
+        const checked = self.check(&disk, client, number, tree.ToRead)
+        if checked != paths.Done && self.check(&disk, client, number, tree.ToRun) != paths.Done return checked
+        const canWrite = self.allows(client) == paths.Done &&
+            self.check(&disk, client, number, tree.ToWrite) == paths.Done
+        const rights = call.Read | call.Run | call.Give | if canWrite { call.Write } else { 0 }
+        var index = self.pagedOf(number)
+        if index == mostPaged {
+            const node = self.look(&disk, number) else error {
+                return why(error)
+            }
+            if files.KindOf(node.Mode) != .File return paths.Wrong
+            if node.Size > paths.MostPaged return paths.Full
+            index = self.addPaged(&disk, node)
+            if index == mostPaged return paths.Full
+        }
+        self.now += 1
+        const one = pagedPlace(index)
+        // SAFETY: the place is in use.
+        unsafe {
+            (*one).Asked = self.now
+            call.Attach(&message, (*one).Memory, rights)
+        }
+        paths.Done
+    }
+
+    fn addPaged(&self, &disk store.Store, node files.Node) usize {
+        const index = self.freePaged(&disk)
+        if index == mostPaged return index
+        const gate = numberOr(call.NewGate(door, pagedMark | index))
+        if gate == call.None return mostPaged
+        const backed = (node.Size + page - 1) / page + 1
+        const memory = numberOr(call.NewKept(gate, paths.PagedPages, bitOf(index), backed))
+        var words = [node.Size, timeOf(node), 0]
+        words[2] = words[1]
+        var isTold = false
+        // SAFETY: bounds: the words are three.
+        unsafe { isTold = memory != call.None && copyHead(memory, addressOf(words[0]), 3, true) }
+        if !isTold || !self.holdWith(self.transit, node.Number, 7) {
+            discard call.Drop(gate)
+            if memory != call.None { discard call.Drop(memory) }
+            return mostPaged
+        }
+        // What was just written there is no change of the file.
+        discard call.Collect(memory, 0, pageListAt, mostTogether)
+        discard call.Collect(memory, 0, pageListAt, mostTogether)
+        const chain = pagedChain(node.Number)
+        // SAFETY: the place is free.
+        unsafe {
+            *pagedPlace(index) = Paged {
+                Number = node.Number
+                Memory = memory
+                Gate = gate
+                Next = wordAt(chain)
+                Asked = self.now
+                Expected = 1
+                Together = 0
+                Place = 1
+            }
+        }
+        setWord(chain, index + 1)
+        index
+    }
+
+    // A free place, if need be that of the file that nobody uses and nobody asked for since the longest time.
+    fn freePaged(&self, &disk store.Store) usize {
+        self.makeRoom(&disk)
+        if self.freePlaced != 0 {
+            const index = self.freePlaced - 1
+            // SAFETY: a free place names the next one.
+            unsafe { self.freePlaced = (*pagedPlace(index)).Next }
+            return index
+        }
+        if self.paged < mostPaged {
+            self.paged += 1
+            return self.paged - 1
+        }
+        if !self.dropUnused(&disk, mostPaged / 16) return mostPaged
+        self.freePaged(&disk)
+    }
+
+    // Drops up to so many files that nobody uses, the oldest first. Says whether there was one.
+    fn dropUnused(&self, &disk store.Store, most usize) bool {
+        var count usize = 0
+        // Those older than the middle of all go first.
+        var before = self.now
+        for at in none..self.paged {
+            // SAFETY: bounds: the count says which places were used.
+            unsafe {
+                const one = pagedPlace(at)
+                if (*one).Number != 0 && (*one).Asked < before { before = (*one).Asked }
+            }
+        }
+        before += (self.now - before) / 2
+        for round in none..2 {
+            for at in none..self.paged {
+                if count == most return true
+                // SAFETY: bounds: the count says which places were used.
+                unsafe {
+                    const one = pagedPlace(at)
+                    if (*one).Number == 0 || (round == 0 && (*one).Asked > before) || numberOr(call.LookUsers((*one).Memory)) != 1 {
+                        continue
+                    }
+                }
+                if self.flush(&disk, at) == paths.Done {
+                    self.dropPaged(&disk, at)
+                    count += 1
+                }
+            }
+        }
+        count != 0
+    }
+
+    // Forgets a file whose memory only this program has.
+    fn dropPaged(&self, &disk store.Store, index usize) void {
+        const one = pagedPlace(index)
+        // SAFETY: the place is in use, and the chain of its number leads to it.
+        unsafe {
+            const number = (*one).Number
+            discard call.Drop((*one).Memory)
+            discard call.Drop((*one).Gate)
+            var link = pagedChain(number)
+            while wordAt(link) != index + 1 { link = pointerAddress(addressOf((*pagedPlace(wordAt(link) - 1)).Next)) }
+            setWord(link, (*one).Next)
+            (*one).Number = 0
+            (*one).Next = self.freePlaced
+            self.freePlaced = index + 1
+            discard self.letGo(&disk, self.transit, number, true)
+        }
+    }
+
+    // Somebody needs a page. Answers whether it is there now.
+    fn supply(&self, &disk store.Store, index usize, &message call.Message) void {
+        const at = message.Words[1]
+        const lacksRoom = message.Words[2] != 0
+        if message.Words[0] != call.Lacks || index >= self.paged {
+            message.Words[0] = 1
+            return
+        }
+        const one = pagedPlace(index)
+        message.Words[0] = 1
+        // SAFETY: the memory is shown or used by somebody, so its place is in use.
+        unsafe {
+            if (*one).Number == 0 return
+            if lacksRoom {
+                message.Words[0] = if self.shedSome(&disk) { 0 } else { 1 }
+                return
+            }
+            const node = tree.Look(&disk, &self.volume, (*one).Number) else error {
+                sayProblem("a page is missing", error)
+                return
+            }
+            var first = at
+            var count = roundPages
+            if at == (*one).Expected && at != 1 {
+                count = if (*one).Together * 2 < mostTogether { (*one).Together * 2 } else { mostTogether }
+                if count < roundPages { count = roundPages }
+            } else { first = (at - 1) / roundPages * roundPages + 1 }
+            const last = (node.Size + page - 1) / page + 1
+            if first + count > last { count = if last > at { last - first } else { at + 1 - first } }
+            self.makeRoom(&disk)
+            while true {
+                if !self.readPages(&disk, node, first, count) return
+                if isGood(call.Supply((*one).Memory, first, count, pageRoomAt)) { break }
+                // One page is enough to go on. Whatever makes room uses the room for pages as well.
+                if !self.shedSome(&disk) return
+                first = at
+                count = 1
+            }
+            (*one).Expected = first + count
+            (*one).Together = count
+            message.Words[0] = 0
+        }
+    }
+
+    // Reads pages of a file into the room for them, with zeros behind the end.
+    fn readPages(&self, &disk store.Store, node files.Node, first usize, count usize) bool {
+        const from = (first - 1) * page
+        var size = count * page
+        const there usize = if node.Size > from { node.Size - from } else { 0 }
+        if size > there {
+            // SAFETY: bounds: the room has as many pages.
+            store.Clear(pageRoomAt + there, size - there)
+            size = there
+        }
+        var done usize = 0
+        while done < size {
+            const read = tree.Read(&disk, &self.volume, node, from + done, pageRoomAt + done, size - done) else error {
+                sayProblem("bytes of a file are missing", error)
+                return false
+            }
+            if read == 0 return false
+            done += read
+        }
+        true
+    }
+
+    // Writes what changed in the memory of a file to the disk.
+    fn flush(&self, &disk store.Store, index usize) usize {
+        const one = pagedPlace(index)
+        // SAFETY: the place is in use, and the list and the room belong to this program.
+        unsafe {
+            const memory = (*one).Memory
+            if numberOr(call.LookChanged(memory)) != 1 return paths.Done
+            const number = (*one).Number
+            self.begin()
+            self.touch(number)
+            var from usize = 0
+            // Somebody can change the file all the time, so this ends after it saw each page once.
+            while true {
+                const cut = self.cutZeros(&disk, number, memory)
+                if cut != paths.Done return cut
+                const found = call.Collect(memory, from, pageListAt, mostTogether) else error {
+                    if error == .Changed { continue }
+                    return paths.Full
+                }
+                if found == 0 { break }
+                const written = self.writePages(&disk, number, memory, found)
+                if written != paths.Done {
+                    remark(memory, found)
+                    return written
+                }
+                from = wordAt(pageListAt + (found - 1) * 8) + 1
+            }
+            const settled = self.settleHead(&disk, number, memory)
+            if settled != paths.Done return settled
+            // Nothing is left when this finds nothing from the first page on. Then the next change is told again.
+            const rest = call.Collect(memory, 0, pageListAt, mostTogether) else { return self.waitAgain() }
+            if rest == 0 return paths.Done
+            remark(memory, rest)
+            return self.waitAgain()
+        }
+    }
+
+    // What changed meanwhile goes to the disk with the next save.
+    fn waitAgain(&self) usize {
+        self.waitToSave()
+        paths.Done
+    }
+
+    // Cuts the file on the disk where its memory became zeros.
+    fn cutZeros(&self, &disk store.Store, number usize, memory usize) usize {
+        const from = numberOr(call.TakeZeros(memory))
+        if from == 0 || from == call.None return paths.Done
+        const node = tree.Look(&disk, &self.volume, number) else error {
+            return why(error)
+        }
+        if node.Size <= (from - 1) * page return paths.Done
+        wentWell(tree.Cut(&disk, &self.volume, number, (from - 1) * page), unsaved)
+    }
+
+    // Writes the pages of the list, as many as lie side by side at once.
+    fn writePages(&self, &disk store.Store, number usize, memory usize, count usize) usize {
+        var done usize = 0
+        var words = [none]
+        // SAFETY: bounds: the list has as many numbers, and the room is as long.
+        unsafe {
+            while done < count {
+                const first = wordAt(pageListAt + done * 8)
+                if first == 0 {
+                    done += 1
+                    continue
+                }
+                var run usize = 1
+                while done + run < count && wordAt(pageListAt + (done + run) * 8) == first + run { run += 1 }
+                if !readMemory(memory, first, run) return paths.Broken
+                // The size is read after the pages: whoever adds to a file writes the bytes first.
+                if !copyHead(memory, addressOf(words[0]), 1, false) return paths.Broken
+                const from = (first - 1) * page
+                const end = if words[0] > from { words[0] - from } else { 0 }
+                const size = if end < run * page { end } else { run * page }
+                // Pages behind the end wait until the file is as long. Zeros need not, since the disk has the same there.
+                const kept = (size + page - 1) / page
+                for at in kept..run { if hasBytes(pageRoomAt + at * page) { markAgain(memory, first + at) } }
+                var written usize = 0
+                while written < size {
+                    const part = tree.Write(&disk, &self.volume, number, from + written, pageRoomAt + written,
+                        size - written) else error {
+                        sayProblem(unsaved, error)
+                        return why(error)
+                    }
+                    if part == 0 return paths.Full
+                    written += part
+                }
+                done += run
+            }
+        }
+        paths.Done
+    }
+
+    // Gives the file on the disk the size and the time that its memory says.
+    fn settleHead(&self, &disk store.Store, number usize, memory usize) usize {
+        var words = [none, none]
+        // SAFETY: bounds: the words are two.
+        unsafe { if !copyHead(memory, addressOf(words[0]), 2, false) return paths.Broken }
+        const node = tree.Look(&disk, &self.volume, number) else error {
+            return why(error)
+        }
+        if words[0] != node.Size && words[0] <= paths.MostPaged {
+            const cut = wentWell(tree.Cut(&disk, &self.volume, number, words[0]), unsaved)
+            if cut != paths.Done return cut
+        }
+        const written = tree.Look(&disk, &self.volume, number) else error {
+            return why(error)
+        }
+        if words[1] == timeOf(written) return paths.Done
+        wentWell(tree.ChangeAbout(&disk, &self.volume, number, files.NewTime, files.About {
+            Mode = 0
+            User = 0
+            Group = 0
+            Device = 0
+        }, files.Times {
+            Seconds = words[1] / inSecond
+            Nanoseconds = words[1] % inSecond
+            UseSeconds = 0
+            UseNanoseconds = 0
+        }), unsaved)
+    }
+
+    // Before anybody looks at a file in another way.
+    fn flushNumber(&self, &disk store.Store, number usize) usize {
+        const index = self.pagedOf(self.realNumber(number))
+        if index == mostPaged { paths.Done } else { self.flush(&disk, index) }
+    }
+
+    fn flushAll(&self, &disk store.Store) usize {
+        var answer = paths.Done
+        for index in none..self.paged {
+            if isPlaceUsed(index) {
+                const flushed = self.flush(&disk, index)
+                if flushed != paths.Done { answer = flushed }
+            }
+        }
+        answer
+    }
+
+    // Somebody changed a file without its memory. What is there of it gets the new bytes, and all others will be read.
+    fn mirror(&self, &disk store.Store, number usize, from usize, size usize) void {
+        const index = self.pagedOf(number)
+        if index == mostPaged return
+        const node = tree.Look(&disk, &self.volume, number) else error {
+            sayProblem("the memory of a file is old", error)
+            return
+        }
+        // SAFETY: the place is in use, and the room belongs to this program.
+        unsafe {
+            const memory = (*pagedPlace(index)).Memory
+            const first = from / page + 1
+            const last = (from + size + page - 1) / page + 1
+            var at = first
+            while at < last {
+                const count = if last - at < mostTogether { last - at } else { mostTogether }
+                if !self.readPages(&disk, node, at, count) return
+                for each in none..count {
+                    var part = call.Part {
+                        Offset = (at + each) * page
+                        To = pageRoomAt + each * page
+                        Size = page
+                    }
+                    // One that is not there is refused, and comes from the disk later.
+                    discard call.WriteMemory(memory, addressOf(part), 1, 0)
+                }
+                at += count
+            }
+            tellHead(memory, node, false)
+        }
+    }
+
+    // The same after a file got another size.
+    fn mirrorCut(&self, &disk store.Store, number usize, size usize) void {
+        const index = self.pagedOf(number)
+        if index == mostPaged return
+        // SAFETY: the place is in use.
+        unsafe { discard call.Erase((*pagedPlace(index)).Memory, (size + page - 1) / page + 1, paths.PagedPages) }
+        const inside = size % page
+        // SAFETY: the place is in use.
+        unsafe {
+            const node = tree.Look(&disk, &self.volume, number) else { return }
+            tellHead((*pagedPlace(index)).Memory, node, true)
+        }
+        self.mirror(&disk, number, size - inside, inside)
+    }
+
+    // Something is new with a file that has one of the bits: it changed, or nobody uses it any more.
+    fn hearPaged(&self, &disk store.Store, bits usize) void {
+        for index in none..self.paged {
+            if (bits & bitOf(index)) == 0 { continue }
+            const one = pagedPlace(index)
+            // SAFETY: bounds: the count says which places were used.
+            unsafe {
+                if (*one).Number == 0 { continue }
+                if numberOr(call.LookChanged((*one).Memory)) == 1 { self.waitToSave() }
+                if numberOr(call.LookUsers((*one).Memory)) != 1 { continue }
+                // Nobody can ask again for a file without a name.
+                const node = tree.Look(&disk, &self.volume, (*one).Number) else error {
+                    if error == .Missing { self.dropPaged(&disk, index) }
+                    continue
+                }
+                if node.Links == 0 { self.dropPaged(&disk, index) }
+            }
+        }
+    }
+
+    // Keeps some of the purse free.
+    fn makeRoom(&self, &disk store.Store) void {
+        const used = numberOr(call.Look(purse))
+        const limit = numberOr(call.LookLimit(purse))
+        if used == call.None || used + reserve < limit return
+        discard self.shedSome(&disk)
+    }
+
+    // Gives pages back that nobody used for a while, and then others. Says whether there were any.
+    fn shedSome(&self, &disk store.Store) bool {
+        const before = numberOr(call.Look(purse))
+        const wanted = reserve / 2
+        for round in none..4 {
+            // The first rounds take what nobody used since the round before. The third one writes changes first.
+            if round == 2 && self.flushAll(&disk) != paths.Done { continue }
+            for step in none..self.paged {
+                const now = numberOr(call.Look(purse))
+                if now + wanted <= before return true
+                self.shedAt = (self.shedAt + 1) % self.paged
+                // SAFETY: bounds: the count says which places were used.
+                unsafe {
+                    const one = pagedPlace(self.shedAt)
+                    if (*one).Number == 0 || numberOr(call.LookPresent((*one).Memory)) <= 1 { continue }
+                    var next usize = 1
+                    while next != 0 && next != call.None { next = numberOr(call.Shed((*one).Memory, next, round == 3)) }
+                }
+                discard step
+            }
+        }
+        const now = numberOr(call.Look(purse))
+        now < before || self.dropUnused(&disk, mostPaged / 16)
+    }
+}
+
+// Tells those who show the memory of a file its size and its time. One who adds to it at this moment knows a larger
+// size already, which only a cut takes back.
+fn tellHead(memory usize, node files.Node, isCut bool) void {
+    const now = house.Now(clockAt)
+    var words = [node.Size, timeOf(node), house.Seconds(now) * inSecond + house.Nanoseconds(now)]
+    // SAFETY: bounds: the words are three.
+    unsafe {
+        var parts = [call.Part { Offset = 8 To = pointerAddress(addressOf(words[1])) Size = 16 },
+            call.Part { Offset = 0 To = pointerAddress(addressOf(words[0])) Size = 8 }]
+        discard call.WriteMemory(memory, addressOf(parts[0]), 2, if isCut { 0 } else { 1 })
+    }
+}
+
+// Reads pages of the memory of a file that are there into the room for them.
+fn readMemory(memory usize, first usize, count usize) bool {
+    var done usize = 0
+    while done < count {
+        const some = if count - done < 16 { count - done } else { 16 }
+        var part = call.Part {
+            Offset = (first + done) * page
+            To = pageRoomAt + done * page
+            Size = some * page
+        }
+        // SAFETY: bounds: the room has as many pages.
+        unsafe { if !isGood(call.ReadMemory(memory, addressOf(part), 1)) return false }
+        done += some
+    }
+    true
+}
+
+// Lets a page count as changed again, without another byte in it: a number that only grows does not get to be 0.
+fn markAgain(memory usize, index usize) void {
+    var nothing usize = 0
+    // SAFETY: the number lives as long as the call.
+    unsafe {
+        var part = call.Part {
+            Offset = index * page
+            To = pointerAddress(addressOf(nothing))
+            Size = 8
+        }
+        discard call.WriteMemory(memory, addressOf(part), 1, 1)
+    }
+}
+
+// Whether a page has anything else than zeros.
+fn hasBytes(from usize) bool {
+    for at in none..page / 8 { if wordAt(from + at * 8) != 0 return true }
+    false
+}
+
+fn remark(memory usize, count usize) void {
+    for each in none..count { markAgain(memory, wordAt(pageListAt + each * 8)) }
+}

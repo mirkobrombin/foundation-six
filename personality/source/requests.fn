@@ -180,7 +180,7 @@ fn answer(frame *Frame, asked usize) usize {
             121: groupOf(first, 1)
             124: groupOf(first, 2)
             133: make(here(), first, second, third)
-            162: 0
+            162: keptOf(0)
             157: aboutSelf(first, second, third)
             158: threadPlace(first, second)
             186: (*area()).Tid
@@ -361,7 +361,7 @@ fn answerRare(frame *Frame, asked usize) usize {
             235: changeOldTime(here(), first, second, false)
             261: changeOldTime(first, second, third, false)
             277: synced(first)
-            306: synced(first)
+            306: if isNull(openAt(first)) { fail(session.BadNumber) } else { keptOf(0) }
             327: if (*frame).R9 != 0 { fail(session.NotSupported) } else { pieces(first, second, third, false, fourth) }
             328: if (*frame).R9 != 0 { fail(session.NotSupported) } else { pieces(first, second, third, true, fourth) }
             441: {
@@ -477,9 +477,30 @@ fn access(folder usize, name usize) usize {
     found.Why
 }
 
-// All bytes are where everybody finds them.
+// Waits until a file is on the disk, or all files with the identity 0. Those that are only in memory are where they stay.
+fn keptOf(identity usize) usize {
+    if session.IsInProc(identity) return 0
+    var message = call.Empty()
+    message.Words[0] = session.AskKeeper
+    if ask(&message) != 0 return 0
+    const gate = call.Attached(&message)
+    if gate == call.None return 0
+    message = call.Empty()
+    message.Words[0] = identity
+    const isHeard = fine(call.Call(gate, &message))
+    discard call.Drop(gate)
+    if !isHeard return fail(session.InputOutput)
+    if message.Words[0] == 0 { 0 } else { fail(message.Words[0]) }
+}
+
 fn synced(number usize) usize {
-    if isNull(openAt(number)) { fail(session.BadNumber) } else { 0 }
+    const open = openAt(number)
+    // SAFETY: the program keeps its number open meanwhile.
+    unsafe {
+        if isNull(open) return fail(session.BadNumber)
+        if (*open).Kind != isFile && (*open).Kind != isDirectory return 0
+        return keptOf((*open).Identity)
+    }
 }
 
 fn readFrom(number usize, at usize, size usize, from usize) usize {

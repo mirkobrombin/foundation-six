@@ -8,13 +8,21 @@ import six.paths
 import six.session
 
 // Files from a folder among the files of the machine. The file `disk` in the archive names it. The names of all of them
-// are read at the beginning, and the bytes of one when somebody opens it first. What programs change stays in memory. A
-// file that is in the archive as well stays the one from there.
+// are read at the beginning. The bytes of one are memory that the program with the files keeps: a page is there once
+// somebody uses it, and what processes write goes from there to the disk. Names that change here change on the disk
+// first.
+//
+// A file that is in the archive as well stays the one from there. Those from the archive and in the folders that only
+// the archive has, such as /dev, stay in memory, as if another file system lay there.
 
 // The first kilobytes of the shared memory hold paths, and the rest what is read.
 const readAt usize = 4096
 const readRoom usize = treeSize - readAt
 const inSecond usize = 1000000000
+// Where names for the disk lie in the shared memory: one, and the other one or the text of a link behind it.
+const otherAt usize = 4096
+// Files that nobody uses give their memory back when there are so many of them.
+const mostShown usize = 4096
 
 fn beginDisk(name archive.Bytes) void {
     var size = name.Size
@@ -37,7 +45,6 @@ fn beginDisk(name archive.Bytes) void {
             const node = (*folder).Node
             next = (*folder).Data
             (*folder).Data = 0
-            (*folder).Below = 0
             next = readFolder(node, number, next)
         }
     }
@@ -73,7 +80,8 @@ fn isPoint(name usize, length usize) bool {
 
 fn addFromDisk(folder usize, name usize, length usize, about paths.About, first usize) usize {
     const kind = about.Mode & session.KindMask
-    if kind != session.KindDirectory && kind != session.KindFile && kind != session.KindLink return first
+    const isSpecial = kind == session.KindPipe || kind == session.KindSocket || kind == session.KindDevice
+    if kind != session.KindDirectory && kind != session.KindFile && kind != session.KindLink && !isSpecial return first
     const there = session.Child(folder, name, length)
     // SAFETY: bounds: all numbers are those of nodes and files, and only this thread exists.
     unsafe {
@@ -90,14 +98,14 @@ fn addFromDisk(folder usize, name usize, length usize, about paths.About, first 
         if twin != 0 return first
         const record = addressOf((*tree()).Files[file])
         (*record).Owners = about.Group << 32 | about.User
+        (*record).Below = about.Number + 1
         if kind == session.KindLink {
             (*record).Size = about.Size
             keepLink(record, about.Number, about.Size)
             return first
         }
-        (*record).Below = about.Number + 1
-        if kind == session.KindFile {
-            (*record).Size = about.Size
+        if kind != session.KindDirectory {
+            (*record).Size = if isSpecial { about.Read } else { about.Size }
             return first
         }
         (*record).Data = first
@@ -130,17 +138,298 @@ fn twinOf(number usize) usize {
     0
 }
 
-// Fills the memory of a file with its bytes from the disk.
-fn copyBelow(memory usize, number usize, size usize) bool {
-    var done usize = 0
-    while done < size {
-        const room = if size - done < readRoom { size - done } else { readRoom }
-        const count = machineFiles().Read(number, done, readAt, room) else error {
-            discard error
-            return false
+/// How many files from the disk have memory here, and where the search for unused ones goes on.
+@layout(c)
+struct Shown {
+    Count usize
+    Next usize
+    Most usize
+    // The door for those who wait until something is on the disk, and a gate to it.
+    Door usize
+    Gate usize
+}
+
+export c var shownFiles Shown as six_linux_shown = Shown {}
+
+// The memory of a file on the disk, or none.
+fn memoryBelow(number usize) usize {
+    // SAFETY: only this thread uses these numbers.
+    unsafe {
+        if shownFiles.Most == 0 { shownFiles.Most = mostShown }
+        if shownFiles.Count >= shownFiles.Most { hideUnused() }
+        match machineFiles().Pages(number) {
+            Ok(memory): {
+                shownFiles.Count += 1
+                return memory
+            }
+            Err(why): {
+                discard errorOf(why)
+                return call.None
+            }
         }
-        if count == 0 || count > room || !copyIn(memory, treeFrom + readAt, done, count) return false
-        done += count
     }
-    true
+}
+
+// Gives back the memory of files that no process shows. What their first pages said is known without them then.
+fn hideUnused() void {
+    var left = shownCount() / 4
+    // SAFETY: bounds: an index is below the count of files.
+    unsafe {
+        beginChange()
+        for step in none..(*tree()).FileCount {
+            discard step
+            shownFiles.Next = if shownFiles.Next + 1 < (*tree()).FileCount { shownFiles.Next + 1 } else { 1 }
+            const record = addressOf((*tree()).Files[shownFiles.Next])
+            // The program with the files is the other user.
+            if (*record).Memory == 0 || (*record).Below == 0 || valueOr(call.LookUsers((*record).Memory - 1), 3) > 2 continue
+            const head = headOf(shownFiles.Next)
+            (*record).Mode = (*record).Mode & session.KindMask | head.Words[headMode] & 0xfff
+            (*record).Size = head.Words[headSize]
+            (*record).Changed = head.Words[headChanged]
+            (*record).Altered = head.Words[headAltered]
+            (*record).Owners = head.Words[headOwners]
+            discard call.Drop((*record).Memory - 1)
+            (*record).Memory = 0
+            shownFiles.Count -= 1
+            left -= 1
+            if left == 0 break
+        }
+        endChange()
+        // When most are in use, the next search waits until there are more of them.
+        shownFiles.Most = if left != 0 { shownFiles.Count + mostShown / 4 } else { mostShown }
+    }
+}
+
+// The last name of a file with memory went away.
+fn noteHidden() void {
+    // SAFETY: only this thread uses the number.
+    unsafe { shownFiles.Count -= 1 }
+}
+
+fn shownCount() usize {
+    // SAFETY: only this thread uses the number.
+    unsafe { return shownFiles.Count }
+}
+
+// The error of Linux for an answer from the program with the files. When that program began anew, files that processes
+// have open are gone, and nobody can go on with them.
+fn errorOf(why usize) usize {
+    match why {
+        paths.Missing: session.NoFile
+        paths.Full: session.NoSpace
+        paths.Exists: session.Exists
+        paths.Filled: session.NotEmpty
+        paths.Fixed: session.ReadOnly
+        paths.Denied: session.Denied
+        paths.Long: session.LongName
+        paths.Busy: session.Busy
+        paths.Holder: session.IsDirectory
+        paths.Wrong: session.NoDirectory
+        paths.Unfit: session.Invalid
+        paths.Lost: { panic("the files of the machine began anew") }
+        _: session.InputOutput
+    }
+}
+
+fn saidOf(outcome Result<void, usize>) usize {
+    match outcome {
+        Ok: 0
+        Err(why): errorOf(why)
+    }
+}
+
+fn countOf(outcome Result<usize, usize>) usize {
+    match outcome {
+        Ok(value): {
+            discard value
+            0
+        }
+        Err(why): errorOf(why)
+    }
+}
+
+// One more than the number on the disk of what a node names, or 0.
+fn belowOf(node usize) usize {
+    // SAFETY: the node is in use.
+    unsafe { return (*fileAt(node)).Below }
+}
+
+fn aboutOf(record *session.Record) files.About {
+    const upper usize = 0xffffffff
+    // SAFETY: the record is in use.
+    unsafe {
+        const isDevice = ((*record).Mode & session.KindMask) == session.KindDevice
+        return files.About {
+            Mode = (*record).Mode
+            User = (*record).Owners & upper
+            Group = (*record).Owners >> 32
+            Device = if isDevice { (*record).Size } else { 0 }
+        }
+    }
+}
+
+// The place of a name for the disk.
+fn placed(at usize, name usize, length usize) paths.Place {
+    copy(treeFrom + at, name, length)
+    paths.Place { At = at Size = length }
+}
+
+// Makes on the disk what just got its first name here. Gives an error of Linux or 0.
+fn makeBelow(node usize) usize {
+    // SAFETY: bounds: the node and its file are in use, and no text is longer than a page.
+    unsafe {
+        const one = (*tree()).Nodes[node]
+        const folder = belowOf(one.Parent)
+        if folder == 0 return 0
+        const record = fileAt(node)
+        const isLink = ((*record).Mode & session.KindMask) == session.KindLink
+        const text = if isLink { placed(otherAt, (*record).Data, (*record).Size) } else { paths.NoPlace() }
+        const name = placed(0, one.Name, one.Length)
+        var made = machineFiles().Create(folder - 1, name, aboutOf(record), text, 0)
+        // One of this name lies behind a file of the archive that is gone.
+        if isThere(made) && countOf(machineFiles().Remove(folder - 1, name, 0)) == 0 {
+            made = machineFiles().Create(folder - 1, name, aboutOf(record), text, 0)
+        }
+        match made {
+            Ok(number): { (*record).Below = number + 1 }
+            Err(why): { return errorOf(why) }
+        }
+    }
+    0
+}
+
+fn isThere(made Result<usize, usize>) bool {
+    match made {
+        Ok(number): {
+            discard number
+            false
+        }
+        Err(why): why == paths.Exists
+    }
+}
+
+// Takes a name away from the disk, if it is there.
+fn removeBelow(node usize) usize {
+    // SAFETY: bounds: the node is in use.
+    unsafe {
+        const one = (*tree()).Nodes[node]
+        const folder = belowOf(one.Parent)
+        if folder == 0 || belowOf(node) == 0 return 0
+        const how usize = if isFolder(node) { paths.Folder } else { 0 }
+        return countOf(machineFiles().Remove(folder - 1, placed(0, one.Name, one.Length), how))
+    }
+}
+
+// Gives a file a further name on the disk. Both have to be there, or neither.
+fn linkBelow(file usize, folder usize, name usize, length usize) usize {
+    // SAFETY: bounds: the file is in use.
+    unsafe {
+        const number = (*tree()).Files[file].Below
+        const target = belowOf(folder)
+        if (number == 0) != (target == 0) return session.OtherDevice
+        if number == 0 return 0
+        return saidOf(machineFiles().Link(number - 1, target - 1, placed(0, name, length)))
+    }
+}
+
+// Moves a name on the disk to another folder, where a node (or 0) has the new one. A file that only lies in memory can
+// get another name in its folder, but does not move to one on the disk, as if it came from another file system.
+fn moveBelow(node usize, folder usize, name usize, length usize, over usize) usize {
+    // SAFETY: bounds: the nodes are in use.
+    unsafe {
+        const one = (*tree()).Nodes[node]
+        const from = belowOf(one.Parent)
+        const to = belowOf(folder)
+        if belowOf(node) == 0 {
+            if to != 0 && folder != one.Parent return session.OtherDevice
+            return if over == 0 { 0 } else { removeBelow(over) }
+        }
+        if to == 0 return session.OtherDevice
+        return countOf(machineFiles().Rename(from - 1, placed(0, one.Name, one.Length), to - 1,
+            placed(otherAt, name, length), .Replace))
+    }
+}
+
+fn swapBelow(first usize, second usize) usize {
+    // SAFETY: bounds: both nodes are in use.
+    unsafe {
+        const left = (*tree()).Nodes[first]
+        const right = (*tree()).Nodes[second]
+        if belowOf(first) == 0 && belowOf(second) == 0 {
+            const isSame = left.Parent == right.Parent || belowOf(left.Parent) == 0 && belowOf(right.Parent) == 0
+            return if isSame { 0 } else { session.OtherDevice }
+        }
+        if belowOf(first) == 0 || belowOf(second) == 0 return session.OtherDevice
+        return countOf(machineFiles().Rename(belowOf(left.Parent) - 1, placed(0, left.Name, left.Length),
+            belowOf(right.Parent) - 1, placed(otherAt, right.Name, right.Length), .Exchange))
+    }
+}
+
+// Tells the disk about owners, the mode, and the time of a file.
+fn changeBelow(record *session.Record, isAbout bool, isTime bool) usize {
+    // SAFETY: the record is in use.
+    unsafe {
+        if (*record).Below == 0 return 0
+        const number = (*record).Below - 1
+        if isAbout {
+            var about = aboutOf(record)
+            about.Mode = about.Mode & 0xfff
+            const which = files.NewMode | files.NewUser | files.NewGroup
+            const said = saidOf(machineFiles().Change(number, which, about, 0, 0))
+            if said != 0 return said
+        }
+        if !isTime return 0
+        return saidOf(machineFiles().SetTimes(number, files.NewTime, files.Times {
+            Seconds = (*record).Changed / inSecond
+            Nanoseconds = (*record).Changed % inSecond
+            UseSeconds = 0
+            UseNanoseconds = 0
+        }))
+    }
+}
+
+const keepers usize = 2
+const keeperStack usize = 0x10000
+
+// Whoever wants something on the disk waits at a door of its own, so that nobody waits there who only looks for a name.
+fn beginKeeping() void {
+    // SAFETY: only one thread exists.
+    unsafe {
+        shownFiles.Door = valueOr(call.NewDoor(), call.None)
+        shownFiles.Gate = valueOr(call.NewGate(shownFiles.Door, 1), call.None)
+        for index in none..keepers {
+            const from = consoleStacks + (index + 4) * keeperStack * 2
+            if shownFiles.Gate == call.None || !fine(call.Map(call.None, call.Stretch {
+                Memory = call.None Offset = 0 From = from End = from + keeperStack Rights = call.Read | call.Write
+                Private = false
+            })) || !fine(call.Start(keepFiles, from + keeperStack, index)) {
+                panic("nobody can wait for the disk")
+            }
+        }
+    }
+}
+
+// Answers with an error of Linux or 0, after the file with an identity is on the disk, or everything (0). A folder is
+// there with its names only when everything is.
+extern c fn keepFiles(index usize) never as six_linux_keep_files {
+    discard index
+    var message = call.Empty()
+    // SAFETY: the door stays.
+    unsafe {
+        var isHeard = fine(call.Listen(shownFiles.Door, &message))
+        while isHeard {
+            const identity = message.Words[0]
+            const record = if identity == 0 { fileAt(1) } else { fileWith(identity) }
+            var said usize = 0
+            if !isNull(record) && ((*record).Below != 0 || identity == 0) {
+                const isAll = identity == 0 || ((*record).Mode & session.KindMask) == session.KindDirectory
+                const disk = machineFiles()
+                said = saidOf(if isAll { disk.KeepAll() } else { disk.Keep((*record).Below - 1) })
+            }
+            message = call.Empty()
+            message.Words[0] = said
+            isHeard = fine(call.Answer(shownFiles.Door, &message))
+        }
+    }
+    call.LeaveThread()
 }
